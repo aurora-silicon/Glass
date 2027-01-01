@@ -42,6 +42,8 @@
     <ClInclude Include="..\AppleWifiCommon\WifiCountryWin.h" />
     <ClCompile Include="..\AppleBcmCommon\AppleDartClientAbi.c" />
     <ClCompile Include="..\AppleBcmCommon\AppleBcmDartClient.c" />
+    <ClInclude Include="..\AppleBcmCommon\AppleBcmDartAdt.h" />
+    <ClInclude Include="..\AppleBcmCommon\AppleBcmDartClient.h" />
     <ClCompile Include="..\AppleBcmCommon\AppleBcmMsiDiag.c" />
     <ClCompile Include="..\AppleBcmCommon\AppleBcmInterruptDiag.c" />
     <ClInclude Include="AppleBcmWifi.h" />

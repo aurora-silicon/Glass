@@ -37,6 +37,7 @@ extern "C" {
 #define AGXW_G17_UAPI_ATTACHMENT_SIZE 24u
 #define AGXW_G17_UAPI_MAX_ATTACHMENTS 16u
 #define AGXW_G17_M5_MAX_RENDER_DIMENSION 16384u
+#define AGXW_G17_M5_MAX_TILE_SAMPLES 2048u
 #define AGXW_G17_UAPI_BARRIER_NONE 0xffffu
 #define AGXW_G17_USC_WINDOW_SIZE (UINT64_C(1) << 32)
 #define AGXW_G17_TRANSLATE_TILE_CAPACITY 65536u
@@ -44,8 +45,8 @@ extern "C" {
 #define AGXW_G17_TRANSLATE_RENDER_G18_RESOURCES (1u << 25)
 /* RENDER_FLAGS without the two private probe cfgs: VERTEX_SCRATCH,
  * PROCESS_EMPTY_TILES, NO_VERTEX_CLUSTERING, RSRC_SPEC_HI, DBIAS_IS_INT,
- * FRAGMENT_BARRIERS. */
-#define AGXW_G17_TRANSLATE_RENDER_FLAGS 0x140017u
+ * FEW_PRIMITIVES, FRAGMENT_BARRIERS. */
+#define AGXW_G17_TRANSLATE_RENDER_FLAGS 0x1c0017u
 /* drm.rs:362 submit_application USC sizes (TA, fragment). */
 #define AGXW_G17_TRANSLATE_USC_TA_BYTES UINT64_C(0x7d4000)
 #define AGXW_G17_TRANSLATE_USC_FRAGMENT_BYTES UINT64_C(0x934000)
@@ -260,6 +261,15 @@ int agxw_g17_admit_reference_render(const struct agxw_g17_render_command *comman
  * `internal` is RenderInternalState::parameters; NULL attachment lists are
  * empty. On refusal `out` is unchanged. */
 int agxw_g17_translate_render_command(const struct agxw_g17_render_command *command,
+                                      const struct agxw_g17_attachment_list *vertex_attachments,
+                                      const struct agxw_g17_attachment_list *fragment_attachments,
+                                      const struct agxw_g17_translate_space *space,
+                                      const struct agxw_g17_render_parameters *internal,
+                                      struct agxw_g17_translated_render *out);
+
+/* G18 variant: 128 KiB wide-single (40/56/72B or 48..128B%16), 96 KiB MSAA2/4,
+ * and sub-page (128B) layered ZLS stride support. */
+int agxw_g18_translate_render_command(const struct agxw_g17_render_command *command,
                                       const struct agxw_g17_attachment_list *vertex_attachments,
                                       const struct agxw_g17_attachment_list *fragment_attachments,
                                       const struct agxw_g17_translate_space *space,

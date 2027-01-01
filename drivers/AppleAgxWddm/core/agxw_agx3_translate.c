@@ -15,10 +15,12 @@
 #define RENDER_NO_VERTEX_CLUSTERING (1u << 2)
 #define RENDER_RSRC_SPEC_HI (1u << 4)
 #define RENDER_DBIAS_IS_INT (1u << 18)
+#define RENDER_FEW_PRIMITIVES (1u << 19)
 #define RENDER_FRAGMENT_BARRIERS (1u << 20)
 #define RENDER_FLAGS (RENDER_VERTEX_SCRATCH | RENDER_PROCESS_EMPTY_TILES | \
                       RENDER_NO_VERTEX_CLUSTERING | RENDER_RSRC_SPEC_HI | \
-                      RENDER_DBIAS_IS_INT | RENDER_FRAGMENT_BARRIERS)
+                      RENDER_DBIAS_IS_INT | RENDER_FEW_PRIMITIVES | \
+                      RENDER_FRAGMENT_BARRIERS)
 #define SAMPLER_SIZE UINT64_C(8)
 #define MAX_SAMPLERS 1024u
 #define PAGE_SIZE UINT64_C(0x4000)
@@ -33,6 +35,7 @@
 _Static_assert(RENDER_FLAGS == AGXW_G17_TRANSLATE_RENDER_FLAGS, "RENDER_FLAGS");
 _Static_assert(RENDER_PROCESS_EMPTY_TILES == AGXW_G17_RENDER_PROCESS_EMPTY_TILES, "flag");
 _Static_assert(RENDER_RSRC_SPEC_HI == AGXW_G17_RENDER_RSRC_SPEC_HI, "flag");
+_Static_assert(RENDER_FEW_PRIMITIVES == AGXW_G17_RENDER_FEW_PRIMITIVES, "flag");
 _Static_assert(RENDER_FRAGMENT_BARRIERS == AGXW_G17_RENDER_FRAGMENT_BARRIERS, "flag");
 /* The offsets UapiRenderCommand::parse reads, against the shared header
  * (asahi_drm.h). Linux m5 reads prior_vdm/prior_cdm at 0x100/0x108, inside
@@ -337,9 +340,9 @@ static int validate_attachments(const struct agxw_g17_translate_space *space,
     return 0;
 }
 
-/* validate_zls with g18_subpage == false (the G17 behaviour). */
+/* validate_zls with optional g18_subpage (128B sub-page layered ZLS stride). */
 static int validate_zls(const struct agxw_g17_translate_space *space,
-                        const struct agxw_g17_uapi_zls *value, uint16_t layers)
+                        const struct agxw_g17_uapi_zls *value, uint16_t layers, int g18_subpage)
 {
     const uint64_t extra_layers = layers > 1u ? (uint64_t)layers - 1u : 0u; /* saturating_sub */
     uint64_t layer_stride, size;
@@ -350,15 +353,25 @@ static int validate_zls(const struct agxw_g17_translate_space *space,
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
     if (value->compression_base == 0u && value->compression_stride != 0u)
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
-    if (layers > 1u && value->base != 0u && value->stride == 0u)
+    if (!g18_subpage && layers > 1u && value->base != 0u && value->stride == 0u)
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
-    if (value->stride != 0u && (value->stride & 0x3fffu) != 1u)
+    if (value->stride != 0u && (value->stride & 0x3fffu) != 1u &&
+        !(g18_subpage && (value->stride & 0x3fffu) == 0u))
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
     if ((value->compression_stride & 0x3fffu) != 0u)
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
     if (value->base != 0u)
     {
-        layer_stride = value->stride == 0u ? 0u : (((uint64_t)value->stride >> 14) + 1u) * PAGE_SIZE;
+        if (g18_subpage && layers > 1u)
+        {
+            uint64_t unit = (value->stride & 1u) != 0u ? PAGE_SIZE : UINT64_C(0x80);
+            layer_stride = (((uint64_t)value->stride >> 14) + 1u) * unit;
+        }
+        else
+        {
+            layer_stride =
+                value->stride == 0u ? 0u : (((uint64_t)value->stride >> 14) + 1u) * PAGE_SIZE;
+        }
         if (!checked_mul(layer_stride, extra_layers, &size) || size == UINT64_MAX)
             return AGXW_G17_TRANSLATE_ADDRESS_RANGE;
         if ((e = require_range(space, value->base, size + 1u, AGXW_G17_GPU_READ_WRITE)) != 0)
@@ -403,7 +416,8 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
     if (width < 1u || width > AGXW_G17_M5_MAX_RENDER_DIMENSION || height < 1u ||
         height > AGXW_G17_M5_MAX_RENDER_DIMENSION || command->layers < 1u ||
         command->layers > 2048u ||
-        !(command->samples == 1u || command->samples == 2u || command->samples == 4u))
+        !(command->samples == 1u || command->samples == 2u || command->samples == 4u ||
+          command->samples == 8u))
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
     if (has_zls)
     {
@@ -429,6 +443,10 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
         const uint64_t bytes_per_sample = plane_index == 0u ? (z16 ? 2u : 4u) : 1u;
         const uint64_t transfers = plane_index == 0u ? UINT64_C(0x88000) : UINT64_C(0x44000);
         const uint64_t compression = plane_index == 0u ? UINT64_C(0x44) : UINT64_C(0x110);
+        /* The layout folds the samples into the element of the data plane,
+         * so its tiles count pixels. Only the compression metadata uses the
+         * expanded surface. */
+        const uint64_t bytes_per_element = bytes_per_sample * command->samples;
         uint32_t tile_width, tile_height;
         uint64_t data_bytes;
         int compressed;
@@ -442,32 +460,45 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
         compressed = plane->compression_base != 0u;
         if ((plane->base & 0x7fu) != 0u || (plane->compression_base & 0x7fu) != 0u ||
             (!compressed && plane->compression_stride != 0u) ||
-            (compressed && (sample_width < 16u || sample_height < 16u)))
+            (compressed && (sample_width < 16u || sample_height < 16u || command->samples == 8u)))
             return AGXW_G17_TRANSLATE_ZLS_FIELDS;
         expected_control |= command->zls_control & transfers;
         if (compressed)
             expected_control |= compression;
-        if (bytes_per_sample == 4u)
+        /* A tile is 16 KiB, its shape follows the element size. */
+        switch (bytes_per_element)
         {
-            tile_width = 64u;
-            tile_height = 64u;
-        }
-        else if (bytes_per_sample == 2u)
-        {
-            tile_width = 128u;
-            tile_height = 64u;
-        }
-        else
-        {
+        case 1u:
             tile_width = 128u;
             tile_height = 128u;
+            break;
+        case 2u:
+            tile_width = 128u;
+            tile_height = 64u;
+            break;
+        case 4u:
+            tile_width = 64u;
+            tile_height = 64u;
+            break;
+        case 8u:
+            tile_width = 64u;
+            tile_height = 32u;
+            break;
+        case 16u:
+            tile_width = 32u;
+            tile_height = 32u;
+            break;
+        default: /* 32: eight samples of four bytes */
+            tile_width = 32u;
+            tile_height = 16u;
+            break;
         }
-        if (sample_width >= tile_width && sample_height >= tile_height)
-            data_bytes = div_ceil(sample_width, tile_width) * div_ceil(sample_height, tile_height) *
-                         UINT64_C(0x4000);
+        if (zls_width >= tile_width && zls_height >= tile_height)
+            data_bytes =
+                div_ceil(zls_width, tile_width) * div_ceil(zls_height, tile_height) * UINT64_C(0x4000);
         else
-            data_bytes = div_ceil((uint64_t)next_power_of_two(sample_width) *
-                                      next_power_of_two(sample_height) * bytes_per_sample,
+            data_bytes = div_ceil((uint64_t)next_power_of_two(zls_width) *
+                                      next_power_of_two(zls_height) * bytes_per_element,
                                   128u) *
                          128u;
         if (command->layers > 1u)
@@ -526,6 +557,11 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
             expected_control |= UINT64_C(2) << 25;
         if ((command->depth_clear & 0x7fffffffu) > 0x7f800000u)
             return AGXW_G17_TRANSLATE_ZLS_FIELDS;
+        /* Metal sets ZLS_CONTROL bit 0 (0x1, unknown_0 in Mesa) on single-sample
+         * depth-only passes (e.g. shadow maps) without stencil. */
+        if ((command->zls_control & UINT64_C(1)) != 0u && command->samples == 1u &&
+            command->stencil.base == 0u && (command->zls_control & UINT64_C(0x88000)) != 0u)
+            expected_control |= UINT64_C(1);
     }
     if (command->zls_control != expected_control)
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
@@ -537,29 +573,24 @@ int agxw_g17_admit_reference_render(const struct agxw_g17_render_command *comman
 {
     const struct agxw_g17_uapi_stamps *v = &command->vertex_timestamps;
     const struct agxw_g17_uapi_stamps *f = &command->fragment_timestamps;
-    int sample_layout;
+    int sample_layout = (command->utile_width == 32u && command->utile_height == 32u) ||
+                        (command->utile_width == 32u && command->utile_height == 16u) ||
+                        (command->utile_width == 16u && command->utile_height == 16u);
 
     switch (command->samples)
     {
     case 1:
-        sample_layout = (command->utile_width == 32u && command->utile_height == 32u) ||
-                        (command->utile_width == 32u && command->utile_height == 16u) ||
-                        (command->utile_width == 16u && command->utile_height == 16u);
         break;
     case 2:
-        sample_layout = ((command->utile_width == 32u && command->utile_height == 32u) ||
-                         (command->utile_width == 32u && command->utile_height == 16u) ||
-                         (command->utile_width == 16u && command->utile_height == 16u)) &&
-                        command->sample_size >= 8u && command->sample_size <= 64u &&
-                        (command->sample_size & 7u) == 0u &&
-                        command->multisample_control == 0x44ccu;
-        break;
     case 4:
-        sample_layout = ((command->utile_width == 32u && command->utile_height == 16u) ||
-                         (command->utile_width == 16u && command->utile_height == 16u)) &&
-                        command->sample_size >= 8u && command->sample_size <= 32u &&
-                        (command->sample_size & 7u) == 0u &&
-                        command->multisample_control == UINT64_C(0xeaa26e26);
+    case 8:
+        /* A tile holds 2048 samples and AGXW_G17_TRANSLATE_TILE_CAPACITY bytes;
+         * the translation checks the bytes. The sample positions are the
+         * program's own choice. */
+        if (command->sample_size < 8u || (command->sample_size & 7u) != 0u ||
+            (uint32_t)command->utile_width * command->utile_height * command->samples >
+                AGXW_G17_M5_MAX_TILE_SAMPLES)
+            sample_layout = 0;
         break;
     default:
         sample_layout = 0;
@@ -590,14 +621,14 @@ static void copy_attachments(struct agxw_g17_attachment_list *out,
         memmove(out, in, sizeof(*out));
 }
 
-/* translate_render_command_with_capacity(.., 32_768, false). Every check
- * precedes the first write to `out`. */
-int agxw_g17_translate_render_command(const struct agxw_g17_render_command *command,
-                                      const struct agxw_g17_attachment_list *vertex_attachments,
-                                      const struct agxw_g17_attachment_list *fragment_attachments,
-                                      const struct agxw_g17_translate_space *space,
-                                      const struct agxw_g17_render_parameters *internal,
-                                      struct agxw_g17_translated_render *out)
+static int translate_render_command_with_capacity(
+    const struct agxw_g17_render_command *command,
+    const struct agxw_g17_attachment_list *vertex_attachments,
+    const struct agxw_g17_attachment_list *fragment_attachments,
+    const struct agxw_g17_translate_space *space,
+    const struct agxw_g17_render_parameters *internal,
+    uint64_t tile_capacity, int g18_subpage,
+    struct agxw_g17_translated_render *out)
 {
     const struct agxw_g17_render_command *c = command;
     struct agxw_g17_render_parameters *p;
@@ -630,11 +661,14 @@ int agxw_g17_translate_render_command(const struct agxw_g17_render_command *comm
     case 4:
         samples_log2 = 2;
         break;
+    case 8:
+        samples_log2 = 3;
+        break;
     default:
         return AGXW_G17_TRANSLATE_SAMPLES;
     }
     utile_bytes = (uint64_t)c->sample_size * c->utile_width * c->utile_height * c->samples;
-    if (utile_bytes > AGXW_G17_TRANSLATE_TILE_CAPACITY)
+    if (utile_bytes > tile_capacity)
         return AGXW_G17_TRANSLATE_TILEBUFFER_SIZE;
     blocks_per_utile = div_ceil(utile_bytes, 2048u);
 
@@ -660,8 +694,8 @@ int agxw_g17_translate_render_command(const struct agxw_g17_render_command *comm
         if ((e = require_range(space, c->occlusion_query_base, 8u, AGXW_G17_GPU_WRITE)) != 0)
             return e;
     }
-    if ((e = validate_zls(space, &c->depth, c->layers)) != 0 ||
-        (e = validate_zls(space, &c->stencil, c->layers)) != 0)
+    if ((e = validate_zls(space, &c->depth, c->layers, g18_subpage)) != 0 ||
+        (e = validate_zls(space, &c->stencil, c->layers, g18_subpage)) != 0)
         return e;
     if ((e = validate_sampler(space, c->sampler_heap, c->sampler_count)) != 0)
         return e;
@@ -750,6 +784,61 @@ int agxw_g17_translate_render_command(const struct agxw_g17_render_command *comm
     return 0;
 }
 
+int agxw_g17_translate_render_command(const struct agxw_g17_render_command *command,
+                                      const struct agxw_g17_attachment_list *vertex_attachments,
+                                      const struct agxw_g17_attachment_list *fragment_attachments,
+                                      const struct agxw_g17_translate_space *space,
+                                      const struct agxw_g17_render_parameters *internal,
+                                      struct agxw_g17_translated_render *out)
+{
+    return translate_render_command_with_capacity(command, vertex_attachments, fragment_attachments,
+                                                  space, internal,
+                                                  AGXW_G17_TRANSLATE_TILE_CAPACITY, 0, out);
+}
+
+int agxw_g18_translate_render_command(const struct agxw_g17_render_command *command,
+                                      const struct agxw_g17_attachment_list *vertex_attachments,
+                                      const struct agxw_g17_attachment_list *fragment_attachments,
+                                      const struct agxw_g17_translate_space *space,
+                                      const struct agxw_g17_render_parameters *internal,
+                                      struct agxw_g17_translated_render *out)
+{
+    int wide_single = command->samples == 1u && command->layers == 1u &&
+                      command->utile_width == 32u && command->utile_height == 32u &&
+                      (((command->sample_size >= 48u && command->sample_size <= 128u &&
+                         (command->sample_size & 15u) == 0u) ||
+                        command->sample_size == 40u || command->sample_size == 56u ||
+                        command->sample_size == 72u));
+    uint64_t capacity = wide_single ? UINT64_C(131072)
+                        : (command->samples == 2u || command->samples == 4u) ? UINT64_C(98304)
+                                                                             : UINT64_C(32768);
+    return translate_render_command_with_capacity(command, vertex_attachments, fragment_attachments,
+                                                  space, internal, capacity, 1, out);
+}
+
+/* ISP sample allocation of a multisample render (register 0x10051 and fragment
+ * descriptor +0x1f38), in bits 16..20. It follows the tile and the bytes per
+ * sample, not only the sample count. */
+static uint64_t isp_sample_control(const struct agxw_g17_render_command *command)
+{
+    const uint64_t sample_bytes = command->sample_size > 8u ? command->sample_size : 8u;
+    const uint64_t units = (uint64_t)(command->utile_width >> 3) * (command->utile_height >> 2) *
+                           div_ceil(sample_bytes, 32u);
+    uint64_t value;
+
+    if (command->samples == 2u)
+    {
+        value = (units > 8u ? units : 8u) >> 3;
+        if (command->utile_width != 16u || command->utile_height != 16u)
+            value >>= 1;
+    }
+    else
+    {
+        value = command->samples == 8u ? units >> 1 : units >> 2;
+    }
+    return (value & 0x1fu) << 16;
+}
+
 /* drm.rs M5Queue::submit, render command (lines 304-362). */
 int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
                               const struct agxw_g17_attachment_list *vertex_attachments,
@@ -791,13 +880,14 @@ int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
     }
     if (command.samples > 1u)
     {
-        p->tib_blocks = (uint64_t)command.samples << 16;
+        p->tib_blocks = isp_sample_control(&command);
         controls.fragment.resource_flags |= UINT64_C(1) << 32;
         controls.fragment.ptc_max = 0xd6u;
     }
     z16 = (command.zls_control & (UINT64_C(3) << 25)) == (UINT64_C(2) << 25);
     p->aux_fb_flags = UINT64_C(0x10c000) |
                       (uint64_t)(command.flags & RENDER_DBIAS_IS_INT) |
+                      ((command.flags & RENDER_FEW_PRIMITIVES) != 0u ? UINT64_C(1) : 0u) |
                       (z16 ? UINT64_C(0x40000) : 0u);
     controls.store_pipeline_2 = p->store_pipeline;
     controls.store_pipeline_2_bind = p->store_pipeline_bind;

@@ -32,7 +32,7 @@ NetAdapterCx adapter; it does not yet integrate with Windows WLAN Settings.
 | --- | --- |
 | `Centauri.h`, `Centauri.c` | KMDF resource and PCI identity checks; versioned platform lease; ACIPC context creation; bounded main messages with tag, length and status checks; little-endian wire access; FIFO ownership; explicit DMA quarantine on unconfirmed shutdown. |
 | `CentauriPlatformCore.c`, `CentauriPlatformWdf.c` | Control ROM/secondary/CCHI boot, shared SID-0 DART tables, per-radio allocation leases, and the KMDF interface adapter. |
-| `CentauriPcieCore.c`, `../AppleCentauriBus/AppleCentauriBus.c` | Exclusive ACPI N1 bus, checked resource claims, firmware hash verification, MSI mailboxes, kernel DMA allocation, radio PDOs and interface registration. Bounded bridge cycle, global PERST/link-down drain, and per-radio FLR where advertised. Compiled and model-tested; not hardware-qualified. |
+| `CentauriPcieCore.c`, `../AppleCentauriBus/AppleCentauriBus.c` | Exclusive ACPI N1 bus, checked resource claims, firmware hash verification, MSI mailboxes, kernel DMA allocation, radio PDOs and interface registration. Bounded bridge cycle, global PERST/link-down drain, and a per-radio stop without a function reset. Compiled and model-tested; not hardware-qualified. |
 | `../AppleCentauriBluetooth/AppleCentauriBluetooth.c` | Native Beta ring configuration; command/event, classic ACL and LE ACL transport; BTHX version/capability/read/write handling; cancellable read queues on the HCI child PDO; polling; startup and connection translations. |
 | `../AppleCentauriWifi/CentauriWifiRadio.c` | Alpha command, response, event, management and packet rings; scanning; WPA2/CCMP single-link association; station/link addresses; RX buffer recycling; bounded TX and coalesced completion handling. |
 | `../AppleCentauriWifi/AppleCentauriWifi.c` | NetAdapterCx packet queues, fragment copying, queue notification/cancellation, link indications and administrator-only configuration controls. |
@@ -42,8 +42,8 @@ NetAdapterCx adapter; it does not yet integrate with Windows WLAN Settings.
 ## Hardware lessons represented in source
 
 The shared transport uses a 0x300 context with four independent index arrays.
-Alpha has 192 TR / 234 CR entries, a 16-MiB window and a reserved 5-MiB scratch
-region at +8 MiB. Beta has 22 TR / one CR entry and a main completion footer
+Alpha has 192 TR / 234 CR entries, a 16-MiB window (32 MiB with `WifiAwdl` or `WifiRxLarge`) and a
+reserved 5-MiB scratch region at +8 MiB. Beta has 22 TR / one CR entry and a main completion footer
 of four words. Beta doorbells carry the producer value and select a ring by
 register offset; Alpha's ring doorbells carry 1. These are different contracts.
 
@@ -92,8 +92,8 @@ must be supplied below each radio function (for example by the N1 PCI bus
 integration or a lower filter coordinated with the Control driver). A sibling
 Control FDO alone does not automatically answer a radio's query-interface IRP.
 `CenPlatformProviderDescribe` supplies this interface's callbacks and
-`AppleCentauriBus` registers it on each radio child PDO. This backend is
-**not installed or runtime-qualified**. See [bus ownership](BUS.md) and
+`AppleCentauriBus` registers it on each radio child PDO. This backend
+runs on J815. See [bus ownership](BUS.md) and
 [Control/DART design and integration](PLATFORM.md) for the exact callback,
 resource-lifetime and failure contracts. The core is single-epoch: reset
 recovery, power transitions and ongoing Control events remain unimplemented.
@@ -145,12 +145,15 @@ The Wi-Fi utility opens the single present private control interface
 administrators). It offers `status`, `scan` and `disconnect` (control ABI 2).
 The connect and key-staging controls of ABI 1 were removed; their codes now
 complete as invalid device requests. Connecting is done from Windows, whose
-supplicant owns the credentials. The utility does not install the driver,
-change boot settings or handle secrets.
+supplicant owns the credentials by default. The utility does not install the
+driver, change boot settings or handle secrets. The build also produces
+`CentauriWifiHelper.exe`, a service that is needed only for WPA3
+([Wi-Fi README](../AppleCentauriWifi/README.md#wpa3-the-firmware-runs-the-handshake)).
 
 It supports 2.4/5-GHz WPA2-PSK/CCMP and WPA2-Enterprise (RSNA 802.1X/CCMP,
-Windows-run EAP; firmware AKM code unmeasured, see the Wi-Fi README). WPA3,
-roaming, 6 GHz/MLO, power save, wake and suspend/resume remain outside this
+Windows-run EAP; firmware AKM code unmeasured, see the Wi-Fi README), and
+WPA3 in a mode that is off by default and untested on hardware. Roaming,
+6 GHz/MLO, power save, wake and suspend/resume remain outside this
 implementation. The NetAdapterCx capability ceiling is 5.76 Gbit/s; the link
 speed is the firmware's measured station rate (commands 20 and 0xb0001) once
 read, the previous static estimate before. Packet-copy acceptance and actual

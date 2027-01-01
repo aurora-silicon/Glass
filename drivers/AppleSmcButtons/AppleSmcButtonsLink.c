@@ -3,10 +3,6 @@
 #include "AppleSmcButtonsLink.h"
 #include "AppleSmcButtonsCore.h"
 
-/* IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION -- the code AppleSmcGpio serves its
- * diagnostic surface on (see AppleSmcButtonsLink.h). */
-#include <gpio.h>
-
 #ifndef APPLE_SMC_BUTTONS_ENABLE_DIAGNOSTICS
 #define APPLE_SMC_BUTTONS_ENABLE_DIAGNOSTICS 1
 #endif
@@ -25,6 +21,31 @@ AppleSmcButtonsLinkInit(
     )
 {
     RtlZeroMemory(Link, sizeof(*Link));
+    AppleSmcClientInit(&Link->Client);
+}
+
+BOOLEAN
+AppleSmcButtonsLinkIsOpen(
+    const APPLE_SMC_BUTTONS_LINK *Link
+    )
+{
+    return AppleSmcClientIsOpen(&Link->Client);
+}
+
+VOID
+AppleSmcButtonsLinkDrop(
+    PAPPLE_SMC_BUTTONS_LINK Link
+    )
+{
+    AppleSmcClientDrop(&Link->Client);
+    Link->SessionUp = 0;
+    /* A re-open may land on a different owner; re-learn the key widths. */
+    Link->PowerKeyWidth = 0;
+    Link->LidKeyWidth = 0;
+    Link->PowerKeyState = NTASI_SMCBTN_KEY_UNKNOWN;
+    Link->LidKeyState = NTASI_SMCBTN_KEY_UNKNOWN;
+    Link->PowerKeyMissing = FALSE;
+    Link->LidKeyMissing = FALSE;
 }
 
 VOID
@@ -32,20 +53,8 @@ AppleSmcButtonsLinkClose(
     PAPPLE_SMC_BUTTONS_LINK Link
     )
 {
-    if (Link->FileObject != NULL) {
-        ObDereferenceObject(Link->FileObject);
-        Link->FileObject = NULL;
-    }
-    if (Link->FileHandle != NULL) {
-        (VOID)ZwClose(Link->FileHandle);
-        Link->FileHandle = NULL;
-    }
-    Link->Open = FALSE;
-    Link->SessionUp = 0;
-    /* A re-open may land on a different owner; re-learn the key widths. */
-    Link->PowerKeyWidth = 0;
-    Link->LidKeyWidth = 0;
-    Link->LidKeyMissing = FALSE;
+    AppleSmcButtonsLinkDrop(Link);
+    AppleSmcClientClose(&Link->Client);
 }
 
 NTSTATUS
@@ -53,68 +62,22 @@ AppleSmcButtonsLinkOpen(
     PAPPLE_SMC_BUTTONS_LINK Link
     )
 {
-    PWSTR symbolicLinkList = NULL;
-    PWSTR entry;
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES attributes;
-    IO_STATUS_BLOCK iosb;
     NTSTATUS status;
 
     PAGED_CODE();
 
-    if (Link->Open)
+    if (AppleSmcButtonsLinkIsOpen(Link))
         return STATUS_SUCCESS;
 
-    /*
-     * There is exactly one SMC ASC block on this SoC, so the interface list has
-     * at most one live entry.  Take the first present one rather than matching
-     * on a name; a second entry would mean two SMC devices, which
-     * AppleSmcHw.h forbids.
-     */
-    status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_APPLE_SMC, NULL, 0,
-                                   &symbolicLinkList);
+    AppleSmcButtonsLinkDrop(Link); /* Windows may have closed it, not we */
+    status = AppleSmcClientOpen(&Link->Client,
+                                WdfDriverWdmGetDriverObject(WdfGetDriver()),
+                                FILE_READ_DATA);
     if (!NT_SUCCESS(status)) {
         Link->LastOpenStatus = status;
         return status;
     }
-    if (symbolicLinkList == NULL || symbolicLinkList[0] == UNICODE_NULL) {
-        if (symbolicLinkList != NULL)
-            ExFreePool(symbolicLinkList);
-        Link->LastOpenStatus = STATUS_DEVICE_DOES_NOT_EXIST;
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-    }
 
-    entry = symbolicLinkList;
-    RtlInitUnicodeString(&name, entry);
-
-    InitializeObjectAttributes(&attributes, &name,
-                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
-                               NULL, NULL);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    status = ZwCreateFile(&Link->FileHandle,
-                          FILE_READ_DATA | SYNCHRONIZE,
-                          &attributes, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
-                          FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-    ExFreePool(symbolicLinkList);
-    if (!NT_SUCCESS(status)) {
-        Link->FileHandle = NULL;
-        Link->LastOpenStatus = status;
-        return status;
-    }
-
-    status = ObReferenceObjectByHandle(Link->FileHandle, FILE_READ_DATA,
-                                       *IoFileObjectType, KernelMode,
-                                       (PVOID *)&Link->FileObject, NULL);
-    if (!NT_SUCCESS(status)) {
-        (VOID)ZwClose(Link->FileHandle);
-        Link->FileHandle = NULL;
-        Link->FileObject = NULL;
-        Link->LastOpenStatus = status;
-        return status;
-    }
-
-    Link->Open = TRUE;
     Link->ConsecutiveFailures = 0;
     Link->LastOpenStatus = STATUS_SUCCESS;
     if (Link->OpenCount != MAXULONG)
@@ -135,25 +98,12 @@ AppleSmcButtonsLinkCall(
     PAPPLE_SMCGPIO_DIAG_OUT Out
     )
 {
-    IO_STATUS_BLOCK iosb;
     NTSTATUS status;
 
     PAGED_CODE();
 
-    if (!Link->Open)
-        return STATUS_DEVICE_NOT_READY;
-
-    In->Version = APPLE_SMCGPIO_DIAG_VERSION;
-    RtlZeroMemory(Out, sizeof(*Out));
-    RtlZeroMemory(&iosb, sizeof(iosb));
-
-    status = ZwDeviceIoControlFile(Link->FileHandle, NULL, NULL, NULL, &iosb,
-                                   IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION,
-                                   In, sizeof(*In), Out, sizeof(*Out));
-    /* Synchronous handle: STATUS_PENDING cannot come back; if it ever does the
-     * output buffer is still owned by the target and must not be read. */
-    if (status == STATUS_PENDING)
-        status = STATUS_INVALID_DEVICE_STATE;
+    status = AppleSmcClientCall(&Link->Client, In, Out,
+                                APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
 
     if (NT_SUCCESS(status)) {
         Link->SessionUp = Out->SessionUp;
@@ -183,8 +133,27 @@ AppleSmcButtonsLinkQueryStatus(
     return Link->LastStatusStatus;
 }
 
+/*
+ * Classify a GET_KEY_INFO failure status.  AppleSmcGpio maps a live SMC
+ * command rejection (NTASI_SMC_SESSION_ERR_COMMAND, e.g. 0x84 key-not-found)
+ * exclusively to STATUS_UNSUCCESSFUL, while every transport, session, timeout,
+ * crash, protocol, or unpublished-controller error maps to a distinct status
+ * (STATUS_DEVICE_NOT_READY, STATUS_IO_TIMEOUT, STATUS_IO_DEVICE_ERROR,
+ * STATUS_DEVICE_HARDWARE_ERROR, STATUS_INVALID_DEVICE_REQUEST, etc.).
+ */
+static BOOLEAN
+AppleSmcButtonsStatusIsKeyNotFound(
+    NTSTATUS Status
+    )
+{
+    return (Status == STATUS_OBJECT_NAME_NOT_FOUND ||
+            Status == STATUS_NOT_FOUND ||
+            Status == STATUS_UNSUCCESSFUL) ? TRUE : FALSE;
+}
+
 /* Learn the firmware's width for "bHLD" once and cache it.  A key whose width
- * we cannot carry is refused rather than truncated. */
+ * we cannot carry is refused rather than truncated.  Genuine key absence is
+ * cached for the link lifetime; transient transport errors are never cached. */
 static NTSTATUS
 AppleSmcButtonsLinkLearnPowerWidth(
     PAPPLE_SMC_BUTTONS_LINK Link
@@ -197,18 +166,37 @@ AppleSmcButtonsLinkLearnPowerWidth(
 
     if (Link->PowerKeyWidth != 0)
         return STATUS_SUCCESS;
+    if (Link->PowerKeyState == NTASI_SMCBTN_KEY_ABSENT)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
 
     RtlZeroMemory(&in, sizeof(in));
     in.Function = APPLE_SMCGPIO_DIAG_GET_KEY_INFO;
     RtlCopyMemory(in.Key, key, 4);
 
     status = AppleSmcButtonsLinkCall(Link, &in, &out);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        if (AppleSmcButtonsStatusIsKeyNotFound(status)) {
+            ntasi_smcbtn_key_probe_update(&Link->PowerKeyState,
+                                          NTASI_SMCBTN_PROBE_NOT_FOUND);
+            Link->PowerKeyMissing =
+                (Link->PowerKeyState == NTASI_SMCBTN_KEY_ABSENT) ? TRUE : FALSE;
+            LINK_LOG(DPFLTR_INFO_LEVEL,
+                     "bHLD key absent on this Mac; disabling power-button polling\n");
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        ntasi_smcbtn_key_probe_update(&Link->PowerKeyState,
+                                      NTASI_SMCBTN_PROBE_TRANSIENT_ERR);
         return status;
-    if (out.KeySize == 0 || out.KeySize > APPLE_SMCGPIO_DIAG_MAX_READ)
+    }
+    if (out.KeySize == 0 || out.KeySize > APPLE_SMCGPIO_DIAG_MAX_READ) {
+        ntasi_smcbtn_key_probe_update(&Link->PowerKeyState,
+                                      NTASI_SMCBTN_PROBE_BAD_WIDTH);
         return STATUS_INVALID_DEVICE_STATE;
+    }
 
     Link->PowerKeyWidth = (UCHAR)out.KeySize;
+    ntasi_smcbtn_key_probe_update(&Link->PowerKeyState, NTASI_SMCBTN_PROBE_OK);
+    Link->PowerKeyMissing = FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -227,7 +215,7 @@ AppleSmcButtonsLinkReadPowerHeld(
     PAGED_CODE();
 
     *DownOut = FALSE;
-    if (!Link->Open)
+    if (!AppleSmcButtonsLinkIsOpen(Link))
         return STATUS_DEVICE_NOT_READY;
 
     status = AppleSmcButtonsLinkLearnPowerWidth(Link);
@@ -274,7 +262,7 @@ AppleSmcButtonsLinkLearnLidWidth(
 
     if (Link->LidKeyWidth != 0)
         return STATUS_SUCCESS;
-    if (Link->LidKeyMissing)
+    if (Link->LidKeyState == NTASI_SMCBTN_KEY_ABSENT)
         return STATUS_OBJECT_NAME_NOT_FOUND;
 
     RtlZeroMemory(&in, sizeof(in));
@@ -283,15 +271,28 @@ AppleSmcButtonsLinkLearnLidWidth(
 
     status = AppleSmcButtonsLinkCall(Link, &in, &out);
     if (!NT_SUCCESS(status)) {
-        Link->LidKeyMissing = TRUE;
+        if (AppleSmcButtonsStatusIsKeyNotFound(status)) {
+            ntasi_smcbtn_key_probe_update(&Link->LidKeyState,
+                                          NTASI_SMCBTN_PROBE_NOT_FOUND);
+            Link->LidKeyMissing =
+                (Link->LidKeyState == NTASI_SMCBTN_KEY_ABSENT) ? TRUE : FALSE;
+            LINK_LOG(DPFLTR_INFO_LEVEL,
+                     "MSLD key absent on this Mac; disabling lid polling\n");
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        ntasi_smcbtn_key_probe_update(&Link->LidKeyState,
+                                      NTASI_SMCBTN_PROBE_TRANSIENT_ERR);
         return status;
     }
     if (out.KeySize == 0 || out.KeySize > APPLE_SMCGPIO_DIAG_MAX_READ) {
-        Link->LidKeyMissing = TRUE;
+        ntasi_smcbtn_key_probe_update(&Link->LidKeyState,
+                                      NTASI_SMCBTN_PROBE_BAD_WIDTH);
         return STATUS_INVALID_DEVICE_STATE;
     }
 
     Link->LidKeyWidth = (UCHAR)out.KeySize;
+    ntasi_smcbtn_key_probe_update(&Link->LidKeyState, NTASI_SMCBTN_PROBE_OK);
+    Link->LidKeyMissing = FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -310,7 +311,7 @@ AppleSmcButtonsLinkReadLidClosed(
     PAGED_CODE();
 
     *ClosedOut = FALSE;
-    if (!Link->Open)
+    if (!AppleSmcButtonsLinkIsOpen(Link))
         return STATUS_DEVICE_NOT_READY;
 
     status = AppleSmcButtonsLinkLearnLidWidth(Link);

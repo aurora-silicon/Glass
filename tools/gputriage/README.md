@@ -1,6 +1,8 @@
 # gputriage — routine tools for "the screen went black again"
 
-Read-only. Nothing here reboots, restarts a devnode, or touches DCP state.
+The table below covers diagnostics. The deployment and hot-swap scripts change
+the guest. Use them only on the legacy NTAS0024 lab configuration. See the
+[native D3D11 guide](../../integration/agx-native-d3d11/) for unified adapters.
 
 | script | what it does |
 |---|---|
@@ -9,7 +11,20 @@ Read-only. Nothing here reboots, restarts a devnode, or touches DCP state.
 | `pull-telemetry.sh` | Pulls an AppleDisplay REG_BINARY record off the live devnode and decodes it locally. |
 | `agx-probe.sh` | Rebuilds + deploys the AGX diagnostics probe and reads the paging/CDD record. |
 | `fb-capture.sh` | Captures the real DCP scanout buffer via Aura hv and says whether it has any pixels. |
+| `d3d11selftest/repeat-flip.ps1` | Runs 12 native-resolution D3D11 flip chains in separate processes and records each result. |
 | `edge-structured-probe.ps1` | Starts one isolated Edge instance on the interactive desktop and records CDP, WebGL, WebGPU and GPU-process evidence as JSON. |
+
+## D3D11 swap-chain lifetime
+
+Put `repeat-flip.ps1` and the ARM64 `fspresent.exe` built by
+`d3d11-selftest.sh` in the same folder. From the interactive Windows desktop run
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\repeat-flip.ps1
+
+Each launch uses a borderless window at the primary display's native resolution.
+The log records the probe hash, adapter, swap-chain results and present counts.
+Check for 60 presents on every launch. A successful blt fallback after a failed
+flip still fails this test, even when the probe exits with code zero.
 
 ## Edge WebGL and WebGPU probe
 
@@ -91,6 +106,7 @@ no shell in the path at all. Use it for anything non-trivial.
 - `AURORA_GUEST_TIMEOUT` — per-command timeout, seconds (default 120)
 - `AURORA_TRIAGE_OUT` — where pulled records land (default `build/gputriage`)
 - `AURORA_ASAHI_WORKSPACE` — needed to cross-build the probe
+- `AGX_WDDM_D3D11_BACKEND` — D3D11 UMD backend (`native` default for `AuroraD3D11.dll`, or `triton` for `AuroraD3D11Triton.dll`)
 
 ## Deploying a driver so it binds on the next boot
 
@@ -110,18 +126,7 @@ Then cold boot — never `/restart-device`.
 
 ## Building the package
 
-    QEMU=/opt/homebrew/bin/qemu-system-aarch64 \
-    AURORA_ASAHI_WORKSPACE=~/Developer/Asahi/windows-on-apple-silicon \
-      zsh tools/internal/driver/build-apple-agx-wddm-package.sh
-
-`QEMU` needs the override because the script defaults to a path under the Asahi
-workspace that does not exist; the catalog is signed inside a throwaway WinPE VM.
-
-The package also gates on the Honeykrisp D3DKMT ICD carrying the current patch
-set. If it complains about a missing patch number, rebuild the ICD — and build
-it from a detached worktree at the required Mesa pin, because the working
-`mesa/` checkout sits on an active branch with uncommitted work:
-
-    git -C mesa worktree add --detach /tmp/mesa-pin <pin>
-    MESA_SOURCE=/tmp/mesa-pin TOOLCHAINS=~/Toolchains \
-      zsh gpu/honeykrisp-port/build-windows.sh arm64 d3dkmt
+Follow the [shared AGX build and verification steps](../../integration/agx-native-d3d11/).
+Run `bash tools/gputriage/verify-artifacts.sh build/apple-agx-wddm-stage`
+before deployment. This checks the selected backend, package membership and
+content markers. Keep the signed catalog verification from the package build.

@@ -174,7 +174,7 @@ static void test_alias_rejects_malformed_or_over_long(void)
     struct ntasi_aic_native_alias sentinel_physical[1] = {
         {37, NTASI_AIC_LINE_FAST_IPI}};
     struct ntasi_aic_native_alias zero_published[1] = {{0, 1274}};
-    uint8_t tail[16 + 65 * 8];
+    uint8_t tail[16 + 65 * 8] = {0};
     size_t tail_length;
 
     /* Too short to even hold the header. */
@@ -361,6 +361,90 @@ static void test_nested_timer_active_lifetime(void)
     assert(!outer.valid && eoi.write_mask_clear);
 }
 
+static void test_dual_die_ultra_and_64cpu_limits(void)
+{
+    struct ntasi_aic2_csrt_v1 t6022 = ntasi_aic2_t6022_m2_ultra_fixture();
+    struct ntasi_aic3_csrt_v1 t6032 = ntasi_aic3_t6032_fixture();
+    struct ntasi_aic_native_firmware firmware;
+    struct ntasi_aic_native_layout layout;
+    struct ntasi_aic_native_active_event active = {0};
+    struct ntasi_aic_native_begin_result begin;
+    struct ntasi_aic_native_eoi_operation eoi;
+    uint64_t die0_addr, die1_addr;
+    uint32_t die0_bit, die1_bit;
+
+    /* T6022 dual-die AIC2 normalized contract. */
+    assert(ntasi_aic_native_from_payload(&t6022, 144, &firmware, &layout) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(firmware.nr_die == 2 && layout.nr_die == 2);
+    assert(ntasi_aic_native_validate_capabilities(
+               &firmware, UINT32_C(0x010807a9), UINT32_C(0x08001000)) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(ntasi_aic_native_bank_address(&layout, NTASI_AIC_NATIVE_MASK_CLEAR,
+                                         1207u, &die0_addr, &die0_bit) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(ntasi_aic_native_bank_address(&layout, NTASI_AIC_NATIVE_MASK_CLEAR,
+                                         4096u + 1207u, &die1_addr,
+                                         &die1_bit) == NTASI_AIC_NATIVE_OK);
+    assert(die1_addr == die0_addr + layout.mask_clear_stride);
+    assert(die1_bit == die0_bit);
+
+    /* T6032 dual-die AIC3 normalized contract + Die-1 event & EOI. */
+    assert(ntasi_aic_native_from_payload(&t6032, 144, &firmware, &layout) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(firmware.nr_die == 2 && layout.nr_die == 2 &&
+           layout.main_cpu_count == 32);
+    assert(ntasi_aic_native_validate_capabilities(
+               &firmware, UINT32_C(0x010809e0), UINT32_C(0x02001000)) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(ntasi_aic_native_bank_address(&layout, NTASI_AIC_NATIVE_MASK_CLEAR,
+                                         4096u + 702u, &die1_addr,
+                                         &die1_bit) == NTASI_AIC_NATIVE_OK);
+    assert(ntasi_aic_native_begin_event(&layout, UINT32_C(0x010102be),
+                                        &active, &begin) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(begin.kind == NTASI_AIC_NATIVE_BEGIN_LINE);
+    assert(begin.flat_irq == 4096u + 702u);
+    assert(ntasi_aic_native_complete_event(&layout, &active,
+                                           UINT32_C(0x010102be), true,
+                                           &eoi) == NTASI_AIC_NATIVE_OK);
+    assert(eoi.write_mask_clear && eoi.address == die1_addr &&
+           eoi.value == die1_bit);
+
+    /*
+     * Regression guard: a malformed Die-0 event carrying irq >= max_irq
+     * (e.g. die=0, irq=4096+5 = 0x1005) must be rejected, NEVER aliased onto
+     * Die 1 IRQ 5.
+     */
+    assert(ntasi_aic_native_begin_event(&layout, UINT32_C(0x00011005),
+                                        &active, &begin) ==
+           NTASI_AIC_NATIVE_ERR_EVENT);
+    assert(!active.valid);
+
+    /* CPU PMU E-core FIQ must decode cleanly on dual-die Ultra. */
+    assert(ntasi_aic_native_begin_event(&layout, NTASI_AIC_FIQ_CPU_PMU_E,
+                                        &active, &begin) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(begin.kind == NTASI_AIC_NATIVE_BEGIN_LINE &&
+           begin.flat_irq == NTASI_AIC_LINE_CPU_PMU_E);
+
+    /* >32-CPU topologies up to 64 CPUs succeed; >64 CPUs fail closed. */
+    t6032.reserved[0] = 64;
+    assert(ntasi_aic_native_from_payload(&t6032, 144, &firmware, &layout) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(layout.main_cpu_count == 64);
+    t6032.reserved[0] = 65;
+    assert(ntasi_aic_native_from_payload(&t6032, 144, &firmware, &layout) ==
+           NTASI_AIC_NATIVE_ERR_ABI);
+
+    t6022.main_cpu_count = 64;
+    assert(ntasi_aic_native_from_payload(&t6022, 144, &firmware, &layout) ==
+           NTASI_AIC_NATIVE_OK);
+    t6022.main_cpu_count = 65;
+    assert(ntasi_aic_native_from_payload(&t6022, 144, &firmware, &layout) ==
+           NTASI_AIC_NATIVE_ERR_ABI);
+}
+
 int main(void)
 {
     struct ntasi_aic1_csrt_v1 aic1 = ntasi_aic1_t8103_m1_fixture();
@@ -410,6 +494,17 @@ int main(void)
            NTASI_AIC_NATIVE_OK);
     assert(begin.flat_irq == NTASI_AIC_LINE_TIMER_VIRT);
 
+    /*
+     * CAP0 and MAXNUMIRQ as read on a J773g. AicHal compares them with the CSRT
+     * before it takes the controller, so the T8132 table has to match.
+     */
+    aic3 = ntasi_aic3_t8132_fixture();
+    assert(ntasi_aic_native_from_payload(&aic3, 144, &firmware, &layout) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(ntasi_aic_native_validate_capabilities(
+               &firmware, UINT32_C(0x00080800), UINT32_C(0x02001000)) ==
+           NTASI_AIC_NATIVE_OK);
+
     aic3.reserved[0] = 0;
     assert(ntasi_aic_native_from_payload(&aic3, 144, &firmware, &layout) ==
            NTASI_AIC_NATIVE_ERR_ABI);
@@ -423,6 +518,7 @@ int main(void)
     test_alias_rejects_malformed_or_over_long();
     test_transactional_ipi_active_lifetime();
     test_nested_timer_active_lifetime();
+    test_dual_die_ultra_and_64cpu_limits();
 
     puts("aic-native: AIC1/AIC2/AIC3 normalized HAL contract passed");
     puts("aic-native: published-GSIV/physical-AIC-line alias translation passed");

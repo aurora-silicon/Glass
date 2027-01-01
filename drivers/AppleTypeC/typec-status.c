@@ -75,17 +75,20 @@ static const char *ModeName(uint32_t m)
     case APPLE_TYPEC_MODE_USB2: return "USB2";
     case APPLE_TYPEC_MODE_USB3: return "USB3";
     case APPLE_TYPEC_MODE_USB4: return "USB4";
+    case APPLE_TYPEC_MODE_DP:   return "DP";
     default: return "?";
     }
 }
 
 static const char *PipeName(uint32_t chipId, uint32_t p)
 {
-    int t6031 = (chipId == 0x6030u || chipId == 0x6031u || chipId == 0x6034u);
+    int legacyMux = (chipId == 0x8122u ||
+                     chipId == 0x6030u || chipId == 0x6031u || chipId == 0x6034u ||
+                     chipId == 0x8132u || chipId == 0x6040u || chipId == 0x6041u);
     switch (p) {
-    case APPLE_TYPEC_PIPE_DUMMY: return t6031 ? "DUMMY(0x22)" : "DUMMY(0x42)";
-    case APPLE_TYPEC_PIPE_USB3:  return t6031 ? "USB3(0x08)"  : "USB3(0x10)";
-    case APPLE_TYPEC_PIPE_USB4:  return t6031 ? "USB4(0x11)"  : "USB4(0x21)";
+    case APPLE_TYPEC_PIPE_DUMMY: return legacyMux ? "DUMMY(0x22)" : "DUMMY(0x42)";
+    case APPLE_TYPEC_PIPE_USB3:  return legacyMux ? "USB3(0x08)"  : "USB3(0x10)";
+    case APPLE_TYPEC_PIPE_USB4:  return legacyMux ? "USB4(0x11)"  : "USB4(0x21)";
     default: return "?";
     }
 }
@@ -132,6 +135,35 @@ static void PrintStatus(HANDLE h)
                   p->RegPowerCtrl, p->RegLaneMode, p->RegCrossbar, p->RegRcal1,
                   p->RegPipeMux, p->RegPipeAon, p->RegPipeNso,
                   p->RegUsb2UsbCtl, p->RegUsb2Ctl, p->RegUsb2Sig);
+    }
+
+    APPLE_TYPEC_MAGSAFE_STATUS ms;
+    mem_zero(&ms, sizeof(ms));
+    returned = 0;
+    if (DeviceIoControl(h, IOCTL_APPLE_TYPEC_GET_MAGSAFE, NULL, 0,
+                        &ms, sizeof(ms), &returned, NULL) && ms.Present) {
+        char cc[5] = {
+            (char)(ms.ModeFourCc & 0xFF), (char)((ms.ModeFourCc >> 8) & 0xFF),
+            (char)((ms.ModeFourCc >> 16) & 0xFF), (char)((ms.ModeFourCc >> 24) & 0xFF), 0
+        };
+        char preCc[5] = {
+            (char)(ms.PreWakeMode & 0xFF), (char)((ms.PreWakeMode >> 8) & 0xFF),
+            (char)((ms.PreWakeMode >> 16) & 0xFF), (char)((ms.PreWakeMode >> 24) & 0xFF), 0
+        };
+        uint32_t pdoMv = ((ms.ActivePdo >> 10) & 0x3FFu) * 50u;
+        uint32_t pdoMa = (ms.ActivePdo & 0x3FFu) * 10u;
+        print_fmt("  MagSafe 3 (hpm5 bus=%u USID=0x%02x MODE='%s' pstate=0x%02x polls=%u):\n",
+                  ms.SpmiBus, ms.HpmUsid, cc, ms.PowerState, ms.PollCount);
+        print_fmt("    PreWake: wakeSt=0x%08x sspsSt=0x%08x mode='%s' pstate=0x%02x STATUS=0x%08x\n",
+                  ms.WakeStatus, ms.SspsStatus, preCc, ms.PreWakePowerState, ms.PreWakeStatus);
+        print_fmt("    Ace3   : STATUS=0x%08x PWR=0x%04x PD=0x%08x BOOT=0x%08x plug=%u\n",
+                  ms.AceStatus, ms.AcePowerStatus, ms.PdStatus, ms.BootStatus, ms.PlugPresent);
+        print_fmt("    Contract: PDO=0x%08x (%u mV / %u mA) RDO=0x%08x\n",
+                  ms.ActivePdo, pdoMv, pdoMa, ms.ActiveRdo);
+        print_fmt("    Int    : EV=0x%08x_%08x MASK=0x%08x_%08x\n",
+                  ms.IntEventHi, ms.IntEventLo, ms.IntMaskHi, ms.IntMaskLo);
+    } else {
+        print_fmt("  MagSafe 3: [not present]\n");
     }
 }
 

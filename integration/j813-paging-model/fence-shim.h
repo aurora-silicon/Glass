@@ -37,7 +37,13 @@ typedef union _LARGE_INTEGER {
     LONGLONG QuadPart;
 } LARGE_INTEGER, PHYSICAL_ADDRESS;
 typedef struct { int Owned; } FAST_MUTEX;
-typedef struct _LIST_ENTRY { struct _LIST_ENTRY *Flink, *Blink; } LIST_ENTRY;
+typedef struct _LIST_ENTRY { struct _LIST_ENTRY *Flink, *Blink; } LIST_ENTRY, *PLIST_ENTRY;
+#define CONTAINING_RECORD(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
+static inline void InitializeListHead(LIST_ENTRY *h) { h->Flink = h->Blink = h; }
+static inline void InsertTailList(LIST_ENTRY *h, LIST_ENTRY *e)
+{ e->Flink = h; e->Blink = h->Blink; h->Blink->Flink = e; h->Blink = e; }
+static inline BOOLEAN RemoveEntryList(LIST_ENTRY *e)
+{ e->Blink->Flink = e->Flink; e->Flink->Blink = e->Blink; return e->Flink == e->Blink; }
 typedef uint64_t D3DGPU_VIRTUAL_ADDRESS;
 
 #define TRUE 1
@@ -72,6 +78,24 @@ typedef uint64_t D3DGPU_VIRTUAL_ADDRESS;
 #define STATUS_INTEGER_OVERFLOW ((NTSTATUS)0xC0000095L)
 #define STATUS_INVALID_ADDRESS ((NTSTATUS)0xC0000141L)
 #define STATUS_REVISION_MISMATCH ((NTSTATUS)0xC0000059L)
+#define STATUS_RETRY ((NTSTATUS)0xC000022DL)
+#define STATUS_WORKING_SET_QUOTA ((NTSTATUS)0xC00000A1L)
+#define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5L)
+#define STATUS_NOT_FOUND ((NTSTATUS)0xC0000225L)
+#define STATUS_TIMEOUT ((NTSTATUS)0x00000102L)
+#define STATUS_CANCELLED ((NTSTATUS)0xC0000120L)
+#define STATUS_DEVICE_REMOVED ((NTSTATUS)0xC00002B6L)
+#define AGXW_SYNC_DEFAULT_MSG ((ULONG)0xFFFFFFFEu)
+#define MAXLONG 0x7fffffffL
+#define MAXULONG 0xffffffffUL
+#ifndef AGXW_PROCESS_MAGIC
+#define AGXW_PROCESS_MAGIC 0x50525847u
+#endif
+#ifndef KeMemoryBarrier
+#define KeMemoryBarrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
+static inline ULONG ReadULongAcquire(const volatile ULONG *p) { return *p; }
+static inline LONG InterlockedAnd(volatile LONG *p, LONG v) { LONG o = *p; *p = o & v; return o; }
 
 /* IRQLs. MODEL_DIRQL is what DxgkCbSynchronizeExecution runs its routine at. */
 #define PASSIVE_LEVEL 0
@@ -101,6 +125,11 @@ BOOLEAN ExTryToAcquireFastMutex(FAST_MUTEX *Mutex);
 VOID ExReleaseFastMutex(FAST_MUTEX *Mutex);
 LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *Frequency);
 typedef struct { int Unused; } KTIMER, KDPC;
+typedef struct _EX_TIMER *PEX_TIMER;
+typedef struct _EXT_SET_PARAMETERS { ULONG Version; ULONG Reserved; LONGLONG NoWakeTolerance; } EXT_SET_PARAMETERS, *PEXT_SET_PARAMETERS;
+static inline VOID ExInitializeSetTimerParameters(PEXT_SET_PARAMETERS p) { if (p) memset(p, 0, sizeof(*p)); }
+static inline BOOLEAN ExSetTimer(PEX_TIMER t, LONGLONG due, LONGLONG period, PEXT_SET_PARAMETERS p)
+{ (void)t; (void)due; (void)period; (void)p; return TRUE; }
 /* The model counts every arm of the deferred completion timer. */
 BOOLEAN KeSetTimer(KTIMER *Timer, LARGE_INTEGER DueTime, KDPC *Dpc);
 
@@ -217,10 +246,16 @@ typedef struct _DXGKARG_SUBMITCOMMAND {
 #include "agxw_completion.h"
 #include "agxw_submit.h"
 #include "agxw_agx3_boot.h"
+#include "agxw_boot_common.h"
 #include "agxw_dma_copy.h"
 #include "agxw_profile.h"
+#include "agxw_context.h"
 #include "agxw_unified_noprod.h"
 #include "agxw_unified_admission.h"
+static inline BOOLEAN AgxwNodeIsAuxiliary(UINT NodeOrdinal)
+{
+    return NodeOrdinal >= 1u && NodeOrdinal < AGXW_NODE_COUNT;
+}
 typedef struct _DXGK_CONTEXTINFO { UINT DmaBufferPrivateDataSize; } DXGK_CONTEXTINFO;
 
 /* Constants run.py did not find in km/AppleAgxWddm.h (an older tree): the
@@ -252,10 +287,39 @@ typedef struct { volatile LONG Held; } EX_PUSH_LOCK;
 
 typedef struct _AGXW_ADAPTER AGXW_ADAPTER, *PAGXW_ADAPTER;
 /* Boot 2's lost program: the context's device, for the binds-dropped check. */
+typedef struct _AGXW_PROCESS {
+    ULONG Magic;
+    AGXW_ADAPTER *Adapter;
+    HANDLE OwnerProcessId;
+    ULONG Flags;
+    ULONG NonPrimaryShadowUatLeafCount;
+} AGXW_PROCESS, *PAGXW_PROCESS;
 typedef struct _AGXW_DEVICE { HANDLE KmdProcess; } AGXW_DEVICE;
-typedef struct _AGXW_CONTEXT { UINT ContextId; AGXW_DEVICE *Device; } AGXW_CONTEXT, *PAGXW_CONTEXT;
+typedef struct _AGXW_CONTEXT { UINT ContextId; AGXW_DEVICE *Device; ULONG64 Generation; } AGXW_CONTEXT, *PAGXW_CONTEXT;
 struct _AGXW_ADAPTER {
     BOOLEAN Started, Stopping, PnpRetainedStop, DisplayStarted;
+    struct agxw_adapter_identity Identity;
+    struct agxw_context_table ContextTable;
+    volatile LONG J813SyncProbed;
+    ULONG J813SyncMessageNumber;
+    uint64_t AllocationShadowActiveCopyEpoch;
+    ULONG ShadowCopyInQueueCount;
+    volatile LONG64 ShadowCopyInQueuedPages;
+    /* Telemetry counters read by AgxwG17RenderFlushJournal. */
+    SIZE_T ApertureSegmentSize;
+    ULONG CpuAuthShadowPageCount;
+    volatile LONG64 DirectWbCleanCalls, DirectWbCleanPages;
+    volatile LONG DisplayNonPrimaryScanoutCount;
+    volatile LONG64 G17LastIrqQpc;
+    volatile LONG HardwareCompletionPollTimerArmed;
+    ULONG J813InterruptLevel[2], J813InterruptVector[2], J813SyncProbeIrqlMask;
+    volatile LONG J813IsrIrqlMask;
+    volatile LONG MpoCheckCount, MpoCheckLastReject, MpoCheckSupportedCount, MpoSetAddressCount;
+    volatile LONG PagingGroupsDirectWb, ShadowCopyLastPid, TunableScanoutPrimaryOnly, UnattributedShadowUatLeaves;
+    volatile LONG64 ShadowCopyInBatchFallbacks, ShadowCopyInCpuAuthPages, ShadowCopyInFlushes;
+    volatile LONG64 ShadowCopyInSyncExplicitHits, ShadowCopyReadRangePages, ShadowCopyVdmPages;
+    volatile LONG64 ShadowCopyWbFlushes, ShadowCopyWbPages, ShadowCopyWcFlushes, ShadowCopyWcPages;
+    volatile LONG64 SubmitSyncCount, SubmitSyncTotalUs;
     /* The submit path's adapter gate (Inner) and argument checks. */
     volatile LONG PagingPoisoned;
     BOOLEAN HardwarePrepared, FirmwareBooted, ResourceContractValid, ContextBackendInstalled;
@@ -267,6 +331,7 @@ struct _AGXW_ADAPTER {
     /* The deferred completion timer (AgxwCompletionArmDeferredInternal). */
     KTIMER SchedulerCompletionTimer;
     KDPC SchedulerCompletionTimerDpc;
+    PEX_TIMER SchedulerCompletionExTimer;
     volatile LONG SchedulerCompletionTimerArmed;
     ULONG DxgkInterfaceSize;
     DXGKRNL_INTERFACE DxgkInterface;
@@ -286,6 +351,7 @@ struct _AGXW_ADAPTER {
     volatile LONG ResubmissionCompletedCount, ResubmissionLastFence, PreemptTransactionInvariantFailures;
     /* DxgkDdiSubmitCommand's census. */
     volatile LONG SubmitStopping, SubmitInFlight;
+    LONG PriorEventRetirementEvent;
     volatile LONG LegacySubmitDiagEntryCount, LegacySubmitDiagFlags, LegacySubmitDiagNode, LegacySubmitDiagEngine,
         LegacySubmitDiagSegment, LegacySubmitDiagDmaSize, LegacySubmitDiagStart, LegacySubmitDiagEnd,
         LegacySubmitDiagPrivateSize, LegacySubmitDiagPrivateStart, LegacySubmitDiagPrivateEnd,
@@ -317,6 +383,11 @@ struct _AGXW_ADAPTER {
     ULONG J813InterruptCount;
     volatile LONG G17IrqArmed, G17IrqInBoot, G17IrqOverflow, G17IrqMessages[2], G17IrqWakeDpc, G17IrqSilenceDiscards;
     volatile LONG IsrEntries, IsrClaims, IsrUnclaimedEntries, HardwareCompletionPollFireCount, HardwareCompletionPollArmCount;
+    volatile LONG DxgkBoundaryClosed;
+    /* Flips held for writes still on a software list. */
+    KSPIN_LOCK FenceDependencyLock;
+    volatile LONG64 DisplayFlipGeneration;
+    LIST_ENTRY HeldWriteList;
 };
 
 /* The driver's own declarations the copied code calls (km/AppleAgxWddm.h);
@@ -352,11 +423,35 @@ BOOLEAN AgxwG17RenderVmWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t
                                   uint64_t *TtbatPhysical);
 NTSTATUS AgxwG17RenderResolveContextLocked(PAGXW_ADAPTER Adapter, HANDLE hContext, PAGXW_CONTEXT *Context,
                                            uint32_t *VmId);
+#if defined(HARNESS_SUBMIT_WAKE_TA) && HARNESS_SUBMIT_WAKE_TA
+NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context, uint32_t VmId,
+                                   const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
+                                   UINT SubmissionFenceId, BOOLEAN *ArmPoll, BOOLEAN *WakeTaWatch);
+#else
 NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context, uint32_t VmId,
                                    const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                    const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                    UINT SubmissionFenceId, BOOLEAN *ArmPoll);
+#endif
+VOID AgxwG17ProbeSyncMessageLocked(PAGXW_ADAPTER Adapter);
+VOID AgxwG17DiagNoteSync(ULONG Stage);
+BOOLEAN AgxwG17RenderHasLiveShadowSlabs(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwBeginAllocationShadowCopyEpochLocked(PAGXW_ADAPTER Adapter, uint64_t *EpochOut);
+NTSTATUS AgxwEndAllocationShadowCopyEpochLocked(PAGXW_ADAPTER Adapter, uint64_t Epoch);
+NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter);
+VOID AgxwDiscardShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t GpuVa, uint64_t Length);
+NTSTATUS AgxwVideoNodeSubmitLegacy(PAGXW_ADAPTER Adapter, CONST DXGKARG_SUBMITCOMMAND *Submit);
+NTSTATUS AgxwVideoNodeSubmitVirtual(PAGXW_ADAPTER Adapter, CONST DXGKARG_SUBMITCOMMANDVIRTUAL *Submit);
+UINT AgxwVideoNodeQueryCurrentFence(PAGXW_ADAPTER Adapter, UINT NodeOrdinal);
 NTSTATUS AgxwG17RenderBindsDroppedLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context, uint32_t VmId,
                                          UINT SubmissionFenceId);
+uint32_t agxw_boot_has_active_fans(int32_t smc_max_fan_rpm, int32_t smc_fan_rpm);
+int64_t agxw_boot_thermal_cool_delay_100ns(int32_t thermal_level, int32_t die_deci_c,
+                                           int32_t actual_pstate,
+                                           uint32_t thermal_pstate_cap_x100,
+                                           uint32_t is_m5_regionc_dvfs,
+                                           uint32_t active_fans);
 
 #endif

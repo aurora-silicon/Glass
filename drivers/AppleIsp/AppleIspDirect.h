@@ -19,7 +19,9 @@
 #include <ntddk.h>
 #include <stdint.h>
 
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
+#include "AppleIspAdtCore.h"
+#include "AppleAnePeer.h"
 
 struct _NTASI_ISP_DEVICE;
 struct _NTASI_ISP_SURFACE;
@@ -54,6 +56,8 @@ typedef struct _APPLE_ISP_CHUNK_LIST {
     ULONG Count;
     PVOID *Alloc;
     SIZE_T *AllocSize;
+    ULONGLONG *Phys;
+    ULONGLONG *MappedSize;
 } APPLE_ISP_CHUNK_LIST;
 
 typedef struct _APPLE_ISP_DIRECT_STATE {
@@ -78,6 +82,8 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     SIZE_T DapfLen;
 
     APPLE_ADT_INFO Adt;
+    APPLE_ISP_ADT_MMIO AdtMmio;
+    BOOLEAN HasAdtMmio;
     BOOLEAN ResourcesMapped;
     BOOLEAN PmgrSensUp;
     BOOLEAN PmgrSysUp;
@@ -128,10 +134,78 @@ typedef struct _APPLE_ISP_DIRECT_STATE {
     ULONG FwLogLen;
     ULONG LastCispOpcode;
     ULONG LastCispStep;
+    BOOLEAN NeedColdRestart;
+    BOOLEAN DeskViewUsed;   /* this firmware run was put into Desk View mode */
+    volatile LONG BgRestartPending;
+
+    /*
+     * A firmware that died under a running stream, changed under RestartLock.
+     * FwDead: it gets no more commands, each would wait out its limit; the next
+     * bring-up clears it.  StreamLost: a restart of the stream failed and the
+     * service thread tries again.
+     */
+    struct ntasi_isp_watch Watch;
+    BOOLEAN FwDead;
+    BOOLEAN StreamLost;
+
+    /*
+     * Idle power-off (Backend->FwIdleMs), changed under RestartLock.  IdleSince
+     * is the interrupt time of the last use, 0 while a pin uses the camera or
+     * the firmware is off.  IdleOff: powered off by it, the next
+     * ConfigureCapture starts the firmware again.
+     */
+    volatile ULONGLONG IdleSince;
+    BOOLEAN IdleOff;
+    ULONG IdleOffCount;
 
     /* Chunk lists for large (>2 MiB) non-contiguous DMA surfaces */
     APPLE_ISP_CHUNK_LIST ExtraChunks;
     APPLE_ISP_CHUNK_LIST SharedChunks[NTASI_ISP_DIRECT_SHARED_MAX];
+
+    /*
+     * SHAREDMALLOC surfaces the firmware has released.  The firmware may
+     * still use one until its stream stops, so it is only marked here and
+     * freed after CH_STOP/BUFFER_RETURN (Linux isp_free_released_surfaces).
+     */
+    BOOLEAN SharedReleased[NTASI_ISP_DIRECT_SHARED_MAX];
+    ULONG SharedReleasedCount;
+
+    /* ANE peer endpoint (MLVNR) state and surface ID/refcount tables. */
+    KSPIN_LOCK PeerSurfLock;
+    KMUTEX AneLock;
+    ULONG SharedId[NTASI_ISP_DIRECT_SHARED_MAX];
+    ULONG SharedAneRef[NTASI_ISP_DIRECT_SHARED_MAX];
+    ULONG NextSharedId;
+
+    BOOLEAN MlvnrDisabled;
+    BOOLEAN AneAttached;
+    BOOLEAN AneSet;
+    BOOLEAN AneUntested;
+    BOOLEAN AneFailed;
+    BOOLEAN AneNetworksMissing;
+    APPLE_ANE_PEER_INTERFACE AneIf;
+    ULONGLONG AneDoorbell;
+    ULONG AneDoorbellValue;
+    APPLE_ISP_CHUNK_LIST AneNetChunks;
+    ULONGLONG *AneNetPhys;
+    ULONG AneNetPageCount;
+    ULONGLONG AneNetSize;
+    ULONG MlvnrInputW;
+    ULONG MlvnrInputH;
+    ULONG AneAttachCount;
+    ULONG AneMcacheSize;
+    ULONG AneFwStatus;
+
+    /* Set once the channel is configured; cleared by CH_STOP. */
+    BOOLEAN ChannelConfigured;
+
+    /* SHAREDMALLOC work done while a command waited, for the CH_START line. */
+    ULONG SmAllocCount;
+    ULONGLONG SmAlloc100ns;
+    ULONGLONG StreamAlloc100ns; /* for the buffers of the last stream */
+    volatile LONG PagesRefused; /* surfaces Windows had no loose pages for */
+    ULONG DartErrGlobal[3];
+    ULONG DartErrAddrLo[3];
 } APPLE_ISP_DIRECT_STATE;
 
 typedef BOOLEAN (*NTASI_ISP_SETFILE_VALIDATE_FN)(
@@ -142,10 +216,25 @@ typedef VOID (*NTASI_ISP_SETFILE_FIXUP_FN)(
     _Inout_updates_bytes_(Len) uint8_t *Buf,
     _In_ ULONG Len);
 
+/*
+ * Per-backend Desk View hardware capability & fixed-point optical descriptor
+ * (zero float/double; published via NTASI_ISP_PROPERTY_DESKVIEW_CAPS).
+ */
+typedef struct _NTASI_ISP_DESKVIEW_DESC {
+    BOOLEAN HasHwTileGdc;
+    uint32_t SensorW;
+    uint32_t SensorH;
+    uint32_t FocalMilliPx;
+    int32_t  RadialK1Micro;
+    uint32_t RadiusLimitMilliPx;
+    int32_t  TiltUpMilliDeg;
+    uint32_t ZNearMicro;
+    uint32_t ZFarMicro;
+} NTASI_ISP_DESKVIEW_DESC;
+
 typedef struct _NTASI_ISP_DIRECT_BACKEND {
     const CHAR *Name;
     ULONG ChipId;
-    ULONG AdtMapBytes;
     ULONG DefaultPlatformId;
 
     ULONGLONG FwIovaMask;
@@ -163,7 +252,19 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
 
     BOOLEAN HasCapMeta;
     BOOLEAN DeferFramesUntilStart;
-    BOOLEAN RequirePmgrSubUpForMbox;
+    BOOLEAN HasDeskView;    /* publish the Desk View camera */
+    BOOLEAN HasFastRate;    /* offer the 60 fps modes */
+    NTASI_ISP_DESKVIEW_DESC DeskView;
+
+    /*
+     * Power the firmware and every ISP domain off after this long without a
+     * capture client; 0 keeps it running (Linux fw_idle_ms).
+     */
+    ULONG FwIdleMs;
+
+    /* Optional ANE peer endpoint (MLVNR) doorbell; 0 if unsupported. */
+    ULONGLONG PeerDoorbell;
+    ULONG PeerDoorbellValue;
 
     /* Per-SoC hardware operations */
     BOOLEAN (*Detect)(_In_opt_ PCM_RESOURCE_LIST Translated);
@@ -191,8 +292,24 @@ typedef struct _NTASI_ISP_DIRECT_BACKEND {
 } NTASI_ISP_DIRECT_BACKEND;
 
 /* Registered direct ISP hardware backends */
+extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6030;
+extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6034;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6031;
 extern const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142;
+
+/*
+ * Resolve the verified ISP backend route from live Aura EL2 ADT + translated
+ * _CRS resources using the host-tested pure-C fail-closed decision engine.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID
+AppleIspDirectResolveRoute(_In_opt_ PCM_RESOURCE_LIST Translated,
+                           _Out_ APPLE_ISP_ADT_DECISION *OutDecision);
+
+/* Map a resolved direct backend enum to its descriptor (NULL if non-direct). */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+const NTASI_ISP_DIRECT_BACKEND *
+AppleIspDirectBackendForKind(_In_ APPLE_ISP_BACKEND_KIND Kind);
 
 /* Probe all registered direct backends against the translated resource list. */
 _IRQL_requires_max_(PASSIVE_LEVEL)
@@ -308,6 +425,12 @@ NTSTATUS AppleIspDirectSurfaceCreate(_Inout_ struct _NTASI_ISP_DEVICE *Device,
                                      _In_ ULONGLONG Size,
                                      _Out_ struct _NTASI_ISP_SURFACE *Surface);
 
+/* Not in one physical run (Physical stays 0) unless memory pages are short. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspDirectSurfaceCreateMapped(_Inout_ struct _NTASI_ISP_DEVICE *Device,
+                                           _In_ ULONGLONG Size,
+                                           _Out_ struct _NTASI_ISP_SURFACE *Surface);
+
 VOID AppleIspDirectSurfaceDestroy(_Inout_ struct _NTASI_ISP_DEVICE *Device,
                                   _Inout_ struct _NTASI_ISP_SURFACE *Surface);
 
@@ -339,10 +462,86 @@ _IRQL_requires_max_(PASSIVE_LEVEL)
 VOID AppleIspDirectStreamRelease(_Inout_ struct _NTASI_ISP_DEVICE *Device);
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectStreamRefill(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS AppleIspDirectStreamSubmit(_Inout_ struct _NTASI_ISP_DEVICE *Device,
                                     _In_ BOOLEAN PreStart);
 
+/*
+ * Raise the ISP sub-domains in order.  On failure the ones already raised are
+ * gated again and PmgrSubUp stays FALSE.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspDirectSubDomainsUp(_Inout_ struct _NTASI_ISP_DEVICE *Device,
+                                    _In_z_ const CHAR *Tag,
+                                    _In_ PUCHAR Pmgr,
+                                    _In_reads_(Count) const ULONG *Domains,
+                                    _In_ ULONG Count);
+/*
+ * Gate the sub-domains in reverse order, after shutting out the interrupt and
+ * the service thread.  Does nothing when they are not up.
+ */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectSubDomainsDown(_Inout_ struct _NTASI_ISP_DEVICE *Device,
+                                  _In_z_ const CHAR *Tag,
+                                  _In_ PUCHAR Pmgr,
+                                  _In_reads_(Count) const ULONG *Domains,
+                                  _In_ ULONG Count);
+
 _IRQL_requires_max_(PASSIVE_LEVEL)
 VOID AppleIspDirectStreamHalt(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+/* The service thread's look at a running stream: restarts it when the firmware
+ * stopped sending pictures. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectWatchStream(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspDirectColdRestart(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+/* Bring the firmware up from off, then count it as idle until a pin uses it. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AppleIspDirectBring(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+/* After every change of use: start the idle time, or end it. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectIdleUpdate(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+/*
+ * How long the service thread may wait before the idle firmware is due off, as
+ * a relative timeout.  FALSE: nothing is due, wait for an event only.
+ */
+BOOLEAN AppleIspDirectIdleTimeout(_In_ const struct _NTASI_ISP_DEVICE *Device,
+                                  _Out_ PLARGE_INTEGER Timeout);
+
+/* Service thread: power the ISP off if it has been idle for the whole time. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspDirectIdlePowerOff(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+/* ---- ANE peer endpoint (MLVNR, AppleIspAne.c) ---------------------------- */
+
+VOID AppleIspAneInit(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspAneReadPolicy(_Inout_ struct _NTASI_ISP_DEVICE *Device,
+                           _In_ PDEVICE_OBJECT PhysicalDeviceObject);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspAneAttach(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspAneUnset(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspAneDetach(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID AppleIspAneRelease(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+
+BOOLEAN AppleIspAneMlvnrUsable(_In_ const struct _NTASI_ISP_DEVICE *Device);
+VOID AppleIspAneStreamStarted(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+VOID AppleIspAneStreamFailed(_Inout_ struct _NTASI_ISP_DEVICE *Device);
+VOID AppleIspAneFirmwareFailed(_Inout_ struct _NTASI_ISP_DEVICE *Device);
 
 #endif /* NTASI_APPLE_ISP_DIRECT_H */

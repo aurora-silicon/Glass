@@ -31,14 +31,11 @@
  * not inference.
  *
  * ==========================================================================
- *                        THE OUTPUT SIDE IS OFF LIMITS
+ *                         SEPARATE OUTPUT AUDIT
  * ==========================================================================
- * This file deliberately provides NO way to unmute the headphone DAC, enable
- * an ASP receive channel, or power the DAC block.  ntasi_cs42l84_audit_script()
- * refuses such a write and every builder here is passed through it by its own
- * host test.  The reason is project policy rather than a hazard specific to
- * this part: the whole audio driver is capture-only, so an output path that
- * exists "but is never called" is a path that can be called by mistake.
+ * The capture and jack-detection auditor rejects DAC and ASP output
+ * programming. The separate headphone auditor accepts only the fixed stereo
+ * RX route and attenuated output used by J316s.
  *
  * ==========================================================================
  *                       ADDRESSING (easy to get wrong)
@@ -53,232 +50,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* -- identity ----------------------------------------------------------- */
-
-#define NTASI_CS42L84_I2C_ADDRESS 0x4Bu /* 7-bit, on i2c2 */
-#define NTASI_CS42L84_CHIP_ID     0x42A84u
-
-#define NTASI_CS42L84_REG_DEVID   0x0000u /* 3 bytes: 0x0000..0x0002 */
-#define NTASI_CS42L84_REG_REVID   0x73FEu
-#define NTASI_CS42L84_REG_FRZ_CTL 0x0006u
-
-/* -- interrupt / status ------------------------------------------------- */
-
-#define NTASI_CS42L84_REG_TSRS_PLUG_INT_STATUS 0x0400u
-#define NTASI_CS42L84_REG_TSRS_PLUG_INT_MASK   0x0418u
-#define NTASI_CS42L84_RS_PLUG_SHIFT   0u
-#define NTASI_CS42L84_RS_PLUG         0x01u
-#define NTASI_CS42L84_RS_UNPLUG       0x02u
-#define NTASI_CS42L84_TS_PLUG_SHIFT   2u
-#define NTASI_CS42L84_TS_PLUG         0x04u
-#define NTASI_CS42L84_TS_UNPLUG       0x08u
-#define NTASI_CS42L84_TSRS_PLUG_VAL_MASK 0x0Fu
-
-#define NTASI_CS42L84_REG_PLL_LOCK_STATUS 0x040Eu
-#define NTASI_CS42L84_PLL_LOCK_LOCKED     0x10u
-#define NTASI_CS42L84_PLL_LOCK_ERROR      0x20u
-
-/* Two-bit plug states, shared by tip and ring. */
-#define NTASI_CS42L84_PLUG   3u
-#define NTASI_CS42L84_TRANS  1u
-#define NTASI_CS42L84_UNPLUG 0u
-
-/* -- clocking ----------------------------------------------------------- */
-
-#define NTASI_CS42L84_REG_CCM_CTL1        0x0600u
-#define NTASI_CS42L84_CCM_CTL1_MCLK_SRC_MASK  0x03u
-#define NTASI_CS42L84_CCM_CTL1_MCLK_SRC_RCO   0u
-#define NTASI_CS42L84_CCM_CTL1_MCLK_SRC_MCLK  1u
-#define NTASI_CS42L84_CCM_CTL1_MCLK_SRC_BCLK  2u
-#define NTASI_CS42L84_CCM_CTL1_MCLK_SRC_PLL   3u
-#define NTASI_CS42L84_CCM_CTL1_MCLK_FREQ_MASK  0x0Cu
-#define NTASI_CS42L84_CCM_CTL1_MCLK_FREQ_SHIFT 2u
-#define NTASI_CS42L84_CCM_MCLK_F_12MHZ     0u
-#define NTASI_CS42L84_CCM_MCLK_F_24MHZ     1u
-#define NTASI_CS42L84_CCM_MCLK_F_12_288MHZ 2u
-#define NTASI_CS42L84_CCM_MCLK_F_24_576MHZ 3u
-/* The reset/parked value: internal RC oscillator, 12 MHz bucket. */
-#define NTASI_CS42L84_CCM_CTL1_RCO 0x00u
-
-#define NTASI_CS42L84_REG_CCM_SAMP_RATE   0x0601u
-#define NTASI_CS42L84_SAMP_RATE_48K       4u
-#define NTASI_CS42L84_SAMP_RATE_96K       5u
-#define NTASI_CS42L84_SAMP_RATE_192K      6u
-#define NTASI_CS42L84_SAMP_RATE_44K1      12u
-#define NTASI_CS42L84_SAMP_RATE_88K2      13u
-#define NTASI_CS42L84_SAMP_RATE_176K4     14u
-
-#define NTASI_CS42L84_REG_CCM_CTL3        0x0602u
-#define NTASI_CS42L84_CCM_CTL3_REFCLK_DIV_MASK  0x06u
-#define NTASI_CS42L84_CCM_CTL3_REFCLK_DIV_SHIFT 1u
-#define NTASI_CS42L84_REG_CCM_CTL4        0x0603u
-#define NTASI_CS42L84_CCM_CTL4_REFCLK_EN  0x01u
-
-#define NTASI_CS42L84_REG_PLL_CTL1        0x0800u
-#define NTASI_CS42L84_PLL_CTL1_EN         0x01u
-#define NTASI_CS42L84_PLL_CTL1_MODE_MASK  0x06u
-#define NTASI_CS42L84_PLL_CTL1_MODE_SHIFT 1u
-#define NTASI_CS42L84_REG_PLL_DIV_FRAC0   0x0804u
-#define NTASI_CS42L84_REG_PLL_DIV_FRAC1   0x0805u
-#define NTASI_CS42L84_REG_PLL_DIV_FRAC2   0x0806u
-#define NTASI_CS42L84_REG_PLL_DIV_INT     0x0807u
-#define NTASI_CS42L84_REG_PLL_DIVOUT      0x0808u
-
-/* -- tip/ring sense ----------------------------------------------------- */
-
-#define NTASI_CS42L84_REG_RING_SENSE_CTL  0x1282u
-#define NTASI_CS42L84_RING_SENSE_CTL_INV  0x80u
-#define NTASI_CS42L84_RING_SENSE_CTL_UNK1 0x40u
-#define NTASI_CS42L84_RING_SENSE_CTL_FALLTIME_MASK  0x38u
-#define NTASI_CS42L84_RING_SENSE_CTL_FALLTIME_SHIFT 3u
-#define NTASI_CS42L84_RING_SENSE_CTL_RISETIME_MASK  0x07u
-
-#define NTASI_CS42L84_REG_TIP_SENSE_CTL   0x1283u
-#define NTASI_CS42L84_TIP_SENSE_CTL_INV   0x80u
-#define NTASI_CS42L84_TIP_SENSE_CTL_FALLTIME_MASK  0x38u
-#define NTASI_CS42L84_TIP_SENSE_CTL_FALLTIME_SHIFT 3u
-#define NTASI_CS42L84_TIP_SENSE_CTL_RISETIME_MASK  0x07u
-
-#define NTASI_CS42L84_REG_TSRS_PLUG_STATUS 0x1288u
-
-#define NTASI_CS42L84_REG_TIP_SENSE_CTL2   0x1473u
-#define NTASI_CS42L84_TIP_SENSE_CTL2_MODE_MASK  0xC0u
-#define NTASI_CS42L84_TIP_SENSE_CTL2_MODE_SHIFT 6u
-#define NTASI_CS42L84_TIP_SENSE_MODE_DISABLED  0u
-#define NTASI_CS42L84_TIP_SENSE_MODE_DIG_INPUT 1u
-#define NTASI_CS42L84_TIP_SENSE_MODE_SHORT_DET 3u
-
-#define NTASI_CS42L84_REG_MISC_DET_CTL     0x1474u
-#define NTASI_CS42L84_MISC_DET_CTL_DETECT_MODE_MASK  0x18u
-#define NTASI_CS42L84_MISC_DET_CTL_DETECT_MODE_SHIFT 3u
-#define NTASI_CS42L84_MISC_DET_CTL_HSBIAS_CTL_MASK   0x06u
-#define NTASI_CS42L84_MISC_DET_CTL_HSBIAS_CTL_SHIFT  1u
-#define NTASI_CS42L84_MISC_DET_CTL_PDN_MIC_LVL_DET   0x01u
-/* HSBIAS_CTL codes used by the detection dance: 1 == 0.0 V, 3 == 2.7 V. */
-#define NTASI_CS42L84_HSBIAS_0V0 1u
-#define NTASI_CS42L84_HSBIAS_2V7 3u
-
-#define NTASI_CS42L84_REG_MIC_DET_CTL1     0x1475u
-#define NTASI_CS42L84_MIC_DET_CTL1_HS_DET_LEVEL_MASK 0x3Fu
-/* ~1.9 V threshold: the value Asahi settled on for this family. */
-#define NTASI_CS42L84_HS_DET_LEVEL 0x2Cu
-
-#define NTASI_CS42L84_REG_MIC_DET_CTL4     0x1477u
-#define NTASI_CS42L84_MIC_DET_CTL4_LATCH_TO_VP 0x02u
-
-#define NTASI_CS42L84_REG_HS_DET_STATUS2   0x147Du
-#define NTASI_CS42L84_HS_DET_STATUS2_MASK  0x03u
-
-#define NTASI_CS42L84_REG_MSM_BLOCK_EN1    0x1800u
-#define NTASI_CS42L84_REG_MSM_BLOCK_EN2    0x1801u
-#define NTASI_CS42L84_MSM_BLOCK_EN2_ASP    0x40u /* bit 6 */
-#define NTASI_CS42L84_MSM_BLOCK_EN2_BUS    0x20u /* bit 5 */
-#define NTASI_CS42L84_MSM_BLOCK_EN2_DAC    0x10u /* bit 4 -- NEVER SET HERE */
-#define NTASI_CS42L84_MSM_BLOCK_EN2_ADC    0x08u /* bit 3 */
-#define NTASI_CS42L84_REG_MSM_BLOCK_EN3    0x1802u
-#define NTASI_CS42L84_MSM_BLOCK_EN3_TR_SENSE 0x08u
-
-#define NTASI_CS42L84_REG_HS_DET_CTL2      0x1811u
-#define NTASI_CS42L84_HS_DET_CTL2_CTL_MASK  0xC0u
-#define NTASI_CS42L84_HS_DET_CTL2_CTL_SHIFT 6u
-#define NTASI_CS42L84_HS_DET_CTL2_SET_MASK  0x30u
-#define NTASI_CS42L84_HS_DET_CTL2_SET_SHIFT 4u
-#define NTASI_CS42L84_HS_DET_CTL2_REF       0x08u
-#define NTASI_CS42L84_HS_DET_CTL2_AUTO_TIME_MASK 0x03u
-
-#define NTASI_CS42L84_REG_HS_SWITCH_CTL    0x1812u
-#define NTASI_CS42L84_HS_SWITCH_REF_HS3       0x80u
-#define NTASI_CS42L84_HS_SWITCH_REF_HS4       0x40u
-#define NTASI_CS42L84_HS_SWITCH_HSB_FILT_HS3  0x20u
-#define NTASI_CS42L84_HS_SWITCH_HSB_FILT_HS4  0x10u
-#define NTASI_CS42L84_HS_SWITCH_HSB_HS3       0x08u
-#define NTASI_CS42L84_HS_SWITCH_HSB_HS4       0x04u
-#define NTASI_CS42L84_HS_SWITCH_GNDHS_HS3     0x02u
-#define NTASI_CS42L84_HS_SWITCH_GNDHS_HS4     0x01u
-
-#define NTASI_CS42L84_REG_HS_CLAMP_DISABLE 0x1813u
-
-/* -- ADC (the headset microphone) --------------------------------------- */
-
-#define NTASI_CS42L84_REG_ADC_CTL1         0x2000u
-#define NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_SHIFT 6u
-#define NTASI_CS42L84_ADC_CTL1_PREAMP_GAIN_MASK  0xC0u
-#define NTASI_CS42L84_ADC_CTL1_PGA_GAIN_MASK     0x1Fu
-/* The PGA control tops out at 24 (0.5 dB steps from -12 dB). */
-#define NTASI_CS42L84_ADC_PGA_GAIN_MAX 24u
-/* Preamp is 0/10/20 dB in three steps. */
-#define NTASI_CS42L84_ADC_PREAMP_GAIN_MAX 2u
-#define NTASI_CS42L84_REG_ADC_CTL4         0x2003u
-#define NTASI_CS42L84_ADC_CTL4_WNF_CF_SHIFT 4u
-#define NTASI_CS42L84_ADC_CTL4_WNF_EN       0x08u
-#define NTASI_CS42L84_ADC_CTL4_HPF_CF_SHIFT 1u
-#define NTASI_CS42L84_ADC_CTL4_HPF_EN       0x01u
-
-/* -- DAC / headphone output (present so the auditor can refuse them) ----- */
-
-#define NTASI_CS42L84_REG_DAC_CTL1         0x3000u
-#define NTASI_CS42L84_DAC_CTL1_UNMUTE      0x01u
-#define NTASI_CS42L84_REG_DAC_CTL2         0x3001u
-#define NTASI_CS42L84_REG_HP_VOL_CTL       0x3020u
-#define NTASI_CS42L84_HP_VOL_CTL_ZERO_CROSS 0x02u
-#define NTASI_CS42L84_HP_VOL_CTL_SOFT       0x01u
-
-/* -- routing bus -------------------------------------------------------- */
-
-#define NTASI_CS42L84_REG_BUS_ASP_TX_SRC   0x4000u
-#define NTASI_CS42L84_BUS_ASP_TX_SRC_CH1_SHIFT 0u
-#define NTASI_CS42L84_REG_BUS_DAC_SRC      0x4001u
-/* Source selectors: 0 blank, 0b0111 ADC, 0b1101 ASP RX CH1, 0b1110 CH2. */
-#define NTASI_CS42L84_SRC_BLANK      0x0u
-#define NTASI_CS42L84_SRC_ADC        0x7u
-#define NTASI_CS42L84_SRC_ASP_RX_CH1 0xDu
-#define NTASI_CS42L84_SRC_ASP_RX_CH2 0xEu
-
-/* -- ASP (the I2S/TDM port that faces MCA cluster 2) -------------------- */
-
-#define NTASI_CS42L84_REG_ASP_CTL          0x5000u
-#define NTASI_CS42L84_ASP_CTL_BCLK_EN      0x02u /* bit 1 */
-#define NTASI_CS42L84_ASP_CTL_TDM_MODE     0x04u
-#define NTASI_CS42L84_REG_ASP_FSYNC_CTL2   0x5010u
-#define NTASI_CS42L84_ASP_FSYNC_CTL2_PERIOD_LO_MASK  0xFEu
-#define NTASI_CS42L84_ASP_FSYNC_CTL2_PERIOD_LO_SHIFT 1u
-#define NTASI_CS42L84_REG_ASP_FSYNC_CTL3   0x5011u
-#define NTASI_CS42L84_ASP_FSYNC_CTL3_PERIOD_HI_MASK  0x1Fu
-#define NTASI_CS42L84_REG_ASP_DATA_CTL     0x5018u
-
-#define NTASI_CS42L84_REG_ASP_RX_EN        0x5020u /* NEVER written non-zero */
-#define NTASI_CS42L84_REG_ASP_TX_EN        0x5024u
-#define NTASI_CS42L84_ASP_TX_EN_CH1        0x01u
-
-#define NTASI_CS42L84_REG_ASP_RX_CH1_CTL1  0x5028u
-#define NTASI_CS42L84_REG_ASP_RX_CH1_CTL2  0x5029u
-#define NTASI_CS42L84_REG_ASP_RX_CH1_WIDTH 0x502Au
-#define NTASI_CS42L84_REG_ASP_RX_CH2_CTL1  0x502Cu
-#define NTASI_CS42L84_REG_ASP_RX_CH2_CTL2  0x502Du
-#define NTASI_CS42L84_REG_ASP_RX_CH2_WIDTH 0x502Eu
-
-#define NTASI_CS42L84_ASP_CHx_CTL1_EDGE            0x01u
-#define NTASI_CS42L84_ASP_CHx_CTL1_SLOT_START_MASK 0xFEu
-#define NTASI_CS42L84_ASP_CHx_CTL2_SLOT_START_MASK 0x07u
-
-#define NTASI_CS42L84_REG_ASP_TX_CH1_CTL1  0x5068u
-#define NTASI_CS42L84_REG_ASP_TX_CH1_CTL2  0x5069u
-#define NTASI_CS42L84_REG_ASP_TX_CH1_WIDTH 0x506Au
-#define NTASI_CS42L84_REG_ASP_TX_CH2_CTL1  0x506Cu
-#define NTASI_CS42L84_REG_ASP_TX_CH2_CTL2  0x506Du
-#define NTASI_CS42L84_REG_ASP_TX_CH2_WIDTH 0x506Eu
-
-/* -- debounce presets and documented delays ----------------------------- */
-
-#define NTASI_CS42L84_DEBOUNCE_125MS 1u
-#define NTASI_CS42L84_DEBOUNCE_500MS 3u
-
-#define NTASI_CS42L84_BOOT_TIME_US          3000u
-#define NTASI_CS42L84_CLOCK_SWITCH_DELAY_US 150u
-#define NTASI_CS42L84_PLL_LOCK_POLL_US      250u
-#define NTASI_CS42L84_PLL_LOCK_TIMEOUT_US   1250u
-/* The two settle points in the headset-type detection dance. */
-#define NTASI_CS42L84_HS_DETECT_SETTLE_US   50000u
+#include "../../common/audio/AppleCs42l84Regs.h"
 
 /* -- write-script representation ---------------------------------------- */
 
@@ -360,6 +132,24 @@ int ntasi_cs42l84_fsync_regs(uint32_t bclk, uint32_t sample_rate,
 int ntasi_cs42l84_audit_script(const struct ntasi_cs42l84_write *writes,
                                size_t count);
 
+/* Separate output auditor: accepts only the fixed stereo headphone RX route,
+ * atomic FRZ_CTL-latched 0 dB unity-gain DAC volume, and DAC unmute. */
+int ntasi_cs42l84_audit_headphone_script(const struct ntasi_cs42l84_write *writes,
+                                         size_t count);
+
+/* Full headphone playback start (framing + 0 dB DAC + ASP RX + PLL). */
+int ntasi_cs42l84_build_headphone_start(struct ntasi_cs42l84_write *out,
+                                        size_t capacity, size_t *out_count,
+                                        size_t *out_split);
+
+/* Incremental headphone enable when the 48 kHz / 3.072 MHz PLL is already active. */
+int ntasi_cs42l84_build_headphone_enable(struct ntasi_cs42l84_write *out,
+                                         size_t capacity, size_t *out_count);
+
+/* Silence and tear down the headphone DAC/ASP RX path (leaves ADC/PLL untouched). */
+int ntasi_cs42l84_build_headphone_stop(struct ntasi_cs42l84_write *out,
+                                       size_t capacity, size_t *out_count);
+
 /* -- script builders ---------------------------------------------------- */
 
 /*
@@ -440,5 +230,13 @@ int ntasi_cs42l84_build_capture_start(const struct ntasi_cs42l84_capture_params 
  * stop the PLL.  Safe to run at any time. */
 int ntasi_cs42l84_build_capture_stop(struct ntasi_cs42l84_write *out,
                                      size_t capacity, size_t *out_count);
+
+/* Incremental capture enable/disable when the 48 kHz / 3.072 MHz PLL is shared
+ * with active headphone playback. */
+int ntasi_cs42l84_build_capture_enable(const struct ntasi_cs42l84_capture_params *p,
+                                       struct ntasi_cs42l84_write *out,
+                                       size_t capacity, size_t *out_count);
+int ntasi_cs42l84_build_capture_disable(struct ntasi_cs42l84_write *out,
+                                        size_t capacity, size_t *out_count);
 
 #endif /* NTASI_APPLE_CS42L84_CORE_H */

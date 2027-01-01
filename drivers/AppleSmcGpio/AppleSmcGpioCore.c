@@ -15,11 +15,16 @@ bool ntasi_smcgpio_pin_valid(uint32_t pin)
     return pin < NTASI_SMCGPIO_TOTAL_PINS;
 }
 
-bool ntasi_smcgpio_pin_allowed(uint32_t pin)
+bool ntasi_smcgpio_pin_allowed_in_mask(uint32_t pin, uint64_t allowed_mask)
 {
     if (!ntasi_smcgpio_pin_valid(pin))
         return false;
-    return (NTASI_SMCGPIO_ALLOWED_MASK & (UINT64_C(1) << pin)) != 0;
+    return (allowed_mask & (UINT64_C(1) << pin)) != 0;
+}
+
+bool ntasi_smcgpio_pin_allowed(uint32_t pin)
+{
+    return ntasi_smcgpio_pin_allowed_in_mask(pin, NTASI_SMCGPIO_ALLOWED_MASK);
 }
 
 int ntasi_smcgpio_key_for_pin_format(uint32_t pin, uint32_t format,
@@ -71,14 +76,25 @@ int ntasi_smcgpio_key_format_parse(const char *text, uint32_t *format)
     return NTASI_SMCGPIO_ERR_REFUSED;
 }
 
-int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint32_t *mask)
+int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint64_t *mask)
 {
     if (mask == NULL)
         return NTASI_SMCGPIO_ERR_ARGUMENT;
     *mask = 0;
-    if (pin >= 32u || !ntasi_smcgpio_pin_allowed(pin))
+    if (!ntasi_smcgpio_pin_allowed(pin))
         return NTASI_SMCGPIO_ERR_REFUSED;
-    *mask = UINT32_C(1) << pin;
+    *mask = UINT64_C(1) << pin;
+    return NTASI_SMCGPIO_OK;
+}
+
+int ntasi_smcgpio_mtp_reset_mask_any(uint32_t pin, uint64_t *mask)
+{
+    if (mask == NULL)
+        return NTASI_SMCGPIO_ERR_ARGUMENT;
+    *mask = 0;
+    if (!ntasi_smcgpio_pin_valid(pin))
+        return NTASI_SMCGPIO_ERR_REFUSED;
+    *mask = UINT64_C(1) << pin;
     return NTASI_SMCGPIO_OK;
 }
 
@@ -115,12 +131,13 @@ bool ntasi_smcgpio_diag_preprocess_owns(uint32_t ioctl_code,
     return file_name_bytes == 0;
 }
 
-int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
-                                  uint64_t clear_mask,
-                                  uint64_t connected_mask,
-                                  struct ntasi_smcgpio_op *ops,
-                                  size_t capacity,
-                                  size_t *count)
+int ntasi_smcgpio_plan_mask_write_allowed(uint64_t set_mask,
+                                          uint64_t clear_mask,
+                                          uint64_t connected_mask,
+                                          uint64_t allowed_mask,
+                                          struct ntasi_smcgpio_op *ops,
+                                          size_t capacity,
+                                          size_t *count)
 {
     uint64_t touched = set_mask | clear_mask;
     size_t emitted = 0;
@@ -138,9 +155,9 @@ int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
         return NTASI_SMCGPIO_ERR_REFUSED;
     if ((touched & ~connected_mask) != 0)
         return NTASI_SMCGPIO_ERR_REFUSED;
-    if ((touched & ~NTASI_SMCGPIO_ALLOWED_MASK) != 0)
+    if ((touched & ~allowed_mask) != 0)
         return NTASI_SMCGPIO_ERR_REFUSED;
-    if ((connected_mask & ~NTASI_SMCGPIO_ALLOWED_MASK) != 0)
+    if ((connected_mask & ~allowed_mask) != 0)
         return NTASI_SMCGPIO_ERR_REFUSED;
 
     for (pin = 0; pin < NTASI_SMCGPIO_TOTAL_PINS; ++pin) {
@@ -158,9 +175,22 @@ int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
     return NTASI_SMCGPIO_OK;
 }
 
+int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
+                                  uint64_t clear_mask,
+                                  uint64_t connected_mask,
+                                  struct ntasi_smcgpio_op *ops,
+                                  size_t capacity,
+                                  size_t *count)
+{
+    return ntasi_smcgpio_plan_mask_write_allowed(
+        set_mask, clear_mask, connected_mask, NTASI_SMCGPIO_ALLOWED_MASK,
+        ops, capacity, count);
+}
+
 int ntasi_smc_plan_charge_limit(uint32_t percent,
                                 bool chwa_present, uint8_t chwa_size,
                                 bool chls_present, uint8_t chls_size,
+                                uint16_t chls_now,
                                 struct ntasi_smc_charge_plan *out)
 {
     if (out == NULL)
@@ -213,10 +243,10 @@ int ntasi_smc_plan_charge_limit(uint32_t percent,
             return NTASI_SMC_CHARGE_ERR_WIDTH;
 
         /*
-         * CHLS carries the end-threshold percent in its low byte with the
-         * 0x100 CHLS_FORCE_DISCHARGE bit set (macsmc-power.c:617-624).  0 (or
+         * CHLS carries the end-threshold percent in its low byte.  0 (or
          * >= 100) is "no limit" -> write 0; 1..9 clamps up to the firmware
-         * minimum of 10; 10..99 pass through.
+         * minimum of 10; 10..99 pass through.  CL-1: the forced discharge
+         * stays as it was, as in macsmc-power.c.
          */
         if (percent == 0u || percent >= NTASI_SMC_CHARGE_NO_LIMIT_PERCENT) {
             value = 0u;
@@ -225,7 +255,7 @@ int ntasi_smc_plan_charge_limit(uint32_t percent,
             effective = percent;
             if (effective < NTASI_SMC_CHLS_MIN_END_THRESHOLD)
                 effective = NTASI_SMC_CHLS_MIN_END_THRESHOLD;
-            value = (uint16_t)(NTASI_SMC_CHLS_FORCE_DISCHARGE |
+            value = (uint16_t)((chls_now & NTASI_SMC_CHLS_FORCE_DISCHARGE) |
                                (effective & 0xFFu));
         }
         out->method = NTASI_SMC_CHARGE_METHOD_CHLS;
@@ -238,6 +268,27 @@ int ntasi_smc_plan_charge_limit(uint32_t percent,
     return NTASI_SMC_CHARGE_ERR_UNSUPPORTED;
 }
 
+uint32_t ntasi_smc_charge_limit_read(uint32_t method, uint16_t value)
+{
+    uint32_t percent = value & 0xFFu;
+
+    if (method == NTASI_SMC_CHARGE_METHOD_CHWA)
+        return value != 0 ? NTASI_SMC_CHWA_FIXED_END_THRESHOLD
+                          : NTASI_SMC_CHARGE_NO_LIMIT_PERCENT;
+    if (method != NTASI_SMC_CHARGE_METHOD_CHLS ||
+        percent < NTASI_SMC_CHLS_MIN_END_THRESHOLD ||
+        percent >= NTASI_SMC_CHARGE_NO_LIMIT_PERCENT)
+        return NTASI_SMC_CHARGE_NO_LIMIT_PERCENT;
+    return percent;
+}
+
+bool ntasi_smc_charge_limit_owed(uint32_t stored, uint32_t in_force)
+{
+    return stored >= NTASI_SMC_CHLS_MIN_END_THRESHOLD &&
+           stored < NTASI_SMC_CHARGE_NO_LIMIT_PERCENT &&
+           in_force == NTASI_SMC_CHARGE_NO_LIMIT_PERCENT;
+}
+
 bool ntasi_smc_fan_target_bits_valid(uint32_t bits)
 {
     /* Reject negative values (sign bit) as well as +Inf and NaN. */
@@ -246,6 +297,20 @@ bool ntasi_smc_fan_target_bits_valid(uint32_t bits)
     if ((bits & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000))
         return false;
     return true;
+}
+
+uint32_t ntasi_smc_decode_thermal_pressure(const uint8_t bytes[4])
+{
+    uint32_t be;
+    uint32_t le;
+
+    if (bytes == NULL)
+        return 0u;
+    be = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+         ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+    le = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+         ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+    return (be <= 16u) ? be : le;
 }
 
 void ntasi_smc_fan_curve_init(struct ntasi_smc_fan_curve_state *state)
@@ -409,4 +474,301 @@ uint32_t ntasi_smc_fan_slew_rpm(uint32_t current_rpm,
             return target_rpm;
         return current_rpm - (uint32_t)max_step;
     }
+}
+
+/* -- the SoC's sleep (AppleSmcGpioCore.h W1..W12) ------------------------ */
+
+void ntasi_smc_wake_init(struct ntasi_smc_wake *w)
+{
+    if (w)
+        memset(w, 0, sizeof(*w));
+}
+
+static void ntasi_smc_wake_clear_owed(struct ntasi_smc_wake *w)
+{
+    w->restart = false;
+    w->next_id_owed = false;
+    w->waka = false;
+    w->pmvc = false;
+}
+
+void ntasi_smc_wake_word(struct ntasi_smc_wake *w, uint64_t word, bool fresh)
+{
+    uint32_t wakes;
+    bool late;
+
+    if (!w)
+        return;
+    /* W3: an Aura without op 7 answers 0; nothing in an unaccepted word counts. */
+    if (!(word & NTASI_SMC_WAKE_WORD_ACCEPTED)) {
+        w->registered = false;
+        return;
+    }
+    w->registered = true;
+    wakes = (uint32_t)(word & NTASI_SMC_WAKE_WORD_WAKES);
+    late = (word & NTASI_SMC_WAKE_WORD_LATE) != 0;
+
+    /* W5, W11: a sleep is new when the count differs (equality: Aura's count starts again
+     * after a hibernation), or on the first word this load sees. */
+    if (!w->known || wakes != w->wakes) {
+        w->known = true;
+        w->wakes = wakes;
+        w->failures = 0;
+        ntasi_smc_wake_clear_owed(w);
+        if (wakes == 0)
+            return;
+        /* W6, W7: a session booted just before this registration has already started
+         * again, so it owes neither a restart nor an id. */
+        w->restart = late && !fresh;
+        w->next_id_owed = !late && !fresh;
+        w->next_id = (uint8_t)((word >> NTASI_SMC_WAKE_WORD_NEXT_ID_SHIFT) & 0xfu);
+        w->waka = (word & NTASI_SMC_WAKE_WORD_WARNED) != 0;
+        w->pmvc = (word & NTASI_SMC_WAKE_WORD_PMVC) != 0;
+        return;
+    }
+    /* W6, W7: the same sleep seen again after a boot: the boot settled both. */
+    if (fresh) {
+        w->restart = false;
+        w->next_id_owed = false;
+    }
+}
+
+void ntasi_smc_wake_unregistered(struct ntasi_smc_wake *w)
+{
+    if (w)
+        w->registered = false;
+}
+
+enum ntasi_smc_wake_action ntasi_smc_wake_next(const struct ntasi_smc_wake *w)
+{
+    if (!w || w->stuck)
+        return NTASI_SMC_WAKE_NONE;
+    if (w->restart)
+        return NTASI_SMC_WAKE_RESTART;
+    if (w->next_id_owed)
+        return NTASI_SMC_WAKE_NEXT_ID;
+    if (w->waka)
+        return NTASI_SMC_WAKE_WAKA;
+    if (w->pmvc)
+        return NTASI_SMC_WAKE_PMVC;
+    return NTASI_SMC_WAKE_NONE;
+}
+
+void ntasi_smc_wake_done(struct ntasi_smc_wake *w, enum ntasi_smc_wake_action action, bool ok)
+{
+    bool *owed;
+
+    if (!w)
+        return;
+    switch (action) {
+    case NTASI_SMC_WAKE_RESTART:
+        /* W6: recorded before it is tried, so a failing boot cannot loop. */
+        w->restart = false;
+        return;
+    case NTASI_SMC_WAKE_NEXT_ID:
+        w->next_id_owed = false;
+        return;
+    case NTASI_SMC_WAKE_WAKA:
+        owed = &w->waka;
+        break;
+    case NTASI_SMC_WAKE_PMVC:
+        owed = &w->pmvc;
+        break;
+    case NTASI_SMC_WAKE_NONE:
+    default:
+        return;
+    }
+    if (!*owed)
+        return;
+    if (ok) {
+        *owed = false;
+        return;
+    }
+    /* W9 */
+    if (++w->failures >= NTASI_SMC_WAKE_TRIES) {
+        w->stuck = true;
+        w->waka = false;
+        w->pmvc = false;
+    }
+}
+
+bool ntasi_smc_wake_may_vote(const struct ntasi_smc_wake *w, bool session_up, bool answer_owed)
+{
+    if (!w)
+        return false;
+    /* W1, W2, W3, W9, W10, W15 */
+    return w->registered && !w->ask && session_up && !answer_owed && !w->stuck && !w->restart &&
+           !w->next_id_owed && !w->waka && !w->pmvc;
+}
+
+void ntasi_smc_wake_booted(struct ntasi_smc_wake *w)
+{
+    if (!w)
+        return;
+    w->fresh = true;
+    w->ask = true;
+}
+
+void ntasi_smc_wake_ask(struct ntasi_smc_wake *w)
+{
+    if (w)
+        w->ask = true;
+}
+
+/* W3, W13: op 7 with the session's buffer; nothing while the session is down. */
+static void ntasi_smc_wake_register(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops,
+                                    void *ctx)
+{
+    uint64_t pa = ops->shmem(ctx);
+
+    if (pa == 0)
+        return;
+    w->ask = false;
+    ntasi_smc_wake_word(w, ops->smc_buffer(ctx, pa), w->fresh);
+    w->fresh = false;
+}
+
+void ntasi_smc_wake_sync(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops, void *ctx,
+                         bool cold)
+{
+    enum ntasi_smc_wake_action action;
+    bool ok;
+
+    if (!w || !ops)
+        return;
+    if (cold)
+        w->ask = true; /* W4: kept while the session is down */
+    if (w->ask)
+        ntasi_smc_wake_register(w, ops, ctx);
+
+    while ((action = ntasi_smc_wake_next(w)) != NTASI_SMC_WAKE_NONE) {
+        if (ops->shmem(ctx) == 0)
+            return; /* W14 */
+        switch (action) {
+        case NTASI_SMC_WAKE_RESTART:
+            ntasi_smc_wake_done(w, action, true); /* W6: before it is tried */
+            ntasi_smc_wake_booted(w);
+            if (!ops->boot(ctx)) {
+                (void)ops->smc_buffer(ctx, 0); /* W14 */
+                ntasi_smc_wake_unregistered(w);
+                return;
+            }
+            ntasi_smc_wake_register(w, ops, ctx);
+            break;
+        case NTASI_SMC_WAKE_NEXT_ID:
+            ok = ops->set_next_id(ctx, w->next_id);
+            ntasi_smc_wake_done(w, action, ok);
+            break;
+        case NTASI_SMC_WAKE_WAKA:
+            ok = ops->write_u32(ctx, NTASI_SMC_KEY_MBSE, NTASI_SMC_MBSE_WAKA);
+            ntasi_smc_wake_done(w, action, ok);
+            if (!ok)
+                return; /* W8, W9: the next hold tries again */
+            break;
+        case NTASI_SMC_WAKE_PMVC:
+            ops->delay_ms(ctx, NTASI_SMC_WAKE_PMVC_DELAY_MS);
+            ok = ops->write_u32(ctx, NTASI_SMC_KEY_PMVC, NTASI_SMC_PMVC_WAKE);
+            ntasi_smc_wake_done(w, action, ok);
+            if (!ok)
+                return;
+            break;
+        case NTASI_SMC_WAKE_NONE:
+        default:
+            return;
+        }
+    }
+}
+
+bool ntasi_smc_wake_release(struct ntasi_smc_wake *w, const struct ntasi_smc_wake_ops *ops, void *ctx,
+                            bool session_up, bool answer_owed)
+{
+    if (!w || !ops)
+        return false;
+    if (w->ask)
+        ntasi_smc_wake_sync(w, ops, ctx, false); /* W15 */
+    return ntasi_smc_wake_may_vote(w, session_up, answer_owed); /* W16 */
+}
+
+struct ntasi_smc_thermal_cadence ntasi_smc_thermal_cadence(const struct ntasi_smc_thermal_poll *p)
+{
+    struct ntasi_smc_thermal_cadence c = {NTASI_SMC_THERMAL_POLL_MS, 0u};
+
+    if (p == NULL)
+        return c;
+    if (p->hot) {
+        c.due_ms = NTASI_SMC_THERMAL_HOT_POLL_MS; /* T1 */
+        return c;
+    }
+    if (!p->read_ok || p->hotspot_decic >= NTASI_SMC_FAN_START_DECIC || p->critical_streak != 0u)
+        return c; /* T1 */
+    if (p->fan_manual)
+        return c; /* T2 */
+    if (!p->epoch || !p->role_up)
+        return c; /* T3 */
+    c.no_wake_ms = NTASI_SMC_THERMAL_NO_WAKE_MS;
+    return c;
+}
+
+int ntasi_smc_classify_mmio_windows(
+    const struct ntasi_smc_mmio_window *windows,
+    size_t window_count,
+    struct ntasi_smc_mmio_layout *out)
+{
+    size_t i;
+    size_t j;
+
+    if (windows == NULL || out == NULL)
+        return NTASI_SMC_MMIO_ERR_ARGUMENT;
+
+    out->variant = NTASI_SMC_MMIO_VARIANT_ASCWRAP_V4;
+    out->postoffice = false;
+    out->mailbox_window_index = 0u;
+    out->mailbox_offset = NTASI_SMC_MAILBOX_OFFSET;
+
+    if (window_count != 2u && window_count != 3u)
+        return NTASI_SMC_MMIO_ERR_COUNT;
+
+    for (i = 0u; i < window_count; ++i) {
+        if (windows[i].base == 0u)
+            return NTASI_SMC_MMIO_ERR_BASE_ZERO;
+        if (windows[i].length == 0u)
+            return NTASI_SMC_MMIO_ERR_SIZE;
+        if (windows[i].base > UINT64_MAX - windows[i].length)
+            return NTASI_SMC_MMIO_ERR_OVERFLOW;
+    }
+
+    if (windows[0].length < NTASI_SMC_ASC_WINDOW_MIN ||
+        windows[1].length < NTASI_SMC_SRAM_WINDOW_MIN)
+        return NTASI_SMC_MMIO_ERR_SIZE;
+    if (window_count == 3u &&
+        windows[2].length < NTASI_SMC_POSTOFFICE_WINDOW_MIN)
+        return NTASI_SMC_MMIO_ERR_SIZE;
+
+    for (i = 0u; i < window_count; ++i) {
+        uint64_t end_i = windows[i].base + windows[i].length;
+
+        for (j = i + 1u; j < window_count; ++j) {
+            uint64_t end_j = windows[j].base + windows[j].length;
+
+            if (windows[i].base < end_j && windows[j].base < end_i)
+                return NTASI_SMC_MMIO_ERR_OVERLAP;
+        }
+    }
+
+    if (window_count == 3u) {
+        out->variant = NTASI_SMC_MMIO_VARIANT_ASCWRAP_V8;
+        out->postoffice = true;
+        out->mailbox_window_index = 2u;
+        out->mailbox_offset = NTASI_SMC_POSTOFFICE_OFFSET;
+        return NTASI_SMC_MMIO_OK;
+    }
+
+    /* Fail closed on a T8152 SMC that lost its separate post-office mailbox. */
+    if (windows[0].base == NTASI_SMC_T8152_ASC_BASE &&
+        windows[0].length == NTASI_SMC_T8152_ASC_LENGTH &&
+        windows[1].base == NTASI_SMC_T8152_SRAM_BASE &&
+        windows[1].length == NTASI_SMC_T8152_SRAM_LENGTH)
+        return NTASI_SMC_MMIO_ERR_MISSING_POSTOFFICE;
+
+    return NTASI_SMC_MMIO_OK;
 }

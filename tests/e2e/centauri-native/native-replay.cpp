@@ -55,8 +55,9 @@ static const char PortName[] = "AppleCentauriWifiPortV1";
 static const char ConnectName[] = "AppleCentauriWifiConnectV2";
 static ULONG Tid = 0x1000;
 
+static BOOLEAN WithInterrupts;
 static void Scenario(const char *Name) {
-    ReplayPrint("SCENARIO ");
+    ReplayPrint(WithInterrupts ? "SCENARIO interrupts: " : "SCENARIO ");
     ReplayPrint(Name);
     ReplayPrint("\n");
 }
@@ -509,9 +510,8 @@ static BOOLEAN Teardown(void) {
 /* StartPolicy runs after OsBoot has reset the firmware model and before
  * FwRadioStart, the only window in which reply policies for start-time
  * commands (the privacy probe) can be installed. */
+static BOOLEAN BootWith(const FW_AP *Aps, ULONG ApCount, VOID (*StartPolicy)(void) = NULL, BOOLEAN ScanFirst = FALSE);
 static BOOLEAN Boot(BOOLEAN WithExtraAps = FALSE, VOID (*StartPolicy)(void) = NULL) {
-    OsBoot();
-    if (StartPolicy) StartPolicy();
     FW_AP aps[3] = {};
     memcpy(aps[0].Bssid, ApBssid, 6);
     aps[0].Channel = 36;
@@ -530,7 +530,13 @@ static BOOLEAN Boot(BOOLEAN WithExtraAps = FALSE, VOID (*StartPolicy)(void) = NU
     aps[2].Rsn = TRUE;
     aps[2].RsnCapabilities = 0x000c;
     aps[2].Probe = TRUE;
-    FwSetAps(aps, WithExtraAps ? 3 : 1);
+    return BootWith(aps, WithExtraAps ? 3 : 1, StartPolicy);
+}
+/* ScanFirst: the scan is asked for before the first pass of the timer, not after it. */
+static BOOLEAN BootWith(const FW_AP *Aps, ULONG ApCount, VOID (*StartPolicy)(void), BOOLEAN ScanFirst) {
+    OsBoot();
+    if (StartPolicy) StartPolicy();
+    FwSetAps(Aps, ApCount);
     NTSTATUS s = OsCreateAdapterAndQueues();
     if (!NT_SUCCESS(s)) {
         ReplayCheck("infra", FALSE, "WiFiCx device, station adapter and both packet queues created");
@@ -543,10 +549,11 @@ static BOOLEAN Boot(BOOLEAN WithExtraAps = FALSE, VOID (*StartPolicy)(void) = NU
     }
     FwSetReady(TRUE);
     FwSetStopping(0);
-    OsArmTimer();
+    if (!ScanFirst) OsArmTimer();
     OsStartQueues();
     ULONG size = 0, from = OsIndicationCount();
     OS_REQUEST *scan = Send(WDI_TASK_SCAN, ScanM1(&size, ++Tid), &size);
+    if (ScanFirst) { OsRunWorker(); OsArmTimer(); }
     BOOLEAN done = OsPumpUntilIndication(WDI_INDICATION_SCAN_COMPLETE, from, 4000);
     LONG c = OsFindIndication(WDI_INDICATION_SCAN_COMPLETE, from);
     done = done && c >= 0 && Header(OsIndication((ULONG)c)).Status == NDIS_STATUS_SUCCESS &&
@@ -607,9 +614,8 @@ static VOID AddEvent(FW_CONNECT_SCRIPT &S, ULONG At, ULONG Id, USHORT Status, co
     e.Rx = Rx;
     e.RxLength = Len;
 }
-/* Boot, scan and associate (status-0 association event only). */
-static BOOLEAN Associate(const char *Ids, ConnectRun *Out = NULL) {
-    if (!Boot()) return FALSE;
+/* After Boot: associate (status-0 association event only). */
+static BOOLEAN JoinKeyless(const char *Ids, ConnectRun *Out = NULL) {
     FW_CONNECT_SCRIPT s = Script(0);
     AddEvent(s, 5, 0x80000001, 0);
     FwSetConnectScript(&s);
@@ -621,6 +627,7 @@ static BOOLEAN Associate(const char *Ids, ConnectRun *Out = NULL) {
     if (Out) *Out = c;
     return ok;
 }
+static BOOLEAN Associate(const char *Ids, ConnectRun *Out = NULL) { return Boot() && JoinKeyless(Ids, Out); }
 static ULONG CountCommandsSince(ULONG Id, ULONG From) {
     ULONG n = 0;
     for (ULONG i = From; i < FwCommandCount(); ++i) n += FwCommand(i)->Id == Id;
@@ -629,12 +636,13 @@ static ULONG CountCommandsSince(ULONG Id, ULONG From) {
 /* E9: the confirmed ids plus the RXC/key/privacy ids (0x31 / 0x70031 privacy
  * probe, 0x33 RX classifier management, 0x30000 master key) and the Linux link
  * status (20), roam-scan-off (0x20016) and statistics (0xb0001) ids; the same set as
- * run.py KNOWN_COMMANDS. Covers every command since the last Boot. */
+ * run.py KNOWN_COMMANDS. 3, 8 and 12 are known only on the second interface. Covers
+ * every command since the last Boot. */
 static BOOLEAN OnlyKnownCommands(void) {
     BOOLEAN known = TRUE;
     for (ULONG i = 0; i < FwCommandCount(); ++i) {
         ULONG id = FwCommand(i)->Id;
-        known = known && (id == 0 || id == 1 || id == 2 || id == 6 || id == 7 || id == 9 || id == 10 ||
+        known = known && (id == 0 || ((id == 3 || id == 8 || id == 12) && FwCommand(i)->Bytes[13] == 1) || id == 1 || id == 2 || id == 6 || id == 7 || id == 9 || id == 10 ||
                           id == 19 || id == 20 || id == 43 || id == 49 || id == 51 || id == 52 ||
                           id == 65551 || id == 65537 || id == 131072 || id == 131073 || id == 131094 ||
                           id == 196608 || id == 458801 || id == 720897);
@@ -1474,16 +1482,24 @@ static void KeyCase(const char *Ids, const char *Name, const KeySpec *Keys, ULON
         ReplayCheck(Ids, o.Failed && (Expected == KeyAnyFailure || o.M3 == Expected), Name);
     ReplayCheck("E1", o.Clean, "no key byte anywhere except the AciSetMasterKey payload that carries it");
     ReplayCheck("E1", o.Zeroed, "request buffer beyond the WDI header is zeroed before completion");
+    /* The message that completes the handshake also opens the port: after the
+     * keys the driver re-applies the country (9), power save off (7) and
+     * firmware roam scans off (131094), each once, as Linux does. */
     ULONG master = CountCommandsSince(KeyCommand, commands), others = 0;
+    static const ULONG opened[] = {9, 7, 131094};
+    ULONG step = 0;
     BOOLEAN wireOk = master == Count;
     ULONG ki = 0;
     for (ULONG i = commands; i < FwCommandCount(); ++i) {
-        if (FwCommand(i)->Id != KeyCommand) ++others;
+        if (FwCommand(i)->Id != KeyCommand) {
+            while (step < 3 && opened[step] != FwCommand(i)->Id) ++step;
+            if (ki < Count || step++ >= 3) ++others;
+        }
         else if (ki < Count) { wireOk = wireOk && KeyWireOk(FwCommand(i), &Keys[ki]); ++ki; }
     }
     if (Wants) {
         ReplayCheck("E9", master == Count && others == 0,
-                    "each installed key is exactly one AciSetMasterKey; no unexpected firmware commands");
+                    "each installed key is exactly one AciSetMasterKey; only the port-open settings may follow");
         ReplayCheck("E4", wireOk,
                     "AciSetMasterKey carries BSSID, key type (1/2), key index, direct op 5, length 16 and key bytes");
     } else
@@ -1533,10 +1549,9 @@ static void ScenarioKeys(void) {
      * the hole is visible instead of reading as a driver failure. */
     ReplayNote("E2: the WDK generator will not build a zero-key add-keys message, so the driver's zero-key guard is not exercised here");
     KeyCase("E3", "add-keys for another port is rejected", &pw, 1, 5, KeyAnyFailure);
-    WDI_CIPHER_ALGORITHM others[] = {WDI_CIPHER_ALGO_TKIP, WDI_CIPHER_ALGO_WEP40, WDI_CIPHER_ALGO_GCMP, WDI_CIPHER_ALGO_BIP};
-    static const char *names[] = {"TKIP key is not supported", "WEP-40 key is not supported", "GCMP key is not supported",
-                                  "BIP key is not supported"};
-    for (ULONG i = 0; i < 4; ++i) {
+    WDI_CIPHER_ALGORITHM others[] = {WDI_CIPHER_ALGO_TKIP, WDI_CIPHER_ALGO_WEP40, WDI_CIPHER_ALGO_GCMP};
+    static const char *names[] = {"TKIP key is not supported", "WEP-40 key is not supported", "GCMP key is not supported"};
+    for (ULONG i = 0; i < 3; ++i) {
         bad = Pairwise();
         bad.Cipher = others[i];
         bad.Length = others[i] == WDI_CIPHER_ALGO_WEP40 ? 5 : 16;
@@ -1909,22 +1924,63 @@ static void ScenarioCapabilities(void) {
     }
     ReplayCheck("H2", pairsOk, "only RSNA-PSK/CCMP, RSNA/CCMP (WifiEnterprise) and open/none pairs are advertised");
     ReplayCheck("H1", caps.ExemptionListSize >= 1, "a privacy-exemption list for EAPOL can be set (size advertised)");
-    /* Known gap, a decision for the user: open/none is advertised (unchanged
-     * from the committed driver that starts and scans on hardware) but open
-     * joins are not built. What the run can hold the driver to is that the
-     * refusal is clean; it is not a pass of "advertise only what is built". */
-    if (open) {
-        ConnectSpec s = {OpenBssid, 6, WDI_BAND_ID_2400, OpenSsid, sizeof(OpenSsid) - 1, WDI_AUTH_ALGO_80211_OPEN,
-                         WDI_CIPHER_ALGO_NONE, FALSE};
-        ULONG commands = FwCommandCount();
-        ConnectRun c = StartConnect(s);
-        FinishConnect(c);
-        ReplayCheck("H2", c.Complete >= 0 && c.CompleteStatus != NDIS_STATUS_SUCCESS && !AnySuccessAssoc(c.From) &&
-                              CountCommandsSince(131072, commands) == 0 && !FwFaulted() && FwRecoveryRequests() == 0,
-                    "an open-network connect is refused cleanly: failure completion, no 131072, no fault, no recovery");
-        ReplayNote("H2 known gap: open/none is advertised to Windows but open joins are not built, so Windows will "
-                   "list open networks and fail to join them");
+    ReplayCheck("H2", open, "open/none is advertised: open joins are built (see open-connect)");
+    Teardown();
+}
+
+/* Open network: the same 131072 command with no security fields. There is no
+ * handshake and so no key; the port opens as part of the join. */
+static void ScenarioOpenConnect(void) {
+    Scenario("open-connect: join with no security, data allowed with no key");
+    if (!Boot(TRUE)) { Teardown(); return; }
+    ConnectSpec s = {OpenBssid, 6, WDI_BAND_ID_2400, OpenSsid, sizeof(OpenSsid) - 1, WDI_AUTH_ALGO_80211_OPEN,
+                     WDI_CIPHER_ALGO_NONE, FALSE};
+    FW_CONNECT_SCRIPT good = Script(0);
+    AddEvent(good, 5, 0x80000001, 0);
+    FwSetConnectScript(&good);
+    ULONG keys = CountCommandsSince(KeyCommand, 0);
+    ConnectRun c = StartConnect(s);
+    FinishConnect(c);
+    OsPump(20);
+    LONG cmd = FwFindCommand(131072, c.CommandFrom);
+    const FW_COMMAND *join = cmd >= 0 ? FwCommand((ULONG)cmd) : NULL;
+    ReplayCheck("H2", join != NULL, "an open-network connect sends firmware command 131072");
+    if (join) {
+        const UCHAR *p = join->Bytes + 24;
+        ULONG size = join->Size - 24, count = 0;
+        USHORT order[16], len = 0;
+        BOOLEAN exact = FALSE, clear = size >= 0x6c;
+        (void)FindTlv(p, size, 304, &len, order, &count, &exact);
+        for (ULONG i = 0x47; clear && i < 0x6c; ++i) clear = p[i] == 0;
+        ReplayHex("open-connect-payload", p, size);
+        ReplayCheck("H2", clear, "cipher, key management and key fields are all zero");
+        ReplayCheck("H2", exact && count == 4 && order[0] == 304 && order[1] == 0xf913 && order[2] == 342 && order[3] == 376,
+                    "TLVs are 304, 0xf913, 342, 376: no RSN element and no PMF setting");
     }
+    Assoc a = ParseAssoc(c.Assoc);
+    ReplayCheck("H2", Succeeded(c) && a.Parsed && a.Success && a.Authorized,
+                "association result reports success with PortAuthorized = 1");
+    ReplayCheck("H2", CountCommandsSince(KeyCommand, 0) == keys && CountCommandsSince(131094, c.CommandFrom) == 1 &&
+                          RingOpens(25) == 1,
+                "the port opens with one authorize command, one TR25 open and no key");
+    UCHAR f[256], g[256];
+    ULONG n = Ipv4(f, FALSE, 0x41), m = Ipv4(g, TRUE, 0x42), txFrom = FwTxCount(), rxFrom = OsRxCount();
+    (void)OsTxSubmit(f, n);
+    OsPump(10);
+    FwQueueRx(1, g, m, 0, FALSE);
+    OsPump(10);
+    ReplayCheck("H2", RingCount(25, txFrom) == 1 && RxDelivered(g, m, rxFrom) >= 0, "data flows both ways after the open join");
+    ReplayCheck("H2", !FwFaulted() && FwRecoveryRequests() == 0, "no fault and no recovery");
+    Teardown();
+    /* Same request, firmware refuses it: nothing may be left open. */
+    if (!Boot(TRUE)) { Teardown(); return; }
+    FW_CONNECT_SCRIPT refused = Script(0x187);
+    FwSetConnectScript(&refused);
+    ConnectRun r = StartConnect(s);
+    FinishConnect(r);
+    ReplayCheck("H2", r.Complete >= 0 && r.CompleteStatus != NDIS_STATUS_SUCCESS && !AnySuccessAssoc(r.From) &&
+                          CountCommandsSince(131094, r.CommandFrom) == 0 && RingOpens(25) == 0,
+                "a refused open join fails cleanly and opens no port");
     Teardown();
 }
 
@@ -1972,7 +2028,9 @@ static void ScenarioBadInput(void) {
     BadInput("33-byte SSID is refused with no command", s);
     s = Wpa2();
     s.Bssid = UnknownBssid;
-    BadInput("BSSID in neither the scan nor the known table is refused with no command", s);
+    s.Ssid = "N1-nowhere";
+    s.SsidLength = 10;
+    BadInput("network in neither the scan nor the known table is refused with no command", s);
     s = Wpa2();
     s.Bssid = OpenBssid;
     s.Channel = 6;
@@ -1984,8 +2042,9 @@ static void ScenarioBadInput(void) {
     s.Cipher = WDI_CIPHER_ALGO_TKIP;
     BadInput("TKIP connect request is refused with no command", s);
     s = Wpa2();
-    s.Mfp = TRUE;
-    BadInput("MFP connect request is refused with no command", s);
+    s.Auth = WDI_AUTH_ALGO_80211_OPEN;
+    s.Cipher = WDI_CIPHER_ALGO_NONE;
+    BadInput("protected network is never joined as an open one", s);
     ReplayCheck("A3", ControlOk && !FwFaulted(), "refusals leave the session healthy");
     Teardown();
 }
@@ -2096,7 +2155,17 @@ static void ScenarioRecordShapes(void) {
     Teardown();
 }
 
-extern "C" void CenNativeReplayMain(void) {
+#include "native-keyed.inc"
+#include "native-power-save.inc"
+#include "native-interface.inc"
+#include "native-awdl.inc"
+#include "native-interrupts.inc"
+#include "native-profile.inc"
+
+/* The run in parts that do not depend on each other, so that run.py can give each
+ * its own machine. */
+#define REPLAY_PARTS 4u
+static void ConnectScenarios(void) {
     Scenario("boot");
     ReplayCheck("infra", Boot(TRUE), "boot: adapter, queues, radio start and a WiFiCx scan through the real driver");
     ReplayCheck("infra", RingOpens(24) == 1 && RingOpens(12) == 1, "radio start opens TR24 and TR12 once");
@@ -2129,6 +2198,8 @@ extern "C" void CenNativeReplayMain(void) {
     ScenarioFault();
     ScenarioKeysNotAssociated();
     ScenarioKeys();
+}
+static void PortScenarios(void) {
     ScenarioDeleteDefaultExemption();
     ScenarioKeyRefused();
     ScenarioPostKeyEapolAndM4Flush();
@@ -2138,11 +2209,47 @@ extern "C" void CenNativeReplayMain(void) {
     ScenarioThroughput();
     ScenarioIoctls();
     ScenarioCapabilities();
+    ScenarioOpenConnect();
     ScenarioBadInput();
     ScenarioWrongState();
     ScenarioMaxSsid();
     ScenarioRecordShapes();
     ScenarioRecords();
+    KeyedScenarios();
+}
+static void RunPart(ULONG Part) {
+    switch (Part) {
+    case 1:
+        ConnectScenarios();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        ConnectScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    case 2:
+        PortScenarios();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        PortScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    case 3:
+        PowerSaveScenarios(); ProfileScenarios();
+        ScenarioNoInterrupt();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        PowerSaveScenarios(); InterruptScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    default:
+        InterfaceScenarios(); SecondScenarios();
+        WithInterrupts = TRUE; OsSetInterrupts(TRUE);
+        InterfaceScenarios(); SecondScenarios();
+        WithInterrupts = FALSE; OsSetInterrupts(FALSE);
+        break;
+    }
+}
+extern "C" void CenNativeReplayMain(void) {
+    ULONG part = ReplayPart();
+    if (part > REPLAY_PARTS) ReplayCheck("infra", FALSE, "the run has no such part");
+    for (ULONG p = 1; p <= REPLAY_PARTS; ++p) if (!part || part == p) RunPart(p);
     ReplayCheck("infra", !FwModelErrors() && !OsShimErrors() && !PoolBadFrees(),
                 "no firmware-model, Windows-model or pool accounting error in the whole run");
     ReplayExit();

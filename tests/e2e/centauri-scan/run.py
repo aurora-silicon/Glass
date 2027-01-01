@@ -74,6 +74,8 @@ def main():
         HERE / "replay.cpp",
         ROOT / "drivers/AppleCentauriWifi/CentauriWifiScanTlv.cpp",
         ROOT / "drivers/AppleCentauriWifi/CentauriWifiWdi.cpp",
+        ROOT / "drivers/AppleCentauriWifi/CentauriWifiPowerSave.c",
+        ROOT / "drivers/AppleCentauriWifi/CentauriAwdl.c",
         ROOT / "drivers/AppleWifiCommon/WifiCountry.c",
     ]
     bound = (
@@ -183,6 +185,8 @@ def main():
             "-m",
             "256M",
             "-display",
+            "none",
+            "-nic",
             "none",
             "-monitor",
             "none",

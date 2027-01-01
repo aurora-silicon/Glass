@@ -1,0 +1,8 @@
+{
+  "file_format_version": "1.0.0",
+  "ICD": {
+    "library_path": ".\\vulkan_asahi_x86.dll",
+    "api_version": "1.4.354",
+    "library_arch": "32"
+  }
+}

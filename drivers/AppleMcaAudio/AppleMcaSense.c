@@ -43,10 +43,11 @@
 
 NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter)
 {
-    const struct ntasi_mca_capture_desc *desc =
-        &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE];
-    uint8_t imon[NTASI_TAS2764_J414S_AMP_COUNT];
-    uint8_t vmon[NTASI_TAS2764_J414S_AMP_COUNT];
+    const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+    ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+    const struct ntasi_mca_capture_desc *desc;
+    uint8_t imon[NTASI_TAS2764_MAX_AMPS];
+    uint8_t vmon[NTASI_TAS2764_MAX_AMPS];
     ULONG block_bytes;
     NTSTATUS status;
     unsigned int i;
@@ -58,29 +59,46 @@ NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter)
         Adapter->Telemetry.SenseStatus = STATUS_DEVICE_NOT_READY;
         return STATUS_DEVICE_NOT_READY;
     }
+    if (!Adapter->SpeakerBoardVerified || amps == NULL ||
+        ampCount == 0u || ampCount > NTASI_SPKSAFE_SPEAKER_COUNT) {
+        Adapter->Telemetry.SenseStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    Adapter->SenseDesc = ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE];
+    Adapter->SenseDesc.channels = ampCount * 2u;
+    Adapter->SenseDesc.slot_mask = (1u << (ampCount * 2u)) - 1u;
+    desc = &Adapter->SenseDesc;
 
     /*
      * Cross-check the two descriptions of the same wiring before capturing a
      * single frame: the amplifier inventory's imon/vmon slots and the ADT's
-     * twelve-channel sense stream must tile each other exactly.  If they do
-     * not, the model would index the interleaved frame with channel numbers
-     * that mean something else, which is worse than having no model.
+     * sense stream must tile each other exactly.  If they do not, the model
+     * would index the interleaved frame with channel numbers that mean
+     * something else, which is worse than having no model.
      */
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        imon[i] = ntasi_tas2764_j414s_amps[i].imon_slot;
-        vmon[i] = ntasi_tas2764_j414s_amps[i].vmon_slot;
+    for (i = 0; i < ampCount; i++) {
+        imon[i] = amps[i].imon_slot;
+        vmon[i] = amps[i].vmon_slot;
     }
-    if (ntasi_mca_capture_check_sense_slots(imon, vmon,
-                                            NTASI_TAS2764_J414S_AMP_COUNT,
+    if (ntasi_mca_capture_check_sense_slots(imon, vmon, ampCount,
                                             desc->channels) != NTASI_MCA_CAPTURE_OK) {
         Adapter->Telemetry.SenseStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    if (desc->channels != ntasi_spksafe_j414s_globals.channels) {
+    /*
+     * Fail closed if the sense stream's channel count disagrees with the
+     * initialised thermal supervisor model (prevents DISPATCH_LEVEL pool OOB
+     * reads on 4-amp/1-amp boards).
+     */
+    if (Adapter->Safety.speaker_count != ampCount ||
+        Adapter->Safety.speaker_count == 0u ||
+        desc->channels != Adapter->Safety.g.channels ||
+        desc->channels != Adapter->Safety.speaker_count * 2u) {
         Adapter->Telemetry.SenseStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    if (NTASI_MCA_SENSE_PERIOD_FRAMES != ntasi_spksafe_j414s_globals.period) {
+    if (NTASI_MCA_SENSE_PERIOD_FRAMES != Adapter->Safety.g.period) {
         /* One DMA period must be exactly one model block, or a block would
          * straddle a ring wrap. */
         Adapter->Telemetry.SenseStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -108,6 +126,7 @@ NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     Adapter->SenseBlockFrames = NTASI_MCA_SENSE_PERIOD_FRAMES;
+    Adapter->SenseBlockChannels = desc->channels;
 
     status = AppleMcaDmaConfigureHardware(Adapter, &Adapter->Sense);
     if (!NT_SUCCESS(status)) {
@@ -134,6 +153,7 @@ VOID AppleMcaSenseStop(PNTASI_MCA_ADAPTER Adapter)
         ExFreePoolWithTag(Adapter->SenseBlock, NTASI_MCA_POOL_TAG);
         Adapter->SenseBlock = NULL;
         Adapter->SenseBlockFrames = 0;
+        Adapter->SenseBlockChannels = 0;
     }
 }
 
@@ -186,11 +206,19 @@ VOID AppleMcaSenseDrainLocked(PNTASI_MCA_ADAPTER Adapter)
             break;
         }
 
+        if (cap->Desc == NULL ||
+            Adapter->SenseBlockChannels != cap->Desc->channels) {
+            ntasi_mca_ring_fault(&cap->Ring);
+            AppleMcaSafetyPanic(Adapter, NTASI_SPKSAFE_TRIP_BAD_SENSE);
+            break;
+        }
+
         RtlCopyMemory(Adapter->SenseBlock, (PUCHAR)cap->BufferVa + offset,
                       block_bytes);
 
         AppleMcaSafetySubmitSenseBlock(Adapter, Adapter->SenseBlock,
                                        NTASI_MCA_SENSE_PERIOD_FRAMES,
+                                       Adapter->SenseBlockChannels,
                                        cap->SampleRate);
 
         if (Adapter->SenseBlocksSubmitted < 0xFFFFFFFFu) {

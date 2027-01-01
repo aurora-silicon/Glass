@@ -4,8 +4,9 @@
 #include <ntddk.h>
 #include <wdf.h>
 
-#include "../AppleSmc/AppleSmcIoctl.h"       /* GUID_DEVINTERFACE_APPLE_SMC   */
-#include "../AppleSmcGpio/AppleSmcGpioIoctl.h" /* APPLE_SMCGPIO_DIAG_*         */
+#include "AppleSmcButtonsCore.h"
+#include "../AppleSmc/AppleSmcIoctl.h"         /* GUID_DEVINTERFACE_APPLE_SMC */
+#include "../../common/smc/AppleSmcClient.h"   /* APPLE_SMC_CLIENT + DIAG_*   */
 
 /*
  * The button driver's transport to the SMC.
@@ -15,7 +16,7 @@
  * \_SB.SMC0 (ACPI\NTAS0032, AppleSmc) when that profile is built -- claims the
  * ASC block and the coprocessor SRAM as exclusive _CRS ranges and runs the
  * single RTKit session.  A second RTKit client on that one mailbox would
- * corrupt both sessions (see drivers/AppleLidAngle/AppleLidAngle.h).  This
+ * corrupt both sessions.  This
  * devnode (ACPI\NTAS0054) therefore publishes an EMPTY _CRS and reaches the
  * SMC only through the owner's GUID_DEVINTERFACE_APPLE_SMC device interface --
  * exactly the pattern drivers/AppleSmcBattery uses.
@@ -43,9 +44,7 @@
  */
 
 typedef struct _APPLE_SMC_BUTTONS_LINK {
-    HANDLE FileHandle;
-    PFILE_OBJECT FileObject;
-    BOOLEAN Open;
+    APPLE_SMC_CLIENT Client; /* Windows may close it (AppleSmcClient.h) */
 
     /* Mirrored from the last GET_STATUS. */
     UINT32 SessionUp;
@@ -56,9 +55,15 @@ typedef struct _APPLE_SMC_BUTTONS_LINK {
     UINT32 ConsecutiveFailures;
     UINT32 OpenCount;
 
-    /* Firmware width of "bHLD" and "MSLD", learned once via GET_KEY_INFO. */
+    /* Firmware width and presence of "bHLD" and "MSLD", learned once per
+     * link lifetime via GET_KEY_INFO.  Only genuine key-not-found marks a key
+     * absent; transient transport errors leave state UNKNOWN so the next tick
+     * retries without poisoning. */
     UCHAR PowerKeyWidth;
     UCHAR LidKeyWidth;
+    enum ntasi_smcbtn_key_probe PowerKeyState;
+    enum ntasi_smcbtn_key_probe LidKeyState;
+    BOOLEAN PowerKeyMissing;
     BOOLEAN LidKeyMissing;
 
     /* Real statuses, recorded where produced (the poll loop swallows them). */
@@ -85,6 +90,19 @@ AppleSmcButtonsLinkOpen(
     _Inout_ PAPPLE_SMC_BUTTONS_LINK Link
     );
 
+BOOLEAN
+AppleSmcButtonsLinkIsOpen(
+    _In_ const APPLE_SMC_BUTTONS_LINK *Link
+    );
+
+/* After a failure: the next open starts afresh and learns the key widths again. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AppleSmcButtonsLinkDrop(
+    _Inout_ PAPPLE_SMC_BUTTONS_LINK Link
+    );
+
+/* The polling thread has ended. */
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 AppleSmcButtonsLinkClose(

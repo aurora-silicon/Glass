@@ -10,10 +10,15 @@
 #include "AppleMtpBootstrap.h"
 #include "AppleMtpHid.h"
 #include "AppleMtpPrebootHandoff.h"
+#include "AppleMtpScmTransport.h"
+#include "AppleMtpSleepCore.h"
 #include "AppleMtpStream.h"
 #include "AppleTrackpadHaptics.h"
+#include "../AppleSpiHid/AppleTrackpadMouse.h"
 #include "../AppleSpiHid/AppleTrackpadPrecision.h"
 #include "../../include/AppleMtpHidIoctl.h"
+#include "../../include/AppleSocSleepGate.h"
+#include "../../common/pnp/AppleDeviceHandle.h"
 
 #define APPLE_MTP_HID_POOL_TAG              'ptMA'
 #define APPLE_MTP_HID_DOCKCHANNEL_INDEX     1U
@@ -34,11 +39,16 @@
 #define APPLE_MTP_HID_TAP_MAX_DISTANCE_DEFAULT 250U
 #define APPLE_MTP_HID_PALM_REJECTION_ENABLED_DEFAULT 1U
 #define APPLE_MTP_HID_PALM_TYPING_DELAY_MS_MAX 2000U
+#define APPLE_MTP_HID_PALM_DWT_RELEASE_DISTANCE_MAX 4096U
 #define APPLE_MTP_HID_PALM_EDGE_ZONE_PERCENT_MAX 35U
 #define APPLE_MTP_HID_PALM_AREA_MAX 32767U
 #define APPLE_MTP_HID_TELEMETRY_INTERVAL_100NS (500ULL * 10000ULL)
-#define APPLE_MTP_HID_TELEMETRY_VERSION 0x00020C00UL
+#define APPLE_MTP_HID_TELEMETRY_VERSION 0x00021400UL
 #define APPLE_MTP_HID_ACTUATOR_INIT_TIMEOUT_100NS (1500ULL * 10000ULL)
+#define APPLE_MTP_HID_SLEEP_POLL_MS 20U
+#define APPLE_MTP_HID_SLEEP_SLOW_MS 500U
+/* M11: above M13's bound, so the steps always reach awake. */
+#define APPLE_MTP_HID_SLEEP_STOP_STEPS 200U
 
 typedef enum _APPLE_MTP_ACTUATOR_INIT_STAGE {
     AppleMtpActuatorInitIdle = 0,
@@ -62,6 +72,11 @@ typedef enum _APPLE_MTP_ACTUATOR_INIT_STAGE {
 #define APPLE_MTP_HID_FIRMWARE_PATH_DEFAULT \
     L"\\SystemRoot\\System32\\drivers\\tpmtfw.bin"
 #define APPLE_MTP_HID_FIRMWARE_PATH_CHARS   260U
+
+typedef enum _APPLE_MTP_TRANSPORT_KIND {
+    AppleMtpTransportDockChannel = 0,
+    AppleMtpTransportScmRtkit = 1
+} APPLE_MTP_TRANSPORT_KIND;
 
 typedef struct _APPLE_MTP_MMIO {
     PUCHAR Base;
@@ -113,6 +128,7 @@ typedef struct _APPLE_MTP_ENDPOINT {
     APPLE_KBD_FN_STATE KeyboardFn;
     UCHAR LastPressedKeys[6];
     APPLE_TRACKPAD_PRECISION_STATE Precision;
+    APPLE_TRACKPAD_MOUSE_STATE Mouse;
     ULONG PrecisionReportsTranslated;
     BOOLEAN PrecisionDimensionsPending;
     BOOLEAN PrecisionDimensionsComplete;
@@ -132,16 +148,37 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     WDFINTERRUPT Interrupt;
     WDFWORKITEM EndpointWorkItem;
     WDFWORKITEM KblWorkItem;
-    WDFIOTARGET KblTarget;
+    WDFWAITLOCK KblLock;
+    APPLE_DEVICE_HANDLE KblHandle;
     volatile LONG KblPendingDelta;
+    /* Key/trackpad activity for the backlight's idle-off timer: set by the
+     * input path at most once a second, sent by the KBL work item. */
+    volatile LONG KblActivityPending;
+    ULONGLONG KblLastActivity100ns;
     LONG KblRepeatDir;
     ULONGLONG KblRepeatStart100ns;
     WDFTIMER PrecisionDimensionsTimer;
     WDFTIMER OperationTimer;
+    volatile LONG DisplayOff;
+    PVOID DisplayStateHandle;
+    APPLE_MTP_TRANSPORT_KIND TransportKind;
     APPLE_MTP_MMIO Irq;
     APPLE_MTP_MMIO Config;
     APPLE_MTP_MMIO Data;
     APPLE_MTP_MMIO FirmwareStaging;
+    /* T8152 (M6) SCM-over-RTKit transport windows (_CRS ranges 0..4 when
+     * 5 memory resources are present: mailbox, TX ring, RX ring, staging,
+     * wake ring). */
+    APPLE_MTP_MMIO ScmMailbox;
+    PUCHAR ScmMailboxRegs;
+    APPLE_MTP_MMIO ScmTxRingMmio;
+    APPLE_MTP_MMIO ScmRxRingMmio;
+    APPLE_MTP_MMIO ScmWakeRingMmio;
+    APPLE_MTP_SCM_RING ScmTxRing;
+    APPLE_MTP_SCM_RING ScmRxRing;
+    UCHAR ScmRxFrame[APPLE_MTP_STREAM_MAX_PACKET_SIZE];
+    volatile LONG ScmRxDraining;
+    volatile LONG ScmRxDrainPending;
     APPLE_MTP_GPIO_CONNECTION
         GpioConnections[APPLE_MTP_HID_GPIO_CONNECTION_COUNT];
     APPLE_MTP_GPIO_INTERFACE GpioInterfaces[APPLE_MTP_MAX_INTERFACES];
@@ -149,6 +186,7 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     /* TransportLock: coordinates concurrent bootstrap send passes across the
      * unlocked AFE reset / settle window and prevents stalled bounces. */
     APPLE_MTP_BOOTSTRAP_SEND_GATE BootstrapSendGate;
+    WDFWAITLOCK MtDiagLock;          /* PASSIVE_LEVEL: serializes MtDiag publish */
     ULONG MtDiagLastState;
     NTSTATUS MtDiagGpioStatus;
     NTSTATUS MtDiagFwStatus;
@@ -168,6 +206,14 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     volatile LONG Active;
     volatile LONG StmReady;
     volatile LONG PrebootReplaying;
+    /* Set by a D0 exit into hibernation, cleared once the coprocessor has
+     * proven which way the machine came back: a fresh preboot handoff or a
+     * second INIT batch means it lost power and booted again. */
+    volatile LONG PowerLossPossible;
+    ULONG PowerLossCount;
+    /* Copy of the preboot handoff kept so ReleaseHardware can refresh TxSeq
+     * and Ready flags into a volatile registry record for same-boot reload. */
+    struct _APPLE_MTP_PREBOOT_HANDOFF *CachedHandoff;
     ULONG InterruptCount;
     ULONG PacketCount;
     ULONG FramingErrors;
@@ -196,14 +242,44 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     USHORT TapMaxTime100us;
     USHORT TapMaxDistanceRaw;
     BOOLEAN PalmRejectionEnabled;
+    /* WinPE: the trackpad is a relative mouse, not a Precision Touchpad. */
+    BOOLEAN TrackpadMouseMode;
+    BOOLEAN SmcAfeReset;
     USHORT PalmClassToolMajor;
     USHORT PalmLargeToolMajor;
     USHORT PalmTouchMajor;
     USHORT PalmTypingDelayMs;
+    USHORT PalmDwtReleaseDistanceRaw;
     UCHAR PalmEdgeZonePercent;
     ULONG OperationTimeoutMs;
     ULONG FnMode;
     WCHAR FirmwarePath[APPLE_MTP_HID_FIRMWARE_PATH_CHARS];
+
+    /* SoC sleep (AppleMtpSleepCore.h M1-M17). Nothing below is used, and the
+     * objects do not exist, unless SleepEnabled. */
+    BOOLEAN SleepEnabled;            /* M17 */
+    WDFWAITLOCK SleepLock;           /* one step at a time */
+    WDFWORKITEM SleepWork;
+    WDFTIMER SleepTimer;
+    WDFTIMER SleepLazyTimer;         /* M15: expires only while a CPU runs */
+    PCALLBACK_OBJECT SleepGateObject;
+    PVOID SleepGateRegistration;
+    APPLE_SOC_SLEEP_MEMBER SleepMember;
+    volatile LONG SleepStopping;     /* M11: set outside of D0 */
+    volatile LONG SleepDisplayOn;
+    volatile LONG64 SleepActivity;   /* M5 */
+    volatile LONG64 SleepEpoch;      /* M10 */
+    volatile LONG SleepHeld;         /* M14: written under TransportLock */
+    /* The last HOST_STATE; under TransportLock. */
+    BOOLEAN SleepHostPending;
+    UCHAR SleepHostSequence;
+    APPLE_MTP_HOST_ANSWER SleepHostAnswer;
+    /* Under SleepLock. */
+    APPLE_MTP_SLEEP Sleep;
+    BOOLEAN SleepWatchdogStopped;    /* M15 */
+    ULONG SleepHoldBusy;             /* M14: why the last hold was refused */
+    ULONG SleepPublishedIdles;
+    ULONG SleepPublishedHoldBusy;
 } APPLE_MTP_DEVICE_CONTEXT, *PAPPLE_MTP_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(
@@ -227,6 +303,8 @@ EVT_WDF_INTERRUPT_ISR AppleMtpEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleMtpEvtInterruptDpc;
 EVT_WDF_WORKITEM AppleMtpEvtEndpointWorkItem;
 EVT_WDF_WORKITEM AppleMtpEvtKblWorkItem;
+EVT_WDF_WORKITEM AppleMtpEvtSleepWork;
+EVT_WDF_TIMER AppleMtpEvtSleepTimer;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleMtpEvtIoDeviceControl;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfGetFeature;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfSetFeature;

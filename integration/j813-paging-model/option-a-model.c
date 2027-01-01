@@ -164,12 +164,43 @@ static PAGXW_ALLOCATION_FALLBACK_RECORD AgxwMemoryFallbackAtLocked(PAGXW_ALLOCAT
 {
     return (a != NULL && a->FallbackRecords != NULL && idx < a->ShadowPageCount) ? &a->FallbackRecords[idx] : NULL;
 }
+static PAGXW_KERNEL_ALLOCATION AgxwMemoryShadowBackingAt(PAGXW_ALLOCATION a, SIZE_T idx)
+{
+    PAGXW_ALLOCATION_FALLBACK_RECORD r = AgxwMemoryFallbackAtLocked(a, idx);
+    return (r != NULL && r->State == 2u) ? &r->Backing : NULL;
+}
 static NTSTATUS AgxwMemoryCopyShadowToSourcePageLocked(PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION a, SIZE_T idx)
 { (void)Adapter; (void)a; (void)idx; return STATUS_SUCCESS; }
 static NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION a, SIZE_T idx)
 { (void)Adapter; (void)a; (void)idx; return STATUS_SUCCESS; }
 static NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION a, SIZE_T idx)
 { (void)Adapter; (void)a; (void)idx; return STATUS_SUCCESS; }
+static NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
+    const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES], const AGXW_KERNEL_ALLOCATION *Backing,
+    uint64_t OutDigest[2])
+{ (void)Adapter; (void)Alias; (void)SourcePa; (void)Backing; (void)OutDigest; return STATUS_SUCCESS; }
+static VOID AgxwFlushShadowBackingForCpu(PAGXW_ADAPTER Adapter, const AGXW_KERNEL_ALLOCATION *Backing, BOOLEAN Invalidate)
+{ (void)Adapter; (void)Backing; (void)Invalidate; }
+static BOOLEAN AgxwAllocationSourcePagesMapped(const AGXW_ADAPTER *Adapter, const AGXW_ALLOCATION *Allocation,
+    const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
+{ (void)Adapter; (void)Allocation; (void)SourcePa; return TRUE; }
+static BOOLEAN AgxwMemorySourceAliasMatches(const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
+    const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
+{ (void)Alias; (void)SourcePa; return TRUE; }
+static VOID AgxwPagingLock(PAGXW_ADAPTER Adapter)
+{
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+}
+static VOID AgxwPagingUnlock(PAGXW_ADAPTER Adapter)
+{
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+}
+static BOOLEAN AgxwPagingAdapterReady(const PAGXW_ADAPTER Adapter)
+{
+    return Adapter != NULL && Adapter->Started && !Adapter->Stopping;
+}
 
 static NTSTATUS AgxwCddMapSpanLocked(PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
     uint64_t ApertureOffset, uint64_t AllocationOffset, SIZE_T RequestedBytes,

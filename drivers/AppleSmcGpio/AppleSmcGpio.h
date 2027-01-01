@@ -62,7 +62,7 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
      * _DSD "ntasp,smc-gpio-pin-afe-reset", read at prepare; 0 = none), the
      * status of that read, pin drives and the last level (0 asserted,
      * 1 released; 0xFFFFFFFF until first use). */
-    UINT32 MtpResetMask;
+    UINT64 MtpResetMask;
     NTSTATUS MtpResetMaskStatus;
     UINT32 MtpResetDrives;
     UINT32 MtpResetLastLevel;
@@ -72,6 +72,34 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
      * read.  "gP%02x" (apple,smc-gpio) unless the board says otherwise. */
     UINT32 KeyFormat;
     NTSTATUS KeyFormatStatus;
+    /* The battery charge limit kept in Parameters\ChargeLimitPercent: tries
+     * left to put it back in this session, the stored value, the limit in
+     * force after that, and the last status. */
+    UINT32 ChargeLimitTries;
+    UINT32 ChargeLimitStored;
+    UINT32 ChargeLimitPutBack;
+    NTSTATUS ChargeLimitStatus;
+
+    /* Dynamic Centauri/N1 reset key + output word extracted from live ADT
+     * /arm-io/apcie[0]/pci-bridge0/function-reset (verified against smc-pmu). */
+    BOOLEAN N1ResetValid;
+    BOOLEAN N1ResetIs64;
+    UINT32  N1ResetKey;
+    UINT32  N1ResetLo;
+    UINT32  N1ResetHi;
+    /* Allow-listed DP-to-HDMI PCON / HDMI +5 V SMC keys from live ADT
+     * /arm-io/dp2hdmi-gpio0 (APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER). */
+    UCHAR   PowerModeWrites;        /* the record's running count */
+    BOOLEAN Dp2HdmiValid;
+    BOOLEAN Dp2HdmiPwrIs64;
+    UINT64  AllowedPinMask;
+    UINT32  Dp2HdmiPwrKey;
+    UINT32  Dp2HdmiPwrLo;
+    UINT32  Dp2HdmiPwrHi;
+    BOOLEAN HdmiPwrIs64;
+    UINT32  HdmiPwrKey;
+    UINT32  HdmiPwrLo;
+    UINT32  HdmiPwrHi;
 
     /*
      * The record itself, plus the copy last written, so the IOCTL path only
@@ -92,6 +120,7 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     BOOLEAN FtstUnlocked;
     UINT32 FanUserManualMask;
     UINT32 FanKernelManualMask;
+    BOOLEAN FanCountProbed;
     UINT32 FanCount;
     UINT32 FanMinRpm[4];
     UINT32 FanMaxRpm[4];
@@ -108,8 +137,15 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     BOOLEAN ThermalCurveActive;
     BOOLEAN ThermalThreadStarted;
     KEVENT ThermalStopEvent;
+    KEVENT ThermalPollEvent; /* the no-wake timer fired */
+    KEVENT ThermalDisplayWakeEvent;
+    PVOID DisplayStateHandle;
+    volatile LONG DisplayOff;
     PKTHREAD ThermalThread;
     ULONGLONG LastThermalRegWrite100ns;
+    /* Set in StopController (under AppleSmcGpioHwLock) so preprocessed SMC
+     * diag IOCTLs cannot re-boot Hw.SessionUp in D3 before hibernate power-off. */
+    BOOLEAN ControllerStopped;
 } APPLE_SMCGPIO_CONTEXT, *PAPPLE_SMCGPIO_CONTEXT;
 
 DRIVER_INITIALIZE DriverEntry;
@@ -118,6 +154,7 @@ EVT_WDF_DRIVER_UNLOAD AppleSmcGpioEvtDriverUnload;
 /* Serves the diagnostic surface on the device-interface handle ahead of
  * GpioClx's queues; passes everything else down unchanged. */
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcGpioEvtWdmIoctlPreprocess;
+EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcGpioEvtInternalControl;
 
 GPIO_CLIENT_PREPARE_CONTROLLER AppleSmcGpioPrepareController;
 GPIO_CLIENT_RELEASE_CONTROLLER AppleSmcGpioReleaseController;

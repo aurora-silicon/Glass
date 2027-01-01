@@ -1,0 +1,72 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 01/01/2027,1.0.19.0
+CatalogFile = ApplePmp.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+ApplePmp.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%ApplePmp.DeviceDesc% = ApplePmp_Install, ACPI\AURAPMP0
+
+[ApplePmp_Install.NT]
+CopyFiles = DriverCopyFiles
+AddReg = ApplePmp_PowerModes
+
+[DriverCopyFiles]
+ApplePmp.sys
+
+; Settings shows "Power mode" (best power efficiency, balanced, best performance)
+; only when a power mode has a value of its own for some power setting. Windows
+; for Arm ships none. The setting used here is the processor's energy performance
+; preference: AppleCpuFreqPep reports it as not supported, so these values bring
+; up the list and steer nothing. A value that is already there stays.
+[ApplePmp_PowerModes]
+HKLM,%KEY_POWER_MODES%\%BEST_EFFICIENCY%,ACSettingIndex,%REG_DWORD_NOCLOBBER%,60
+HKLM,%KEY_POWER_MODES%\%BEST_EFFICIENCY%,DCSettingIndex,%REG_DWORD_NOCLOBBER%,60
+HKLM,%KEY_POWER_MODES%\%BEST_PERFORMANCE%,ACSettingIndex,%REG_DWORD_NOCLOBBER%,30
+HKLM,%KEY_POWER_MODES%\%BEST_PERFORMANCE%,DCSettingIndex,%REG_DWORD_NOCLOBBER%,30
+
+[ApplePmp_Install.NT.Services]
+AddService = ApplePmp, %SPSVCINST_ASSOCSERVICE%, ApplePmp_Service
+
+[ApplePmp_Service]
+DisplayName = %ApplePmp.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+LoadOrderGroup = System Bus Extender
+ServiceBinary = %13%\ApplePmp.sys
+
+[ApplePmp_Install.NT.Wdf]
+KmdfService = ApplePmp, ApplePmp_Wdf
+
+[ApplePmp_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+REG_DWORD_NOCLOBBER = 0x00010003
+KEY_POWER_MODES = "SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\36687f9e-e3a5-4dbf-b1dc-15eb381c6863\DefaultPowerSchemeValues"
+BEST_EFFICIENCY = "961cc777-2547-4f9d-8174-7d86181b8a7a"
+BEST_PERFORMANCE = "ded574b5-45a0-4f42-8737-46345c09c238"
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Universal Apple PMP driver"
+ApplePmp.DeviceDesc = "Apple Power Management Processor (Universal M-Series)"
+ApplePmp.ServiceDesc = "Apple Power Management Processor driver"

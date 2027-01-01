@@ -16,6 +16,7 @@
 #include "agxw_g14_v27_2_job.h"
 #include "agxw_g14_v27_2_abi.h"
 #include "agxw_g14_v27_2_boot.h"
+#include "agxw_job_common.h"
 #include "agxw_profile.h"
 
 #include <string.h>
@@ -48,23 +49,45 @@
 /* Render & compute unit budgets (lean footprint ~33 MiB total initial on 8 GiB J313). */
 #define G14V27_RENDER_UNITS 4u
 #define G14V27_RENDER_MAX_INFLIGHT 2u /* Linux RENDER_DATA_MASTERS = 2 */
-#define G14V27_TPC_MAX_CHUNKS 2u      /* up to 8 MiB (2 x 4 MiB) per unit */
+#define G14V27_TPC_MAX_CHUNKS 4u      /* up to 16 MiB (4 x 4 MiB) per unit (multi-cluster G13X/G14X) */
 #define G14V27_TPC_MAX_BYTES (G14V27_TPC_MAX_CHUNKS * CHUNK_4M)
 #define G14V27_TILEMAP_MAX_CHUNKS 4u  /* up to 8 MiB (4 x 2 MiB) per unit */
 #define G14V27_TILEMAP_MAX_BYTES (G14V27_TILEMAP_MAX_CHUNKS * CHUNK_2M)
-#define G14V27_RSCRATCH_BYTES UINT64_C(0x10000) /* 64 KiB per render unit */
+#define G14V27_RSCRATCH_BYTES UINT64_C(0x20000) /* 128 KiB per render unit (fits up to 8 clusters) */
 #define G14V27_COMPUTE_UNITS 8u
 #define G14V27_CPREEMPT_BYTES UINT64_C(0x10000) /* 64 KiB >= 0x7f80 + 0x20 */
 #define G14V27_ORDER_RING 64u
 
-/* Offsets inside each render unit's 64 KiB scratch buffer. */
-#define RSCRATCH_USER_BUF_OFF UINT64_C(0x0000)  /* 0x80 B (single-cluster) */
-#define RSCRATCH_HEAPMETA_OFF UINT64_C(0x1000)  /* 0x200 B */
-#define RSCRATCH_LAYERMETA_OFF UINT64_C(0x1200) /* 0x100 B */
-#define RSCRATCH_PREEMPT1_OFF UINT64_C(0x2000)  /* 0x540 B */
-#define RSCRATCH_PREEMPT2_OFF UINT64_C(0x3000)  /* 0x280 B */
-#define RSCRATCH_PREEMPT3_OFF UINT64_C(0x3800)  /* 0x20 B */
-#define RSCRATCH_AUX_FB_OFF UINT64_C(0x4000)    /* 0x8000 B (32 KiB) */
+/* Offsets inside each render unit's 128 KiB scratch buffer.
+ * Multi-cluster G13X/G14X (T6000/T6001/T6002/T6020/T6021/T6022) scales
+ * user_buffer to 0x10080 B and render preemption buffers by
+ * num_clusters_adj = num_clusters + 1 (up to 9 on 8-cluster Ultra):
+ * preempt1 = 9 * 0x540 (0x2f40 B), preempt2 = 9 * 0x280 (0x1680 B),
+ * preempt3 = 9 * 0x20 (0x120 B). */
+#define RSCRATCH_USER_BUF_OFF UINT64_C(0x00000)  /* >= 0x10080 B (multi-cluster) */
+#define RSCRATCH_HEAPMETA_OFF UINT64_C(0x11000)  /* 0x200 B */
+#define RSCRATCH_LAYERMETA_OFF UINT64_C(0x11200) /* 0x100 B */
+#define RSCRATCH_PREEMPT1_OFF UINT64_C(0x12000)  /* >= 9 * 0x540 (0x2f40 B) */
+#define RSCRATCH_PREEMPT2_OFF UINT64_C(0x15000)  /* >= 9 * 0x280 (0x1680 B) */
+#define RSCRATCH_PREEMPT3_OFF UINT64_C(0x17000)  /* >= 9 * 0x20  (0x120 B) */
+#define RSCRATCH_AUX_FB_OFF UINT64_C(0x18000)    /* 0x8000 B (32 KiB; ends at 0x20000) */
+
+_Static_assert(RSCRATCH_USER_BUF_OFF + UINT64_C(0x10080) <= RSCRATCH_HEAPMETA_OFF,
+               "multi-cluster user_buffer must not overlap heapmeta");
+_Static_assert(RSCRATCH_HEAPMETA_OFF + UINT64_C(0x200) <= RSCRATCH_LAYERMETA_OFF,
+               "heapmeta must not overlap layermeta");
+_Static_assert(RSCRATCH_LAYERMETA_OFF + UINT64_C(0x100) <= RSCRATCH_PREEMPT1_OFF,
+               "layermeta must not overlap preempt1");
+_Static_assert(RSCRATCH_PREEMPT1_OFF + 9u * UINT64_C(0x540) <= RSCRATCH_PREEMPT2_OFF,
+               "8-cluster preempt1 must not overlap preempt2");
+_Static_assert(RSCRATCH_PREEMPT2_OFF + 9u * UINT64_C(0x280) <= RSCRATCH_PREEMPT3_OFF,
+               "8-cluster preempt2 must not overlap preempt3");
+_Static_assert(RSCRATCH_PREEMPT3_OFF + 9u * UINT64_C(0x20) <= RSCRATCH_AUX_FB_OFF,
+               "8-cluster preempt3 must not overlap aux_fb");
+_Static_assert(RSCRATCH_AUX_FB_OFF + UINT64_C(0x8000) <= G14V27_RSCRATCH_BYTES,
+               "aux_fb must fit within G14V27_RSCRATCH_BYTES");
+_Static_assert(G14V27_RSCRATCH_BYTES <= UINT64_C(0x20000),
+               "G14V27_RSCRATCH_BYTES must fit inside VA_RSCRATCH stride");
 
 /* Client-VM VA placements strictly inside [G14V27_DRIVER_START, G14V27_DRIVER_END). */
 #define VA_PB_HEAP(i) (G14V27_DRIVER_START + (uint64_t)(i) * CHUNK_4M)
@@ -73,7 +96,7 @@
 #define VA_TILEMAP(k, c) \
     (UINT64_C(0x7fa0000000) + (uint64_t)(k) * UINT64_C(0x01000000) + (uint64_t)(c) * CHUNK_2M)
 #define VA_RSCRATCH(k) (UINT64_C(0x7fb0000000) + (uint64_t)(k) * UINT64_C(0x20000))
-#define VA_CPREEMPT(k) (UINT64_C(0x7fb8000000) + (uint64_t)(k) * UINT64_C(0x20000))
+#define VA_CPREEMPT(k) (UINT64_C(0x7fb8000000) + (uint64_t)(k) * UINT64_C(0x80000))
 
 _Static_assert(VA_PB_HEAP(G14V27_PB_MAX_CHUNKS) <= VA_TPC(0, 0),
                "J313 PB heap must not overlap TPC");
@@ -146,6 +169,7 @@ struct g14v27_render_unit {
     struct agxw_g17_job_object tilemap[G14V27_TILEMAP_MAX_CHUNKS];
     struct agxw_g17_job_object scratch;
     struct agxw_g14v27_fw_obj scene27;
+    struct agxw_g14v27_fw_obj control_word; /* G14X GPU/FW shared TA control word (0x40 B) */
     uint32_t tpc_chunks;
     uint32_t tilemap_chunks;
     uint64_t tpc_dirty;
@@ -273,70 +297,32 @@ struct agxw_g14v27_job_state {
     struct agxw_g17_render_command cached_render;
 };
 
-/* ---- Low-level helpers ------------------------------------------------------------- */
+/* ---- Low-level helpers (Cluster A via agxw_boot_common.h) ------------------ */
 
-static void st16(uint8_t *p, size_t off, uint16_t v)
-{
-    p[off + 0u] = (uint8_t)v;
-    p[off + 1u] = (uint8_t)(v >> 8);
-}
-
-static void st32(uint8_t *p, size_t off, uint32_t v)
-{
-    p[off + 0u] = (uint8_t)v;
-    p[off + 1u] = (uint8_t)(v >> 8);
-    p[off + 2u] = (uint8_t)(v >> 16);
-    p[off + 3u] = (uint8_t)(v >> 24);
-}
-
-static void st64(uint8_t *p, size_t off, uint64_t v)
-{
-    st32(p, off, (uint32_t)v);
-    st32(p, off + 4u, (uint32_t)(v >> 32));
-}
-
-static uint32_t align_up32(uint32_t v, uint32_t a)
-{
-    return (v + a - 1u) & ~(a - 1u);
-}
-
-static uint32_t div_ceil32(uint32_t a, uint32_t b)
-{
-    return (a + b - 1u) / b;
-}
-
-static uint64_t align_page(uint64_t n)
-{
-    return (n + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
-}
-
-static int bytes_all_zero(const uint8_t *p, size_t n)
-{
-    for (size_t i = 0; i < n; i++)
-    {
-        if (p[i] != 0u)
-            return 0;
-    }
-    return 1;
-}
+#define st16(p, o, v)      agxw_le_st16((p), (o), (v))
+#define st32(p, o, v)      agxw_le_st32((p), (o), (v))
+#define st64(p, o, v)      agxw_le_st64((p), (o), (v))
+#define align_up32(v, a)   agxw_align_up32((v), (a))
+#define div_ceil32(a, b)   agxw_div_ceil32((a), (b))
+#define align_page(n)      agxw_align_up64((n), PAGE_SIZE)
+#define bytes_all_zero(p, n) agxw_bytes_all_zero((p), (n))
+#define stamp_reached(c, w)  agxw_stamp_reached((c), (w))
 
 static void mem_barrier(struct agxw_g17_boot *b)
 {
-    if (b != NULL && b->ops.barrier != NULL)
-        b->ops.barrier(b->ops.context);
+    if (b != NULL)
+        agxw_boot_barrier(b);
 }
 
 static void clean_poc(struct agxw_g17_boot *b, const void *ptr, size_t bytes)
 {
-    if (b != NULL && b->ops.clean_poc != NULL && ptr != NULL && bytes != 0u)
-        b->ops.clean_poc(b->ops.context, ptr, bytes);
+    if (b != NULL)
+        agxw_boot_clean_poc(b, ptr, bytes);
 }
 
 static uint64_t now_counter(struct agxw_g17_boot *b)
 {
-    if (b != NULL && b->ops.counter != NULL)
-        return b->ops.counter(b->ops.context);
-    return 0u;
+    return (b != NULL) ? agxw_boot_ticks(b) : 0u;
 }
 
 static int deadline_expired(struct agxw_g17_boot *b, uint64_t since, uint64_t budget_us,
@@ -351,11 +337,6 @@ static int deadline_expired(struct agxw_g17_boot *b, uint64_t since, uint64_t bu
         return elapsed >= limit;
     }
     return polls >= fallback_polls;
-}
-
-static int stamp_reached(uint32_t current, uint32_t want)
-{
-    return (int32_t)(current - want) >= 0;
 }
 
 static void job_fault(struct agxw_g17_job *job, enum agxw_g17_job_stage stage, int status,
@@ -376,78 +357,25 @@ static void job_fault(struct agxw_g17_job *job, enum agxw_g17_job_stage stage, i
         agxw_g14_v27_2_boot_fault(job->boot, status, detail);
 }
 
-/* ---- Allocation & client-VM mapping helpers ---------------------------------------- */
+/* ---- Allocation & client-VM mapping helpers (Cluster F via agxw_job_common) - */
 
 static int alloc_job_mem(struct agxw_g17_job *job, uint32_t purpose, uint64_t bytes,
                          struct agxw_g17_job_memory *out)
 {
-    uint64_t aligned = align_page(bytes);
-    int st;
-    memset(out, 0, sizeof(*out));
-    if (job->ops.allocate == NULL)
-        return AGXW_G17_JOB_ERR_ALLOCATION;
-    st = job->ops.allocate(job->ops.context, purpose, aligned, out);
-    if (st != 0 || out->cpu == NULL || out->physical == 0u || out->bytes < aligned)
-        return AGXW_G17_JOB_ERR_ALLOCATION;
-    if ((job->ops.flags & AGXW_G17_JOB_ZEROED) == 0u)
-        memset(out->cpu, 0, (size_t)aligned);
-    clean_poc(job->boot, out->cpu, (size_t)aligned);
-    job->trace.allocations++;
-    job->trace.allocated_bytes += aligned;
-    return 0;
+    return agxw_job_alloc_mem(job, purpose, bytes, 1, out);
 }
 
 static int map_user_obj_into(struct agxw_g17_job *job, struct agxw_kernel_uat_mapper *mapper,
                              const struct agxw_g17_job_object *obj, int allow_aliased)
 {
-    static const struct ntasi_agx_uat_params geometry = {39u, 40u};
-    uint32_t pages = (uint32_t)(obj->bytes / PAGE_SIZE);
-    int st;
-
-    if (job == NULL || mapper == NULL || obj->va == 0u || pages == 0u ||
-        pages > AGXW_G17_JOB_JOURNAL || obj->memory.physical == 0u)
-        return AGXW_G17_JOB_ERR_MAPPING;
-
-    for (uint32_t p = 0u; p < pages; p++)
-        job->pages[p] = obj->memory.physical + (uint64_t)p * PAGE_SIZE;
-
-    if (allow_aliased)
-    {
-        int all_match = 1;
-        for (uint32_t p = 0u; p < pages; p++)
-        {
-            uint64_t va = obj->va + (uint64_t)p * PAGE_SIZE;
-            uint64_t pa = 0u, pte = 0u, expected_pte = 0u;
-            if (ntasi_agx_uat_pte_encode(&geometry, job->pages[p], &g14v27_user_prot,
-                                         &expected_pte) != 0)
-                return AGXW_G17_JOB_ERR_MAPPING;
-            if (agxw_kernel_uat_translate(mapper, va, &pa, &pte) != AGXW_KERNEL_UAT_OK ||
-                pa != job->pages[p] || pte != expected_pte)
-            {
-                all_match = 0;
-                break;
-            }
-        }
-        if (all_match)
-        {
-            if (agxw_kernel_uat_adopt_mapping(mapper, obj->va, pages) != 0)
-                return AGXW_G17_JOB_ERR_MAPPING;
-            return 0;
-        }
-    }
-
-    st = agxw_kernel_uat_map_pages(mapper, obj->va, job->pages, pages, &g14v27_user_prot,
-                                   job->journal, pages);
-    if (st == AGXW_KERNEL_UAT_ERR_CONFLICT && allow_aliased)
-    {
-        st = agxw_kernel_uat_adopt_mapping(mapper, obj->va, pages);
-        if (st == 0)
-            st = agxw_kernel_uat_reconcile_pages(mapper, obj->va, job->pages, pages,
-                                                 &g14v27_user_prot, job->journal, pages);
-    }
-    if (st != 0)
-        return AGXW_G17_JOB_ERR_MAPPING;
-    return 0;
+    const struct agxw_g14v27_boot_state *bs =
+        (job != NULL && job->boot != NULL)
+            ? (const struct agxw_g14v27_boot_state *)job->boot->g14
+            : NULL;
+    const struct ntasi_agx_uat_params geometry = {
+        39u, (uint8_t)((bs != NULL && bs->chip != NULL) ? bs->chip->uat_oas : 40u),
+    };
+    return agxw_job_map_user_object(job, mapper, obj, &geometry, &g14v27_user_prot, allow_aliased);
 }
 
 static int register_user_obj(struct agxw_g17_job *job, struct agxw_g14v27_job_state *gs,
@@ -473,53 +401,41 @@ static int register_user_obj(struct agxw_g17_job *job, struct agxw_g14v27_job_st
     return 0;
 }
 
+#define G14V27_VM_END ((UINT64_C(1) << 39) - UINT64_C(0x8000))
+
 static int check_range(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper, uint64_t va,
                        uint64_t size, int write)
 {
-    const uint64_t vm_end = (UINT64_C(1) << 39) - UINT64_C(0x8000);
-    uint64_t cur, end;
-    if (size == 0u || va > UINT64_MAX - size)
-        return 0;
-    if (j != NULL && j->vm_covers != NULL)
-        return j->vm_covers(j->vm_covers_context, va, size, write) != 0;
-    if (mapper == NULL || va < PAGE_SIZE || va >= vm_end || size > vm_end - va)
-        return 0;
-    cur = va & ~(PAGE_SIZE - 1u);
-    end = align_page(va + size);
-    if (end < cur || end > vm_end + PAGE_SIZE)
-        return 0;
-    while (cur < end)
-    {
-        uint64_t pa = 0u, pte = 0u;
-        if (agxw_kernel_uat_translate(mapper, cur, &pa, &pte) != AGXW_KERNEL_UAT_OK ||
-            ((pte >> 6) & 3u) != 2u || ((pte >> 55) & 1u) == 0u || ((pte >> 11) & 1u) == 0u)
-            return 0;
-        if (write && ((pte >> 54) & 1u) == 0u && ((pte >> 53) & 1u) == 0u)
-            return 0;
-        cur += PAGE_SIZE;
-    }
-    return 1;
+    return agxw_job_check_range(j, mapper, PAGE_SIZE, G14V27_VM_END, va, size, write);
 }
 
 /* ---- Parameter Buffer (TVB) management --------------------------------------------- */
 
+static inline int g14j_is_x(const struct agxw_g14v27_boot_state *bs)
+{
+    return (bs != NULL && bs->chip != NULL && bs->chip->is_g14x != 0u) ? 1 : 0;
+}
+
 static void write_render_info(struct agxw_g17_boot *b, struct agxw_g14v27_job_state *gs)
 {
+    const struct agxw_g14v27_boot_state *bs =
+        (b != NULL) ? (const struct agxw_g14v27_boot_state *)b->g14 : NULL;
+    size_t sh = g14j_is_x(bs) ? 4u : 0u;
     uint8_t *info = gs->pb_render_info.buf.cpu;
     memset(info, 0, G14V27_RENDER_INFO_BYTES);
-    /* Exact G14G render_info layout (g14_v27_2_render.rs:204-215). */
+    /* G14G vs G14X render_info layout (g14_v27_2_abi.rs:1451, shift +4 from 0x0c onward). */
     st32(info, 0x08u, 0u); /* slot 0 */
-    st64(info, 0x18u, gs->pb_page_list.va);
-    st64(info, 0x20u, gs->pb_page_list.va);
-    st32(info, 0x28u, G14V27_PB_PAGE_LIST_BYTES);
-    st32(info, 0x30u, G14V27_PB_MAX_BLOCKS);
-    st64(info, 0x3cu, gs->pb_block_list.va);
-    st64(info, 0x44u, gs->pb_block_ctl.va);
-    st32(info, 0x4cu, UINT32_MAX);
-    st32(info, 0x50u, G14V27_PB_BLOCK_BYTES);
-    st64(info, 0x5cu, gs->pb_counter.va);
-    st32(info, 0x74u, G14V27_PB_MAX_PAGES);
-    st32(info, 0x78u, G14V27_PB_MAX_LINEAR_PAGES);
+    st64(info, 0x18u + sh, gs->pb_page_list.va);
+    st64(info, 0x20u + sh, gs->pb_page_list.va);
+    st32(info, 0x28u + sh, G14V27_PB_PAGE_LIST_BYTES);
+    st32(info, 0x30u + sh, G14V27_PB_MAX_BLOCKS);
+    st64(info, 0x3cu + sh, gs->pb_block_list.va);
+    st64(info, 0x44u + sh, gs->pb_block_ctl.va);
+    st32(info, 0x4cu + sh, UINT32_MAX);
+    st32(info, 0x50u + sh, G14V27_PB_BLOCK_BYTES);
+    st64(info, 0x5cu + sh, gs->pb_counter.va);
+    st32(info, 0x74u + sh, G14V27_PB_MAX_PAGES);
+    st32(info, 0x78u + sh, G14V27_PB_MAX_LINEAR_PAGES);
     clean_poc(b, info, G14V27_RENDER_INFO_BYTES);
     mem_barrier(b);
 }
@@ -605,6 +521,7 @@ static int g14v27_grow_tvb_cb(void *ctx, uint32_t vm_slot, uint32_t buffer_slot)
 /* ---- Tiling parameters & UAPI validation ------------------------------------------- */
 
 static int g14v27_compute_tiling(const struct agxw_g17_render_command *r,
+                                 uint32_t clusters,
                                  struct g14v27_tile_info *out)
 {
     uint32_t w, h, layers, uw, uh, samples_log2;
@@ -612,6 +529,9 @@ static int g14v27_compute_tiling(const struct agxw_g17_render_command *r,
     uint32_t tpm_x, tpm_y, tpm, rgn_size, tpc_stride;
     uint64_t tm_bytes, tpc_bytes;
     uint32_t pixels_per_utile, tib_blocks, min_tvb;
+
+    if (clusters == 0u)
+        clusters = 1u;
 
     if (r->width == 0u || r->height == 0u || r->width > 16384u || r->height > 16384u)
         return AGXW_G17_TRANSLATE_DIMENSIONS;
@@ -658,12 +578,14 @@ static int g14v27_compute_tiling(const struct agxw_g17_render_command *r,
     tm_bytes = (uint64_t)4u * (uint64_t)rgn_size * 16u * (uint64_t)layers;
 
     tpc_stride = (8u * upt * tpm) / 4u;
-    tpc_bytes = (uint64_t)4u * (uint64_t)tpc_stride * 16u * (uint64_t)layers;
+    tpc_bytes = (uint64_t)4u * (uint64_t)tpc_stride * 16u * (uint64_t)layers * (uint64_t)clusters;
 
     if (tm_bytes > G14V27_TILEMAP_MAX_BYTES || tpc_bytes > G14V27_TPC_MAX_BYTES)
         return AGXW_G17_TRANSLATE_DIMENSIONS;
 
     min_tvb = align_up32(div_ceil32(tiles, 128u), 8u);
+    if (clusters > 1u && min_tvb < 7u + 2u * layers)
+        min_tvb = 7u + 2u * layers;
     if (min_tvb == 0u)
         min_tvb = 8u;
 
@@ -709,40 +631,12 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
     const uint8_t *raw = (const uint8_t *)payload;
     struct agxw_g17_render_command cmd;
     struct g14v27_tile_info tile;
-    size_t base_bytes;
     int st;
 
     if (refusal != NULL)
         memset(refusal, 0, sizeof(*refusal));
-    if (payload == NULL && bytes != 0u)
-    {
-        if (refusal != NULL)
-            refusal->status = AGXW_G17_JOB_ERR_TRANSLATE;
+    if (agxw_job_parse_render_base(payload, bytes, AGXW_G17_UAPI_RENDER_SIZE, &cmd, refusal) != 0)
         return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
-    if (bytes > AGXW_G17_UAPI_RENDER_SIZE &&
-        !bytes_all_zero(raw + AGXW_G17_UAPI_RENDER_SIZE, bytes - AGXW_G17_UAPI_RENDER_SIZE))
-    {
-        if (refusal != NULL)
-        {
-            refusal->status = AGXW_G17_JOB_ERR_TRANSLATE;
-            refusal->translate_status = AGXW_G17_TRANSLATE_PAYLOAD_TAIL;
-            refusal->detail.step = AGXW_G17_TRANSLATE_STEP_PARSE;
-        }
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
-    base_bytes = bytes > AGXW_G17_UAPI_RENDER_RAY_QUERY ? AGXW_G17_UAPI_RENDER_RAY_QUERY : bytes;
-    st = agxw_g17_parse_render_command(raw, base_bytes, &cmd);
-    if (st != 0)
-    {
-        if (refusal != NULL)
-        {
-            refusal->status = AGXW_G17_JOB_ERR_TRANSLATE;
-            refusal->translate_status = st;
-            refusal->detail.step = AGXW_G17_TRANSLATE_STEP_PARSE;
-        }
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
     /* G13 has no HW ray-query stages; require zero tail past prior_cdm. */
     if (bytes > AGXW_G17_UAPI_RENDER_RAY_QUERY &&
         !bytes_all_zero(raw + AGXW_G17_UAPI_RENDER_RAY_QUERY,
@@ -776,7 +670,10 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
         }
         return AGXW_G17_JOB_ERR_TRANSLATE;
     }
-    st = g14v27_compute_tiling(&cmd, &tile);
+    /* encode_g13_vertex forces single-cluster vertex tiling (tile_ctl |= 1u,
+     * StartVertex.unk_178 = 1u), so TPC sizing uses 1 cluster rather than
+     * multiplying by hardware bs->num_clusters (Linux queue/render.rs). */
+    st = g14v27_compute_tiling(&cmd, 1u, &tile);
     if (st != 0)
     {
         if (refusal != NULL)
@@ -798,20 +695,18 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
         }
         return AGXW_G17_JOB_ERR_TRANSLATE;
     }
-    if (cmd.scissor_base != 0u && !check_range(j, mapper, cmd.scissor_base, 4u, 0))
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    if (cmd.depth_bias_base != 0u && !check_range(j, mapper, cmd.depth_bias_base, 4u, 0))
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    if (cmd.occlusion_query_base != 0u &&
-        !check_range(j, mapper, cmd.occlusion_query_base, 8u, 1))
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    if (cmd.sampler_heap != 0u &&
-        !check_range(j, mapper, cmd.sampler_heap, (uint64_t)cmd.sampler_count * 16u, 0))
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    if (cmd.depth.base != 0u && !check_range(j, mapper, cmd.depth.base, 4u, 0))
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    if (cmd.stencil.base != 0u && !check_range(j, mapper, cmd.stencil.base, 4u, 0))
-        return AGXW_G17_JOB_ERR_TRANSLATE;
+    {
+        const struct agxw_job_va_check checks[6] = {
+            { cmd.scissor_base, 4u, 0 },
+            { cmd.depth_bias_base, 4u, 0 },
+            { cmd.occlusion_query_base, 8u, 1 },
+            { cmd.sampler_heap, (uint64_t)cmd.sampler_count * 16u, 0 },
+            { cmd.depth.base, 4u, 0 },
+            { cmd.stencil.base, 4u, 0 },
+        };
+        if (agxw_job_check_ranges(j, mapper, PAGE_SIZE, G14V27_VM_END, checks, 6u, 0u, NULL) != 0)
+            return AGXW_G17_JOB_ERR_TRANSLATE;
+    }
 
     if (out != NULL)
         *out = cmd;
@@ -827,40 +722,10 @@ static int validate_compute_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_m
 {
     const uint8_t *raw = (const uint8_t *)payload;
     struct agxw_g17_compute_command cmd;
-    size_t base_bytes;
-    int st;
 
-    if (refusal != NULL)
-        memset(refusal, 0, sizeof(*refusal));
-    if (payload == NULL && bytes != 0u)
+    if (agxw_job_parse_compute_base(j, payload, bytes, G14V27_COMPUTE_ADMITTED_FLAGS, &cmd,
+                                    refusal) != 0)
         return AGXW_G17_JOB_ERR_TRANSLATE;
-    if (bytes > AGXW_G17_UAPI_COMPUTE_SIZE &&
-        !bytes_all_zero(raw + AGXW_G17_UAPI_COMPUTE_SIZE, bytes - AGXW_G17_UAPI_COMPUTE_SIZE))
-    {
-        if (refusal != NULL)
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_PARSE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE,
-                                          AGXW_G17_TRANSLATE_PAYLOAD_TAIL, refusal);
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
-    base_bytes = bytes > AGXW_G17_UAPI_COMPUTE_UNSUPPORTED ? AGXW_G17_UAPI_COMPUTE_UNSUPPORTED
-                                                           : bytes;
-    st = agxw_g17_parse_compute_command(raw, base_bytes, &cmd);
-    if (st != 0)
-    {
-        if (refusal != NULL)
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_PARSE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE, st, refusal);
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
-    if ((cmd.flags & ~G14V27_COMPUTE_ADMITTED_FLAGS) != 0u)
-    {
-        if (refusal != NULL)
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE,
-                                          AGXW_G17_TRANSLATE_FLAGS_UNKNOWN_BITS, refusal);
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
     if (cmd.scs_layout != 0u ||
         (bytes > AGXW_G17_UAPI_COMPUTE_UNSUPPORTED &&
          !bytes_all_zero(raw + AGXW_G17_UAPI_COMPUTE_UNSUPPORTED,
@@ -874,42 +739,8 @@ static int validate_compute_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_m
                                           AGXW_G17_TRANSLATE_PAYLOAD_TAIL, refusal);
         return AGXW_G17_JOB_ERR_TRANSLATE;
     }
-    if ((cmd.control_stream_base & 3u) != 0u || (cmd.control_stream_end & 3u) != 0u ||
-        cmd.control_stream_end <= cmd.control_stream_base ||
-        cmd.control_stream_end - cmd.control_stream_base < 4u ||
-        cmd.control_stream_end - cmd.control_stream_base > (UINT64_C(1) << 31))
-    {
-        if (refusal != NULL)
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE,
-                                          AGXW_G17_TRANSLATE_ADDRESS_RANGE, refusal);
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
-    if (!check_range(j, mapper, cmd.control_stream_base,
-                     cmd.control_stream_end - cmd.control_stream_base, 0))
-    {
-        if (refusal != NULL)
-        {
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE,
-                                          AGXW_G17_TRANSLATE_ADDRESS_RANGE, refusal);
-            refusal->detail.range_refused = 1u;
-            refusal->detail.range_address = cmd.control_stream_base;
-            refusal->detail.range_size = cmd.control_stream_end - cmd.control_stream_base;
-        }
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
-    if (cmd.sampler_count > 1024u ||
-        ((cmd.sampler_count != 0u) != (cmd.sampler_heap != 0u)))
-    {
-        if (refusal != NULL)
-            agxw_g17_job_compute_evidence(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE,
-                                          AGXW_G17_JOB_ERR_TRANSLATE,
-                                          AGXW_G17_TRANSLATE_SAMPLER_COUNT, refusal);
-        return AGXW_G17_JOB_ERR_TRANSLATE;
-    }
-    if (cmd.sampler_heap != 0u &&
-        !check_range(j, mapper, cmd.sampler_heap, (uint64_t)cmd.sampler_count * 16u, 0))
+    if (agxw_job_check_compute_stream_and_samplers(j, mapper, PAGE_SIZE, G14V27_VM_END,
+                                                   payload, bytes, &cmd, 1, refusal) != 0)
         return AGXW_G17_JOB_ERR_TRANSLATE;
 
     if (out != NULL)
@@ -1003,20 +834,25 @@ static void scrub_render_unit(struct agxw_g17_boot *b, struct g14v27_render_unit
         memset(ru->scratch.memory.cpu, 0, (size_t)G14V27_RSCRATCH_BYTES);
         clean_poc(b, ru->scratch.memory.cpu, (size_t)G14V27_RSCRATCH_BYTES);
     }
-    if (ru->scene27.buf.cpu != NULL)
+    if (ru->scene27.buf.cpu != NULL && ru->scene27.size != 0u)
     {
-        memset(ru->scene27.buf.cpu, 0, G14V27_SCENE_BYTES);
-        clean_poc(b, ru->scene27.buf.cpu, G14V27_SCENE_BYTES);
+        memset(ru->scene27.buf.cpu, 0, ru->scene27.size);
+        clean_poc(b, ru->scene27.buf.cpu, ru->scene27.size);
+    }
+    if (ru->control_word.buf.cpu != NULL)
+    {
+        memset(ru->control_word.buf.cpu, 0, G14V27_CONTROL_WORD_BYTES);
+        clean_poc(b, ru->control_word.buf.cpu, G14V27_CONTROL_WORD_BYTES);
     }
     ru->clean = 1u;
 }
 
 static void scrub_compute_unit(struct agxw_g17_boot *b, struct g14v27_compute_unit *cu)
 {
-    if (cu->preempt.memory.cpu != NULL)
+    if (cu->preempt.memory.cpu != NULL && cu->preempt.bytes != 0u)
     {
-        memset(cu->preempt.memory.cpu, 0, (size_t)G14V27_CPREEMPT_BYTES);
-        clean_poc(b, cu->preempt.memory.cpu, (size_t)G14V27_CPREEMPT_BYTES);
+        memset(cu->preempt.memory.cpu, 0, (size_t)cu->preempt.bytes);
+        clean_poc(b, cu->preempt.memory.cpu, (size_t)cu->preempt.bytes);
     }
     cu->scrubbed = 1u;
 }
@@ -1063,6 +899,40 @@ static void encode_own_barrier(uint8_t *rec, uint64_t ta_fw_stamp_va, uint32_t t
     st32(rec, 0x24u, fs_target);
 }
 
+static const uint32_t g14x_vtx_sel[63] = {
+    0x10141u, 0x1c039u, 0x1c9c8u, 0x1c041u, 0x1c9d0u, 0x1c0a1u, 0x1c031u, 0x1c9c0u, 0x1c051u,
+    0x1c061u, 0x10149u, 0x10139u, 0x10111u, 0x1c9b0u, 0x10119u, 0x1c9b8u, 0x1c958u, 0x1c950u,
+    0x1c930u, 0x1c880u, 0x1c898u, 0x1c948u, 0x1c888u, 0x1c890u, 0x1c918u, 0x1c079u, 0x1c9d8u,
+    0x1c089u, 0x1c9e0u, 0x16c41u, 0x1ca40u, 0x1c9a8u, 0x1c920u, 0x10151u, 0x1c199u, 0x1c1a1u,
+    0x1c1a9u, 0x1c1b1u, 0x1c1b9u, 0x10061u, 0x11801u, 0x11809u, 0x11f71u, 0x1c830u, 0x1ca30u,
+    0x16c39u, 0x1c910u, 0x1c0b1u, 0x1c850u, 0x10131u, 0x10121u, 0x10129u, 0x101b9u, 0x1c069u,
+    0x1c071u, 0x1c081u, 0x1c0a9u, 0x10171u, 0x10169u, 0x12099u, 0x1c9e8u, 0x1ca10u, 0x014a1u,
+};
+
+static const uint32_t g14x_frag_sel[71] = {
+    0x01739u, 0x10009u, 0x15379u, 0x15381u, 0x15369u, 0x15371u, 0x15131u, 0x15139u, 0x100a1u,
+    0x15069u, 0x15071u, 0x16058u, 0x10019u, 0x100b1u, 0x16030u, 0x100d9u, 0x16098u, 0x15109u,
+    0x15101u, 0x15021u, 0x15211u, 0x15049u, 0x10051u, 0x15321u, 0x15301u, 0x15309u, 0x15311u,
+    0x15319u, 0x15349u, 0x15351u, 0x15329u, 0x15331u, 0x15339u, 0x15341u, 0x15231u, 0x15221u,
+    0x15239u, 0x15229u, 0x15401u, 0x15421u, 0x15409u, 0x15429u, 0x153c1u, 0x15411u, 0x153c9u,
+    0x15431u, 0x153d1u, 0x15419u, 0x153d9u, 0x15439u, 0x16429u, 0x16060u, 0x16431u, 0x10039u,
+    0x16451u, 0x11821u, 0x11829u, 0x11f79u, 0x15359u, 0x10069u, 0x16020u, 0x16461u, 0x16090u,
+    0x120a1u, 0x160a8u, 0x16068u, 0x160b8u, 0x1c838u, 0x1ca28u, 0x160e0u, 0x01499u,
+};
+
+static void encode_g14x_reg_list(uint8_t *dst, uint64_t list_va, const uint32_t *sel,
+                                 const uint64_t *val, uint32_t count)
+{
+    uint32_t i;
+    for (i = 0u; i < count; i++)
+    {
+        st32(dst, (size_t)i * 12u, sel[i]);
+        st64(dst, (size_t)i * 12u + 4u, val[i]);
+    }
+    st64(dst, G14V27_REG_LIST_SELF_OFF, list_va);
+    st16(dst, G14V27_REG_LIST_COUNT_OFF, (uint16_t)count);
+}
+
 static void encode_g13_vertex(uint8_t *cmd, uint8_t *stream, uint64_t cmd_va, uint64_t stream_va,
                               uint64_t tracking_va, uint64_t ts_va, uint32_t context,
                               uint64_t sequence, uint32_t stamp_value, uint32_t frag_slot,
@@ -1073,6 +943,9 @@ static void encode_g13_vertex(uint8_t *cmd, uint8_t *stream, uint64_t cmd_va, ui
                               const struct g14v27_tile_info *tile, uint32_t buf_op)
 {
     const struct agxw_g14v27_dm_queue *q = &bs->queues[G14V27_DM_TILER];
+    int is_x = g14j_is_x(bs);
+    size_t tsh = is_x ? G14V27_VTX_TAIL_SHIFT_G14X : 0u;
+    size_t ssh = is_x ? 8u : 0u;
     uint64_t q_stamp_va = agxw_g14_v27_2_boot_stamp_va(bs, q->event_slot);
     uint64_t q_fw_stamp_va = agxw_g14_v27_2_boot_fw_stamp_va(bs, q->event_slot);
     uint64_t vtx_state = q->engine_state_va + G14V27_VTX_STATS_SHIFT;
@@ -1090,7 +963,7 @@ static void encode_g13_vertex(uint8_t *cmd, uint8_t *stream, uint64_t cmd_va, ui
         ((tile->utile_width / 16u) << 12) | ((tile->utile_height / 16u) << 14) | tile->samples_log2;
     uint64_t usc_base = (gs->usc_base != 0u) ? gs->usc_base : G14V27_DEFAULT_USC_BASE;
 
-    /* RunVertexG13V13_5 header */
+    /* RunVertex header (identical across G13 / G14G / G14X) */
     st32(cmd, 0x00u, G14V27_CMD_RUN_VERTEX);
     st64(cmd, 0x04u, sequence);
     st32(cmd, 0x0cu, context);
@@ -1100,96 +973,211 @@ static void encode_g13_vertex(uint8_t *cmd, uint8_t *stream, uint64_t cmd_va, ui
     st64(cmd, 0x28u, scene_va);
     st64(cmd, 0x30u, gs->pb_kbuf.va);
 
-    /* JobParameters1 G13 (exact verified offsets in agxw_g14_v27_2_abi.h) */
-    st64(cmd, G14V27_VTX_G13_UNK_0, 0x200u);
-    st32(cmd, G14V27_VTX_G13_UNK_8, UINT32_C(0x1e3ce508));
-    st32(cmd, G14V27_VTX_G13_UNK_C, UINT32_C(0x1e3ce508));
-    st64(cmd, G14V27_VTX_G13_TVB_TILEMAP, tilemap_va);
-    st64(cmd, G14V27_VTX_G13_TPC, tpc_va);
-    st64(cmd, G14V27_VTX_G13_TVB_HEAPMETA, heapmeta_va | UINT64_C(0x8000000000000000));
-    st64(cmd, G14V27_VTX_G13_IOGPU_UNK_54, UINT64_C(0x003a0012006b0003));
-    st64(cmd, G14V27_VTX_G13_IOGPU_UNK_56, 1u);
-    st32(cmd, G14V27_VTX_G13_UTILE_CONFIG, utile_cfg);
-    st64(cmd, G14V27_VTX_G13_PPP_MSCTL, r->multisample_control);
-    st64(cmd, G14V27_VTX_G13_TVB_LAYERMETA, layermeta_va);
-    st32(cmd, G14V27_VTX_G13_CORE_MASK, bs->core_mask_0);
-    st32(cmd, G14V27_VTX_G13_CORE_MASK + 4u, bs->core_mask_1);
-    st64(cmd, G14V27_VTX_G13_PREEMPT_BUF1, preempt1_va);
-    st64(cmd, G14V27_VTX_G13_PREEMPT_BUF2, preempt2_va);
-    st64(cmd, G14V27_VTX_G13_UNK_80, 1u);
-    st64(cmd, G14V27_VTX_G13_PREEMPT_BUF3, preempt3_va | UINT64_C(0x0004000000000000));
-    st64(cmd, G14V27_VTX_G13_VDM_BASE, r->vdm_base);
-    st32(cmd, G14V27_VTX_G13_TILING_CONTROL, G14V27_T8103_TILING_CONTROL);
-    st64(cmd, G14V27_VTX_G13_USC_EXEC_BASE_TA, usc_base);
-    st64(cmd, G14V27_VTX_G13_UNK_F0, 0x1cu); /* 0x1c + align(meta1_blocks=0, 4) */
-    st64(cmd, G14V27_VTX_G13_UNK_F8, 0x8c60u);
-    st32(cmd, G14V27_VTX_G13_HELPER_PROGRAM, r->vertex_helper.binary);
-    st64(cmd, G14V27_VTX_G13_HELPER_ARG, r->vertex_helper.data);
-    st32(cmd, G14V27_VTX_G13_UNK_118, 0x1cu);
-
-    /* TilingParameters at +0x3bc (0xa0 B) + buffer slot at +0x30 */
-    memcpy(cmd + G14V27_VTX_TILING_OFF, &tile->params, sizeof(tile->params));
-    st32(cmd, G14V27_VTX_TILING_OFF + 0x30u, 0u);
-
-    /* Tail & JobMeta */
-    st64(cmd, 0x45cu, tpc_va);
-    st64(cmd, 0x464u, (uint64_t)tile->tpc_size);
-    st64(cmd, 0x46cu, stream_va);
-    st32(cmd, 0x474u, G14V27_VTX_STREAM_BYTES);
-    st32(cmd, 0x478u, frag_slot);
-    st32(cmd, 0x47cu, frag_stamp);
-    st64(cmd, G14V27_VTX_JP2_PREEMPT_BUF1, preempt1_va);
-    st64(cmd, 0x558u, r->sampler_heap);
-    st32(cmd, 0x560u, (uint32_t)r->sampler_count);
-    st32(cmd, 0x564u, (uint32_t)r->sampler_count);
-    st32(cmd, 0x570u, 1u); /* sync_grow = 1 */
-    st32(cmd, 0x578u, (r->flags & AGXW_G17_RENDER_VERTEX_SCRATCH) != 0u ? 1u : 0u);
-    st64(cmd, 0x584u, q_stamp_va);
-    st64(cmd, 0x58cu, q_fw_stamp_va);
-    st32(cmd, 0x594u, stamp_value);
-    st32(cmd, 0x598u, q->event_slot);
-    st32(cmd, 0x5a0u, 1u); /* flush_stamps = 1 */
-    st64(cmd, 0x5a4u, 0u); /* uuid */
-    st64(cmd, 0x5d4u, ts_va);
-    st64(cmd, 0x5dcu, ts_va + 8u);
-    st64(cmd, 0x5e4u, 0u);
-    st64(cmd, 0x5ecu, 0u);
-
-    /* Microsequence: StartVertex (0x19c) + TS (0x4c) + Wait (4) + TS (0x4c) + Fin (0x9c) + End */
+    if (is_x)
     {
-        const size_t first = G14V27_VTX_START_BYTES;        /* 0x19c */
-        const size_t wait = first + G14V27_CP_TS_BYTES;     /* 0x1e8 */
-        const size_t second = wait + 4u;                    /* 0x1ec */
-        const size_t fin = second + G14V27_CP_TS_BYTES;     /* 0x238 */
-        const size_t end = fin + G14V27_VTX_FIN_BYTES;      /* 0x2d4 */
-        uint64_t cmd_time = cmd_va + 0x5ccu;
-        uint64_t ts_ptrs = cmd_va + 0x5d4u;
-        uint64_t int0 = cmd_va + 0x61cu;
-        uint64_t int1 = cmd_va + 0x538u;
-        uint64_t flag_va = cmd_va + 0x568u;
-        uint64_t pointee_va = cmd_va + 0x480u;
-        uint64_t unk0_va = cmd_va + 0x5b4u;
+        /* G14X (T6020/T6021/T6022): 63-register TA list at +0x40 (g14_v27_2_render.rs:679) */
+        uint32_t tile_ctl = bs->chip->tiling_control | 1u;
+        uint64_t user_buf = (scratch_va + RSCRATCH_USER_BUF_OFF) & UINT64_C(0xfffffffff0);
+        uint64_t ctl_word = (ru->control_word.va & UINT64_C(0xfffffffffe)) | 1u;
+        const struct agxw_g14v27_tiling_params *t = &tile->params;
+        uint64_t val[63];
+        uint32_t i = 0u;
+        val[i++] = 0x200u;
+        val[i++] = tilemap_va;
+        val[i++] = tilemap_va;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = tpc_va;
+        val[i++] = heapmeta_va | UINT64_C(0x8000000000000000);
+        val[i++] = heapmeta_va | UINT64_C(0x8000000000000000);
+        val[i++] = UINT64_C(0x003a0012006b0003);
+        val[i++] = 1u;
+        val[i++] = (uint64_t)utile_cfg;
+        val[i++] = r->multisample_control;
+        val[i++] = preempt1_va;
+        val[i++] = preempt1_va;
+        val[i++] = preempt2_va;
+        val[i++] = preempt2_va;
+        val[i++] = 1u;
+        val[i++] = preempt3_va | UINT64_C(0x0004000000000000);
+        val[i++] = 0u;
+        val[i++] = r->vdm_base;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = (uint64_t)tile_ctl;
+        val[i++] = 4u;
+        val[i++] = layermeta_va;
+        val[i++] = layermeta_va;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0x1cu;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = usc_base;
+        val[i++] = (uint64_t)r->vertex_helper.binary;
+        val[i++] = r->vertex_helper.data;
+        val[i++] = (uint64_t)r->vertex_helper.config;
+        val[i++] = 0u; /* scene slot 0 */
+        val[i++] = user_buf;
+        val[i++] = user_buf;
+        val[i++] = ctl_word;
+        val[i++] = (uint64_t)t->rgn_size;
+        val[i++] = (uint64_t)t->rgn_size;
+        val[i++] = (uint64_t)t->unk_4;
+        val[i++] = (uint64_t)t->ppp_ctrl;
+        val[i++] = (uint64_t)t->x_max | ((uint64_t)t->y_max << 16);
+        val[i++] = (uint64_t)t->te_screen;
+        val[i++] = (uint64_t)t->te_mtile1;
+        val[i++] = (uint64_t)t->te_mtile2;
+        val[i++] = (uint64_t)t->tiles_per_mtile;
+        val[i++] = (uint64_t)t->tpc_stride;
+        val[i++] = (uint64_t)t->unk_24;
+        val[i++] = (uint64_t)t->unk_28;
+        val[i++] = 0x1cu;
+        val[i++] = (uint64_t)(t->unk_28 & 0x4fffu);
+        val[i++] = 0u;
+        val[i++] = 0u;
+        encode_g14x_reg_list(cmd + G14V27_VTX_REGS_OFF_G14X,
+                             cmd_va + G14V27_VTX_REGS_OFF_G14X, g14x_vtx_sel, val, i);
+    }
+    else if (bs->chip == NULL || bs->chip->hw_family == 4u)
+    {
+        uint32_t tile_ctl =
+            ((bs->chip != NULL) ? bs->chip->tiling_control : G14V27_T8103_TILING_CONTROL) | 1u;
+        st64(cmd, G14V27_VTX_G13_UNK_0, 0x200u);
+        st32(cmd, G14V27_VTX_G13_UNK_8, UINT32_C(0x1e3ce508));
+        st32(cmd, G14V27_VTX_G13_UNK_C, UINT32_C(0x1e3ce508));
+        st64(cmd, G14V27_VTX_G13_TVB_TILEMAP, tilemap_va);
+        st64(cmd, G14V27_VTX_G13_TPC, tpc_va);
+        st64(cmd, G14V27_VTX_G13_TVB_HEAPMETA, heapmeta_va | UINT64_C(0x8000000000000000));
+        st64(cmd, G14V27_VTX_G13_IOGPU_UNK_54, UINT64_C(0x003a0012006b0003));
+        st64(cmd, G14V27_VTX_G13_IOGPU_UNK_56, 1u);
+        st32(cmd, G14V27_VTX_G13_UTILE_CONFIG, utile_cfg);
+        st64(cmd, G14V27_VTX_G13_PPP_MSCTL, r->multisample_control);
+        st64(cmd, G14V27_VTX_G13_TVB_LAYERMETA, layermeta_va);
+        st32(cmd, G14V27_VTX_G13_CORE_MASK, bs->core_mask_0);
+        st32(cmd, G14V27_VTX_G13_CORE_MASK + 4u, bs->core_mask_1);
+        st64(cmd, G14V27_VTX_G13_PREEMPT_BUF1, preempt1_va);
+        st64(cmd, G14V27_VTX_G13_PREEMPT_BUF2, preempt2_va);
+        st64(cmd, G14V27_VTX_G13_UNK_80, 1u);
+        st64(cmd, G14V27_VTX_G13_PREEMPT_BUF3, preempt3_va | UINT64_C(0x0004000000000000));
+        st64(cmd, G14V27_VTX_G13_VDM_BASE, r->vdm_base);
+        st32(cmd, G14V27_VTX_G13_TILING_CONTROL, tile_ctl);
+        st64(cmd, G14V27_VTX_G13_USC_EXEC_BASE_TA, usc_base);
+        st64(cmd, G14V27_VTX_G13_UNK_F0, 0x1cu);
+        st64(cmd, G14V27_VTX_G13_UNK_F8, 0x8c60u);
+        st32(cmd, G14V27_VTX_G13_HELPER_PROGRAM, r->vertex_helper.binary);
+        st64(cmd, G14V27_VTX_G13_HELPER_ARG, r->vertex_helper.data);
+        st32(cmd, G14V27_VTX_G13_UNK_118, 0x1cu);
+    }
+    else
+    {
+        /* RunVertexG14V13_5 (T8112 G14G) */
+        st64(cmd, 0x038u, 0x200u);
+        st32(cmd, 0x040u, UINT32_C(0x1e3ce508));
+        st32(cmd, 0x044u, UINT32_C(0x1e3ce508));
+        st64(cmd, 0x048u, tilemap_va);
+        st64(cmd, 0x050u, tpc_va);
+        st64(cmd, 0x058u, heapmeta_va | UINT64_C(0x8000000000000000));
+        st64(cmd, 0x060u, UINT64_C(0x003a0012006b0003));
+        st64(cmd, 0x068u, 1u);
+        st32(cmd, 0x070u, utile_cfg);
+        st64(cmd, 0x078u, r->multisample_control);
+        st64(cmd, 0x080u, layermeta_va);
+        st64(cmd, 0x088u, preempt1_va);
+        st64(cmd, 0x090u, preempt2_va);
+        st64(cmd, 0x098u, 1u);
+        st64(cmd, 0x0a0u, preempt3_va | UINT64_C(0x0004000000000000));
+        st64(cmd, 0x0a8u, r->vdm_base);
+        st64(cmd, 0x0e0u, usc_base);
+        st64(cmd, 0x0e8u, 0x8c60u);
+        st32(cmd, 0x0f0u, r->vertex_helper.binary);
+        st64(cmd, 0x0f8u, r->vertex_helper.data);
+        st32(cmd, 0x108u, 0x1cu);
+    }
+
+    if (!is_x)
+    {
+        /* TilingParameters at +0x3bc (0xa0 B) + buffer slot at +0x30 */
+        memcpy(cmd + G14V27_VTX_TILING_OFF, &tile->params, sizeof(tile->params));
+        st32(cmd, G14V27_VTX_TILING_OFF + 0x30u, 0u);
+    }
+
+    /* Tail & JobMeta (shifted by +0x304 on G14X) */
+    st64(cmd, 0x45cu + tsh, tpc_va);
+    st64(cmd, 0x464u + tsh, (uint64_t)tile->tpc_size);
+    st64(cmd, 0x46cu + tsh, stream_va);
+    st32(cmd, 0x474u + tsh, G14V27_VTX_STREAM_BYTES);
+    st32(cmd, 0x478u + tsh, frag_slot);
+    st32(cmd, 0x47cu + tsh, frag_stamp);
+    st64(cmd, G14V27_VTX_JP2_PREEMPT_BUF1 + tsh, preempt1_va);
+    st32(cmd, 0x544u + tsh, UINT32_MAX);
+    st64(cmd, 0x558u + tsh, r->sampler_heap);
+    st32(cmd, 0x560u + tsh, (uint32_t)r->sampler_count);
+    st32(cmd, 0x564u + tsh, (r->sampler_count != 0u) ? ((uint32_t)r->sampler_count + 1u) : 0u);
+    st32(cmd, 0x570u + tsh, 1u); /* sync_grow = 1 */
+    st32(cmd, 0x578u + tsh, (r->flags & AGXW_G17_RENDER_VERTEX_SCRATCH) != 0u ? 1u : 0u);
+    st64(cmd, 0x584u + tsh, q_stamp_va);
+    st64(cmd, 0x58cu + tsh, q_fw_stamp_va);
+    st32(cmd, 0x594u + tsh, stamp_value);
+    st32(cmd, 0x598u + tsh, q->event_slot);
+    st32(cmd, 0x5a0u + tsh, 1u); /* flush_stamps = 1 */
+    st64(cmd, 0x5a4u + tsh, 0u); /* uuid */
+    st64(cmd, 0x5d4u + tsh, ts_va);
+    st64(cmd, 0x5dcu + tsh, ts_va + 8u);
+    st64(cmd, 0x5e4u + tsh, 0u);
+    st64(cmd, 0x5ecu + tsh, 0u);
+
+    /* Microsequence: StartVertex (0x19c / 0x1a4) + TS + Wait + TS + Fin (0x9c) + End */
+    {
+        const size_t first = is_x ? G14V27_VTX_START_BYTES_G14X : G14V27_VTX_START_BYTES;
+        const size_t wait = first + G14V27_CP_TS_BYTES;
+        const size_t second = wait + 4u;
+        const size_t fin = second + G14V27_CP_TS_BYTES;
+        const size_t end = fin + G14V27_VTX_FIN_BYTES;
+        uint64_t cmd_time = cmd_va + 0x5ccu + tsh;
+        uint64_t ts_ptrs = cmd_va + 0x5d4u + tsh;
+        uint64_t int0 = cmd_va + 0x61cu + tsh;
+        uint64_t int1 = cmd_va + 0x538u + tsh;
+        uint64_t flag_va = cmd_va + 0x568u + tsh;
+        uint64_t pointee_va = cmd_va + 0x480u + tsh;
+        uint64_t unk0_va = cmd_va + 0x5b4u + tsh;
 
         st32(stream, 0x000u, G14V27_OP_START_VERTEX);
-        st64(stream, 0x004u, cmd_va + G14V27_VTX_TILING_OFF);
-        st64(stream, 0x00cu, cmd_va + G14V27_VTX_JP1_OFF);
-        st64(stream, 0x014u, info_va);
-        st64(stream, 0x01cu, scene_va);
-        st64(stream, 0x024u, vtx_state);
-        st64(stream, 0x02cu, q->queue.va);
-        st64(stream, 0x034u, flag_va);
-        st32(stream, 0x03cu, context);
-        st32(stream, 0x040u, 1u);
-        st32(stream, 0x048u, 0u); /* buffer slot 0 */
-        st64(stream, 0x05cu, pointee_va);
-        st64(stream, 0x064u, unk0_va);
-        st32(stream, 0x180u, 0u); /* attachment count */
-        st64(stream, 0x188u, sequence);
-        st32(stream, 0x190u, q->event_slot);
-        st32(stream, 0x194u, 1u); /* single-cluster layout */
+        if (is_x)
+        {
+            st64(stream, 0x014u, cmd_va + G14V27_VTX_REGS_OFF_G14X);
+        }
+        else
+        {
+            st64(stream, 0x004u, cmd_va + G14V27_VTX_TILING_OFF);
+            st64(stream, 0x00cu, cmd_va + G14V27_VTX_JP1_OFF);
+        }
+        st64(stream, 0x014u + ssh, info_va);
+        st64(stream, 0x01cu + ssh, scene_va);
+        st64(stream, 0x024u + ssh, vtx_state);
+        st64(stream, 0x02cu + ssh, q->queue.va);
+        st64(stream, 0x034u + ssh, flag_va);
+        st32(stream, 0x03cu + ssh, context);
+        st32(stream, 0x040u + ssh, 1u);
+        st32(stream, 0x048u + ssh, 0u); /* buffer slot 0 */
+        st64(stream, 0x05cu + ssh, pointee_va);
+        st64(stream, 0x064u + ssh, unk0_va);
+        st32(stream, 0x180u + ssh, 0u); /* attachment count */
+        st64(stream, 0x188u + ssh, sequence);
+        st32(stream, 0x190u + ssh, q->event_slot);
+        st32(stream, 0x194u + ssh, 1u); /* single-cluster layout */
 
         encode_timestamp_op(stream, first, 1, q->queue.va, cmd_time, ts_ptrs, int0, int1);
-        st32(stream, wait, G14V27_WAIT_VERTEX);
+        st32(stream, wait, is_x ? 1u : G14V27_WAIT_VERTEX);
         encode_timestamp_op(stream, second, 0, q->queue.va, cmd_time, ts_ptrs, int0, int1);
 
         st32(stream, fin + 0x00u, G14V27_OP_FINALIZE_VERTEX);
@@ -1203,7 +1191,7 @@ static void encode_g13_vertex(uint8_t *cmd, uint8_t *stream, uint64_t cmd_va, ui
         st64(stream, fin + 0x48u, q_fw_stamp_va);
         st32(stream, fin + 0x50u, stamp_value);
         st32(stream, fin + 0x78u, (uint32_t)(-(int32_t)fin));
-        st64(stream, fin + 0x8du, cmd_va + 0x60cu);
+        st64(stream, fin + 0x8du, cmd_va + 0x60cu + tsh);
         st32(stream, end, G14V27_OP_STREAM_END);
     }
 
@@ -1222,10 +1210,14 @@ static void encode_g13_fragment(uint8_t *cmd, uint8_t *stream, uint64_t cmd_va, 
 {
     const struct agxw_g14v27_dm_queue *q = &bs->queues[G14V27_DM_FRAGMENT];
     const struct agxw_g14v27_dm_queue *taq = &bs->queues[G14V27_DM_TILER];
+    int is_x = g14j_is_x(bs);
+    size_t tsh = is_x ? G14V27_FRAG_TAIL_SHIFT_G14X : 0u;
+    size_t ssh = is_x ? 8u : 0u;
     uint64_t q_stamp_va = agxw_g14_v27_2_boot_stamp_va(bs, q->event_slot);
     uint64_t q_fw_stamp_va = agxw_g14_v27_2_boot_fw_stamp_va(bs, q->event_slot);
     uint64_t ta_fw_stamp_va = agxw_g14_v27_2_boot_fw_stamp_va(bs, taq->event_slot);
-    uint64_t frag_state = q->engine_state_va + G14V27_FRAG_STATS_SHIFT;
+    uint64_t frag_state =
+        q->engine_state_va + (is_x ? G14V27_FRAG_STATS_SHIFT_G14X : G14V27_FRAG_STATS_SHIFT);
     uint64_t info_va = gs->pb_render_info.va;
     uint64_t scene_va = ru->scene27.va;
     uint64_t scratch_va = ru->scratch.va;
@@ -1240,13 +1232,14 @@ static void encode_g13_fragment(uint8_t *cmd, uint8_t *stream, uint64_t cmd_va, 
     uint64_t rgn_size = (uint64_t)tile->params.rgn_size;
     uint64_t usc_base = (gs->usc_base != 0u) ? gs->usc_base : G14V27_DEFAULT_USC_BASE;
     uint32_t tile_counts = ((tile->tiles_y - 1u) << 12) | (tile->tiles_x - 1u);
+    int is_g13 = (bs->chip == NULL || bs->chip->hw_family == 4u);
 
     if (r->layers > 1u)
         tile_config |= 1u;
     if ((r->flags & AGXW_G17_RENDER_PROCESS_EMPTY_TILES) != 0u)
         tile_config |= 0x10000u;
 
-    /* RunFragmentG13V13_5 header (exact verified 27.2 G13G offsets) */
+    /* RunFragment header (0x00..0x80 identical across G13 / G14G / G14X) */
     st32(cmd, 0x00u, G14V27_CMD_RUN_FRAGMENT);
     st64(cmd, 0x04u, sequence);
     st32(cmd, 0x0cu, context);
@@ -1265,164 +1258,264 @@ static void encode_g13_fragment(uint8_t *cmd, uint8_t *stream, uint64_t cmd_va, 
     st32(cmd, 0x6cu, r->merge_upper_y);
     st64(cmd, 0x78u, (uint64_t)tile->tiles);
 
-    /* JobParameters1 G13 (0x80..0x3c8) */
-    st32(cmd, 0x080u, utile_cfg);
-    st64(cmd, 0x088u, r->background.resource_spec);
-    st64(cmd, 0x090u, (uint64_t)r->background.usc);
-    st64(cmd, 0x098u, r->multisample_control);
-    st64(cmd, 0x0a0u, r->scissor_base);
-    st64(cmd, 0x0a8u, r->depth_bias_base);
-    /* aux_fb_info at 0x0b0 (0x18 B) */
-    st32(cmd, 0x0b0u, isp_ctl);
-    st32(cmd, 0x0b8u, (uint32_t)r->width);
-    st32(cmd, 0x0bcu, (uint32_t)r->height);
-    st64(cmd, 0x0c0u, UINT64_C(0x100000));
-    st64(cmd, 0x0c8u, (uint64_t)r->depth_dimensions);
-    st64(cmd, 0x0d0u, r->occlusion_query_base);
-    st64(cmd, 0x0d8u, r->zls_control);
-    st64(cmd, 0x0e0u, r->depth.base);
-    st64(cmd, 0x0e8u, r->depth.base);
-    st64(cmd, 0x0f0u, r->stencil.base);
-    st64(cmd, 0x0f8u, r->stencil.base);
-    st64(cmd, 0x100u, (uint64_t)r->depth.stride);
-    st64(cmd, 0x108u, (uint64_t)r->depth.stride);
-    st64(cmd, 0x110u, (uint64_t)r->stencil.stride);
-    st64(cmd, 0x118u, (uint64_t)r->stencil.stride);
-    st64(cmd, 0x120u, r->depth.compression_base);
-    st64(cmd, 0x128u, (uint64_t)r->depth.compression_stride);
-    st64(cmd, 0x130u, r->depth.compression_base);
-    st64(cmd, 0x138u, (uint64_t)r->depth.compression_stride);
-    st64(cmd, 0x140u, r->stencil.compression_base);
-    st64(cmd, 0x148u, (uint64_t)r->stencil.compression_stride);
-    st64(cmd, 0x150u, r->stencil.compression_base);
-    st64(cmd, 0x158u, (uint64_t)r->stencil.compression_stride);
-    st64(cmd, 0x160u, tilemap_va);
-    st64(cmd, 0x168u, layermeta_va);
-    st64(cmd, 0x170u, (4u * rgn_size) << 24);
-    st64(cmd, 0x178u, heapmeta_va);
-    st64(cmd, 0x180u, tile_config);
-    st64(cmd, 0x188u, aux_fb_va);
-    st64(cmd, 0x1c0u, usc_base);
-    st64(cmd, 0x1c8u, 0x8c60u);
-    st32(cmd, 0x1d0u, r->fragment_helper.binary);
-    st64(cmd, 0x1d8u, r->fragment_helper.data);
-    st64(cmd, 0x1e0u, 0x1cu);
-
-    /* JobParameters2 (0x3c8..0x4b8) */
-    st32(cmd, 0x3c8u, (uint32_t)r->end_of_tile.resource_spec);
-    st32(cmd, 0x3ccu, r->end_of_tile.usc);
-    st32(cmd, 0x3d8u, r->merge_upper_x);
-    st32(cmd, 0x3dcu, r->merge_upper_y);
-    st16(cmd, 0x3e8u, (uint16_t)tile->utiles_per_mtile_y);
-    st16(cmd, 0x3eau, (uint16_t)tile->utiles_per_mtile_x);
-    st32(cmd, 0x3f0u, tile_counts);
-    st32(cmd, 0x3f4u, tile->tib_blocks);
-    st32(cmd, 0x3f8u, r->depth_clear);
-    st32(cmd, 0x3fcu, r->stencil_clear | 0x400u); /* G13 requires | 0x400 */
-    st32(cmd, 0x404u, 1u);
-    st32(cmd, 0x408u, r->fragment_helper.config);
-    st32(cmd, 0x40cu, 0u); /* buffer slot 0 */
-
-    /* JobParameters3 (0x4b8..0x770) */
-    st64(cmd, 0x4b8u, r->depth_bias_base);
-    st64(cmd, 0x4c8u, r->scissor_base);
-    st64(cmd, 0x4d8u, r->occlusion_query_base);
-    st64(cmd, 0x610u, r->partial_background.resource_spec);
-    st64(cmd, 0x618u, (uint64_t)r->partial_background.usc);
-    st64(cmd, 0x640u, r->partial_background.resource_spec);
-    st64(cmd, 0x648u, (uint64_t)r->partial_background.usc);
-    st64(cmd, 0x650u, r->zls_control);
-    st64(cmd, 0x658u, 0u); /* G13: unk_290 = 0 */
-    st64(cmd, 0x660u, r->depth.base);
-    st64(cmd, 0x668u, (uint64_t)r->depth.stride);
-    st64(cmd, 0x670u, (uint64_t)r->depth.compression_stride);
-    st64(cmd, 0x678u, r->depth.base);
-    st64(cmd, 0x680u, r->depth.base);
-    st64(cmd, 0x688u, r->depth.compression_base);
-    st64(cmd, 0x690u, r->stencil.base);
-    st64(cmd, 0x698u, (uint64_t)r->stencil.stride);
-    st64(cmd, 0x6a0u, (uint64_t)r->stencil.compression_stride);
-    st64(cmd, 0x6a8u, r->stencil.base);
-    st64(cmd, 0x6b0u, r->stencil.base);
-    st64(cmd, 0x6b8u, r->stencil.compression_base);
-    st32(cmd, 0x6d0u, tile->tib_blocks);
-    /* aux_fb_info at 0x6d8 (0x18 B) */
-    st32(cmd, 0x6d8u, isp_ctl);
-    st32(cmd, 0x6e0u, (uint32_t)r->width);
-    st32(cmd, 0x6e4u, (uint32_t)r->height);
-    st64(cmd, 0x6e8u, UINT64_C(0x100000));
-    st64(cmd, 0x6f0u, tile_config);
-    /* unk_partial_eot at 0x700 (+0xc=rsrc, +0x14=usc) & partial_eot at 0x720 */
-    st32(cmd, 0x70cu, (uint32_t)r->partial_end_of_tile.resource_spec);
-    st32(cmd, 0x714u, r->partial_end_of_tile.usc);
-    st32(cmd, 0x72cu, (uint32_t)r->partial_end_of_tile.resource_spec);
-    st32(cmd, 0x734u, r->partial_end_of_tile.usc);
-    st32(cmd, 0x740u, r->depth_clear);
-    st32(cmd, 0x744u, r->stencil_clear);
-    st32(cmd, 0x748u, (uint32_t)r->sample_size);
-    st64(cmd, 0x768u, (uint64_t)r->depth_dimensions);
-
-    /* Tail & JobMeta (0x770..0x9b0) */
-    st32(cmd, 0x8a8u, UINT32_MAX); /* encoder_params.unk_mask */
-    st64(cmd, 0x8bcu, r->sampler_heap);
-    st32(cmd, 0x8c4u, (uint32_t)r->sampler_count);
-    st32(cmd, 0x8c8u, (uint32_t)r->sampler_count);
-    st32(cmd, 0x8ccu, (r->flags & AGXW_G17_RENDER_PROCESS_EMPTY_TILES) != 0u ? 1u : 0u);
-    st32(cmd, 0x8d0u, 1u); /* no_clear_pipeline_textures */
-    st64(cmd, 0x8e8u, q_stamp_va);
-    st64(cmd, 0x8f0u, q_fw_stamp_va);
-    st32(cmd, 0x8f8u, stamp_value);
-    st32(cmd, 0x8fcu, q->event_slot);
-    st32(cmd, 0x904u, 1u); /* flush_stamps = 1 */
-    st64(cmd, 0x928u, 1u); /* unk_buf_10 */
-    st64(cmd, 0x938u, ts_va);
-    st64(cmd, 0x940u, ts_va + 8u);
-    st64(cmd, 0x948u, 0u);
-    st64(cmd, 0x950u, 0u);
-
-    /* Microsequence: StartFragment (0x1b4) + TS (0x4c) + Wait (4) + TS (0x4c) + Fin (0xbc) + End */
+    if (is_x)
     {
-        const size_t first = G14V27_FRAG_START_BYTES;   /* 0x1b4 */
-        const size_t wait = first + G14V27_CP_TS_BYTES; /* 0x200 */
-        const size_t second = wait + 4u;                /* 0x204 */
-        const size_t fin = second + G14V27_CP_TS_BYTES; /* 0x250 */
-        const size_t end = fin + G14V27_FRAG_FIN_BYTES; /* 0x30c */
-        uint64_t cmd_time = cmd_va + 0x930u;
-        uint64_t ts_ptrs = cmd_va + 0x938u;
-        uint64_t int0 = cmd_va + 0x980u;
-        uint64_t int1 = cmd_va + 0x89cu;
-        uint64_t busy_va = cmd_va + 0x888u;
-        uint64_t pointee_va = cmd_va + 0x8d8u;
-        uint64_t flag_va = cmd_va + 0x8dcu;
-        uint64_t flag758_va = cmd_va + 0x770u;
-        uint64_t unk0_va = cmd_va + 0x918u;
+        /* G14X (T6020/T6021/T6022): 71-register 3D list at +0x80 (g14_v27_2_render.rs:1374) */
+        uint64_t isp_mtile_sz =
+            (uint64_t)tile->utiles_per_mtile_y | ((uint64_t)tile->utiles_per_mtile_x << 16);
+        uint64_t user_buf = (scratch_va + RSCRATCH_USER_BUF_OFF) & UINT64_C(0xfffffffff0);
+        uint64_t frg_tilecfg = UINT64_C(0x36011) |
+                               ((r->layers > 1u) ? UINT64_C(0x100000000) : 0u) |
+                               UINT64_C(0x2000000000) |
+                               (((uint64_t)utile_cfg & UINT64_C(0xf000)) << 28) |
+                               ((uint64_t)(tile->tiles_x - 1u) << 44) |
+                               ((uint64_t)(tile->tiles_y - 1u) << 53);
+        uint64_t val[71];
+        uint32_t i = 0u;
+        val[i++] = 1u;
+        val[i++] = (uint64_t)utile_cfg;
+        val[i++] = (uint64_t)(uint32_t)r->end_of_tile.resource_spec;
+        val[i++] = (uint64_t)r->end_of_tile.usc;
+        val[i++] = r->background.resource_spec;
+        val[i++] = (uint64_t)r->background.usc;
+        val[i++] = (uint64_t)r->merge_upper_x;
+        val[i++] = (uint64_t)r->merge_upper_y;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = r->multisample_control;
+        val[i++] = isp_mtile_sz;
+        val[i++] = isp_mtile_sz;
+        val[i++] = (uint64_t)tile_counts;
+        val[i++] = heapmeta_va;
+        val[i++] = r->scissor_base;
+        val[i++] = r->depth_bias_base;
+        val[i++] = (uint64_t)isp_ctl;
+        val[i++] = ((uint64_t)r->height << 32) | (uint64_t)r->width;
+        val[i++] = UINT64_C(0x100000);
+        val[i++] = (uint64_t)tile->tib_blocks;
+        val[i++] = (uint64_t)r->depth_dimensions;
+        val[i++] = (uint64_t)r->depth_clear;
+        val[i++] = (uint64_t)r->stencil_clear;
+        val[i++] = r->occlusion_query_base;
+        val[i++] = r->zls_control;
+        val[i++] = UINT64_C(0x4040404);
+        val[i++] = 0u;
+        val[i++] = r->depth.base;
+        val[i++] = r->depth.base;
+        val[i++] = r->stencil.base;
+        val[i++] = r->stencil.base;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        val[i++] = (uint64_t)r->depth.stride;
+        val[i++] = (uint64_t)r->depth.stride;
+        val[i++] = (uint64_t)r->stencil.stride;
+        val[i++] = (uint64_t)r->stencil.stride;
+        val[i++] = r->depth.compression_base;
+        val[i++] = (uint64_t)r->depth.compression_stride;
+        val[i++] = r->depth.compression_base;
+        val[i++] = (uint64_t)r->depth.compression_stride;
+        val[i++] = r->stencil.compression_base;
+        val[i++] = (uint64_t)r->stencil.compression_stride;
+        val[i++] = r->stencil.compression_base;
+        val[i++] = (uint64_t)r->stencil.compression_stride;
+        val[i++] = tilemap_va;
+        val[i++] = layermeta_va;
+        val[i++] = (4u * rgn_size) << 24;
+        val[i++] = tile_config;
+        val[i++] = 0u;
+        val[i++] = (uint64_t)r->fragment_helper.binary;
+        val[i++] = r->fragment_helper.data;
+        val[i++] = (uint64_t)r->fragment_helper.config;
+        val[i++] = 0u;
+        val[i++] = usc_base;
+        val[i++] = 0u;
+        val[i++] = aux_fb_va;
+        val[i++] = aux_fb_va;
+        val[i++] = 0x1cu;
+        val[i++] = 0u;
+        val[i++] = frg_tilecfg;
+        val[i++] = 0u;
+        val[i++] = 0u; /* scene slot 0 */
+        val[i++] = user_buf;
+        val[i++] = 0u;
+        val[i++] = 0u;
+        encode_g14x_reg_list(cmd + G14V27_FRAG_REGS_OFF_G14X,
+                             cmd_va + G14V27_FRAG_REGS_OFF_G14X, g14x_frag_sel, val, i);
+    }
+    else
+    {
+        /* JobParameters1 & JobParameters2 (G13 vs G14G) */
+        size_t z_shift = is_g13 ? 0u : 0x10u;
+        size_t s_shift = is_g13 ? 0u : 0x30u;
+
+        st32(cmd, 0x080u, utile_cfg);
+        st64(cmd, 0x088u, r->background.resource_spec);
+        st64(cmd, 0x090u, (uint64_t)r->background.usc);
+        st64(cmd, 0x098u, r->multisample_control);
+        st64(cmd, 0x0a0u, r->scissor_base);
+        st64(cmd, 0x0a8u, r->depth_bias_base);
+        st32(cmd, 0x0b0u, isp_ctl);
+        st32(cmd, 0x0b8u, (uint32_t)r->width);
+        st32(cmd, 0x0bcu, (uint32_t)r->height);
+        st64(cmd, 0x0c0u, UINT64_C(0x100000));
+        st64(cmd, 0x0c8u, (uint64_t)r->depth_dimensions);
+        st64(cmd, 0x0d0u, r->occlusion_query_base);
+        st64(cmd, 0x0d8u, r->zls_control);
+        if (!is_g13)
+            st64(cmd, 0x0e0u, UINT64_C(0x4040404));
+        st64(cmd, 0x0e0u + z_shift, r->depth.base);
+        st64(cmd, 0x0e8u + z_shift, r->depth.base);
+        st64(cmd, 0x0f0u + z_shift, r->stencil.base);
+        st64(cmd, 0x0f8u + z_shift, r->stencil.base);
+        st64(cmd, 0x100u + s_shift, (uint64_t)r->depth.stride);
+        st64(cmd, 0x108u + s_shift, (uint64_t)r->depth.stride);
+        st64(cmd, 0x110u + s_shift, (uint64_t)r->stencil.stride);
+        st64(cmd, 0x118u + s_shift, (uint64_t)r->stencil.stride);
+        st64(cmd, 0x120u + s_shift, r->depth.compression_base);
+        st64(cmd, 0x128u + s_shift, (uint64_t)r->depth.compression_stride);
+        st64(cmd, 0x130u + s_shift, r->depth.compression_base);
+        st64(cmd, 0x138u + s_shift, (uint64_t)r->depth.compression_stride);
+        st64(cmd, 0x140u + s_shift, r->stencil.compression_base);
+        st64(cmd, 0x148u + s_shift, (uint64_t)r->stencil.compression_stride);
+        st64(cmd, 0x150u + s_shift, r->stencil.compression_base);
+        st64(cmd, 0x158u + s_shift, (uint64_t)r->stencil.compression_stride);
+        st64(cmd, 0x160u + s_shift, tilemap_va);
+        st64(cmd, 0x168u + s_shift, layermeta_va);
+        st64(cmd, 0x170u + s_shift, (4u * rgn_size) << 24);
+        st64(cmd, 0x178u + s_shift, heapmeta_va);
+        st64(cmd, 0x180u + s_shift, tile_config);
+        st64(cmd, 0x188u + s_shift, aux_fb_va);
+        st64(cmd, 0x1c0u + s_shift, usc_base);
+        st64(cmd, 0x1c8u + s_shift, 0x8c60u);
+        st32(cmd, 0x1d0u + s_shift, r->fragment_helper.binary);
+        st64(cmd, 0x1d8u + s_shift, r->fragment_helper.data);
+        st64(cmd, 0x1e0u + s_shift, 0x1cu);
+
+        st32(cmd, 0x3c8u, (uint32_t)r->end_of_tile.resource_spec);
+        st32(cmd, 0x3ccu, r->end_of_tile.usc);
+        st32(cmd, 0x3d8u, r->merge_upper_x);
+        st32(cmd, 0x3dcu, r->merge_upper_y);
+        st16(cmd, 0x3e8u, (uint16_t)tile->utiles_per_mtile_y);
+        st16(cmd, 0x3eau, (uint16_t)tile->utiles_per_mtile_x);
+        st32(cmd, 0x3f0u, tile_counts);
+        st32(cmd, 0x3f4u, tile->tib_blocks);
+        st32(cmd, 0x3f8u, r->depth_clear);
+        st32(cmd, 0x3fcu, is_g13 ? (r->stencil_clear | 0x400u) : r->stencil_clear);
+        st32(cmd, 0x404u, 1u);
+        st32(cmd, 0x408u, r->fragment_helper.config);
+        st32(cmd, 0x40cu, 0u);
+    }
+
+    /* JobParameters3 (0x4b8..0x770 on G14G; shifted by +0x2e8 on G14X) */
+    st64(cmd, 0x4b8u + tsh, r->depth_bias_base);
+    st64(cmd, 0x4c8u + tsh, r->scissor_base);
+    st64(cmd, 0x4d8u + tsh, r->occlusion_query_base);
+    st64(cmd, 0x610u + tsh, r->partial_background.resource_spec);
+    st64(cmd, 0x618u + tsh, (uint64_t)r->partial_background.usc);
+    st64(cmd, 0x640u + tsh, r->partial_background.resource_spec);
+    st64(cmd, 0x648u + tsh, (uint64_t)r->partial_background.usc);
+    st64(cmd, 0x650u + tsh, r->zls_control);
+    st64(cmd, 0x658u + tsh, is_g13 ? 0u : UINT64_C(0x4040404));
+    st64(cmd, 0x660u + tsh, r->depth.base);
+    st64(cmd, 0x668u + tsh, (uint64_t)r->depth.stride);
+    st64(cmd, 0x670u + tsh, (uint64_t)r->depth.compression_stride);
+    st64(cmd, 0x678u + tsh, r->depth.base);
+    st64(cmd, 0x680u + tsh, r->depth.base);
+    st64(cmd, 0x688u + tsh, r->depth.compression_base);
+    st64(cmd, 0x690u + tsh, r->stencil.base);
+    st64(cmd, 0x698u + tsh, (uint64_t)r->stencil.stride);
+    st64(cmd, 0x6a0u + tsh, (uint64_t)r->stencil.compression_stride);
+    st64(cmd, 0x6a8u + tsh, r->stencil.base);
+    st64(cmd, 0x6b0u + tsh, r->stencil.base);
+    st64(cmd, 0x6b8u + tsh, r->stencil.compression_base);
+    st32(cmd, 0x6d0u + tsh, tile->tib_blocks);
+    st32(cmd, 0x6d8u + tsh, isp_ctl);
+    st32(cmd, 0x6e0u + tsh, (uint32_t)r->width);
+    st32(cmd, 0x6e4u + tsh, (uint32_t)r->height);
+    st64(cmd, 0x6e8u + tsh, UINT64_C(0x100000));
+    st64(cmd, 0x6f0u + tsh, tile_config);
+    st32(cmd, 0x70cu + tsh, (uint32_t)r->partial_end_of_tile.resource_spec);
+    st32(cmd, 0x714u + tsh, r->partial_end_of_tile.usc);
+    st32(cmd, 0x72cu + tsh, (uint32_t)r->partial_end_of_tile.resource_spec);
+    st32(cmd, 0x734u + tsh, r->partial_end_of_tile.usc);
+    st32(cmd, 0x740u + tsh, r->depth_clear);
+    st32(cmd, 0x744u + tsh, r->stencil_clear);
+    st32(cmd, 0x748u + tsh, (uint32_t)r->sample_size);
+    st64(cmd, 0x768u + tsh, (uint64_t)r->depth_dimensions);
+
+    /* Tail & JobMeta (0x770..0x9b0 on G14G; shifted by +0x2e8 on G14X) */
+    st32(cmd, 0x8a8u + tsh, UINT32_MAX); /* encoder_params.unk_mask */
+    st64(cmd, 0x8bcu + tsh, r->sampler_heap);
+    st32(cmd, 0x8c4u + tsh, (uint32_t)r->sampler_count);
+    st32(cmd, 0x8c8u + tsh, (r->sampler_count != 0u) ? ((uint32_t)r->sampler_count + 1u) : 0u);
+    st32(cmd, 0x8ccu + tsh, (r->flags & AGXW_G17_RENDER_PROCESS_EMPTY_TILES) != 0u ? 1u : 0u);
+    st32(cmd, 0x8d0u + tsh, 1u); /* no_clear_pipeline_textures */
+    st64(cmd, 0x8e8u + tsh, q_stamp_va);
+    st64(cmd, 0x8f0u + tsh, q_fw_stamp_va);
+    st32(cmd, 0x8f8u + tsh, stamp_value);
+    st32(cmd, 0x8fcu + tsh, q->event_slot);
+    st32(cmd, 0x904u + tsh, 1u); /* flush_stamps = 1 */
+    st64(cmd, 0x928u + tsh, 1u); /* unk_buf_10 */
+    st64(cmd, 0x938u + tsh, ts_va);
+    st64(cmd, 0x940u + tsh, ts_va + 8u);
+    st64(cmd, 0x948u + tsh, 0u);
+    st64(cmd, 0x950u + tsh, 0u);
+
+    /* Microsequence: StartFragment (0x1b4 / 0x1bc) + TS + Wait + TS + Fin (0xbc) + End */
+    {
+        const size_t first = is_x ? G14V27_FRAG_START_BYTES_G14X : G14V27_FRAG_START_BYTES;
+        const size_t wait = first + G14V27_CP_TS_BYTES;
+        const size_t second = wait + 4u;
+        const size_t fin = second + G14V27_CP_TS_BYTES;
+        const size_t end = fin + G14V27_FRAG_FIN_BYTES;
+        uint64_t cmd_time = cmd_va + 0x930u + tsh;
+        uint64_t ts_ptrs = cmd_va + 0x938u + tsh;
+        uint64_t int0 = cmd_va + 0x980u + tsh;
+        uint64_t int1 = cmd_va + 0x89cu + tsh;
+        uint64_t busy_va = cmd_va + 0x888u + tsh;
+        uint64_t pointee_va = cmd_va + 0x8d8u + tsh;
+        uint64_t flag_va = cmd_va + 0x8dcu + tsh;
+        uint64_t flag758_va = cmd_va + 0x770u + tsh;
+        uint64_t unk0_va = cmd_va + 0x918u + tsh;
+        uint64_t scene_frag_off = G14V27_SCENE_FRAG_WORD_OFF + (is_x ? 0x10u : 0u);
 
         st32(stream, 0x000u, G14V27_OP_START_FRAGMENT);
-        st64(stream, 0x004u, cmd_va + G14V27_FRAG_JP2_OFF);
-        st64(stream, 0x00cu, cmd_va + G14V27_FRAG_JP1_OFF);
-        st64(stream, 0x014u, scene_va);
-        st64(stream, 0x01cu, frag_state);
-        st64(stream, 0x024u, busy_va);
-        st64(stream, 0x02cu, scene_va + G14V27_SCENE_FRAG_WORD_OFF);
-        st64(stream, 0x034u, pointee_va);
-        st64(stream, 0x03cu, flag_va);
-        st64(stream, 0x044u, q->queue.va);
-        st64(stream, 0x04cu, cmd_va);
-        st32(stream, 0x054u, context);
-        st32(stream, 0x058u, 1u);
-        st32(stream, 0x060u, 0u); /* buffer slot 0 */
-        st32(stream, 0x064u, 0u); /* sync_grow */
-        st32(stream, 0x068u, 0u); /* event_seq */
-        st32(stream, 0x06cu, 0u); /* evctl_index */
-        st64(stream, 0x074u, flag758_va);
-        st64(stream, 0x07cu, unk0_va);
-        st64(stream, 0x098u, 0u); /* uuid */
-        st32(stream, 0x1a0u, 0u); /* attachment count */
-        st64(stream, 0x1a8u, sequence);
-        st32(stream, 0x1b0u, q->event_slot);
+        if (is_x)
+        {
+            st64(stream, 0x014u, cmd_va + G14V27_FRAG_REGS_OFF_G14X);
+        }
+        else
+        {
+            st64(stream, 0x004u, cmd_va + G14V27_FRAG_JP2_OFF);
+            st64(stream, 0x00cu, cmd_va + G14V27_FRAG_JP1_OFF);
+        }
+        st64(stream, 0x014u + ssh, scene_va);
+        st64(stream, 0x01cu + ssh, frag_state);
+        st64(stream, 0x024u + ssh, busy_va);
+        st64(stream, 0x02cu + ssh, scene_va + scene_frag_off);
+        st64(stream, 0x034u + ssh, pointee_va);
+        st64(stream, 0x03cu + ssh, flag_va);
+        st64(stream, 0x044u + ssh, q->queue.va);
+        st64(stream, 0x04cu + ssh, cmd_va);
+        st32(stream, 0x054u + ssh, context);
+        st32(stream, 0x058u + ssh, 1u);
+        st32(stream, 0x060u + ssh, 0u); /* buffer slot 0 */
+        st32(stream, 0x064u + ssh, 0u); /* sync_grow */
+        st32(stream, 0x068u + ssh, 0u); /* event_seq */
+        st32(stream, 0x06cu + ssh, 0u); /* evctl_index */
+        st64(stream, 0x074u + ssh, flag758_va);
+        st64(stream, 0x07cu + ssh, unk0_va);
+        st64(stream, 0x098u + ssh, 0u); /* uuid */
+        st32(stream, 0x1a0u + ssh, 0u); /* attachment count */
+        st64(stream, 0x1a8u + ssh, sequence);
+        st32(stream, 0x1b0u + ssh, q->event_slot);
 
         encode_timestamp_op(stream, first, 1, q->queue.va, cmd_time, ts_ptrs, int0, int1);
-        st32(stream, wait, G14V27_WAIT_FRAGMENT);
+        st32(stream, wait, is_x ? 1u : G14V27_WAIT_FRAGMENT);
         encode_timestamp_op(stream, second, 0, q->queue.va, cmd_time, ts_ptrs, int0, int1);
 
         st32(stream, fin + 0x00u, G14V27_OP_FINALIZE_FRAGMENT);
@@ -1442,7 +1535,7 @@ static void encode_g13_fragment(uint8_t *cmd, uint8_t *stream, uint64_t cmd_va, 
         st64(stream, fin + 0x64u, flag758_va);
         st32(stream, fin + 0x98u, (uint32_t)(-(int32_t)fin));
         stream[fin + 0x9cu] = 0u;
-        st64(stream, fin + 0xadu, cmd_va + 0x970u);
+        st64(stream, fin + 0xadu, cmd_va + 0x970u + tsh);
         st32(stream, fin + 0xb5u, q->event_slot);
         st32(stream, end, G14V27_OP_STREAM_END);
     }
@@ -1529,12 +1622,27 @@ static int open_common(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
     clean_poc(boot, gs->pb_stats.buf.cpu, 0x40u);
     write_render_info(boot, gs);
 
-    for (k = 0u; k < G14V27_RENDER_UNITS; k++)
     {
-        st = agxw_g14_v27_2_boot_alloc_fw(boot, G14V27_ARENA_SHARED, G14V27_SCENE_BYTES,
-                                          G14V27_PROT_FW_SHARED_RW, &gs->render[k].scene27);
-        if (st != 0)
-            return AGXW_G17_JOB_ERR_ALLOCATION;
+        const struct agxw_g14v27_boot_state *bs =
+            (const struct agxw_g14v27_boot_state *)boot->g14;
+        int is_x = g14j_is_x(bs);
+        uint32_t scene_bytes = is_x ? G14V27_SCENE_BYTES_G14X : G14V27_SCENE_BYTES;
+        for (k = 0u; k < G14V27_RENDER_UNITS; k++)
+        {
+            st = agxw_g14_v27_2_boot_alloc_fw(boot, G14V27_ARENA_SHARED, scene_bytes,
+                                              G14V27_PROT_FW_SHARED_RW, &gs->render[k].scene27);
+            if (st != 0)
+                return AGXW_G17_JOB_ERR_ALLOCATION;
+            if (is_x)
+            {
+                st = agxw_g14_v27_2_boot_alloc_fw(boot, G14V27_ARENA_GPU,
+                                                  G14V27_CONTROL_WORD_BYTES,
+                                                  G14V27_PROT_GPU_FW_SHARED_RW,
+                                                  &gs->render[k].control_word);
+                if (st != 0)
+                    return AGXW_G17_JOB_ERR_ALLOCATION;
+            }
+        }
     }
 
     if (agxw_g14_v27_2_boot_mirror_l2(boot) != 0)
@@ -1563,17 +1671,26 @@ static int open_common(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
         ru->tilemap_chunks = 1u;
         ru->clean = 1u;
     }
-    for (k = 0u; k < G14V27_COMPUTE_UNITS; k++)
     {
-        struct g14v27_compute_unit *cu = &gs->compute[k];
-        st = register_user_obj(job, gs, &cu->preempt, AGXW_G17_JOB_MEM_COMPUTE, VA_CPREEMPT(k),
-                               G14V27_CPREEMPT_BYTES);
-        if (st != 0)
+        const struct agxw_g14v27_boot_state *bs =
+            (const struct agxw_g14v27_boot_state *)boot->g14;
+        uint64_t cp_preempt_bytes =
+            (bs->chip != NULL) ? align_page((uint64_t)bs->chip->compute_preempt1_size + 0x4000u)
+                               : G14V27_CPREEMPT_BYTES;
+        if (cp_preempt_bytes < G14V27_CPREEMPT_BYTES)
+            cp_preempt_bytes = G14V27_CPREEMPT_BYTES;
+        for (k = 0u; k < G14V27_COMPUTE_UNITS; k++)
         {
-            agxw_kernel_uat_batch_end(vm->mapper);
-            return st;
+            struct g14v27_compute_unit *cu = &gs->compute[k];
+            st = register_user_obj(job, gs, &cu->preempt, AGXW_G17_JOB_MEM_COMPUTE, VA_CPREEMPT(k),
+                                   cp_preempt_bytes);
+            if (st != 0)
+            {
+                agxw_kernel_uat_batch_end(vm->mapper);
+                return st;
+            }
+            cu->scrubbed = 1u;
         }
-        cu->scrubbed = 1u;
     }
     agxw_kernel_uat_batch_end(vm->mapper);
 
@@ -1899,7 +2016,7 @@ int agxw_g14_v27_2_job_submit(struct agxw_g17_job *job, const void *command, siz
         if (!gs->has_cached_render)
             return AGXW_G17_JOB_ERR_STATE;
         cmd = gs->cached_render;
-        if (g14v27_compute_tiling(&cmd, &tile) != 0)
+        if (g14v27_compute_tiling(&cmd, 1u, &tile) != 0)
             return AGXW_G17_JOB_ERR_TRANSLATE;
     }
 
@@ -1950,11 +2067,22 @@ int agxw_g14_v27_2_job_submit(struct agxw_g17_job *job, const void *command, siz
     if (!ru->clean || (ru->last_ttb0 != 0u && ru->last_ttb0 != job->vm_ttb[0]))
         scrub_render_unit(job->boot, ru);
 
-    /* Populate 27.2 scene record (+0x18 user_buffer, +0x30 stats). */
-    memset(ru->scene27.buf.cpu, 0, G14V27_SCENE_BYTES);
-    st64(ru->scene27.buf.cpu, G14V27_SCENE_USER_BUF_OFF, ru->scratch.va + RSCRATCH_USER_BUF_OFF);
-    st64(ru->scene27.buf.cpu, G14V27_SCENE_STATS_OFF, gs->pb_stats.va);
-    clean_poc(job->boot, ru->scene27.buf.cpu, G14V27_SCENE_BYTES);
+    /* Populate 27.2 scene record (G14X shifts +0x10 and puts control_word VA at +0x0/+0x8). */
+    {
+        int is_x = g14j_is_x(bs);
+        size_t s_sh = is_x ? 0x10u : 0u;
+        uint32_t s_sz = is_x ? G14V27_SCENE_BYTES_G14X : G14V27_SCENE_BYTES;
+        memset(ru->scene27.buf.cpu, 0, s_sz);
+        if (is_x)
+        {
+            st64(ru->scene27.buf.cpu, 0x00u, ru->control_word.va);
+            st64(ru->scene27.buf.cpu, 0x08u, ru->control_word.va);
+        }
+        st64(ru->scene27.buf.cpu, G14V27_SCENE_USER_BUF_OFF + s_sh,
+             ru->scratch.va + RSCRATCH_USER_BUF_OFF);
+        st64(ru->scene27.buf.cpu, G14V27_SCENE_STATS_OFF + s_sh, gs->pb_stats.va);
+        clean_poc(job->boot, ru->scene27.buf.cpu, s_sz);
+    }
 
     /* Allocate next stamps (step 0x100, matching Linux EventValue::next). */
     bs->queues[G14V27_DM_TILER].stamp_cur += G14V27_STAMP_STEP;
@@ -2169,6 +2297,9 @@ int agxw_g14_v27_2_job_submit_compute(struct agxw_g17_job *job, const void *payl
     desc.cdm_end = cmd.control_stream_end;
     desc.usc_base = (gs->usc_base != 0u) ? gs->usc_base : G14V27_DEFAULT_USC_BASE;
     desc.preempt_va = cu->preempt.va;
+    desc.preempt1_size = (bs->chip != NULL) ? bs->chip->compute_preempt1_size
+                                            : G14V27_COMPUTE_PREEMPT1_SIZE;
+    desc.is_g14x = (bs->chip != NULL) ? bs->chip->is_g14x : 0u;
     desc.helper_binary = cmd.helper.binary;
     desc.helper_data = cmd.helper.data;
     desc.helper_config = cmd.helper.config;
@@ -2799,7 +2930,7 @@ int agxw_g14_v27_2_job_can_pipeline(const struct agxw_g17_job *job, const void *
     return gs->pb_initialized != 0u && gs->pb_blocks == gs->pb_published_blocks &&
            gs->cp_inflight_count == 0u && gs->order_count > 0u &&
            gs->order_count < G14V27_ORDER_RING && gs->inflight_count < limit &&
-           gs->draw_ordinal < 0x00fffeffu;
+           gs->draw_ordinal < 0xfffffeffu;
 }
 
 int agxw_g14_v27_2_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, const void *payload,
@@ -2815,7 +2946,7 @@ int agxw_g14_v27_2_job_can_pipeline_compute_cmd(const struct agxw_g17_job *job, 
     /* Serialize compute against active renders; pipeline compute-to-compute on CP queue. */
     return gs->inflight_count == 0u && gs->order_count > 0u &&
            gs->order_count < G14V27_ORDER_RING && gs->cp_inflight_count < G14V27_COMPUTE_UNITS &&
-           gs->compute_ordinal < 0x00fffeffu;
+           gs->compute_ordinal < 0xfffffeffu;
 }
 
 int agxw_g14_v27_2_job_can_pipeline_compute(const struct agxw_g17_job *job)
@@ -2893,23 +3024,12 @@ int agxw_g14_v27_2_job_read_timestamps(const struct agxw_g17_job *job, uint32_t 
 {
     const struct agxw_g14v27_job_state *gs =
         (job != NULL) ? (const struct agxw_g14v27_job_state *)job->g14 : NULL;
-    uint32_t ri;
-    if (job == NULL || gs == NULL || generation == 0u)
+    if (job == NULL || gs == NULL)
         return 0;
-    ri = generation & 63u;
-    if (gs->r_ts_cache[ri].gen == generation)
-    {
-        if (ta_start != NULL)
-            *ta_start = gs->r_ts_cache[ri].ts[0];
-        if (ta_end != NULL)
-            *ta_end = gs->r_ts_cache[ri].ts[1];
-        if (frag_start != NULL)
-            *frag_start = gs->r_ts_cache[ri].ts[2];
-        if (frag_end != NULL)
-            *frag_end = gs->r_ts_cache[ri].ts[3];
-        return 1;
-    }
-    return 0;
+    return agxw_job_read_ts_ring4(gs->r_ts_cache, sizeof(gs->r_ts_cache[0]), 63u,
+                                  offsetof(struct g14v27_r_ts_entry, gen),
+                                  offsetof(struct g14v27_r_ts_entry, ts), generation,
+                                  ta_start, ta_end, frag_start, frag_end);
 }
 
 int agxw_g14_v27_2_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_t generation,
@@ -2917,19 +3037,12 @@ int agxw_g14_v27_2_job_read_compute_timestamps(const struct agxw_g17_job *job, u
 {
     const struct agxw_g14v27_job_state *gs =
         (job != NULL) ? (const struct agxw_g14v27_job_state *)job->g14 : NULL;
-    uint32_t ci;
-    if (job == NULL || gs == NULL || generation == 0u)
+    if (job == NULL || gs == NULL)
         return 0;
-    ci = generation & 63u;
-    if (gs->cp_ts_cache[ci].gen == generation)
-    {
-        if (start_out != NULL)
-            *start_out = gs->cp_ts_cache[ci].ts[0];
-        if (end_out != NULL)
-            *end_out = gs->cp_ts_cache[ci].ts[1];
-        return 1;
-    }
-    return 0;
+    return agxw_job_read_ts_ring2(gs->cp_ts_cache, sizeof(gs->cp_ts_cache[0]), 63u,
+                                  offsetof(struct g14v27_cp_ts_entry, gen),
+                                  offsetof(struct g14v27_cp_ts_entry, ts), generation,
+                                  start_out, end_out);
 }
 
 int agxw_g14_v27_2_job_handoff_ready(struct agxw_g17_job *job)
@@ -2943,12 +3056,9 @@ uint32_t agxw_g14_v27_2_job_collect_objects(struct agxw_g17_job *job,
 {
     struct agxw_g14v27_job_state *gs =
         (job != NULL) ? (struct agxw_g14v27_job_state *)job->g14 : NULL;
-    if (job == NULL || gs == NULL || out == NULL || gs->all_object_count == 0u ||
-        gs->all_object_count > capacity)
+    if (job == NULL || gs == NULL)
         return 0u;
-    for (uint32_t i = 0u; i < gs->all_object_count; i++)
-        out[i] = gs->all_objects[i];
-    return gs->all_object_count;
+    return agxw_job_collect_object_ptrs(gs->all_objects, gs->all_object_count, out, capacity, 1);
 }
 
 int agxw_g14_v27_2_job_scrub(struct agxw_g17_job *job)
@@ -3007,17 +3117,7 @@ int agxw_g14_v27_2_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17
     }
     agxw_kernel_uat_batch_end(vm->mapper);
 
-    job->vm = vm->mapper;
-    job->vm_ttb[0] = vm->ttb0;
-    job->vm_ttb[1] = vm->ttb1;
-    job->trace.ttbat[0] = vm->ttb0;
-    job->trace.ttbat[1] = vm->ttb1;
-    job->handoffs++;
-    job->needs_command = 1u;
-    job->scrubbed = 0u;
-    job->handoff_detail = 0u;
-    mem_barrier(job->boot);
-    agxw_g17_boot_invalidate_asid(job->boot, job->context);
+    agxw_job_rebind_commit_vm(job, vm, 0, 1, 1, 1);
     return 0;
 }
 
@@ -3056,20 +3156,7 @@ int agxw_g14_v27_2_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_
         }
     }
 
-    job->vm = vm->mapper;
-    job->vm_ttb[0] = vm->ttb0;
-    job->vm_ttb[1] = vm->ttb1;
-    job->trace.ttbat[0] = vm->ttb0;
-    job->trace.ttbat[1] = vm->ttb1;
-    job->handoffs++;
-    job->needs_command = 1u;
-    job->scrubbed = 0u;
-    job->handoff_detail = 0u;
-    if (mapped_extra)
-    {
-        mem_barrier(job->boot);
-        agxw_g17_boot_invalidate_asid(job->boot, job->context);
-    }
+    agxw_job_rebind_commit_vm(job, vm, 0, 1, 1, mapped_extra);
     return 0;
 }
 

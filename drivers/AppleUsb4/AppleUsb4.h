@@ -13,6 +13,13 @@
 
 #define APPLE_USB4_TAG '4BsU'
 
+/* Adaptive hotplug / link management poll cadences (one-shot self-rearming timer) */
+#define APPLE_USB4_POLL_BURST_MS     50u    /* follow-up after XDomain/TBIP Ring 0 RX burst */
+#define APPLE_USB4_POLL_FAST_MS      200u   /* active bring-up / XDomain / TBIP */
+#define APPLE_USB4_POLL_ACTIVE_MS    500u   /* steady-state downstream tunnels (TUNNELS_UP) */
+#define APPLE_USB4_POLL_IDLE_MS      1000u  /* all ports OFF / idle hotplug watch */
+#define APPLE_USB4_POLL_COALESCE_MS  20u    /* WDF timer coalescing tolerance */
+
 /* Apple DART page size & NHI control/data ring sizes */
 #define USB4_DART_PAGE_SIZE      0x4000u  /* 16 KiB */
 #define USB4_DMA_IOVA_BASE       0x10000004000ULL /* Inside dart-acio vm-base 0x100_0000_0000 */
@@ -135,6 +142,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
     BOOLEAN         DartActive;
     BOOLEAN         RtkitActive;
     BOOLEAN         CioResetDone;
+    BOOLEAN         CpuRunning;
     BOOLEAN         Powered;
 
     /* Runtime state & telemetry */
@@ -172,6 +180,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
 
     uint32_t        PeerPresent;
     uint32_t        PeerIsXDomain;
+    BOOLEAN         BondAttempted;
     uint16_t        PeerVendorId;
     uint16_t        PeerDeviceId;
     uint8_t         PeerMaxPort;
@@ -179,6 +188,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint8_t         PeerUpLanePort;
     uint8_t         PeerUsb3UpPort;
     uint8_t         PeerPcieUpPort;
+    uint32_t        LocalDomainUuid[4];
     uint32_t        PeerUuid[4];
 
     uint32_t        Usb3TunnelActive;
@@ -208,6 +218,8 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint32_t        XDomainPeerPropsLen;
     uint32_t        XDomainPeerProps[512];
     uint32_t        XDomainPropsRetries;
+    uint32_t        XDomainPropGen;
+    BOOLEAN         XDomainRxActivity;
     BOOLEAN         PeerHasNetwork;
     uint32_t        PeerPrtcstns;
 
@@ -221,6 +233,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
     BOOLEAN         TbIpLoginSent;
     BOOLEAN         TbIpLoginReceived;
     uint64_t        LastTbIpLoginUs;
+    uint64_t        TbIpHalfOpenSinceUs;
     uint64_t        LastXdpPropsReqUs;
     uint32_t        TbIpLoginRxCount;
     uint32_t        TbIpLoginRespRxCount;
@@ -239,15 +252,20 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint64_t        EthRxBytes;
     uint64_t        RxDrops;
 
+    BOOLEAN         PeerEnumerated;
+    volatile LONG   QuiesceGen;
     BOOLEAN         ManualOverride;
 } APPLE_USB4_PORT_STATE, *PAPPLE_USB4_PORT_STATE;
 
 typedef struct _APPLE_USB4_SOC_PROFILE {
     uint32_t    ChipId;
     const char *Name;
-    /* PMGR ATC{p}_CIO / ATC{p}_PCIE offsets within each 0x10-byte port stride */
+    /* PMGR ATC{p}_CIO / ATC{p}_PCIE and ATC{p}_CIO_PCIE / ATC{p}_CIO_USB layout */
+    ULONG       PmgrPortStride;
     ULONG       PmgrCioSubOff;
     ULONG       PmgrPcieSubOff;
+    ULONG       PmgrCioUsbSubOff;
+    uint32_t    PmgrPortSlot[APPLE_USB4_MAX_PORTS];
     /* CIO Reset register layout */
     uint32_t    CioResetReg;
     uint32_t    CioReqStride;
@@ -265,6 +283,11 @@ typedef struct _APPLE_USB4_SOC_PROFILE {
     BOOLEAN     StrictFwReadyCheck;   /* TRUE = abort immediately on M3_STAT BIT(31) assert */
     /* Per-port ACPI _CRS MMIO layout */
     BOOLEAN     HasAcioV1Layout;      /* TRUE = 16 mem/port (Pdf, Debug, Intr2Axi); FALSE = 14 mem/port */
+    /* T6050 (M5 Pro/Max) PMGR, reset, CPU run, and LSTX quirks */
+    BOOLEAN     IsT6050Pmgr;          /* Non-uniform AUSS/ATC_CIO/ATC_CIO_SUB offsets */
+    BOOLEAN     CioResetTwoPhase;     /* Wait for done assert then req|done clear (192 ms) */
+    BOOLEAN     CpuRunStore;          /* Plain store CPU_CTRL_RUN after reset, 0 on stop */
+    BOOLEAN     HoldLstxFromProbe;    /* Hold LSTX low as GPIO output while port is OFF */
 } APPLE_USB4_SOC_PROFILE, *PAPPLE_USB4_SOC_PROFILE;
 
 typedef struct _APPLE_USB4_DEVICE_CONTEXT {
@@ -272,6 +295,8 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     WDFWAITLOCK     Lock;
     WDFTIMER        PollTimer;
     WDFWORKITEM     PollWorkItem;
+    PVOID           DisplayStateHandle;
+    volatile LONG   DisplayOff;
     BOOLEAN         Stopping;
 
     /* Shared MMIO windows from ACPI (\_SB.USB4) */
@@ -282,9 +307,11 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     volatile uint8_t *AopGpioBase;     ULONG AopGpioLen;      /* Optional AOP GPIO from _CRS */
 
     BOOLEAN           HandoffValid;
+    APPLE_USB4_SOC_PROFILE        RuntimeProfile;
     const APPLE_USB4_SOC_PROFILE *Profile;
     uint32_t          ChipId;
     uint32_t          BoardId;
+    uint32_t          LocalDomainUuid[4];
     uint32_t          GuestPortMask;
     uint32_t          ProxyUsb4PortMask;
     uint32_t          HandoffSections;

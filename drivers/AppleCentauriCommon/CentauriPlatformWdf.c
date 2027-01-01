@@ -30,14 +30,25 @@ static BOOLEAN LeaseValid(CEN_PROVIDER_LEASE *Lease) {
         Lease==&Lease->Provider->Leases[Lease->Function-1] && Lease->Live;
 }
 static NTSTATUS Acquire(PVOID Context,WDFDEVICE Device,ULONG Function,PVOID *Lease) {
-    CEN_PLATFORM_PROVIDER *p=Context;NTSTATUS result;
+    CEN_PLATFORM_PROVIDER *p=Context;NTSTATUS result;BOOLEAN reuse=FALSE;
     if(!p || !Device || !Lease || Function<1 || Function>2)return STATUS_INVALID_PARAMETER;
     *Lease=NULL;
     if(WdfDeviceWdmGetPhysicalDevice(Device)!=p->RadioPdo[Function-1])return STATUS_NO_SUCH_DEVICE;
     WdfWaitLockAcquire(p->Lock,NULL);
     result=p->Closing?STATUS_DELETE_PENDING:Status(cen_core_acquire(&p->Core,Function));
     if(NT_SUCCESS(result)) {p->Leases[Function-1].Live=TRUE;*Lease=&p->Leases[Function-1];}
-    p->LastStatus=result;WdfWaitLockRelease(p->Lock);return result;
+    /* The firmware takes one IPC start per load, so a radio that is disabled and
+     * enabled, restarted or given a new driver cannot start again until the
+     * owner reloads the firmware. Without this it stayed at Code 10 until a
+     * reboot. This start still fails; the owner's restart enumerates both
+     * radios again. Any phase: a function that could not be quieted when its
+     * last driver left has put the core in CEN_FAILED, and only the owner's
+     * restart clears that too. A network key may have been staged: no crash
+     * capture. */
+    else reuse=!p->Closing && (p->Core.used&(1u<<Function))!=0;
+    p->LastStatus=result;WdfWaitLockRelease(p->Lock);
+    if(reuse && p->Recover)p->Recover(p->RecoverContext,Function,CEN_RECOVERY_REUSE,FALSE);
+    return result;
 }
 static NTSTATUS Allocate(PVOID Lease,SIZE_T Length,SIZE_T Alignment,CEN_DMA *Buffer) {
     CEN_PROVIDER_LEASE *l=Lease;CEN_PLATFORM_PROVIDER *p;struct cen_dma dma;NTSTATUS result;
@@ -88,6 +99,18 @@ static VOID RequestRecovery(PVOID Lease,ULONG Reason,BOOLEAN CaptureCrash) {
     if(p->Closing || !p->Recover)return;
     p->Recover(p->RecoverContext,l->Function,Reason,CaptureCrash);
 }
+static VOID RegisterStandby(PVOID Lease,BOOLEAN (*Quiet)(PVOID Context,BOOLEAN Enter),PVOID Context) {
+    CEN_PROVIDER_LEASE *l=Lease;CEN_PLATFORM_PROVIDER *p;
+    if(!LeaseValid(l))return;p=l->Provider;
+    if((p->Closing && Quiet) || !p->Standby)return;
+    p->Standby(p->StandbyContext,l->Function,Quiet,Context);
+}
+static BOOLEAN RegisterInterrupt(PVOID Lease,VOID (*Notify)(PVOID Context),PVOID Context) {
+    CEN_PROVIDER_LEASE *l=Lease;CEN_PLATFORM_PROVIDER *p;
+    if(!LeaseValid(l))return FALSE;p=l->Provider;
+    if((p->Closing && Notify) || !p->Interrupt)return FALSE;
+    return p->Interrupt(p->InterruptContext,l->Function,Notify,Context);
+}
 
 NTSTATUS CenPlatformProviderInitialize(CEN_PLATFORM_PROVIDER *p,WDFOBJECT Owner,WDFWAITLOCK Lock,
     const struct cen_host *Host,const struct cen_config *Config) {
@@ -96,6 +119,8 @@ NTSTATUS CenPlatformProviderInitialize(CEN_PLATFORM_PROVIDER *p,WDFOBJECT Owner,
     if(!p || !Owner || !Lock || p->Owner)
         return STATUS_INVALID_PARAMETER;
     /* Keep this context and the caller-owned transport alive even if boot fails. */
+    p->Closing=FALSE;p->AbandonedReferences=0;p->AbandonedLeases=0;
+    RtlZeroMemory(p->Leases,sizeof(p->Leases));RtlZeroMemory(&p->Core,sizeof(p->Core));
     p->Owner=Owner;p->Lock=Lock;p->OwnerHeld=TRUE;
     WdfObjectReference(Owner);
     for(i=0;i<2;i++){p->Leases[i].Provider=p;p->Leases[i].Function=i+1;}
@@ -128,10 +153,17 @@ NTSTATUS CenPlatformProviderDescribe(CEN_PLATFORM_PROVIDER *p,CEN_PLATFORM_INTER
     RtlZeroMemory(Interface,sizeof(*Interface));
     Interface->Header.Size=sizeof(*Interface);Interface->Header.Version=CEN_PLATFORM_VERSION;
     Interface->Header.Context=p;Interface->Header.InterfaceReference=Reference;Interface->Header.InterfaceDereference=Dereference;
-    Interface->ChipId=p->Core.config.chip;Interface->BoardId=p->Core.config.chip==0x8152?804:(p->Core.config.board==0x26?815:813);Interface->FirmwareProfile=p->Core.config.profile;Interface->FirmwareRevision=p->Core.config.fw_rev;
+    Interface->ChipId=p->Core.config.chip;Interface->BoardId=p->Core.config.board;Interface->FirmwareProfile=p->Core.config.profile;Interface->FirmwareRevision=p->Core.config.fw_rev;
     Interface->Acquire=Acquire;Interface->Allocate=Allocate;Interface->Quiesce=Quiesce;
     Interface->Free=Free;Interface->Release=Release;Interface->RequestRecovery=RequestRecovery;
+    Interface->RegisterStandby=RegisterStandby;
     WdfWaitLockRelease(p->Lock);return STATUS_SUCCESS;
+}
+VOID CenPlatformProviderDescribeInterrupt(CEN_PLATFORM_PROVIDER *p,CEN_INTERRUPT_INTERFACE *Interface) {
+    RtlZeroMemory(Interface,sizeof(*Interface));
+    Interface->Header.Size=sizeof(*Interface);Interface->Header.Version=CEN_INTERRUPT_VERSION;
+    Interface->Header.Context=p;Interface->Header.InterfaceReference=Reference;Interface->Header.InterfaceDereference=Dereference;
+    Interface->Register=RegisterInterrupt;
 }
 NTSTATUS CenPlatformProviderStop(CEN_PLATFORM_PROVIDER *p) {
     NTSTATUS result;WDFOBJECT owner;PAGED_CODE();
@@ -151,9 +183,10 @@ NTSTATUS CenPlatformProviderStop(CEN_PLATFORM_PROVIDER *p) {
     else result=Status(cen_core_shutdown(&p->Core));
     p->LastStatus=result;owner=p->Owner;
     if(NT_SUCCESS(result)) {
-        if(p->RadioPdo[0])ObDereferenceObject(p->RadioPdo[0]);
-        if(p->RadioPdo[1])ObDereferenceObject(p->RadioPdo[1]);
+        if(p->RadioPdo[0]){ObDereferenceObject(p->RadioPdo[0]);p->RadioPdo[0]=NULL;}
+        if(p->RadioPdo[1]){ObDereferenceObject(p->RadioPdo[1]);p->RadioPdo[1]=NULL;}
         p->OwnerHeld=FALSE;
+        p->Owner=NULL;
     }
     WdfWaitLockRelease(p->Lock);
     if(NT_SUCCESS(result))WdfObjectDereference(owner);

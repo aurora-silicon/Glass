@@ -164,12 +164,16 @@ AppleMtpParseMessage(
     uint16_t payloadLength;
     size_t paddedLength;
     size_t requiredLength;
+    size_t timestampLength;
     size_t index;
 
     if (Packet == NULL || View == NULL || Packet->Body == NULL)
         return AppleMtpInvalidArgument;
+    timestampLength =
+        Packet->Channel == APPLE_DOCKCHANNEL_CHANNEL_SCM_REPORT ?
+            APPLE_DOCKCHANNEL_SCM_TIMESTAMP_SIZE : 0U;
     memset(View, 0, sizeof(*View));
-    if (Packet->BodyLength < APPLE_MTP_SUBHEADER_SIZE)
+    if (Packet->BodyLength < APPLE_MTP_SUBHEADER_SIZE + timestampLength)
         return AppleMtpInvalidLength;
 
     flags = Packet->Body[0];
@@ -183,7 +187,7 @@ AppleMtpParseMessage(
 
     payloadLength = AppleMtpReadLe16(Packet->Body + 2);
     paddedLength = ((size_t)payloadLength + 3U) & ~(size_t)3U;
-    requiredLength = APPLE_MTP_SUBHEADER_SIZE + paddedLength;
+    requiredLength = APPLE_MTP_SUBHEADER_SIZE + timestampLength + paddedLength;
     if (requiredLength != Packet->BodyLength)
         return AppleMtpInvalidLength;
     /*
@@ -206,7 +210,7 @@ AppleMtpParseMessage(
      */
     (void)index;
 
-    if (Packet->Channel == APPLE_DOCKCHANNEL_CHANNEL_REPORT) {
+    if (AppleDockChannelIsReportChannel(Packet->Channel)) {
         if (group != (unsigned int)AppleMtpInputReport ||
             request != (unsigned int)AppleMtpSetReport)
             return AppleMtpInvalidFlags;
@@ -223,7 +227,7 @@ AppleMtpParseMessage(
     View->RequestType = (APPLE_MTP_REQUEST_TYPE)request;
     View->PayloadLength = payloadLength;
     View->ReturnCode = AppleMtpReadLe32(Packet->Body + 4);
-    View->Payload = Packet->Body + APPLE_MTP_SUBHEADER_SIZE;
+    View->Payload = Packet->Body + APPLE_MTP_SUBHEADER_SIZE + timestampLength;
     View->PaddedPayloadLength = paddedLength;
     return AppleMtpSuccess;
 }
@@ -357,6 +361,29 @@ AppleMtpBuildEnableInterfacePacket(
         return AppleMtpInvalidInterface;
     payload[0] = APPLE_MTP_COMMAND_ENABLE_INTERFACE;
     payload[1] = TargetInterface;
+    return AppleMtpBuildMessagePacket(
+        APPLE_DOCKCHANNEL_CHANNEL_COMMAND, Sequence,
+        APPLE_MTP_INTERFACE_COMM, AppleMtpFeatureReport,
+        AppleMtpSetReport, 0U, payload, sizeof(payload), Output,
+        OutputCapacity, OutputLength);
+}
+
+APPLE_MTP_STATUS
+AppleMtpBuildHostStatePacket(
+    uint8_t Sequence,
+    uint8_t State,
+    uint8_t *Output,
+    size_t OutputCapacity,
+    size_t *OutputLength
+    )
+{
+    uint8_t payload[2];
+
+    if (State != APPLE_MTP_HOST_STATE_SLEEP &&
+        State != APPLE_MTP_HOST_STATE_AWAKE)
+        return AppleMtpUnsupportedMessage;
+    payload[0] = APPLE_MTP_COMMAND_HOST_STATE;
+    payload[1] = State;
     return AppleMtpBuildMessagePacket(
         APPLE_DOCKCHANNEL_CHANNEL_COMMAND, Sequence,
         APPLE_MTP_INTERFACE_COMM, AppleMtpFeatureReport,
@@ -627,7 +654,7 @@ AppleMtpParseControlEvent(
         Message->Payload == NULL)
         return AppleMtpInvalidArgument;
     memset(View, 0, sizeof(*View));
-    if (Message->Packet->Channel != APPLE_DOCKCHANNEL_CHANNEL_REPORT)
+    if (!AppleDockChannelIsReportChannel(Message->Packet->Channel))
         return AppleMtpInvalidChannel;
     if (Message->Packet->Interface != APPLE_MTP_INTERFACE_COMM)
         return AppleMtpInvalidInterface;

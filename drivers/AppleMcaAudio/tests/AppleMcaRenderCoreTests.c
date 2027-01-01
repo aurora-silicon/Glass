@@ -8,6 +8,8 @@
  * one.  Read AppleMcaRenderCore.h's banner first.
  */
 
+#include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -527,7 +529,7 @@ static void test_output_authorisation_still_shipped_closed(void)
 /* ----------------------------------------------------- packet arbitration -- */
 
 #define VERDICT(cur, count, eos, pkt, flags) \
-    ntasi_mca_render_packet_verdict((cur), (count), (eos), (pkt), (flags))
+    ntasi_mca_render_packet_verdict((cur), (count), (eos), (pkt), (flags), (cur) != 0u)
 
 static void test_packet_preroll(void)
 {
@@ -728,6 +730,175 @@ static void test_slot_levels_argument_checks(void)
     CHECK(peak[0] == 0u && energy[0] == 0u, "and it clears the outputs");
 }
 
+static void test_headphone_token_isolation(void)
+{
+    struct ntasi_mca_render_auth hp_auth;
+    struct ntasi_mca_render_auth spk_auth;
+    struct ntasi_spksafe_supervisor sup;
+    struct ntasi_mca_render_desc copied = ntasi_mca_headphone_render;
+    ntasi_mca_render_write plan[NTASI_MCA_RENDER_MAX_PLAN];
+    ntasi_mca_render_write connect;
+    uint64_t now;
+    size_t count = 0;
+
+    CHECK(ntasi_mca_render_validate(&ntasi_mca_headphone_render) == NTASI_MCA_RENDER_OK,
+          "headphone descriptor validates");
+    CHECK(ntasi_mca_render_authorise_headphones(false, &hp_auth) ==
+              NTASI_MCA_RENDER_ERR_UNAUTHORISED,
+          "unready headphone route mints nothing");
+    CHECK(ntasi_mca_render_build_port_connect(hp_auth, &ntasi_mca_headphone_render,
+                                              &connect) != NTASI_MCA_RENDER_OK,
+          "refused headphone token cannot connect jack pins");
+    CHECK(ntasi_mca_render_authorise_headphones(true, &hp_auth) == NTASI_MCA_RENDER_OK,
+          "ready headphone route mints headphone token");
+    CHECK(!ntasi_mca_render_auth_valid(&hp_auth, 0),
+          "headphone token cannot pass speaker supervisor validation");
+    CHECK(ntasi_mca_render_build_port_connect(hp_auth, &copied, &connect) !=
+              NTASI_MCA_RENDER_OK,
+          "headphone token requires the immutable board descriptor");
+
+    /* Headphone token builds headphone plans (including IB_IF BCLK_POL clear)
+     * and MUST be refused by every speaker builder. */
+    CHECK(ntasi_mca_render_build_serdes_plan(hp_auth, &ntasi_mca_headphone_render,
+                                             plan, NTASI_MCA_RENDER_MAX_PLAN,
+                                             &count) == NTASI_MCA_RENDER_OK,
+          "headphone token builds headphone SERDES plan");
+    CHECK(count > 0u && (plan[0].mask & NTASI_MCA_SERDES_CONF_BCLK_POL) != 0u &&
+              (plan[0].value & NTASI_MCA_SERDES_CONF_BCLK_POL) == 0u,
+          "headphone SERDES plan clears BCLK_POL for IB_IF");
+    CHECK(ntasi_mca_render_build_port_connect(hp_auth, &ntasi_mca_headphone_render,
+                                              &connect) == NTASI_MCA_RENDER_OK,
+          "headphone token builds headphone port connect");
+    CHECK(ntasi_mca_headphone_render.cluster == 2u &&
+              ntasi_mca_headphone_render.admac_channel == 8u &&
+              ntasi_mca_render_frame_bytes(&ntasi_mca_headphone_render) == 8u,
+          "the jack is stereo 32-bit-container PCM on MCA2 TXA and ADMAC 8");
+    CHECK(ntasi_mca_render_build_serdes_plan(hp_auth, &ntasi_mca_j414s_render,
+                                             plan, NTASI_MCA_RENDER_MAX_PLAN,
+                                             &count) == NTASI_MCA_RENDER_ERR_UNAUTHORISED,
+          "headphone token cannot drive speakers");
+    CHECK(ntasi_mca_render_build_port_connect(hp_auth, &ntasi_mca_j414s_render,
+                                              &connect) == NTASI_MCA_RENDER_ERR_UNAUTHORISED,
+          "headphone token cannot connect speaker pins");
+
+    /* Conversely, a speaker token cannot drive headphones. */
+    now = make_permitting_supervisor(&sup);
+    CHECK(ntasi_mca_render_authorise(&sup, now, &spk_auth) == NTASI_MCA_RENDER_OK,
+          "permitting supervisor mints speaker token");
+    CHECK(ntasi_mca_render_build_port_connect(spk_auth, &ntasi_mca_headphone_render,
+                                              &connect) == NTASI_MCA_RENDER_ERR_UNAUTHORISED,
+          "speaker token cannot connect headphone pins");
+
+    /* Current packet equality with current_started=false is accepted even at cur > 0. */
+    CHECK(ntasi_mca_render_packet_verdict(5u, 8u, false, 5u, 0u, false) ==
+              NTASI_MCA_RENDER_PACKET_OK,
+          "unstarted packet equality is accepted");
+    CHECK(ntasi_mca_render_packet_verdict(5u, 8u, false, 5u, 0u, true) ==
+              NTASI_MCA_RENDER_PACKET_LATE,
+          "started packet equality is late");
+}
+
+static void check_xover_tone(double freq_hz, double min_w_db, double max_w_db,
+                             double min_t_db, double max_t_db,
+                             bool check_sum_flat)
+{
+    static int32_t in[4800 * 2];
+    static int32_t out[4800 * 6];
+    struct ntasi_mca_xover_state st;
+    const size_t n = 4800u;
+    const double two_pi = 6.28318530717958647692;
+    const double amp = (double)0x40000000;
+    double s_in = 0.0;
+    double s_w = 0.0;
+    double s_t = 0.0;
+    double s_sum = 0.0;
+    double dw;
+    double dt;
+    double ds;
+    size_t i;
+
+    ntasi_mca_xover_reset(&st);
+    for (i = 0; i < n; i++) {
+        double v = amp * sin(two_pi * freq_hz * (double)i / 48000.0);
+        in[i * 2u + 0u] = (int32_t)v;
+        in[i * 2u + 1u] = 0;
+    }
+
+    CHECK(ntasi_mca_render_map_stereo_to_amps_xover(&st, in, n, out, n * 6u) ==
+              NTASI_MCA_RENDER_OK,
+          "xover mapping at %.0f Hz must succeed", freq_hz);
+
+    for (i = n / 2u; i < n; i++) {
+        double x = (double)in[i * 2u];
+        double w = (double)out[i * 6u + NTASI_SPKSAFE_LEFT_WOOFER_1];
+        double t = (double)out[i * 6u + NTASI_SPKSAFE_LEFT_TWEETER];
+
+        CHECK(out[i * 6u + NTASI_SPKSAFE_LEFT_WOOFER_1] ==
+                  out[i * 6u + NTASI_SPKSAFE_LEFT_WOOFER_2],
+              "LW1 and LW2 must receive identical woofer samples");
+        CHECK(out[i * 6u + NTASI_SPKSAFE_RIGHT_WOOFER_1] == 0 &&
+                  out[i * 6u + NTASI_SPKSAFE_RIGHT_TWEETER] == 0 &&
+                  out[i * 6u + NTASI_SPKSAFE_RIGHT_WOOFER_2] == 0,
+              "silent right channel must remain zero across all right slots");
+        s_in += x * x;
+        s_w += w * w;
+        s_t += t * t;
+        s_sum += (w + t) * (w + t);
+    }
+
+    dw = 10.0 * log10(fmax(s_w / s_in, 1e-18));
+    dt = 10.0 * log10(fmax(s_t / s_in, 1e-18));
+    ds = 10.0 * log10(fmax(s_sum / s_in, 1e-18));
+
+    CHECK(dw >= min_w_db && dw <= max_w_db,
+          "%.0f Hz woofer response %.2f dB outside [%.1f, %.1f]",
+          freq_hz, dw, min_w_db, max_w_db);
+    CHECK(dt >= min_t_db && dt <= max_t_db,
+          "%.0f Hz tweeter response %.2f dB outside [%.1f, %.1f]",
+          freq_hz, dt, min_t_db, max_t_db);
+    if (check_sum_flat) {
+        CHECK(ds >= -0.25 && ds <= 0.25,
+              "%.0f Hz LR4 woofer+tweeter sum %.2f dB must be flat",
+              freq_hz, ds);
+    }
+}
+
+static void test_xover_2way_lr4(void)
+{
+    struct ntasi_mca_xover_state st;
+    int32_t in[480 * 2];
+    int32_t out[480 * 6];
+    size_t i;
+
+    ntasi_mca_xover_reset(&st);
+    CHECK(ntasi_mca_render_map_stereo_to_amps_xover(NULL, in, 1u, out, 6u) ==
+              NTASI_MCA_RENDER_ERR_ARGUMENT,
+          "NULL crossover state is refused");
+    CHECK(ntasi_mca_render_map_stereo_to_amps_xover(&st, in, 2u, out, 11u) ==
+              NTASI_MCA_RENDER_ERR_CAPACITY,
+          "short output buffer is refused");
+
+    check_xover_tone(20.0, -55.0, -45.0, -180.0, -120.0, false);
+    check_xover_tone(80.0, -7.0, -5.0, -130.0, -95.0, false);
+    check_xover_tone(200.0, -1.0, 0.5, -90.0, -75.0, false);
+    check_xover_tone(500.0, -0.5, 0.5, -52.0, -45.0, true);
+    check_xover_tone(2000.0, -6.5, -5.5, -6.5, -5.5, true);
+    check_xover_tone(8000.0, -55.0, -48.0, -0.5, 0.5, true);
+    check_xover_tone(16000.0, -95.0, -80.0, -0.5, 0.5, true);
+
+    /* Full-scale square wave must saturate without UB or overflow. */
+    ntasi_mca_xover_reset(&st);
+    for (i = 0; i < 480u; i++) {
+        int32_t v = (((i / 12u) & 1u) != 0u) ? INT32_MAX : INT32_MIN;
+        in[i * 2u + 0u] = v;
+        in[i * 2u + 1u] = (v == INT32_MAX) ? INT32_MIN : INT32_MAX;
+    }
+    CHECK(ntasi_mca_render_map_stereo_to_amps_xover(&st, in, 480u, out,
+                                                    480u * 6u) ==
+              NTASI_MCA_RENDER_OK,
+          "full-scale square wave crossover must succeed");
+}
+
 int main(void)
 {
     test_descriptor_and_topology();
@@ -742,6 +913,10 @@ int main(void)
     test_format_is_one_format();
     test_stereo_to_amp_mapping();
     test_output_authorisation_still_shipped_closed();
+    CHECK(ntasi_mca_render_packet_verdict(7, 1, false, 7, 0, false) ==
+              NTASI_MCA_RENDER_PACKET_OK, "fresh single-packet release after refill");
+    CHECK(ntasi_mca_render_packet_verdict(0, 2, false, 0, 0, true) ==
+              NTASI_MCA_RENDER_PACKET_LATE, "packet zero can be in flight after wrap");
     test_packet_preroll();
     test_packet_steady_state();
     test_packet_counter_wrap();
@@ -749,6 +924,8 @@ int main(void)
     test_packet_flags_and_arguments();
     test_slot_levels();
     test_slot_levels_argument_checks();
+    test_headphone_token_isolation();
+    test_xover_2way_lr4();
 
     if (g_failures != 0) {
         printf("apple-mca-render: %d failure(s)\n", g_failures);

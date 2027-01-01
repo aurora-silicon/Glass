@@ -127,6 +127,10 @@ AppleBcmWifiWdiMessageName(uint16_t MessageId)
         return "WDI_GET_BSS_ENTRY_LIST";
     case WDI_SET_ADD_CIPHER_KEYS:
         return "WDI_SET_ADD_CIPHER_KEYS";
+    case WDI_SET_DELETE_CIPHER_KEYS:
+        return "WDI_SET_DELETE_CIPHER_KEYS";
+    case WDI_SET_DEFAULT_KEY_ID:
+        return "WDI_SET_DEFAULT_KEY_ID";
     case WDI_GET_STATISTICS:
         return "WDI_GET_STATISTICS";
     case WDI_SET_RECEIVE_PACKET_FILTER:
@@ -1173,6 +1177,43 @@ WdiSendLinkStateChange(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 PortId)
  * names the associated AP while the link is up, else the broadcast address as
  * the model prescribes for non-peer counts.
  */
+static BOOLEAN
+AppleBcmWifiAssocFrameHasHeIe(const UCHAR *Frame, ULONG Length)
+{
+    ULONG offset = 6u; /* Capability (2) + Status (2) + AID (2) */
+
+    if (Frame == NULL || Length <= offset)
+        return FALSE;
+    while (offset + 2u <= Length) {
+        UCHAR eid = Frame[offset];
+        UCHAR elen = Frame[offset + 1u];
+
+        if (offset + 2u + (ULONG)elen > Length)
+            break;
+        if (eid == 255u && elen >= 2u &&
+            (Frame[offset + 2u] == 35u || Frame[offset + 2u] == 36u))
+            return TRUE;
+        offset += 2u + (ULONG)elen;
+    }
+    return FALSE;
+}
+
+static WDI_PHY_TYPE
+AppleBcmWifiSelectActivePhyType(const APPLE_BCM_WIFI_DEVICE_CONTEXT *Context)
+{
+    const APPLE_BCM_WIFI_WDI_STATE *wdi = &Context->Wdi;
+
+    if (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_6000)
+        return WDI_PHY_TYPE_HE;
+    if ((Context->StartTelemetry.phy_probe_state & 0x0020u) != 0u &&
+        AppleBcmWifiAssocFrameHasHeIe(wdi->AssocRespFrame,
+                                      wdi->AssocRespFrameLength))
+        return WDI_PHY_TYPE_HE;
+    return (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_5000)
+               ? WDI_PHY_TYPE_VHT
+               : WDI_PHY_TYPE_HT;
+}
+
 static VOID
 WdiHandleGetStatistics(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                        WIFIREQUEST Request, PVOID Buffer, UINT OutputLength,
@@ -1201,12 +1242,7 @@ WdiHandleGetStatistics(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     mac.TransmittedFrameCount = Context->StartTelemetry.dp_tx_total;
     mac.ReceivedFrameCount = Context->StartTelemetry.dp_rx_total;
 
-    phy.PhyType =
-        (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_5000)
-            ? WDI_PHY_TYPE_VHT
-            : ((wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_6000)
-                   ? WDI_PHY_TYPE_HE
-                   : WDI_PHY_TYPE_HT);
+    phy.PhyType = AppleBcmWifiSelectActivePhyType(Context);
     phy.TransmittedFrameCount = Context->StartTelemetry.dp_tx_total;
     phy.ReceivedFrameCount = Context->StartTelemetry.dp_rx_total;
 
@@ -1409,8 +1445,7 @@ WdiSynthesizeAssocReqIes(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint8_t *Out,
     }
 
     /* RSN (id 48) for a secured association. */
-    if (wdi->ConnectSecurity ==
-        (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST) {
+    if (APPLE_BCM_WIFI_SECURITY_IS_HOST_RSN(wdi->ConnectSecurity)) {
         const uint8_t *rsne = NULL;
         size_t rsneLength = 0;
 
@@ -1426,26 +1461,35 @@ WdiSynthesizeAssocReqIes(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint8_t *Out,
             }
         } else {
             /*
-             * No OS RSNE (plain WPA2-PSK with the host supplicant sends none;
+             * No OS RSNE (plain host-supplicant WPA2/WPA3-Enterprise sends none;
              * the driver forwards a CLEAR "wpaie" and firmware builds its own).
-             * Synthesize the canonical WPA2-PSK-CCMP RSNE that matches what was
-             * negotiated: group + pairwise CCMP (00-0F-AC-04), AKM PSK
-             * (00-0F-AC-02). RSN capabilities carry the MFP bits the connect
-             * programmed; BIP (00-0F-AC-06) group-mgmt suite is appended only
-             * when MFP was on.
+             * Synthesize the canonical CCMP RSNE matching the negotiated AKM,
+             * MFP bits, PMKID count/list, and BIP-CMAC-128 group-mgmt suite.
              */
-            uint8_t rsnBody[24];
+            uint8_t rsnBody[42];
             size_t n = 0;
             int mfpOn =
                 (wdi->ConnectMfp != (uint8_t)APPLE_BCM_WIFI_MFP_NONE);
             uint16_t rsnCap = 0;
+            uint8_t akmSelector = 0x02u; /* 00-0F-AC:02 (PSK) */
+
+            if (wdi->ConnectSecurity ==
+                (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_HOST) {
+                akmSelector = 0x01u; /* 00-0F-AC:01 (802.1X) */
+            } else if (wdi->ConnectSecurity ==
+                       (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST) {
+                akmSelector = 0x05u; /* 00-0F-AC:05 (802.1X-SHA256) */
+            }
 
             rsnBody[n++] = 0x01u; /* Version 1 (LE) */
             rsnBody[n++] = 0x00u;
-            rsnBody[n++] = 0x00u; /* Group cipher 00-0F-AC-04 (CCMP) */
+            rsnBody[n++] = 0x00u; /* Group cipher 00-0F-AC-02 (TKIP) or -04 (CCMP) */
             rsnBody[n++] = 0x0fu;
             rsnBody[n++] = 0xacu;
-            rsnBody[n++] = 0x04u;
+            rsnBody[n++] =
+                (wdi->ConnectMulticastCipher == (uint32_t)WDI_CIPHER_ALGO_TKIP)
+                    ? 0x02u
+                    : 0x04u;
             rsnBody[n++] = 0x01u; /* Pairwise count 1 */
             rsnBody[n++] = 0x00u;
             rsnBody[n++] = 0x00u; /* Pairwise 00-0F-AC-04 (CCMP) */
@@ -1454,16 +1498,27 @@ WdiSynthesizeAssocReqIes(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint8_t *Out,
             rsnBody[n++] = 0x04u;
             rsnBody[n++] = 0x01u; /* AKM count 1 */
             rsnBody[n++] = 0x00u;
-            rsnBody[n++] = 0x00u; /* AKM 00-0F-AC-02 (PSK) */
+            rsnBody[n++] = 0x00u; /* AKM 00-0F-AC:akmSelector */
             rsnBody[n++] = 0x0fu;
             rsnBody[n++] = 0xacu;
-            rsnBody[n++] = 0x02u;
+            rsnBody[n++] = akmSelector;
             if (wdi->ConnectMfp == (uint8_t)APPLE_BCM_WIFI_MFP_REQUIRED)
                 rsnCap = 0x00c0u; /* MFPC | MFPR */
             else if (wdi->ConnectMfp == (uint8_t)APPLE_BCM_WIFI_MFP_CAPABLE)
                 rsnCap = 0x0080u; /* MFPC */
             rsnBody[n++] = (uint8_t)(rsnCap & 0xffu);
             rsnBody[n++] = (uint8_t)((rsnCap >> 8) & 0xffu);
+            if (wdi->ConnectHasPmkid != 0u || mfpOn) {
+                if (wdi->ConnectHasPmkid != 0u) {
+                    rsnBody[n++] = 0x01u; /* PMKID count 1 (LE) */
+                    rsnBody[n++] = 0x00u;
+                    RtlCopyMemory(&rsnBody[n], wdi->ConnectPmkid, 16u);
+                    n += 16u;
+                } else {
+                    rsnBody[n++] = 0x00u; /* PMKID count 0 (LE) */
+                    rsnBody[n++] = 0x00u;
+                }
+            }
             if (mfpOn) {
                 rsnBody[n++] = 0x00u; /* Group mgmt 00-0F-AC-06 (BIP-CMAC-128) */
                 rsnBody[n++] = 0x0fu;
@@ -1604,7 +1659,7 @@ WdiBuildAssociationRequestBody(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     /* Capability Information -- reported, not assumed: ESS, plus Privacy for a
      * secured association. */
     capability = 0x0001u; /* ESS */
-    if (wdi->ConnectSecurity == (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST)
+    if (wdi->ConnectSecurity != (uint8_t)APPLE_BCM_WIFI_SECURITY_OPEN)
         capability |= 0x0010u; /* Privacy */
 
     /* 1. Firmware's real assoc_req_ies (authoritative). */
@@ -1762,30 +1817,49 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * For WPA2 the port is opened later, when WDI_SET_ADD_CIPHER_KEYS has
      * installed the keys -- see WdiHandleAddCipherKeys().
      */
-    if (wdi->ConnectSecurity ==
-        (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST) {
+    if (APPLE_BCM_WIFI_SECURITY_IS_HOST_RSN(wdi->ConnectSecurity)) {
+        BOOLEAN reportBip = FALSE;
+
         assoc.AssociationResultParameters.AuthAlgorithm =
-            WDI_AUTH_ALGO_RSNA_PSK;
+            (wdi->ConnectAuthAlgo != 0u)
+                ? (WDI_AUTH_ALGORITHM)wdi->ConnectAuthAlgo
+                : WDI_AUTH_ALGO_RSNA_PSK;
         assoc.AssociationResultParameters.UnicastCipherAlgorithm =
             WDI_CIPHER_ALGO_CCMP;
         assoc.AssociationResultParameters.MulticastDataCipherAlgorithm =
-            WDI_CIPHER_ALGO_CCMP;
+            (wdi->ConnectMulticastCipher != 0u)
+                ? (WDI_CIPHER_ALGORITHM)wdi->ConnectMulticastCipher
+                : WDI_CIPHER_ALGO_CCMP;
         /*
-         * 802.11w (0.99.0.0, corrected 0.139.0.0): report the mgmt cipher the
-         * association RSNE ACTUALLY negotiated, not merely what a MFPEnabled
-         * hint requested. BIP (BIP-CMAC-128, WDI_CIPHER_ALGO_BIP,
-         * dot11wificxtypes.hpp:500 -- the one flavor this station advertises)
-         * is reported only when the RSNE itself carried MFP (ConnectMfpFromRsne
-         * != NONE), which is the case where the OS delivers an IGTK. When MFP
-         * was not negotiated in the RSNE, report NONE -- advertising BIP on a
-         * plain RSNE would tell the supplicant to expect an IGTK the AP never
-         * agreed to. (ConnectMfp, which the MFPEnabled hint can raise, still
-         * drives what the connect sequence programs; only the REPORT changes.)
+         * 802.11w (0.99.0.0, updated 0.150.0.0 for WPA2/WPA3-Enterprise):
+         * report BIP-CMAC-128 whenever MFP was actually negotiated -- either
+         * via an OS-provided RSNE, a WPA3-Enterprise association (PMF mandatory),
+         * or a PMF-capable AP when the connect sequence enabled MFP (including
+         * checking the firmware-reported AssocReqFrame RSNE). Plain non-MFP APs
+         * continue to report WDI_CIPHER_ALGO_NONE.
          */
+        if (wdi->ConnectMfpFromRsne != (uint8_t)APPLE_BCM_WIFI_MFP_NONE) {
+            reportBip = TRUE;
+        } else if (wdi->ConnectMfp != (uint8_t)APPLE_BCM_WIFI_MFP_NONE &&
+                   (wdi->ConnectBssMfpCapable != 0u ||
+                    wdi->ConnectAuthAlgo == (uint32_t)WDI_AUTH_ALGO_WPA3_ENT)) {
+            reportBip = TRUE;
+        } else if (wdi->ConnectMfp != (uint8_t)APPLE_BCM_WIFI_MFP_NONE &&
+                   wdi->AssocReqFrameLength > 4u) {
+            size_t rsnLen = 0;
+            const uint8_t *rsnBody = AppleBcmWifiFindIe(
+                wdi->AssocReqFrame + 4u, wdi->AssocReqFrameLength - 4u, 48u,
+                &rsnLen);
+            struct apple_bcm_wifi_rsn_info assocRsn;
+            if (rsnBody != NULL &&
+                AppleBcmWifiParseRsnBody(rsnBody, rsnLen, &assocRsn) &&
+                assocRsn.has_rsn_caps != 0u &&
+                (assocRsn.rsn_caps & 0x00c0u) != 0u) {
+                reportBip = TRUE;
+            }
+        }
         assoc.AssociationResultParameters.MulticastMgmtCipherAlgorithm =
-            (wdi->ConnectMfpFromRsne != (uint8_t)APPLE_BCM_WIFI_MFP_NONE)
-                ? WDI_CIPHER_ALGO_BIP
-                : WDI_CIPHER_ALGO_NONE;
+            reportBip ? WDI_CIPHER_ALGO_BIP : WDI_CIPHER_ALGO_NONE;
         assoc.AssociationResultParameters.PortAuthorized = FALSE;
     } else {
         assoc.AssociationResultParameters.AuthAlgorithm =
@@ -1831,12 +1905,7 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * a finer answer needs a firmware rate/phy query this driver doesn't
      * make yet.
      */
-    activePhyType =
-        (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_5000)
-            ? WDI_PHY_TYPE_VHT
-            : ((wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_6000)
-                   ? WDI_PHY_TYPE_HE
-                   : WDI_PHY_TYPE_HT);
+    activePhyType = AppleBcmWifiSelectActivePhyType(Context);
     assoc.ActivePhyTypeList.ElementCount = 1;
     assoc.ActivePhyTypeList.pElements = &activePhyType;
     assoc.ActivePhyTypeList.MemoryInternallyAllocated = FALSE;
@@ -2155,6 +2224,12 @@ WdiResetPortStateToInit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     wdi->ConnectSecurity = (uint8_t)APPLE_BCM_WIFI_SECURITY_OPEN;
     wdi->ConnectMfp = (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
     wdi->ConnectMfpFromRsne = (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
+    wdi->ConnectAuthAlgo = (uint32_t)WDI_AUTH_ALGO_80211_OPEN;
+    wdi->ConnectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_NONE;
+    wdi->ConnectBssMfpCapable = 0u;
+    wdi->ConnectPairwiseKeyInstalled = 0u;
+    wdi->ConnectHasPmkid = 0u;
+    RtlZeroMemory(wdi->ConnectPmkid, sizeof(wdi->ConnectPmkid));
     wdi->ConnectChannelNumber = 0;
     wdi->ConnectBandId = 0;
     wdi->ConnectReqIesLength = 0;
@@ -2163,6 +2238,46 @@ WdiResetPortStateToInit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     wdi->StationAssociated = 0;
     wdi->AssociatedPortId = 0;
     AppleBcmWifiHwResetPendingEapolTx(Context);
+}
+
+VOID
+AppleBcmWifiWdiReapplyMacAfterReattach(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    if (Context == NULL || !Context->MacAddressValid)
+        return;
+
+    /* Freshly booted BCM4388 firmware invents a random locally-administered
+     * MAC; re-program our authoritative active MAC because EvtCreateAdapter
+     * will not re-run on an in-place S4 cold re-attach. */
+    (VOID)WdiApplyVerifiedMac(Context, Context->MacAddress,
+                              APPLE_BCM_WIFI_MAC_SOURCE_PERMANENT);
+}
+
+VOID
+AppleBcmWifiWdiNotifyPostReattachDisconnect(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    KIRQL irql;
+
+    if (Context == NULL)
+        return;
+
+    /* Reset staged RX & pre-auth EAPOL buffers from before S4. */
+    AppleBcmWifiClearBufferedEapol(Context, TRUE);
+    KeAcquireSpinLock(&Context->RxStageLock, &irql);
+    Context->RxStageHead = 0;
+    Context->RxStageTail = 0;
+    KeReleaseSpinLock(&Context->RxStageLock, irql);
+
+    /* If the station was associated before S4, tell WlanSvc that the link
+     * dropped so it auto-reconnects immediately on the freshly booted radio. */
+    if (Context->Wdi.StationAssociated != 0u) {
+        (VOID)AppleBcmWifiWdiIndicateUnsolicitedDisconnect(
+            Context, APPLE_BCM_WIFI_UNSOLICITED_DISASSOC, NULL);
+    }
+    WdiResetPortStateToInit(Context);
+    AppleBcmWifiSetOperationalMedia(Context, MediaConnectStateDisconnected,
+                                    AppleBcmWifiMediaSetStageDisconnect, TRUE);
 }
 
 /*
@@ -2406,6 +2521,19 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
                                          NULL, 0, NULL);
             if (NT_SUCCESS(status))
                 continue;
+            /* "bip" is advisory on BCM4388 firmware (which defaults to
+             * BIP-CMAC-128 when mfp > 0); do not abort the whole join if the
+             * firmware rejects the explicit "bip" iovar. */
+            if (work->Ops[index].command == APPLE_BCM_WIFI_C_SET_VAR &&
+                work->Ops[index].payload_length >= 4u &&
+                RtlCompareMemory(work->Ops[index].payload, "bip", 4u) == 4u) {
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "firmware rejected optional 'bip' iovar (0x%08lx); "
+                        "continuing join with firmware default BIP-CMAC-128\n",
+                        status);
+                status = STATUS_SUCCESS;
+                continue;
+            }
             if (index == work->OpCount - 1u && work->HasJoinFallback) {
                 WDI_LOG(DPFLTR_WARNING_LEVEL,
                         "the join iovar failed (0x%08lx); retrying as direct "
@@ -2464,21 +2592,33 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
         }
         break;
 
-    case WDI_SET_ADD_CIPHER_KEYS:
-        /*
-         * FOUND AND FIXED IN 0.74.0.0: this case did not exist. The key
-         * handler queued its wsec_key ops with this message id and the
-         * switch fell through `default: break` -- the keys were parsed,
-         * validated, encoded, M3-acknowledged, and then NEVER SENT to the
-         * firmware. A WPA2 association would have completed its handshake
-         * on the host and passed no traffic ever after.
-         */
+    case WDI_SET_ADD_CIPHER_KEYS: {
+        BOOLEAN hasPairwise = FALSE;
+        size_t keyIdx;
+
+        /* Inspect encoded wsec_key ops before scrubbing: flags == 0 means
+         * pairwise (group/IGTK ops set APPLE_BCM_WIFI_PRIMARY_KEY). */
+        for (keyIdx = 0; keyIdx < work->OpCount; keyIdx++) {
+            if (work->Ops[keyIdx].payload_length >= 9u + 120u) {
+                uint32_t kflags =
+                    (uint32_t)work->Ops[keyIdx].payload[9u + 116u] |
+                    ((uint32_t)work->Ops[keyIdx].payload[9u + 117u] << 8) |
+                    ((uint32_t)work->Ops[keyIdx].payload[9u + 118u] << 16) |
+                    ((uint32_t)work->Ops[keyIdx].payload[9u + 119u] << 24);
+                if (kflags == 0u) {
+                    hasPairwise = TRUE;
+                    break;
+                }
+            }
+        }
+
         context->StartTelemetry.key_workers_started++;
         /* Wait for any in-flight EAPOL TX (specifically 4-way handshake M4) to
          * leave the radio unencrypted before installing the PTK/GTK, matching
          * brcmfmac brcmf_netdev_wait_pend8021x(). */
         AppleBcmWifiHwWaitPendingEapolTx(context, 200u);
         status = AppleBcmWifiHwRunIovarOps(context, work->Ops, work->OpCount);
+        RtlSecureZeroMemory(work->Ops, sizeof(work->Ops));
         context->StartTelemetry.key_last_fw_status = (int32_t)status;
         if (!NT_SUCCESS(status)) {
             context->StartTelemetry.key_fw_failure++;
@@ -2488,23 +2628,21 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
         } else {
             UCHAR bssid[6];
             KIRQL irql;
+            BOOLEAN shouldAuthorize = FALSE;
 
             context->StartTelemetry.key_fw_success++;
             KeAcquireSpinLock(&context->WdiLock, &irql);
+            if (hasPairwise)
+                context->Wdi.ConnectPairwiseKeyInstalled = 1u;
+            shouldAuthorize =
+                (BOOLEAN)(context->Wdi.ConnectPairwiseKeyInstalled != 0u);
             RtlCopyMemory(bssid, context->Wdi.ConnectBssid, sizeof(bssid));
             KeReleaseSpinLock(&context->WdiLock, irql);
-            AppleBcmWifiHwConfigureConnectedLink(context, bssid);
+            if (shouldAuthorize)
+                AppleBcmWifiHwConfigureConnectedLink(context, bssid);
         }
         context->StartTelemetry.key_workers_completed++;
 
-        /*
-         * WifiCx explicitly permits asynchronous WifiRequestComplete from the
-         * EvtWifiDeviceSendCommand request. This is the ADD_CIPHER_KEYS M3,
-         * not CONNECT_COMPLETE: association completion remains before EAPOL
-         * and keys, while this property command now truthfully means that the
-         * key write it requested has completed. Keeping M3 outstanding also
-         * preserves WiFiCx's serialized key-command ordering.
-         */
         if (work->CompletionRequest != NULL) {
             PVOID buffer;
             UINT inputLength = 0;
@@ -2523,6 +2661,35 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
                                   work->CompletionTransactionId, m3Status);
         }
         break;
+    }
+
+    case WDI_SET_DELETE_CIPHER_KEYS: {
+        size_t delIdx;
+
+        for (delIdx = 0; delIdx < work->OpCount; delIdx++) {
+            NTSTATUS delStatus = AppleBcmWifiHwIoctl(
+                context, work->Ops[delIdx].command, work->Ops[delIdx].payload,
+                work->Ops[delIdx].payload_length, NULL, 0, NULL);
+            if (!NT_SUCCESS(delStatus)) {
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "cipher key delete op %Iu returned 0x%08lx (ignored)\n",
+                        delIdx, (ULONG)delStatus);
+            }
+        }
+        if (work->CompletionRequest != NULL) {
+            PVOID buffer;
+            UINT inputLength = 0;
+            UINT outputLength = 0;
+
+            buffer = WifiRequestGetInOutBuffer(work->CompletionRequest,
+                                               &inputLength, &outputLength);
+            WdiCompleteHeaderOnly(context, work->CompletionRequest, buffer,
+                                  outputLength, work->CompletionPortId,
+                                  work->CompletionTransactionId,
+                                  NDIS_STATUS_SUCCESS);
+        }
+        break;
+    }
 
     case WDI_ABORT_TASK:
         /*
@@ -3040,51 +3207,6 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     RtlZeroMemory(bssid, sizeof(bssid));
     WdiMakeTlvContext(Context, &tlv);
 
-    /*
-     * v67 connect-mechanism telemetry: capture the PortId/TransactionId WiFiCx
-     * handed us for THIS connect task, and reset the per-connect step mask. The
-     * PortId here is what WiFiCx's CONNECT_COMPLETE demux (and the port state
-     * machine) key on -- every indication we emit for this connect must carry
-     * this exact PortId or the indication is dropped before the port handler.
-     */
-    Context->StartTelemetry.connect_task_portid = PortId;
-    Context->StartTelemetry.connect_task_txid = TransactionId;
-    Context->StartTelemetry.connect_step_mask = 0;
-    /* 0.139.0.0: stamp this connect with the MAC generation in force, so a
-     * connect that ran before its DOT11_RESET MAC took effect is distinguishable
-     * from one that ran after. */
-    Context->StartTelemetry.connect_mac_generation =
-        Context->StartTelemetry.mac_generation;
-
-    /*
-     * 0.141.0.0: reset the per-connect association-request-frame state and its
-     * v70 receipt for THIS attempt. The delivery state machine starts at None
-     * and the send count at 0, so the "send_count<=1 per connect" invariant is
-     * enforced per attempt rather than across the device session.
-     */
-    wdi->AssocResultState = (uint8_t)AppleBcmAssocResultStateNone;
-    wdi->AssocResultSendCount = 0;
-    Context->StartTelemetry.assoc_req_frame_mode =
-        APPLE_BCM_WIFI_ASSOC_FRAME_MODE_PRODUCTION;
-    Context->StartTelemetry.assoc_req_frame_source = APPLE_BCM_WIFI_ASSOC_SRC_NONE;
-    Context->StartTelemetry.assoc_req_fixed_length = 0;
-    Context->StartTelemetry.assoc_req_ie_length = 0;
-    Context->StartTelemetry.assoc_req_total_length = 0;
-    Context->StartTelemetry.assoc_req_capability = 0;
-    Context->StartTelemetry.assoc_req_listen_interval = 0;
-    Context->StartTelemetry.assoc_req_has_ssid = 0;
-    Context->StartTelemetry.assoc_req_has_rates = 0;
-    Context->StartTelemetry.assoc_req_has_ext_rates = 0;
-    Context->StartTelemetry.assoc_req_has_rsne = 0;
-    Context->StartTelemetry.assoc_req_has_wmm = 0;
-    Context->StartTelemetry.assoc_result_sent_before_fw_assoc = 0;
-    Context->StartTelemetry.assoc_req_frame_crc32 = 0;
-    Context->StartTelemetry.assoc_result_generate_status = 0;
-    Context->StartTelemetry.assoc_result_send_status = 0;
-    Context->StartTelemetry.assoc_result_send_count = 0;
-    RtlZeroMemory(Context->StartTelemetry.assoc_req_frame_first_32_bytes,
-                  sizeof(Context->StartTelemetry.assoc_req_frame_first_32_bytes));
-
     ndisStatus = ParseWdiTaskConnect(
         (ULONG)(InputLength - sizeof(WDI_MESSAGE_HEADER)),
         (UINT8 const *)Buffer + sizeof(WDI_MESSAGE_HEADER), &tlv, &parsed);
@@ -3115,266 +3237,539 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
 
     /* Take the first preferred BSS entry as the join target, if the host gave
      * one. brcmfmac does the same: a BSSID narrows the join, its absence means
-     * "any BSS with this SSID". */
+     * "any BSS with this SSID". Stage all per-connect fields in locals until
+     * parameter validation AND WdiTaskClaim() succeed so a rejected or
+     * concurrent connect never corrupts active session state. */
+    uint32_t connectChannelNumber = 0;
+    uint32_t connectBandId = 0;
     if (parsed.PreferredBSSEntryList.ElementCount > 0 &&
         parsed.PreferredBSSEntryList.pElements != NULL) {
         RtlCopyMemory(bssid,
                       parsed.PreferredBSSEntryList.pElements[0].BSSID.Address,
                       sizeof(bssid));
         haveBssid = 1;
-        /*
-         * Capture the associated channel/band from the chosen BSS entry so the
-         * post-association LINK_STATE_CHANGE reports the true radio. Without
-         * this the indication carried placeholder 2.4 GHz/channel 6 for a
-         * connection that is really on (e.g.) 5 GHz channel 36 -- an
-         * inconsistency the OS's connection state can reject.
-         */
-        wdi->ConnectChannelNumber =
+        connectChannelNumber =
             parsed.PreferredBSSEntryList.pElements[0].ChannelInfo.ChannelNumber;
-        wdi->ConnectBandId =
+        connectBandId =
             (uint32_t)parsed.PreferredBSSEntryList.pElements[0]
                 .ChannelInfo.BandId;
-    } else {
-        wdi->ConnectChannelNumber = 0;
-        wdi->ConnectBandId = 0;
     }
 
     /*
      * ==================================================================
-     * SECURITY. THE HOST-SUPPLICANT MODEL, IMPLEMENTED (0.32.0.0).
+     * SECURITY: HOST SUPPLICANT (OPEN, WPA2-PSK, WPA2-ENT, WPA3-ENT).
      * ==================================================================
-     *
-     * This used to refuse every cipher except NONE, which contradicted the
-     * station capabilities this same file publishes: WdiPublishCapabilities()
-     * advertises {DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP}, so the
-     * stack offered the user every WPA2 network in range and the join was
-     * then refused by name. That is worse than not supporting WPA2 at all --
-     * it is a guaranteed failure the user is invited to trigger.
-     *
-     * WDI carries NO key material here (the container is selectors only), so
-     * there is nothing to give firmware but the cipher and the AKM. Keys
-     * arrive later in WDI_SET_ADD_CIPHER_KEYS and are programmed by
-     * WdiHandleAddCipherKeys() below.
-     *
-     * Only CCMP is accepted as the DATA cipher. TKIP, WEP and the GCMP
-     * family are refused by name: this driver has a wire encoding for them
-     * (the algo constants are real) but no way to have tested any of it,
-     * TKIP additionally needs the MIC-key swap at cfg80211.c:2624-2634
-     * which is not implemented here, and GCMP-128 has no arm at all in the
-     * reference's add_key cipher map. BIP (0.99.0.0) is the 802.11w
-     * MANAGEMENT cipher, not a data cipher: it rides the same association
-     * (this station now advertises {RSNA_PSK, BIP} in the multicast-mgmt
-     * list), so its appearance in either cipher list is acknowledged
-     * rather than refused -- the real MFP work happens via the "mfp"/"bip"
-     * iovars in the connect sequence and the IGTK in
-     * WdiHandleAddCipherKeys(), not here.
-     */
-    for (i = 0;
-         i < parsed.ConnectParameters.UnicastCipherAlgorithms.ElementCount;
-         i++) {
-        WDI_CIPHER_ALGORITHM algorithm =
-            parsed.ConnectParameters.UnicastCipherAlgorithms.pElements[i];
-
-        if (algorithm == WDI_CIPHER_ALGO_NONE ||
-            algorithm == WDI_CIPHER_ALGO_BIP)
-            continue;
-        if (algorithm == WDI_CIPHER_ALGO_CCMP) {
-            security = APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST;
-            continue;
-        }
-        CleanupParsedWdiTaskConnect(&parsed);
-        WDI_LOG(DPFLTR_WARNING_LEVEL,
-                "connect asks for unicast cipher 0x%08lx; this driver "
-                "implements CCMP (WPA2-PSK with the Windows host supplicant) "
-                "and open networks only\n", (ULONG)algorithm);
-        WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
-                  PortId, TransactionId,
-                  APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
-                  STATUS_NOT_SUPPORTED);
-        return;
-    }
-
-    wdi->ConnectSsidLength = (uint8_t)ssid->ElementCount;
-    RtlCopyMemory(wdi->ConnectSsid, ssid->pElements, wdi->ConnectSsidLength);
-    RtlCopyMemory(wdi->ConnectBssid, bssid, sizeof(wdi->ConnectBssid));
-    wdi->ConnectSecurity = (uint8_t)security;
-
-    /*
-     * THE Ex PATH IS THE RUNTIME PATH (0.74.0.0, wiring audit W4-1/W4-5):
-     * the join struct version negotiated at init, and the host's own
-     * RSNE/WPA IE out of the connect request -- forwarded as "wpaie" and
-     * mined for the "mfp" value -- go into the sequence. The legacy
-     * wrapper survives only for callers that have neither.
+     * Inspect both AuthenticationAlgorithms and Unicast/MulticastCipherAlgorithms,
+     * plus the target BSS Beacon/Probe RSNE and optional RsnaAkmSuites, so we
+     * program the exact Broadcom wpa_auth (PSK 0x0080, 1X 0x0040, 1X-SHA256
+     * 0x1000) and mfp level (0/1/2) and report the matching AuthAlgorithm and
+     * BIP status back to WlanSvc.
      */
     {
-        struct apple_bcm_wifi_connect_options options;
-        struct apple_bcm_wifi_iovar_op fallbackOp;
+        BOOLEAN wantOpen = FALSE;
+        BOOLEAN wantPsk = FALSE;
+        BOOLEAN wantRsna = FALSE;
+        BOOLEAN wantWpa3Ent = FALSE;
+        BOOLEAN allowNone = FALSE;
+        BOOLEAN allowCcmp = FALSE;
+        BOOLEAN allowMcastCcmp = FALSE;
+        BOOLEAN allowMcastTkip = FALSE;
+        BOOLEAN hasApRsn = FALSE;
+        struct apple_bcm_wifi_rsn_info apRsn;
+        struct apple_bcm_wifi_rsn_info osRsn;
+        BOOLEAN hasOsRsn = FALSE;
+        uint32_t connectAuthAlgo = (uint32_t)WDI_AUTH_ALGO_80211_OPEN;
+        uint32_t connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_NONE;
         const UINT8 *ie = NULL;
         size_t ieLength = 0;
-        int haveFallback;
-        int mfp;
-        uint32_t joinVersion = Context->Hardware.JoinVersion;
+        const UINT8 *reqIeBlob = NULL;
+        uint32_t reqIeBlobLen = 0;
+        uint8_t localHasPmkid = 0u;
+        uint8_t localPmkid[16];
+        uint8_t localBssMfpCapable = 0u;
 
-        if (parsed.ConnectParameters.Optional
-                .AssociationRequestVendorIE_IsPresent) {
-            WdiFindSecurityIe(
-                parsed.ConnectParameters.AssociationRequestVendorIE.pElements,
-                parsed.ConnectParameters.AssociationRequestVendorIE
-                    .ElementCount,
-                &ie, &ieLength);
+        RtlZeroMemory(&apRsn, sizeof(apRsn));
+        RtlZeroMemory(&osRsn, sizeof(osRsn));
+        RtlZeroMemory(localPmkid, sizeof(localPmkid));
+
+        for (i = 0;
+             i < parsed.ConnectParameters.AuthenticationAlgorithms.ElementCount;
+             i++) {
+            WDI_AUTH_ALGORITHM authAlgo =
+                parsed.ConnectParameters.AuthenticationAlgorithms.pElements[i];
+
+            if (authAlgo == WDI_AUTH_ALGO_80211_OPEN)
+                wantOpen = TRUE;
+            else if (authAlgo == WDI_AUTH_ALGO_RSNA_PSK)
+                wantPsk = TRUE;
+            else if (authAlgo == WDI_AUTH_ALGO_RSNA)
+                wantRsna = TRUE;
+            else if (authAlgo == WDI_AUTH_ALGO_WPA3_ENT)
+                wantWpa3Ent = TRUE;
+        }
+        if (parsed.ConnectParameters.AuthenticationAlgorithms.ElementCount == 0) {
+            wantOpen = TRUE;
+            wantPsk = TRUE;
         }
 
-        /*
-         * Cache the OS's association-request IE run (0.109.0.0). This is the
-         * fallback body for the AssociationRequestFrame the association
-         * result must carry (see AppleBcmWifiWdi.h): the RSNE in it is
-         * byte-identical to the one the supplicant will place in EAPOL M2,
-         * because the OS wrote both. Cached before CleanupParsedWdiTaskConnect
-         * frees the parse. The frame buffers are reset here so a stale
-         * previous association can never leak into this connect's result.
-         */
-        wdi->ConnectReqIesLength = 0;
-        wdi->AssocReqFrameLength = 0;
-        wdi->AssocRespFrameLength = 0;
+        for (i = 0;
+             i < parsed.ConnectParameters.UnicastCipherAlgorithms.ElementCount;
+             i++) {
+            WDI_CIPHER_ALGORITHM algorithm =
+                parsed.ConnectParameters.UnicastCipherAlgorithms.pElements[i];
+
+            if (algorithm == WDI_CIPHER_ALGO_NONE) {
+                allowNone = TRUE;
+                continue;
+            }
+            if (algorithm == WDI_CIPHER_ALGO_BIP)
+                continue;
+            if (algorithm == WDI_CIPHER_ALGO_CCMP) {
+                allowCcmp = TRUE;
+                continue;
+            }
+            CleanupParsedWdiTaskConnect(&parsed);
+            WDI_LOG(DPFLTR_WARNING_LEVEL,
+                    "connect asks for unsupported unicast cipher 0x%08lx\n",
+                    (ULONG)algorithm);
+            WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
+                      PortId, TransactionId,
+                      APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
+                      STATUS_NOT_SUPPORTED);
+            return;
+        }
+
+        for (i = 0;
+             i < parsed.ConnectParameters.MulticastCipherAlgorithms.ElementCount;
+             i++) {
+            WDI_CIPHER_ALGORITHM algorithm =
+                parsed.ConnectParameters.MulticastCipherAlgorithms.pElements[i];
+
+            if (algorithm == WDI_CIPHER_ALGO_NONE ||
+                algorithm == WDI_CIPHER_ALGO_BIP)
+                continue;
+            if (algorithm == WDI_CIPHER_ALGO_CCMP) {
+                allowMcastCcmp = TRUE;
+                continue;
+            }
+            if (algorithm == WDI_CIPHER_ALGO_TKIP) {
+                allowMcastTkip = TRUE;
+                continue;
+            }
+            CleanupParsedWdiTaskConnect(&parsed);
+            WDI_LOG(DPFLTR_WARNING_LEVEL,
+                    "connect asks for unsupported multicast cipher 0x%08lx\n",
+                    (ULONG)algorithm);
+            WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
+                      PortId, TransactionId,
+                      APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
+                      STATUS_NOT_SUPPORTED);
+            return;
+        }
+        if (parsed.ConnectParameters.MulticastCipherAlgorithms.ElementCount == 0) {
+            allowMcastCcmp = TRUE;
+            allowMcastTkip = TRUE;
+        }
+
+        /* Extract AP RSN IE & optional PMKID/VendorIE from PreferredBSSEntryList[0]. */
+        if (parsed.PreferredBSSEntryList.ElementCount > 0 &&
+            parsed.PreferredBSSEntryList.pElements != NULL) {
+            const WDI_CONNECT_BSS_ENTRY_CONTAINER *bss =
+                &parsed.PreferredBSSEntryList.pElements[0];
+            const UINT8 *frame = NULL;
+            uint32_t frameLen = 0;
+
+            if (bss->Optional.ProbeResponseFrame_IsPresent &&
+                bss->ProbeResponseFrame.pElements != NULL &&
+                bss->ProbeResponseFrame.ElementCount >
+                    APPLE_BCM_WIFI_BEACON_FIXED_BYTES) {
+                frame = bss->ProbeResponseFrame.pElements;
+                frameLen = bss->ProbeResponseFrame.ElementCount;
+            } else if (bss->Optional.BeaconFrame_IsPresent &&
+                       bss->BeaconFrame.pElements != NULL &&
+                       bss->BeaconFrame.ElementCount >
+                           APPLE_BCM_WIFI_BEACON_FIXED_BYTES) {
+                frame = bss->BeaconFrame.pElements;
+                frameLen = bss->BeaconFrame.ElementCount;
+            }
+            if (frame != NULL) {
+                size_t rsnBodyLen = 0;
+                const uint8_t *rsnBody = AppleBcmWifiFindIe(
+                    frame + APPLE_BCM_WIFI_BEACON_FIXED_BYTES,
+                    (size_t)(frameLen - APPLE_BCM_WIFI_BEACON_FIXED_BYTES),
+                    48u, &rsnBodyLen);
+                if (rsnBody != NULL &&
+                    AppleBcmWifiParseRsnBody(rsnBody, rsnBodyLen, &apRsn)) {
+                    hasApRsn = TRUE;
+                    if (apRsn.has_rsn_caps != 0u &&
+                        (apRsn.rsn_caps & 0x0080u) != 0u) {
+                        localBssMfpCapable = 1u;
+                    }
+                }
+            }
+            if (bss->Optional.PMKID_IsPresent &&
+                bss->PMKID.pElements != NULL &&
+                bss->PMKID.ElementCount == 16u) {
+                RtlCopyMemory(localPmkid, bss->PMKID.pElements, 16u);
+                localHasPmkid = 1u;
+            }
+        }
+
         if (parsed.ConnectParameters.Optional
                 .AssociationRequestVendorIE_IsPresent &&
-            parsed.ConnectParameters.AssociationRequestVendorIE.pElements !=
-                NULL) {
-            uint32_t n = parsed.ConnectParameters.AssociationRequestVendorIE
-                             .ElementCount;
-
-            if (n > sizeof(wdi->ConnectReqIes))
-                n = sizeof(wdi->ConnectReqIes);
-            RtlCopyMemory(
-                wdi->ConnectReqIes,
-                parsed.ConnectParameters.AssociationRequestVendorIE.pElements,
-                n);
-            wdi->ConnectReqIesLength = (uint16_t)n;
+            parsed.ConnectParameters.AssociationRequestVendorIE.pElements != NULL) {
+            reqIeBlob =
+                parsed.ConnectParameters.AssociationRequestVendorIE.pElements;
+            reqIeBlobLen =
+                parsed.ConnectParameters.AssociationRequestVendorIE.ElementCount;
+        } else if (parsed.PreferredBSSEntryList.ElementCount > 0 &&
+                   parsed.PreferredBSSEntryList.pElements != NULL &&
+                   parsed.PreferredBSSEntryList.pElements[0]
+                       .Optional.AssociationRequestVendorIE_IsPresent &&
+                   parsed.PreferredBSSEntryList.pElements[0]
+                       .AssociationRequestVendorIE.pElements != NULL) {
+            reqIeBlob = parsed.PreferredBSSEntryList.pElements[0]
+                            .AssociationRequestVendorIE.pElements;
+            reqIeBlobLen = parsed.PreferredBSSEntryList.pElements[0]
+                               .AssociationRequestVendorIE.ElementCount;
+        }
+        if (reqIeBlob != NULL && reqIeBlobLen != 0u) {
+            WdiFindSecurityIe(reqIeBlob, reqIeBlobLen, &ie, &ieLength);
+            if (ie != NULL && ieLength > 2u && ie[0] == 48u &&
+                AppleBcmWifiParseRsnBody(ie + 2u, ieLength - 2u, &osRsn)) {
+                hasOsRsn = TRUE;
+            }
         }
 
-        RtlZeroMemory(&options, sizeof(options));
-        options.join_version =
-            joinVersion <= 0xffu ? (uint8_t)joinVersion : 0xffu;
-        options.vendor = (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC;
-        options.ie = ie;
-        options.ie_length = ieLength;
-        /*
-         * 802.11w (0.99.0.0): ConnectionSettings.MFPEnabled is the OS's
-         * out-of-band "advertise 802.11w on this association"
-         * (TlvGenerated_.hpp:1799). The builder derives mfp from the host
-         * RSNE exactly as brcmf_set_key_mgmt() does and this hint only
-         * RAISES that to CAPABLE, never lowers REQUIRED. The same value is
-         * recorded so the association result can report the mgmt cipher
-         * that was actually negotiated (BIP) instead of NONE.
-         */
-        options.mfp_hint =
-            parsed.ConnectParameters.ConnectionSettings.MFPEnabled ? 1u : 0u;
-        mfp = AppleBcmWifiDeriveMfpFromIe(ie, ieLength);
-        /* Capture what the RSNE ITSELF negotiated BEFORE the MFPEnabled hint can
-         * raise it (0.139.0.0). The association result reports BIP only when
-         * this is non-NONE; ConnectMfp (hint-raised) still drives programming. */
-        wdi->ConnectMfpFromRsne = (mfp > 0) ? (uint8_t)mfp
-                                            : (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
-        if (options.mfp_hint != 0u && mfp < (int)APPLE_BCM_WIFI_MFP_CAPABLE)
-            mfp = (int)APPLE_BCM_WIFI_MFP_CAPABLE;
-        wdi->ConnectMfp = (mfp > 0) ? (uint8_t)mfp
-                                    : (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
+        if ((wantWpa3Ent || wantRsna) && allowCcmp) {
+            BOOLEAN useSha256 = FALSE;
+            BOOLEAN hostWant1x = FALSE;
+            BOOLEAN hostWant1xSha256 = FALSE;
 
-        opCount = AppleBcmWifiBuildConnectSequenceEx(
-            wdi->ConnectSsid, wdi->ConnectSsidLength, bssid, haveBssid,
-            security, NULL, 0, &options, ops,
-            APPLE_BCM_WIFI_CONNECT_MAX_OPS);
+            if (parsed.ConnectParameters.Optional.RsnaAkmSuites_IsPresent &&
+                parsed.ConnectParameters.RsnaAkmSuites.pElements != NULL) {
+                for (i = 0;
+                     i < parsed.ConnectParameters.RsnaAkmSuites.ElementCount;
+                     i++) {
+                    RSNA_AKM_SUITE s =
+                        parsed.ConnectParameters.RsnaAkmSuites.pElements[i];
+                    if (s == rsna_akm_1x)
+                        hostWant1x = TRUE;
+                    else if (s == rsna_akm_1x_sha256)
+                        hostWant1xSha256 = TRUE;
+                }
+            }
 
-        /* The SET_SSID fallback for a firmware that rejects the join iovar
-         * (cfg80211.c:2320-2360), built now so the work item holds both. */
-        RtlZeroMemory(&fallbackOp, sizeof(fallbackOp));
-        haveFallback = AppleBcmWifiBuildJoinFallbackOp(
-            wdi->ConnectSsid, wdi->ConnectSsidLength, bssid, haveBssid,
-            options.join_version, &fallbackOp);
+            if (wantWpa3Ent &&
+                (!hasApRsn || localBssMfpCapable != 0u || !wantRsna)) {
+                connectAuthAlgo = (uint32_t)WDI_AUTH_ALGO_WPA3_ENT;
+            } else {
+                connectAuthAlgo = (uint32_t)WDI_AUTH_ALGO_RSNA;
+            }
 
-        CleanupParsedWdiTaskConnect(&parsed);
+            if (hasOsRsn && (osRsn.akm_mask & APPLE_BCM_WIFI_RSN_AKM_1X_SHA256) != 0u) {
+                useSha256 = TRUE;
+            } else if (hasOsRsn && (osRsn.akm_mask & APPLE_BCM_WIFI_RSN_AKM_1X) != 0u) {
+                useSha256 = FALSE;
+            } else if (hostWant1xSha256 && !hostWant1x) {
+                useSha256 = TRUE;
+            } else if (hostWant1x && !hostWant1xSha256) {
+                useSha256 = FALSE;
+            } else if (hasApRsn) {
+                BOOLEAN apHas1x =
+                    (apRsn.akm_mask & APPLE_BCM_WIFI_RSN_AKM_1X) != 0u;
+                BOOLEAN apHas1xSha256 =
+                    (apRsn.akm_mask & APPLE_BCM_WIFI_RSN_AKM_1X_SHA256) != 0u;
+                if (apHas1xSha256 &&
+                    (!apHas1x || wantWpa3Ent ||
+                     parsed.ConnectParameters.ConnectionSettings.MFPEnabled)) {
+                    useSha256 = TRUE;
+                }
+            } else if (wantWpa3Ent && !wantRsna) {
+                useSha256 = TRUE;
+            }
 
-        if (opCount == 0) {
-            WDI_LOG(DPFLTR_ERROR_LEVEL,
-                    "connect sequence builder refused the parameters (join "
-                    "version %lu, %Iu-byte security IE)\n",
-                    joinVersion, ieLength);
+            security = useSha256
+                           ? APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST
+                           : APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_HOST;
+        } else if (wantPsk && allowCcmp) {
+            security = APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST;
+            connectAuthAlgo = (uint32_t)WDI_AUTH_ALGO_RSNA_PSK;
+        } else if (wantOpen &&
+                   (allowNone ||
+                    parsed.ConnectParameters.UnicastCipherAlgorithms
+                            .ElementCount == 0)) {
+            security = APPLE_BCM_WIFI_SECURITY_OPEN;
+            connectAuthAlgo = (uint32_t)WDI_AUTH_ALGO_80211_OPEN;
+        } else {
+            CleanupParsedWdiTaskConnect(&parsed);
+            WDI_LOG(DPFLTR_WARNING_LEVEL,
+                    "connect auth/cipher combination unsupported (open=%u "
+                    "psk=%u rsna=%u wpa3ent=%u ccmp=%u none=%u)\n",
+                    wantOpen, wantPsk, wantRsna, wantWpa3Ent, allowCcmp,
+                    allowNone);
             WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
                       PortId, TransactionId,
-                      APPLE_BCM_WIFI_WDI_UNSUPPORTED_PARAMETERS,
-                      STATUS_INVALID_PARAMETER);
+                      APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
+                      STATUS_NOT_SUPPORTED);
             return;
         }
 
-        /*
-         * DO NOT HOLD the request (0.137.0.0 -- reverts the 0.126 hold). The
-         * WiFiCx port state machine treats M3-completion as "task
-         * accepted" (advance to the connecting sub-state) and the later
-         * unsolicited CONNECT_COMPLETE (M4) as the result that drives the port
-         * to operational. Holding M3 for ~3s and then completing it MICROSECONDS
-         * before the M4 delivered both in the same burst, so the state machine
-         * never sat in the connecting sub-state to consume the M4 as the
-         * operational trigger -- telemetry proved the M4 demux matched (full
-         * flow ran) yet the port never advanced. Match the reference: complete
-         * M3 PROMPTLY here (task accepted), keep the firmware work async, and
-         * emit ASSOCIATION_RESULT/LINK_STATE_CHANGE/CONNECT_COMPLETE on the
-         * LINK-up event. Request=NULL so the task slot keeps only the PortId/
-         * TransactionId for the M4; the WDF request is completed below.
-         */
-        if (!WdiTaskClaim(Context, &wdi->ConnectTask, WDI_TASK_CONNECT, PortId,
-                          TransactionId, NULL)) {
-            WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
-                      PortId, TransactionId,
-                      APPLE_BCM_WIFI_WDI_TASK_ALREADY_ACTIVE,
-                      STATUS_DEVICE_BUSY);
-            return;
+        if (security == APPLE_BCM_WIFI_SECURITY_OPEN) {
+            connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_NONE;
+        } else {
+            uint8_t rsnGroupCipher = APPLE_BCM_WIFI_RSN_CIPHER_NONE;
+            BOOLEAN tkipAllowedForAuth =
+                (connectAuthAlgo != (uint32_t)WDI_AUTH_ALGO_WPA3_ENT &&
+                 security !=
+                     APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST);
+
+            if (hasApRsn && apRsn.has_group_cipher != 0u)
+                rsnGroupCipher = apRsn.group_cipher;
+            else if (hasOsRsn && osRsn.has_group_cipher != 0u)
+                rsnGroupCipher = osRsn.group_cipher;
+
+            if (rsnGroupCipher == APPLE_BCM_WIFI_RSN_CIPHER_TKIP) {
+                if (!allowMcastTkip || !tkipAllowedForAuth) {
+                    CleanupParsedWdiTaskConnect(&parsed);
+                    WDI_LOG(DPFLTR_WARNING_LEVEL,
+                            "AP advertises TKIP group cipher but caller/auth "
+                            "disallowed TKIP multicast (auth=0x%lx sec=%d)\n",
+                            (ULONG)connectAuthAlgo, (int)security);
+                    WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer,
+                              OutputLength, PortId, TransactionId,
+                              APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
+                              STATUS_NOT_SUPPORTED);
+                    return;
+                }
+                connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_TKIP;
+            } else if (rsnGroupCipher == APPLE_BCM_WIFI_RSN_CIPHER_CCMP) {
+                if (!allowMcastCcmp) {
+                    CleanupParsedWdiTaskConnect(&parsed);
+                    WDI_LOG(DPFLTR_WARNING_LEVEL,
+                            "AP advertises CCMP group cipher but caller "
+                            "disallowed CCMP multicast\n");
+                    WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer,
+                              OutputLength, PortId, TransactionId,
+                              APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
+                              STATUS_NOT_SUPPORTED);
+                    return;
+                }
+                connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_CCMP;
+            } else if (allowMcastCcmp) {
+                connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_CCMP;
+            } else if (allowMcastTkip && tkipAllowedForAuth) {
+                connectMulticastCipher = (uint32_t)WDI_CIPHER_ALGO_TKIP;
+            } else {
+                CleanupParsedWdiTaskConnect(&parsed);
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "connect multicast cipher set unsupported for secured "
+                        "network (auth=0x%lx sec=%d)\n",
+                        (ULONG)connectAuthAlgo, (int)security);
+                WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer,
+                          OutputLength, PortId, TransactionId,
+                          APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
+                          STATUS_NOT_SUPPORTED);
+                return;
+            }
         }
 
         {
-            KIRQL irql;
+            struct apple_bcm_wifi_connect_options options;
+            struct apple_bcm_wifi_iovar_op fallbackOp;
+            int haveFallback;
+            int mfp;
+            uint8_t localMfpFromRsne;
+            uint8_t localMfp;
+            uint8_t localSsid[32];
+            uint8_t localSsidLen = (uint8_t)ssid->ElementCount;
+            uint8_t localReqIes[sizeof(wdi->ConnectReqIes)];
+            uint16_t localReqIesLen = 0;
+            uint32_t joinVersion = Context->Hardware.JoinVersion;
 
-            KeAcquireSpinLock(&Context->WdiLock, &irql);
-            wdi->StationAssociated = 0u;
-            wdi->ConnectGeneration++;
-            KeReleaseSpinLock(&Context->WdiLock, irql);
+            RtlCopyMemory(localSsid, ssid->pElements, localSsidLen);
+            if (reqIeBlob != NULL && reqIeBlobLen != 0u) {
+                uint32_t n = reqIeBlobLen;
+
+                if (n > sizeof(localReqIes))
+                    n = sizeof(localReqIes);
+                RtlCopyMemory(localReqIes, reqIeBlob, n);
+                localReqIesLen = (uint16_t)n;
+            }
+
+            RtlZeroMemory(&options, sizeof(options));
+            options.join_version =
+                joinVersion <= 0xffu ? (uint8_t)joinVersion : 0xffu;
+            options.vendor = (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC;
+            options.ie = ie;
+            options.ie_length = ieLength;
+            options.group_tkip =
+                (connectMulticastCipher == (uint32_t)WDI_CIPHER_ALGO_TKIP)
+                    ? 1u
+                    : 0u;
+
+            if (connectAuthAlgo == (uint32_t)WDI_AUTH_ALGO_WPA3_ENT ||
+                (hasApRsn && apRsn.has_rsn_caps != 0u &&
+                 (apRsn.rsn_caps & 0x0040u) != 0u &&
+                 parsed.ConnectParameters.ConnectionSettings.MFPEnabled)) {
+                options.mfp_hint = (uint8_t)APPLE_BCM_WIFI_MFP_REQUIRED;
+            } else if (parsed.ConnectParameters.ConnectionSettings.MFPEnabled) {
+                options.mfp_hint = (uint8_t)APPLE_BCM_WIFI_MFP_CAPABLE;
+            } else {
+                options.mfp_hint = (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
+            }
+            if (options.mfp_hint != (uint8_t)APPLE_BCM_WIFI_MFP_NONE) {
+                options.have_bip_suite = 1u;
+                if (hasApRsn && apRsn.has_bip != 0u &&
+                    apRsn.bip_suite[3] == 6u) {
+                    RtlCopyMemory(options.bip_suite, apRsn.bip_suite, 4u);
+                } else {
+                    options.bip_suite[0] = 0x00u;
+                    options.bip_suite[1] = 0x0fu;
+                    options.bip_suite[2] = 0xacu;
+                    options.bip_suite[3] = 0x06u;
+                }
+            }
+
+            mfp = AppleBcmWifiDeriveMfpFromIe(ie, ieLength);
+            localMfpFromRsne = (mfp > 0)
+                                   ? (uint8_t)mfp
+                                   : (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
+            if (options.mfp_hint != 0u && mfp < (int)options.mfp_hint)
+                mfp = (int)options.mfp_hint;
+            localMfp =
+                (mfp > 0) ? (uint8_t)mfp : (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
+
+            opCount = AppleBcmWifiBuildConnectSequenceEx(
+                localSsid, localSsidLen, bssid, haveBssid,
+                security, NULL, 0, &options, ops,
+                APPLE_BCM_WIFI_CONNECT_MAX_OPS);
+
+            RtlZeroMemory(&fallbackOp, sizeof(fallbackOp));
+            haveFallback = AppleBcmWifiBuildJoinFallbackOp(
+                localSsid, localSsidLen, bssid, haveBssid,
+                options.join_version, &fallbackOp);
+
+            CleanupParsedWdiTaskConnect(&parsed);
+
+            if (opCount == 0) {
+                WDI_LOG(DPFLTR_ERROR_LEVEL,
+                        "connect sequence builder refused the parameters (join "
+                        "version %lu, %Iu-byte security IE)\n",
+                        joinVersion, ieLength);
+                WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer,
+                          OutputLength, PortId, TransactionId,
+                          APPLE_BCM_WIFI_WDI_UNSUPPORTED_PARAMETERS,
+                          STATUS_INVALID_PARAMETER);
+                return;
+            }
+
+            if (!WdiTaskClaim(Context, &wdi->ConnectTask, WDI_TASK_CONNECT,
+                              PortId, TransactionId, NULL)) {
+                WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer,
+                          OutputLength, PortId, TransactionId,
+                          APPLE_BCM_WIFI_WDI_TASK_ALREADY_ACTIVE,
+                          STATUS_DEVICE_BUSY);
+                return;
+            }
+
+            /* All validation and task claim succeeded; commit per-connect
+             * telemetry and session fields under WdiLock. */
+            Context->StartTelemetry.connect_task_portid = PortId;
+            Context->StartTelemetry.connect_task_txid = TransactionId;
+            Context->StartTelemetry.connect_step_mask = 0;
+            Context->StartTelemetry.connect_mac_generation =
+                Context->StartTelemetry.mac_generation;
+            Context->StartTelemetry.assoc_req_frame_mode =
+                APPLE_BCM_WIFI_ASSOC_FRAME_MODE_PRODUCTION;
+            Context->StartTelemetry.assoc_req_frame_source =
+                APPLE_BCM_WIFI_ASSOC_SRC_NONE;
+            Context->StartTelemetry.assoc_req_fixed_length = 0;
+            Context->StartTelemetry.assoc_req_ie_length = 0;
+            Context->StartTelemetry.assoc_req_total_length = 0;
+            Context->StartTelemetry.assoc_req_capability = 0;
+            Context->StartTelemetry.assoc_req_listen_interval = 0;
+            Context->StartTelemetry.assoc_req_has_ssid = 0;
+            Context->StartTelemetry.assoc_req_has_rates = 0;
+            Context->StartTelemetry.assoc_req_has_ext_rates = 0;
+            Context->StartTelemetry.assoc_req_has_rsne = 0;
+            Context->StartTelemetry.assoc_req_has_wmm = 0;
+            Context->StartTelemetry.assoc_result_sent_before_fw_assoc = 0;
+            Context->StartTelemetry.assoc_req_frame_crc32 = 0;
+            Context->StartTelemetry.assoc_result_generate_status = 0;
+            Context->StartTelemetry.assoc_result_send_status = 0;
+            Context->StartTelemetry.assoc_result_send_count = 0;
+            RtlZeroMemory(
+                Context->StartTelemetry.assoc_req_frame_first_32_bytes,
+                sizeof(Context->StartTelemetry.assoc_req_frame_first_32_bytes));
+
+            {
+                KIRQL irql;
+
+                KeAcquireSpinLock(&Context->WdiLock, &irql);
+                wdi->StationAssociated = 0u;
+                wdi->ConnectPairwiseKeyInstalled = 0u;
+                wdi->AssocResultState = (uint8_t)AppleBcmAssocResultStateNone;
+                wdi->AssocResultSendCount = 0;
+                wdi->ConnectChannelNumber = connectChannelNumber;
+                wdi->ConnectBandId = connectBandId;
+                wdi->ConnectHasPmkid = localHasPmkid;
+                RtlCopyMemory(wdi->ConnectPmkid, localPmkid,
+                              sizeof(wdi->ConnectPmkid));
+                wdi->ConnectBssMfpCapable = localBssMfpCapable;
+                wdi->ConnectSsidLength = localSsidLen;
+                RtlCopyMemory(wdi->ConnectSsid, localSsid, localSsidLen);
+                RtlCopyMemory(wdi->ConnectBssid, bssid,
+                              sizeof(wdi->ConnectBssid));
+                wdi->ConnectSecurity = (uint8_t)security;
+                wdi->ConnectAuthAlgo = connectAuthAlgo;
+                wdi->ConnectMulticastCipher = connectMulticastCipher;
+                wdi->ConnectReqIesLength = localReqIesLen;
+                if (localReqIesLen > 0) {
+                    RtlCopyMemory(wdi->ConnectReqIes, localReqIes,
+                                  localReqIesLen);
+                }
+                wdi->AssocReqFrameLength = 0;
+                wdi->AssocRespFrameLength = 0;
+                wdi->ConnectMfpFromRsne = localMfpFromRsne;
+                wdi->ConnectMfp = localMfp;
+                wdi->ConnectGeneration++;
+                KeReleaseSpinLock(&Context->WdiLock, irql);
+            }
+
+            AppleBcmWifiBeginEapolBuffering(Context);
+
+            Context->StartTelemetry.connect_step_mask |=
+                APPLE_BCM_WIFI_CSTEP_PARSED | APPLE_BCM_WIFI_CSTEP_TASK_CLAIMED;
+
+            status = WdiQueueWork(Context, WDI_TASK_CONNECT, NULL, ops, opCount,
+                                  haveFallback ? &fallbackOp : NULL, NULL, 0,
+                                  0);
+            if (!NT_SUCCESS(status)) {
+                (VOID)WdiTaskRelease(Context, &wdi->ConnectTask, 0);
+                AppleBcmWifiClearBufferedEapol(Context, TRUE);
+                WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer,
+                          OutputLength, PortId, TransactionId,
+                          APPLE_BCM_WIFI_WDI_FIRMWARE_COMMAND_FAILED, status);
+                return;
+            }
+            Context->StartTelemetry.connect_step_mask |=
+                APPLE_BCM_WIFI_CSTEP_FW_QUEUED;
+
+            WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength,
+                                  PortId, TransactionId, NDIS_STATUS_SUCCESS);
+            Context->StartTelemetry.connect_step_mask |=
+                APPLE_BCM_WIFI_CSTEP_M3_DONE;
+
+            WDI_LOG(DPFLTR_INFO_LEVEL,
+                    "connect started: %u-byte SSID, sec=%u auth=%lu mfp=%u "
+                    "apMfp=%u bssid-specified=%d, %Iu ops, join v%lu, "
+                    "%Iu-byte security IE, fallback %s\n",
+                    wdi->ConnectSsidLength, (unsigned)security,
+                    (ULONG)connectAuthAlgo, (unsigned)wdi->ConnectMfp,
+                    (unsigned)wdi->ConnectBssMfpCapable, haveBssid, opCount,
+                    joinVersion, ieLength, haveFallback ? "armed" : "absent");
         }
-
-        /* Start a fresh bounded early-EAPOL epoch only for an accepted connect.
-         * Mode 0 is a no-op and remains byte-for-byte 0.141 behavior. */
-        AppleBcmWifiBeginEapolBuffering(Context);
-
-        Context->StartTelemetry.connect_step_mask |=
-            APPLE_BCM_WIFI_CSTEP_PARSED | APPLE_BCM_WIFI_CSTEP_TASK_CLAIMED;
-
-        status = WdiQueueWork(Context, WDI_TASK_CONNECT, NULL, ops, opCount,
-                              haveFallback ? &fallbackOp : NULL, NULL, 0, 0);
-        if (!NT_SUCCESS(status)) {
-            (VOID)WdiTaskRelease(Context, &wdi->ConnectTask, 0);
-            AppleBcmWifiClearBufferedEapol(Context, TRUE);
-            WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
-                      PortId, TransactionId,
-                      APPLE_BCM_WIFI_WDI_FIRMWARE_COMMAND_FAILED, status);
-            return;
-        }
-        Context->StartTelemetry.connect_step_mask |=
-            APPLE_BCM_WIFI_CSTEP_FW_QUEUED;
-
-        /*
-         * Complete M3 NOW (0.137.0.0): "connect task accepted." The reference
-         * completes M3 before the CONNECT_COMPLETE M4 ("OS expects M3 before
-         * the M4", wifirequest.cpp), and 0.138 sends that M4 synchronously just
-         * below, so M3 must precede it here.
-         */
-        WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
-                              TransactionId, NDIS_STATUS_SUCCESS);
-        Context->StartTelemetry.connect_step_mask |=
-            APPLE_BCM_WIFI_CSTEP_M3_DONE;
-
-        WDI_LOG(DPFLTR_INFO_LEVEL,
-                "connect started: %u-byte SSID, bssid-specified=%d, %Iu "
-                "firmware ops, join v%lu, %Iu-byte security IE, fallback "
-                "%s\n", wdi->ConnectSsidLength, haveBssid, opCount,
-                joinVersion, ieLength, haveFallback ? "armed" : "absent");
     }
     /*
      * M3 was completed inline above, and 0.138 also emits the whole connect
@@ -3454,12 +3849,15 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         const WDI_SET_ADD_CIPHER_KEYS_CONTAINER *entry =
             &parsed.SetCipherKey.pElements[i];
         enum apple_bcm_wifi_key_kind kind;
+        uint8_t tkipKey[APPLE_BCM_WIFI_MAX_KEY_LEN];
+        uint32_t cryptoAlgo = APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM;
         const uint8_t *keyData = NULL;
         size_t keyLength = 0;
         const uint8_t *rsc = NULL;
         size_t rscLength = 0;
         uint8_t peer[6];
 
+        RtlZeroMemory(tkipKey, sizeof(tkipKey));
         Context->StartTelemetry.key_last_type =
             (uint32_t)entry->CipherKeyTypeInfo.KeyType;
         Context->StartTelemetry.key_last_algorithm =
@@ -3475,12 +3873,8 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             break;
 
         /*
-         * CCMP and BIP-CMAC-128 (0.99.0.0). The container can also carry
-         * TKIP/WEP/GCMP blobs and this driver refuses those for the same
-         * reason the connect path does: it has no way to have tested any of
-         * them, TKIP additionally needs a MIC-key swap that is not
-         * implemented, and GCMP-128 has no arm in the reference's add_key
-         * cipher map at all.
+         * CCMP, BIP-CMAC-128, and mixed-mode TKIP group keys (0.151.10.0).
+         * WEP and GCMP remain refused until proven on Apple firmware.
          *
          * The BIP blob is the 802.11w IGTK the host supplicant derives from
          * the 4-way handshake's GTK KDE. brcmfmac programs it as an
@@ -3489,13 +3883,44 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
          * (key->algo = CRYPTO_ALGO_AES_CCM; val = AES_ENABLED) -- at key
          * index 4 or 5 with the group-key conventions (mac_addr NULL means
          * ext_key false: ea zero, BRCMF_PRIMARY_KEY), and the 6-byte IPN
-         * rides the same rxiv fields the GTK's RSC does. WHICH BIP flavor
-         * the index-4/5 key belongs to was already named to firmware by the
-         * connect sequence's "bip" iovar (cfg80211.c:2011-2022).
+         * rides the same rxiv fields the GTK's RSC does.
+         *
+         * Mixed-mode WPA2 APs (CCMP pairwise + TKIP group) deliver a TKIP GTK
+         * via entry->Optional.TKIPInfo_IsPresent (16-byte TKIPKey + 16-byte
+         * STA [TX_MIC|RX_MIC] TKIPMIC), packed directly into Broadcom's 32-byte
+         * [TK|TX_MIC|RX_MIC] wsec_key layout with CRYPTO_ALGO_TKIP.
          */
         if (entry->Optional.CCMPKey_IsPresent) {
             keyData = (const uint8_t *)entry->CCMPKey.pElements;
             keyLength = (size_t)entry->CCMPKey.ElementCount;
+            cryptoAlgo = APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM;
+        } else if (entry->Optional.TKIPInfo_IsPresent) {
+            if (entry->CipherKeyTypeInfo.KeyType !=
+                WDI_CIPHER_KEY_TYPE_GROUP_KEY) {
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "cipher key %lu is a non-group TKIP key (type=%lu); "
+                        "only TKIP group keys are supported\n",
+                        (ULONG)i,
+                        (ULONG)entry->CipherKeyTypeInfo.KeyType);
+                continue;
+            }
+            if (!AppleBcmWifiFormatStaTkipKey(
+                    (const uint8_t *)entry->TKIPInfo.TKIPKey.pElements,
+                    (size_t)entry->TKIPInfo.TKIPKey.ElementCount,
+                    (const uint8_t *)entry->TKIPInfo.TKIPMIC.pElements,
+                    (size_t)entry->TKIPInfo.TKIPMIC.ElementCount,
+                    tkipKey)) {
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "cipher key %lu has invalid TKIP key/MIC lengths "
+                        "(%lu/%lu); skipped\n",
+                        (ULONG)i,
+                        (ULONG)entry->TKIPInfo.TKIPKey.ElementCount,
+                        (ULONG)entry->TKIPInfo.TKIPMIC.ElementCount);
+                continue;
+            }
+            keyData = tkipKey;
+            keyLength = sizeof(tkipKey);
+            cryptoAlgo = APPLE_BCM_WIFI_CRYPTO_ALGO_TKIP;
         } else if (entry->Optional.BIPKey_IsPresent) {
             if (entry->CipherKeyTypeInfo.KeyType ==
                 WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY) {
@@ -3519,11 +3944,11 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             }
             keyData = (const uint8_t *)entry->BIPKey.pElements;
             keyLength = (size_t)entry->BIPKey.ElementCount;
+            cryptoAlgo = APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM;
         } else {
             WDI_LOG(DPFLTR_WARNING_LEVEL,
-                    "cipher key %lu carries no CCMP or BIP blob; only CCMP "
-                    "data keys and the BIP-CMAC-128 IGTK are programmed by "
-                    "this driver\n", (ULONG)i);
+                    "cipher key %lu carries no CCMP, TKIP, or BIP blob; "
+                    "skipped\n", (ULONG)i);
             continue;
         }
         Context->StartTelemetry.key_last_length = (uint32_t)keyLength;
@@ -3559,8 +3984,9 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 entry->Optional.CipherKeyID_IsPresent
                     ? (uint32_t)entry->CipherKeyID.CipherKeyID
                     : 0u,
-                keyData, keyLength, APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM, kind,
+                keyData, keyLength, cryptoAlgo, kind,
                 peer, rsc, rscLength, &ops[opCount])) {
+            RtlSecureZeroMemory(tkipKey, sizeof(tkipKey));
             CleanupParsedWdiSetAddCipherKeys(&parsed);
             WDI_LOG(DPFLTR_ERROR_LEVEL,
                     "cipher key %lu (kind=%d, %Iu bytes) could not be encoded; "
@@ -3573,6 +3999,7 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                       STATUS_INVALID_PARAMETER);
             return;
         }
+        RtlSecureZeroMemory(tkipKey, sizeof(tkipKey));
         if (kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
             Context->StartTelemetry.key_pairwise_queued++;
         else
@@ -3591,6 +4018,7 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     status = WdiQueueWork(Context, WDI_SET_ADD_CIPHER_KEYS, NULL, ops,
                           opCount, NULL, Request, PortId, TransactionId);
+    RtlSecureZeroMemory(ops, sizeof(ops));
     if (!NT_SUCCESS(status)) {
         WdiRefuse(Context, Request, WDI_SET_ADD_CIPHER_KEYS, Buffer,
                   OutputLength, PortId, TransactionId,
@@ -3602,6 +4030,99 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             "%Iu cipher key(s) queued for firmware; M3 retained until the "
             "PASSIVE_LEVEL write completes\n",
             opCount);
+}
+
+static VOID
+WdiHandleDeleteCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                          WIFIREQUEST Request, PVOID Buffer, UINT InputLength,
+                          UINT OutputLength, UINT16 PortId,
+                          UINT32 TransactionId)
+{
+    WDI_SET_DELETE_CIPHER_KEYS_PARAMETERS parsed;
+    struct apple_bcm_wifi_iovar_op ops[APPLE_BCM_WIFI_CONNECT_MAX_OPS];
+    TLV_CONTEXT tlv;
+    NDIS_STATUS ndisStatus;
+    NTSTATUS status;
+    size_t opCount = 0;
+    UINT32 i;
+
+    RtlZeroMemory(&parsed, sizeof(parsed));
+    RtlZeroMemory(ops, sizeof(ops));
+    WdiMakeTlvContext(Context, &tlv);
+
+    ndisStatus = ParseWdiSetDeleteCipherKeys(
+        (ULONG)(InputLength - sizeof(WDI_MESSAGE_HEADER)),
+        (UINT8 const *)Buffer + sizeof(WDI_MESSAGE_HEADER), &tlv, &parsed);
+    if (ndisStatus != NDIS_STATUS_SUCCESS) {
+        WDI_LOG(DPFLTR_WARNING_LEVEL,
+                "ParseWdiSetDeleteCipherKeys failed 0x%08lx\n",
+                (ULONG)ndisStatus);
+        WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
+                              TransactionId, NDIS_STATUS_SUCCESS);
+        return;
+    }
+
+    for (i = 0;
+         i < parsed.CipherKeyInfo.ElementCount &&
+         opCount < APPLE_BCM_WIFI_CONNECT_MAX_OPS;
+         i++) {
+        const WDI_SET_DELETE_CIPHER_KEYS_CONTAINER *entry =
+            &parsed.CipherKeyInfo.pElements[i];
+        enum apple_bcm_wifi_key_kind kind =
+            (entry->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY)
+                ? APPLE_BCM_WIFI_KEY_PAIRWISE
+                : APPLE_BCM_WIFI_KEY_GROUP;
+        uint32_t keyId = entry->Optional.CipherKeyID_IsPresent
+                             ? (uint32_t)entry->CipherKeyID.CipherKeyID
+                             : 0u;
+        uint8_t peer[6];
+
+        RtlZeroMemory(peer, sizeof(peer));
+        if (entry->Optional.PeerMacAddress_IsPresent)
+            RtlCopyMemory(peer, entry->PeerMacAddress.Address, sizeof(peer));
+        else if (kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
+            RtlCopyMemory(peer, Context->Wdi.ConnectBssid, sizeof(peer));
+
+        if (AppleBcmWifiBuildDeleteCipherKeyOp(keyId, kind, peer,
+                                               &ops[opCount])) {
+            opCount++;
+        }
+    }
+    CleanupParsedWdiSetDeleteCipherKeys(&parsed);
+
+    if (opCount == 0) {
+        WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
+                              TransactionId, NDIS_STATUS_SUCCESS);
+        return;
+    }
+
+    status = WdiQueueWork(Context, WDI_SET_DELETE_CIPHER_KEYS, NULL, ops,
+                          opCount, NULL, Request, PortId, TransactionId);
+    if (!NT_SUCCESS(status)) {
+        WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
+                              TransactionId, NDIS_STATUS_SUCCESS);
+        return;
+    }
+}
+
+static VOID
+WdiHandleDefaultKeyId(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                      WIFIREQUEST Request, PVOID Buffer, UINT InputLength,
+                      UINT OutputLength, UINT16 PortId, UINT32 TransactionId)
+{
+    WDI_SET_DEFAULT_KEY_ID_PARAMETERS parsed;
+    TLV_CONTEXT tlv;
+
+    RtlZeroMemory(&parsed, sizeof(parsed));
+    WdiMakeTlvContext(Context, &tlv);
+    if (ParseWdiSetDefaultKeyId(
+            (ULONG)(InputLength - sizeof(WDI_MESSAGE_HEADER)),
+            (UINT8 const *)Buffer + sizeof(WDI_MESSAGE_HEADER), &tlv,
+            &parsed) == NDIS_STATUS_SUCCESS) {
+        CleanupParsedWdiSetDefaultKeyId(&parsed);
+    }
+    WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
+                          TransactionId, NDIS_STATUS_SUCCESS);
 }
 
 static VOID
@@ -4080,10 +4601,16 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     static DOT11_AUTH_CIPHER_PAIR unicastAlgorithms[] = {
         { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
         { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_WPA3_ENT, DOT11_CIPHER_ALGO_CCMP },
     };
     static DOT11_AUTH_CIPHER_PAIR multicastAlgorithms[] = {
         { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
         { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_TKIP },
+        { DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_TKIP },
+        { DOT11_AUTH_ALGO_WPA3_ENT, DOT11_CIPHER_ALGO_CCMP },
     };
     /*
      * 802.11w (0.99.0.0; RE-ENABLED 0.101.0.0) -- THE TRANSITION-AP GATE.
@@ -4120,15 +4647,15 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      */
     static DOT11_AUTH_CIPHER_PAIR multicastMgmtAlgorithms[] = {
         { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_BIP },
+        { DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_BIP },
+        { DOT11_AUTH_ALGO_WPA3_ENT, DOT11_CIPHER_ALGO_BIP },
     };
-    /* The AKM selectors this station actually implements, in the RSNE's own
-     * 00-0F-AC:type encoding (windot11.h:100-134 AKM_FROM_TYPE). Only PSK:
-     * SAE would need the WDI SAE exchange this driver does not implement,
-     * and 802.1X needs an authenticator port it does not have. Published so
-     * a 26100-era WlanSvc that matches on AKMs sees the same truth the
-     * auth/cipher pairs state. */
+    /* The AKM selectors this station implements, in 00-0F-AC:type encoding:
+     * PSK (:2), 802.1X (:1), and 802.1X-SHA256 (:5). */
     static RSNA_AKM_SUITE akmSuites[] = {
         rsna_akm_psk,
+        rsna_akm_1x,
+        rsna_akm_1x_sha256,
     };
     WIFI_DEVICE_CAPABILITIES deviceCapabilities;
     WIFI_STATION_CAPABILITIES stationCapabilities;
@@ -4164,7 +4691,7 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * request, or the stack may hand us more than we can carry. */
     stationCapabilities.ScanSSIDListSize = APPLE_BCM_WIFI_SCAN_MAX_SSIDS;
     stationCapabilities.DesiredSSIDListSize = 1;
-    stationCapabilities.PrivacyExemptionListSize = 0;
+    stationCapabilities.PrivacyExemptionListSize = 8;
     stationCapabilities.KeyMappingTableSize = 4;
     /* 6, not 4: the wsec_key table really has six slots
      * (BRCMF_MAX_DEFAULT_KEYS, cfg80211.h:90) and 802.11w parks the IGTK at
@@ -4231,26 +4758,8 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * publishes nothing at all.
  * ========================================================================== */
 
-/* IEEE 802.11 Annex E channel-to-center-frequency arithmetic, per band.
- * These are the standard's own defining equations, not a per-chip table:
- * 2.4 GHz ch N = 2407 + 5N MHz (ch 14 = 2484), 5 GHz = 5000 + 5N,
- * 6 GHz = 5950 + 5N (ch 2 = 5935). */
-static UINT32
-WdiChannelCenterMhz(uint8_t Band, uint8_t Channel)
-{
-    switch (Band) {
-    case APPLE_BCM_WIFI_BAND_2GHZ:
-        return Channel == 14u ? 2484u : 2407u + 5u * (UINT32)Channel;
-    case APPLE_BCM_WIFI_BAND_5GHZ:
-        return 5000u + 5u * (UINT32)Channel;
-    case APPLE_BCM_WIFI_BAND_6GHZ:
-        return Channel == 2u ? 5935u : 5950u + 5u * (UINT32)Channel;
-    default:
-        return 0;
-    }
-}
-
-/* Band index 0/1/2 = 2.4/5/6 GHz in the context's backing arrays. */
+/* Band index 0/1/2 = 2.4/5/6 GHz in the context's backing arrays
+ * (matches APPLE_WIFI_REG_BAND_* in AppleWifiCommon/WifiCountry.h). */
 static int
 WdiBandIndex(uint8_t Band)
 {
@@ -4362,7 +4871,8 @@ WdiAccumulateChanspecs(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             .ChannelNumber = entry->channel;
         Context->BandChannels[bandIndex][ChannelCounts[bandIndex]]
             .ChannelCenterFrequency =
-            WdiChannelCenterMhz(entry->band, entry->channel);
+            (UINT32)AppleWifiChannelCenterMhz((uint8_t)bandIndex,
+                                              entry->channel);
         ChannelCounts[bandIndex]++;
     }
 }
@@ -4708,6 +5218,8 @@ AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request)
     case WDI_TASK_DISCONNECT:
     case WDI_TASK_DOT11_RESET:
     case WDI_ABORT_TASK:
+    case WDI_SET_ADD_CIPHER_KEYS:
+    case WDI_SET_DELETE_CIPHER_KEYS:
         if (!context->FirmwareReady) {
             WdiRefuse(context, Request, messageId, buffer, outputLength, portId,
                       transactionId, APPLE_BCM_WIFI_WDI_FIRMWARE_NOT_READY,
@@ -4733,6 +5245,16 @@ AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request)
     case WDI_SET_ADD_CIPHER_KEYS:
         WdiHandleAddCipherKeys(context, Request, buffer, inputLength,
                                outputLength, portId, transactionId);
+        return;
+
+    case WDI_SET_DELETE_CIPHER_KEYS:
+        WdiHandleDeleteCipherKeys(context, Request, buffer, inputLength,
+                                  outputLength, portId, transactionId);
+        return;
+
+    case WDI_SET_DEFAULT_KEY_ID:
+        WdiHandleDefaultKeyId(context, Request, buffer, inputLength,
+                              outputLength, portId, transactionId);
         return;
 
     case WDI_TASK_DISCONNECT:

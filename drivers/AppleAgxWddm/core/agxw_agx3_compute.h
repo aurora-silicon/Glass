@@ -76,6 +76,13 @@ struct agxw_g17_compute_resource_plan
 int agxw_g17_compute_plan_resources(const uint8_t *payload, size_t bytes,
                                     uint64_t usc_capacity_bytes,
                                     struct agxw_g17_compute_resource_plan *out);
+int agxw_g17_compute_plan_resources_ex(const uint8_t *payload, size_t bytes,
+                                       uint64_t usc_capacity_bytes,
+                                       uint32_t clusters, uint32_t cores_per_cluster,
+                                       struct agxw_g17_compute_resource_plan *out);
+/* Operand-state byte size for (clusters, cores_per_cluster):
+ * 1x6 -> 0x14000, 1x10 -> 0x20000, 2x10 -> 0x44000, 4x10 -> 0x80000, 8x10 -> 0xf8000. */
+uint64_t agxw_g17_compute_operand_bytes(uint32_t clusters, uint32_t cores_per_cluster);
 
 /* Statuses beyond enum agxw_g17_translate_status (which names every
  * UapiTranslateError; translate failures are those values). drm.rs maps the
@@ -157,6 +164,7 @@ int agxw_g17_translate_compute(const uint8_t *payload, size_t bytes,
 /* ---- compute.rs ---- */
 
 #define AGXW_G17_COMPUTE_REGISTER_COUNT 40u
+#define AGXW_G17_G17P_COMPUTE_REGISTER_COUNT 36u
 #define AGXW_G17_COMPUTE_REGISTER_MAX_COUNT 42u
 #define AGXW_G17_COMPUTE_REGISTER_BYTES (12u * AGXW_G17_COMPUTE_REGISTER_COUNT)
 #define AGXW_G17_COMPUTE_DESCRIPTOR_BYTES 0x1000u
@@ -194,6 +202,11 @@ struct agxw_g17_compute_parameters
     uint8_t descriptor_flag_60a;
     uint8_t descriptor_flag_60b;
     uint8_t matrix_ops;
+    /* Multi-SoC extensions (zero preserves J813 G17G 1x10 behavior): */
+    uint32_t g17p_regs;
+    uint32_t m5_graph;
+    uint32_t num_clusters;
+    uint32_t cores_per_cluster;
 };
 
 /* M5ComputeDescriptor */
@@ -215,8 +228,8 @@ struct agxw_g17_compute_descriptor
     uint64_t shared_control;
     uint8_t shared_control_enabled;
     uint8_t event_metadata[16];
-    uint64_t zero_page;
-    uint8_t owner_id;
+    uint64_t usage; /* firmware address of the private-memory usage record */
+    uint64_t completion_identity;
     uint32_t descriptor_work_ordinal;
 };
 
@@ -247,6 +260,9 @@ int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor 
 #define AGXW_G17_COMPUTE_SCHEDULER (AGXW_G17_COMPUTE_DESC + UINT64_C(0x4000))
 #define AGXW_G17_COMPUTE_ZERO (AGXW_G17_COMPUTE_DESC + UINT64_C(0x8000))
 #define AGXW_G17_COMPUTE_SIGNALS (AGXW_G17_COMPUTE_DESC + UINT64_C(0x10000))
+/* The firmware's view of the page in the job's compute storage where the GPU
+ * records how much private memory the compute commands used. */
+#define AGXW_G17_COMPUTE_USAGE (AGXW_G17_COMPUTE_DESC + UINT64_C(0x14000))
 /* Dedicated 16 KiB-per-slot compute descriptor ring for pipelined slots 1..7
  * (Linux g17/fw/compute.rs COMPUTE_DESCRIPTOR_SIZE = 0x4000; slot 0 stays at
  * DESC/DESC_LOW, keeping SCHEDULER [0x4000..0x8000) and the full 16 KiB ZERO
@@ -271,7 +287,7 @@ int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor 
 /* graphics_usc.rs HARDWARE_ID: the USC owner compute shares. */
 #define AGXW_G17_COMPUTE_USC_HARDWARE_ID 1u
 /* The job's compute storage: 128 KiB operands, a preemption page at +0x20000
- * and a zero robustness page at +0x24000 (job.c COMPUTE_STORAGE_BYTES). */
+ * and the private-memory usage page at +0x24000 (job.c COMPUTE_STORAGE_BYTES). */
 #define AGXW_G17_COMPUTE_STORAGE_BYTES UINT64_C(0x28000)
 /* live_boot.rs: install retires within 1 s, a dispatch within 10 s, polled
  * every 50 us; the doorbell is the graphics one. */
@@ -297,6 +313,11 @@ struct agxw_g17_compute_owner
     uint64_t storage;     /* compute_storage(): the job's compute storage VA */
     uint8_t context_id;   /* context_id() */
     uint64_t usc_control; /* usc_control(): JOB_HIGH + 0x1c000 */
+    /* Multi-SoC extensions (zero preserves J813 G17G 1x10 behavior): */
+    uint32_t g17p_regs;
+    uint32_t m5_graph;
+    uint32_t num_clusters;
+    uint32_t cores_per_cluster;
 };
 
 /* FirmwareDataView::queue_registration(12): five slot words and the
@@ -343,10 +364,18 @@ int agxw_g17_compute_encode_descriptor_object(uint8_t *descriptor,
                                               const struct agxw_g17_compute_owner *owner,
                                               const struct agxw_g17_translated_compute *command,
                                               uint32_t generation);
-/* prepare_entry / prepare_kick (EINVAL on refusal, output unchanged). */
+/* prepare_entry / prepare_kick (EINVAL on refusal, output unchanged). `owner`
+ * may be NULL: an M5 register program that waits for no pool event. */
 int agxw_g17_compute_prepare_entry(uint32_t generation, struct agxw_g17_sksm_prepared *out);
 int agxw_g17_compute_prepare_entry_slot(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
                                         struct agxw_g17_sksm_prepared *out);
+int agxw_g17_compute_prepare_entry_slot_ex(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
+                                           const struct agxw_g17_compute_owner *owner,
+                                           struct agxw_g17_sksm_prepared *out);
+int agxw_g17_compute_prepare_entry_slot_wait(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
+                                             const struct agxw_g17_compute_owner *owner,
+                                             uint32_t wait_frag_gen,
+                                             struct agxw_g17_sksm_prepared *out);
 int agxw_g17_compute_prepare_kick(uint32_t generation, uint8_t out[AGXW_G17_SKSM_ADD_KICKS_BYTES]);
 
 /* M5ApplicationCompute::new before any allocation: ENOTSUPP for a sampler
@@ -364,6 +393,11 @@ int agxw_g17_compute_install_encode(const struct agxw_g17_compute_objects *objec
 /* counters(): graph POINTERS+0, +0x30, +0x40. installed(): the registration
  * and the graph control header/bitmap name an installed queue 12. */
 void agxw_g17_compute_counters(const uint8_t *graph, uint32_t out[3]);
+/* A GPU reset by the firmware. target(): written while the GPU is halted, queue
+ * 12 restarts behind everything published so far. rearm(): after the reset, the
+ * configuration sent with every dispatch registers the scheduler again. */
+void agxw_g17_compute_recovery_target(uint8_t *graph);
+void agxw_g17_compute_recovery_rearm(uint8_t *graph);
 int agxw_g17_compute_installed(const uint8_t *graph,
                                const struct agxw_g17_compute_registration *registration);
 
@@ -386,6 +420,13 @@ int agxw_g17_compute_stage_slot(const struct agxw_g17_compute_objects *objects,
                                 uint32_t generation, uint32_t slot, int pipelined,
                                 const struct agxw_g17_compute_registration *registration,
                                 uint8_t *desc_staging);
+int agxw_g17_compute_stage_slot_wait(const struct agxw_g17_compute_objects *objects,
+                                     const struct agxw_g17_compute_owner *owner,
+                                     const struct agxw_g17_translated_compute *command,
+                                     uint32_t generation, uint32_t slot, int pipelined,
+                                     uint32_t wait_frag_gen,
+                                     const struct agxw_g17_compute_registration *registration,
+                                     uint8_t *desc_staging);
 /* publish_dispatch: POINTERS+0x40 = head(generation) after the checks. */
 int agxw_g17_compute_publish_dispatch(uint8_t *graph, uint32_t generation,
                                       const struct agxw_g17_compute_registration *registration);

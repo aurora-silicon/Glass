@@ -215,7 +215,8 @@ static void init_session(struct fake_smc *fake,
           "session init");
 }
 
-static void test_boot_and_commands(void)
+/* @running: the everyday start, with the CPU started long before this driver. */
+static void test_boot_and_commands(bool running)
 {
     struct fake_smc fake;
     struct ntasi_asc_transport asc;
@@ -226,10 +227,13 @@ static void test_boot_and_commands(void)
     uint64_t expected;
 
     init_session(&fake, &asc, &session, 32);
+    if (running)
+        fake.cpu_control = NTASI_ASC_CPU_CONTROL_START;
     prepare_successful_boot(&fake, SHMEM_ADDRESS);
 
     check(ntasi_smc_session_boot(&session) == NTASI_SMC_SESSION_OK,
           "session boot succeeds");
+    check(!session.adopted, "a HELLO is a new session");
     check(session.booted && session.shmem_valid, "boot captures shmem");
     check(session.shmem_address == SHMEM_ADDRESS, "shmem address recorded");
     check(session.smc_endpoint_present, "endpoint 0x20 seen in EPMAP");
@@ -443,6 +447,46 @@ static void test_boot_and_commands(void)
                   NTASI_SMC_SESSION_ERR_ARGUMENT,
               "write_small refuses size > 4");
     }
+
+    /* -- the power mode record, ids 11/12/13 ------------------------------ */
+    {
+        const uint32_t mode_key = ntasi_smc_key_encode("zETM");
+        uint8_t expected[121];
+        size_t before = fake.outgoing_count;
+
+        memset(expected, 0, sizeof(expected));
+        expected[0] = 0x1d;
+        expected[1] = 1;
+        expected[2] = 7;
+        expected[78] = 0x80;
+        expected[79] = 0x3f;
+        expected[120] = 0xee; /* not ours */
+        memset(&fake.sram[0x4000], 0xee, sizeof(expected));
+        enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 11, 0, 0));
+        check(ntasi_smc_session_write_power_mode(&session, 7, true) ==
+                  NTASI_SMC_SESSION_OK,
+              "power mode: Low Power accepted");
+        check(fake.outgoing[before].payload ==
+                  ntasi_smc_msg_set_id(
+                      ntasi_smc_build_write_key(mode_key, 120), 11),
+              "power mode: one write of 120 bytes to zETM");
+        check(memcmp(&fake.sram[0x4000], expected, sizeof(expected)) == 0,
+              "power mode: Low Power is 1.0 at byte 76, nothing else set");
+
+        expected[2] = 8;
+        expected[78] = expected[79] = 0;
+        enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 12, 0, 0));
+        check(ntasi_smc_session_write_power_mode(&session, 8, false) ==
+                      NTASI_SMC_SESSION_OK &&
+                  memcmp(&fake.sram[0x4000], expected, sizeof(expected)) == 0,
+              "power mode: Automatic has both floats at zero");
+
+        enqueue(&fake, NTASI_SMC_ENDPOINT,
+                ntasi_smc_build_result(0x84, 13, 0, 0));
+        check(ntasi_smc_session_write_power_mode(&session, 9, true) ==
+                  NTASI_SMC_SESSION_ERR_COMMAND,
+              "power mode: a refusal is reported");
+    }
 }
 
 static void test_fail_closed_paths(void)
@@ -460,7 +504,9 @@ static void test_fail_closed_paths(void)
     check(!session.booted && !session.shmem_valid,
           "rejected shmem leaves session unbooted");
     check(ntasi_smc_session_write_u32(&session, 1, 1) ==
-              NTASI_SMC_SESSION_ERR_NOT_BOOTED,
+                  NTASI_SMC_SESSION_ERR_NOT_BOOTED &&
+              ntasi_smc_session_write_power_mode(&session, 1, true) ==
+                  NTASI_SMC_SESSION_ERR_NOT_BOOTED,
           "write refused without boot");
 
     /* Zero-address buffer request: the IOP must provide SRAM buffers
@@ -533,14 +579,58 @@ static void test_fail_closed_paths(void)
               NTASI_SMC_SESSION_ERR_PROTOCOL,
           "completion for an unissued id rejected");
 
-    /* Command timeout: no reply ever arrives. */
+    /* Command timeout: no reply ever arrives; late reply for that id is
+     * accepted once, while a duplicate or unissued id remains a protocol error. */
     init_session(&fake, &asc, &session, 8);
     prepare_successful_boot(&fake, SHMEM_ADDRESS);
     check(ntasi_smc_session_boot(&session) == NTASI_SMC_SESSION_OK,
           "timeout test boot");
+    check(!ntasi_smc_session_answer_owed(&session),
+          "no answer owed immediately after boot");
     check(ntasi_smc_session_write_u32(&session, 1, 1) ==
               NTASI_SMC_SESSION_ERR_TIMEOUT,
           "unanswered command times out");
+    check(ntasi_smc_session_answer_owed(&session),
+          "timed-out id recorded in timed_out_ids");
+    /* Stray unissued id (9) must still fail with ERR_PROTOCOL. */
+    enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 9, 0, 0));
+    check(ntasi_smc_session_service(&session) ==
+              NTASI_SMC_SESSION_ERR_PROTOCOL,
+          "unissued id still rejected while another id is timed out");
+    /* Late reply for the timed-out id (1) is tolerated once and clears bit. */
+    enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 1, 0, 0));
+    check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_OK,
+          "late reply for timed-out id accepted");
+    check(!ntasi_smc_session_answer_owed(&session),
+          "late reply clears timed_out_ids");
+    /* A second reply for id 1 is no longer owed and must be rejected. */
+    enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 1, 0, 0));
+    check(ntasi_smc_session_service(&session) ==
+              NTASI_SMC_SESSION_ERR_PROTOCOL,
+          "duplicate late reply rejected");
+
+    /* OSLOG_LOG (type 2) on NTASI_RTKIT_EP_OSLOG must be echoed verbatim so
+     * firmware does not stall AP power transitions; other OSLOG chatter is
+     * tolerated silently without echo. */
+    {
+        uint64_t oslog_msg = (UINT64_C(2) << 56) | UINT64_C(0x123456);
+        uint64_t oslog_other = (UINT64_C(3) << 56) | UINT64_C(0x78);
+        unsigned int out_before = fake.outgoing_count;
+
+        enqueue(&fake, NTASI_RTKIT_EP_OSLOG, oslog_msg);
+        check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_OK,
+              "OSLOG_LOG handled");
+        check(fake.outgoing_count == out_before + 1u &&
+                  fake.outgoing[out_before].endpoint == NTASI_RTKIT_EP_OSLOG &&
+                  fake.outgoing[out_before].payload == oslog_msg,
+              "OSLOG_LOG echoed verbatim on NTASI_RTKIT_EP_OSLOG");
+
+        enqueue(&fake, NTASI_RTKIT_EP_OSLOG, oslog_other);
+        check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_OK,
+              "non-log OSLOG message tolerated");
+        check(fake.outgoing_count == out_before + 1u,
+              "non-log OSLOG message emits no echo");
+    }
 
     /* Argument validation. */
     init_session(&fake, &asc, &session, 8);
@@ -555,7 +645,8 @@ static void test_fail_closed_paths(void)
 
 int main(void)
 {
-    test_boot_and_commands();
+    test_boot_and_commands(false);
+    test_boot_and_commands(true);
     test_fail_closed_paths();
     printf("AppleSmcSessionCore: boot/SRAM/command contract passed\n");
     return 0;

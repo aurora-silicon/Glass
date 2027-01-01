@@ -7,6 +7,9 @@
 #define AGXW_UNIFIED_GPU_RESOURCES 9u
 #define AGXW_UNIFIED_RESOURCES (AGXW_UNIFIED_GPU_RESOURCES + ASI_DIRECT_RESOURCE_COUNT)
 #define AGXW_UNIFIED_POOL_RESOURCES (AGXW_UNIFIED_RESOURCES + 1u)
+#define AGXW_J804_EXTRA_RESOURCES 6u
+#define AGXW_J804_UNIFIED_RESOURCES (AGXW_UNIFIED_RESOURCES + AGXW_J804_EXTRA_RESOURCES)
+#define AGXW_UNIFIED_MAX_RESOURCES AGXW_J804_UNIFIED_RESOURCES
 #define AGXW_UNIFIED_MEMORY_COMBINEDWRITE 0x08u
 #define AGXW_UNIFIED_MEMORY_CACHEABLE 0x20u
 /* Option A (j813-mu-gpu-pool): 17th AURA8171 QWordMemory resource is the
@@ -22,6 +25,22 @@ struct agxw_unified_resource {
 struct agxw_unified_inventory {
     struct agxw_unified_resource gpu[AGXW_UNIFIED_GPU_RESOURCES];
     struct asi_direct_range display[ASI_DIRECT_RESOURCE_COUNT];
+};
+/* G18+ (T8152 / M6 family) disjoint subpage MMIOs appended to _CRS indices
+ * 16..21: [0]=mbox_gfx, [1]=mbox_gfx1, [2]=psd_sgx, [3]=psd_gfx,
+ * [4]=psd_gfx1, [5]=mbox_dcp. Kept out of struct agxw_unified_inventory so
+ * frozen AGXW_ADAPTER offsets never move. */
+struct agxw_j804_extra_resources {
+    struct agxw_unified_resource windows[AGXW_J804_EXTRA_RESOURCES];
+};
+/* Capability descriptor for the unified profile-driven _CRS parser
+ * (agxw_unified_resources_parse) and walker (agxw_unified_resource_walk_profile).
+ * Keeps agxw_unified_resources.c free of link-time dependencies on agxw_profile.c. */
+struct agxw_unified_resource_profile {
+    uint32_t profile_id;       /* enum agxw_profile_id (0 = generic multi-SoC) */
+    uint32_t oas_bits;         /* physical address width (e.g. 40, 42, 44) */
+    uint8_t single_asc;        /* 1 = 2 GPU MMIO + 7 carveouts, 0 = 3 + 6 */
+    uint8_t uses_post_office;  /* 1 = G18+ 22-window layout (6 subpage extras) */
 };
 /* Return 0 only when the complete range is known not to overlap OS RAM.
  * Unknown/error is negative and refuses admission. No MMIO is touched. */
@@ -41,10 +60,10 @@ typedef int (*agxw_unified_ram_overlap)(void *, uint64_t, uint64_t);
 /* RESOURCE-WALK-FAILURES.md: exactly one full list; device-private entries
  * skipped wherever they are (Windows' ACPI driver follows each memory entry
  * with one); 0..3 CmResourceTypeInterrupt entries (GFX 998, GFX1 999 ASCWrap
- * v6 mailbox IRQs, optional DCP 779 ASC v4 mailbox IRQ); 16 (legacy) or 17
- * (GPUP local pool) memory entries, recorded in their own order (memory[i] is
- * the i-th MEMORY entry, never descriptor i); any other type or >3 interrupts
- * refuses. Reads only the `bytes` given. */
+ * v6 mailbox IRQs, optional DCP 779 ASC v4 mailbox IRQ); 16 (legacy), 17
+ * (GPUP local pool), or 22 (G18+ post-office) memory entries, recorded in
+ * their own order (memory[i] is the i-th MEMORY entry, never descriptor i);
+ * any other type or >3 interrupts refuses. Reads only the `bytes` given. */
 #define AGXW_UNIFIED_CM_MAX_PARTIALS 64u /* RESOURCE-WALK-FAILURES.md DG2 */
 /* What the walk saw, for AgxwResourceWalkV1 (DG1). Counts only. */
 enum agxw_unified_walk_code {
@@ -54,9 +73,9 @@ enum agxw_unified_walk_code {
     AGXW_UNIFIED_WALK_CAP = 3,          /* partial count above AGXW_UNIFIED_CM_MAX_PARTIALS */
     AGXW_UNIFIED_WALK_TRUNCATED = 4,    /* partial count beyond the list's bytes */
     AGXW_UNIFIED_WALK_OTHER_TYPE = 5,   /* neither memory nor device-private */
-    AGXW_UNIFIED_WALK_TOO_MANY = 6,     /* an 18th memory entry (above 16 legacy / 17 pool) */
+    AGXW_UNIFIED_WALK_TOO_MANY = 6,     /* memory count above profile cap */
     AGXW_UNIFIED_WALK_BAD_START = 7,    /* a memory start of 0 or above INT64_MAX */
-    AGXW_UNIFIED_WALK_TOO_FEW = 8       /* fewer than 16 memory entries */
+    AGXW_UNIFIED_WALK_TOO_FEW = 8       /* fewer memory entries than profile minimum */
 };
 struct agxw_unified_walk_report {
     uint32_t code;
@@ -68,14 +87,38 @@ struct agxw_unified_walk_report {
     uint32_t first_bad_index; /* the refusing entry, UINT32_MAX for none */
     uint32_t first_bad_type;
 };
-/* report and interrupt_count may be NULL. Accepts 16 (legacy 094f1e5) or 17
- * (GPUP local pool) memory entries and 0..3 hardware interrupt entries. */
+/* Profile-driven unified _CRS walk (16..17 entries standard, 22 entries G18+
+ * post-office) and single unified resource parser covering J313, J514s, J516c,
+ * J813/J704, J804/T606x, and all generic M1-M6 multi-SoC profiles. */
+int agxw_unified_resource_walk_profile(int uses_post_office,
+    const uint8_t *list, size_t bytes,
+    struct agxw_unified_resource memory[AGXW_UNIFIED_MAX_RESOURCES],
+    size_t *count, size_t *interrupt_count,
+    struct agxw_unified_walk_report *report);
+int agxw_unified_resources_parse(
+    const struct agxw_unified_resource_profile *profile,
+    const struct agxw_unified_resource *memory, size_t count,
+    size_t interrupt_count, agxw_unified_ram_overlap overlap, void *context,
+    struct agxw_unified_inventory *out,
+    struct agxw_unified_resource *local_pool_out,
+    uint32_t *has_local_pool_out,
+    struct agxw_j804_extra_resources *extra_out);
+/* General G18+ (gpu_gen >= 18) post-office DCP mailbox capability check derived
+ * from GPU generation and the 6th extra _CRS window (windows[5] = mbox_dcp). */
+int agxw_unified_has_post_office_mailbox(
+    uint32_t gpu_gen,
+    const struct agxw_j804_extra_resources *extra);
+/* Thin compatibility shims delegating to the unified walker/parser above for
+ * existing host and integration test callers. */
 int agxw_unified_resource_walk_ex(const uint8_t *list, size_t bytes,
     struct agxw_unified_resource memory[AGXW_UNIFIED_POOL_RESOURCES], size_t *count,
     size_t *interrupt_count, struct agxw_unified_walk_report *report);
 int agxw_unified_resource_walk(const uint8_t *list, size_t bytes,
     struct agxw_unified_resource memory[AGXW_UNIFIED_POOL_RESOURCES], size_t *count,
     struct agxw_unified_walk_report *report);
+int agxw_unified_resource_walk_j804(const uint8_t *list, size_t bytes,
+    struct agxw_unified_resource memory[AGXW_J804_UNIFIED_RESOURCES], size_t *count,
+    size_t *interrupt_count, struct agxw_unified_walk_report *report);
 int agxw_unified_resources(const struct agxw_unified_resource *memory,
     size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
     void *context, struct agxw_unified_inventory *out);
@@ -84,18 +127,13 @@ int agxw_unified_resources_with_pool(
     size_t interrupt_count, agxw_unified_ram_overlap overlap, void *context,
     struct agxw_unified_inventory *out, struct agxw_unified_resource *local_pool_out,
     uint32_t *has_local_pool_out);
-/* J516c (T6031, G15C) unified _CRS validation: 2 MMIO (SGX, GFX-ASC) +
- * 7 Cacheable iBoot carveouts (handoff, ttbs, pagetables, shared_l2, text,
- * data, shared_ro) + 7 J516c display windows (validated against
- * asi_dcp_board_j516c) + 0..1 interrupt (agx_mbox 992 -> AIC3 1246). */
-int agxw_j516c_unified_resources(const struct agxw_unified_resource *memory,
+int agxw_j804_unified_resources(const struct agxw_unified_resource *memory,
     size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
-    void *context, struct agxw_unified_inventory *out);
-/* J313 (T8103, M1 G13G, 26B131) unified _CRS validation: 2 MMIO (SGX, GFX-ASC) +
- * 7 Cacheable 40-bit DRAM iBoot carveouts (handoff, ttbs, pagetables, shared_l2,
- * text, data, shared_ro) + 7 J313 display windows (validated against
- * asi_dcp_board_j313) + 0..2 interrupts (IRQ 0 = 578 agx_mbox, IRQ 1 = 430 dcp_mbox). */
-int agxw_j313_unified_resources(const struct agxw_unified_resource *memory,
-    size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
-    void *context, struct agxw_unified_inventory *out);
+    void *context, struct agxw_unified_inventory *out,
+    struct agxw_j804_extra_resources *extra_out);
+int agxw_multi_unified_resources(const struct agxw_unified_resource *memory,
+    size_t count, size_t interrupt_count, int single_asc, uint32_t oas_bits,
+    agxw_unified_ram_overlap overlap, void *context,
+    struct agxw_unified_inventory *out, struct agxw_unified_resource *local_pool_out,
+    uint32_t *has_local_pool_out);
 #endif

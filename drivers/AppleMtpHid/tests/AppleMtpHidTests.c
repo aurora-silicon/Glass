@@ -236,6 +236,27 @@ TestControlBuildersAndAcks(void)
     assert(command.Kind == AppleMtpControlCommandEnable &&
            command.TargetInterface == 3U);
 
+    /* HOST_STATE is c1 <state>, two bytes, on the comm interface; only 1 and 2 exist. */
+    assert(AppleMtpBuildHostStatePacket(
+               11, APPLE_MTP_HOST_STATE_SLEEP, packet, sizeof(packet),
+               &length) == AppleMtpSuccess);
+    ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(packetView.Channel == 0x11U && packetView.Interface == 0U &&
+           packetView.Sequence == 11U);
+    assert(message.Flags == 0x80U && message.PayloadLength == 2U &&
+           message.Payload[0] == 0xc1U && message.Payload[1] == 1U);
+    assert(AppleMtpBuildHostStatePacket(
+               12, APPLE_MTP_HOST_STATE_AWAKE, packet, sizeof(packet),
+               &length) == AppleMtpSuccess);
+    ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(message.PayloadLength == 2U && message.Payload[1] == 2U);
+    assert(AppleMtpBuildHostStatePacket(
+               13, 0U, packet, sizeof(packet), &length) ==
+           AppleMtpUnsupportedMessage);
+    assert(AppleMtpBuildHostStatePacket(
+               13, 3U, packet, sizeof(packet), &length) ==
+           AppleMtpUnsupportedMessage);
+
     /*
      * Power method 2 on the wire.  Apple's setInterfacePowerHasChanged is
      * 40 02 <iface> <state> 01 <status le32>; the four-byte method-1 form this
@@ -603,6 +624,15 @@ TestBootstrapStateAndGpio(void)
     assert(AppleMtpBootstrapRestart(&keyboard) ==
            AppleMtpBootstrapSuccess);
     assert(keyboard.State == AppleMtpBootstrapReady);
+    assert(AppleMtpBootstrapObserveReady(&keyboard, keyboard.Interface) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapPowerLost(NULL) ==
+           AppleMtpBootstrapInvalidArgument);
+    assert(AppleMtpBootstrapPowerLost(&keyboard) ==
+           AppleMtpBootstrapSuccess);
+    assert(keyboard.State == AppleMtpBootstrapNeedResources &&
+           keyboard.InterfaceKind == AppleMtpInterfaceKeyboard &&
+           !keyboard.ReadyObserved);
 
     assert(AppleMtpBootstrapInitialize(
                &stm, AppleMtpInterfaceStm, 3U) ==
@@ -654,6 +684,16 @@ TestBootstrapStateAndGpio(void)
            touch.Gpio.Present && touch.Gpio.Id == 0xa7U);
     assert(AppleMtpBootstrapRecordGpio(&touch, &block) ==
            AppleMtpBootstrapInvalidGpio);
+    /* A coprocessor that lost power has to be given its firmware again, but
+     * keeps the reset line its INIT asked for. */
+    touch.State = AppleMtpBootstrapReady;
+    touch.ReadyObserved = 1;
+    assert(AppleMtpBootstrapPowerLost(&touch) ==
+           AppleMtpBootstrapSuccess);
+    assert(touch.State == AppleMtpBootstrapNeedResources &&
+           touch.RequiresFirmware && !touch.ReadyObserved &&
+           touch.Interface == 3U && touch.Gpio.Present &&
+           touch.Gpio.Id == 0xa7U);
 
     assert(AppleMtpBootstrapInitialize(
                &touch, AppleMtpInterfaceMultiTouch, 3U) ==
@@ -1249,12 +1289,90 @@ TestKeyboardFnTranslation(void)
     assert((uint16_t)(out.ConsumerReport[1] | (out.ConsumerReport[2] << 8)) ==
            APPLE_KBD_CONS_VOL_DEC);
 
-    /* Rollover error report passes through verbatim. */
+    /* Rollover error report passes through verbatim while tracking Fn/Globe edges. */
+    AppleKeyboardFnReset(&state, APPLE_KBD_FN_MODE_MEDIA_FIRST);
     memset(r, 0, sizeof(r));
     r[0] = 0x01U;
     memset(&r[3], 0x01U, 6U);
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
     assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
     assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1);
+    assert(out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 1U);
+
+    r[9] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1);
+    assert(out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 0U);
+
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 0);
+
+    /* Releasing a previously held Fn during rollover emits Globe release immediately. */
+    r[9] = APPLE_KBD_FN_BYTE_MASK;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 1 && out.GlobeReport[1] == 1U);
+    memset(&r[3], 0x01U, 6U);
+    r[9] = 0x00U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(memcmp(out.KeyboardReport, r, sizeof(r)) == 0);
+    assert(out.EmitGlobe == 1 && out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 0U);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.EmitGlobe == 0);
+
+    /* Modifier remapping: Command=Alt, Option=Win, Control=Control, Fn=Fn. */
+    AppleKeyboardFnReset(&state, APPLE_KBD_FN_MODE_MEDIA_FIRST);
+    AppleKeyboardFnSetModifierPolicy(&state, 1U, 0U);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[1] = 0x08U; /* LGUI (Command) -> LALT (Alt) */
+    r[3] = 0x3DU; /* F4 -> Command+F4 becomes raw Alt+F4 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x04U && out.KeyboardReport[3] == 0x3DU &&
+           out.EmitConsumer == 0);
+
+    /* Option (0x04) -> Win (0x08), Control (0x01) stays Control (0x01). */
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[1] = 0x05U; /* LCtrl + LAlt(Opt) */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x09U); /* LCtrl + LGUI(Win) */
+
+    /* Synthetic F3 (Mission Control -> Win+Tab) keeps real Win (0x08). */
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[3] = 0x3CU; /* F3 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x08U && out.KeyboardReport[3] == 0x2BU);
+
+    /* Optional SwapFnCtrl=1 swaps physical Fn <-> Left Control live. */
+    AppleKeyboardFnSetModifierPolicy(&state, 1U, 1U);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[9] = APPLE_KBD_FN_BYTE_MASK; /* Physical Fn -> LCtrl */
+    r[3] = 0x04U; /* 'a' */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x01U &&
+           (out.KeyboardReport[9] & APPLE_KBD_FN_BYTE_MASK) == 0U &&
+           out.KeyboardReport[3] == 0x04U && out.EmitGlobe == 0);
+    memset(r, 0, sizeof(r));
+    r[0] = 0x01U;
+    r[1] = 0x01U; /* Physical LCtrl -> Fn + F1 -> raw F1 */
+    r[3] = 0x3AU; /* F1 */
+    assert(AppleKeyboardFnTranslateReport(&state, r, sizeof(r), &out) == 1);
+    assert(out.KeyboardReport[1] == 0x00U &&
+           (out.KeyboardReport[9] & APPLE_KBD_FN_BYTE_MASK) != 0U &&
+           out.KeyboardReport[3] == 0x3AU && out.EmitConsumer == 0 &&
+           out.EmitGlobe == 1 && out.GlobeReport[0] == APPLE_KBD_FN_REPORT_ID_GLOBE &&
+           out.GlobeReport[1] == 1U);
 }
 
 static void

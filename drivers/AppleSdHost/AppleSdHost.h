@@ -21,15 +21,22 @@
 /* Bump on every change that alters behaviour or the telemetry layout, and
  * change AppleSdHost.inx's DriverVer in the same commit.  This repo has twice
  * paid for a changed package under an unchanged stamp. */
-#define APPLE_SDHOST_DRIVER_REVISION 0x002E0000u /* 0.46.0.0 */
+#define APPLE_SDHOST_DRIVER_REVISION 0x00330C03u /* 0.51.12.3 */
 
-/* J414s/T8110 dart-apcie1. This package is board-specific, and its verified
- * ADT describes this exact register aperture and SID for PCI requester 0200.
- * Revision 0.44 maps it read-only for one bounded capability snapshot only;
- * DMA and every DART write remain disabled. */
-#define APPLE_SDHOST_DART_PHYSICAL_BASE UINT64_C(0x0000000595000000)
-#define APPLE_SDHOST_DART_REGISTER_LENGTH 0x4000u
-#define APPLE_SDHOST_DART_SID 1u
+/* Explicit legacy J414s/T8110 dart-apcie1 physical base, used ONLY when
+ * NtasiSdHostDartMode == 3 (explicit legacy fallback for J414s boots without
+ * live Aura EL2 ADT). Default mode (0) discovers the SDXC DART physical base,
+ * generation (dart,t6000 or dart,t8110), and SID from live ADT and fails
+ * closed to PIO on unsupported/Gen3 DARTs (Glass#272 / P1-3). */
+#define APPLE_SDHOST_DART_LEGACY_J414S_BASE UINT64_C(0x0000000595000000)
+#define APPLE_SDHOST_DART_REGISTER_LENGTH   APPLE_DART_MIN_APERTURE_SIZE
+#define APPLE_SDHOST_DART_MAX_LENGTH        0x100000u
+#define APPLE_SDHOST_DART_LEGACY_SID        1u
+
+#define APPLE_SDHOST_DART_SOURCE_NONE 0u
+#define APPLE_SDHOST_DART_SOURCE_LIVE_ADT 1u
+#define APPLE_SDHOST_DART_SOURCE_CARRIER 2u
+#define APPLE_SDHOST_DART_SOURCE_LEGACY_J414S 3u
 
 /* The service key this driver publishes telemetry under.  A miniport has no
  * PDO handle of its own, so unlike the AppleSdhc filter there is no
@@ -72,14 +79,6 @@
 #define APPLE_SDHOST_FAST_POLL_US 5u
 #define APPLE_SDHOST_FAST_POLL_COUNT 200u
 
-/* A periodic KTIMER is quantized to the Windows clock tick on this target
- * (~15.6 ms), which caps 512-byte PIO at roughly 32 KiB/s.  Every request gets
- * an immediate DPC instead.  That DPC waits only long enough to cover the
- * controller's normal command/data latency; the periodic timer remains the
- * recovery path for genuinely slow operations. */
-#define APPLE_SDHOST_FAST_POLL_US 5u
-#define APPLE_SDHOST_FAST_POLL_COUNT 200u
-
 /* SDPORT submits one PIO block per StartTransfer request. */
 #define APPLE_SDHOST_PIO_MAX_BLOCK 2048u
 
@@ -88,12 +87,19 @@
 #define APPLE_SDHOST_PCI_COMMAND 0x04u
 #define APPLE_SDHOST_PCI_COMMAND_BUS_MASTER 0x0004u
 
-/* GL9755 vendor registers in PCI config space.  Writing them requires the
- * vendor write-protect at 0x80 to be unlocked first and re-locked after. */
-#define APPLE_SDHOST_GLI_WRITE_PROTECT 0x80u
+/* GL9755 vendor registers in PCI/PCIe config space.  Writing them requires the
+ * vendor write-protect at extended offset 0x800 to be unlocked first and
+ * re-locked after. */
+#define APPLE_SDHOST_GLI_WRITE_PROTECT 0x800u
+#define APPLE_SDHOST_GLI_PECONF 0x44u
 #define APPLE_SDHOST_GLI_PLL 0x64u
 #define APPLE_SDHOST_GLI_PLLSSC 0x68u
+#define APPLE_SDHOST_GLI_SERDES 0x70u
 #define APPLE_SDHOST_GLI_MISC 0x78u
+
+/* Card insertion/removal bits enabled in INT_SIGNAL_ENABLE for hotplug. */
+#define APPLE_SDHOST_CARD_CHANGE_SIGNAL_MASK \
+    (NTASI_SDHOST_INT_CARD_INSERT | NTASI_SDHOST_INT_CARD_REMOVE)
 
 /* The PLL needs a settle interval after it is re-enabled. */
 #define APPLE_SDHOST_GLI_PLL_SETTLE_US 1000u
@@ -142,8 +148,9 @@ typedef struct _APPLE_SDHOST_COMMAND_TRACE_ENTRY {
 } APPLE_SDHOST_COMMAND_TRACE_ENTRY, *PAPPLE_SDHOST_COMMAND_TRACE_ENTRY;
 
 typedef struct _APPLE_SDHOST_SLOT {
-    /* Mapped BAR0.  Every access to it goes through Bus. */
-    PVOID RegisterBase;
+    /* Mapped BAR0.  Every access to it goes through Bus.  Cleared with
+     * WritePointerRelease at the start of Cleanup before any wait/rundown. */
+    PVOID volatile RegisterBase;
     PHYSICAL_ADDRESS PhysicalBase;
     ULONG RegisterLength;
     BOOLEAN CrashdumpMode;
@@ -153,10 +160,40 @@ typedef struct _APPLE_SDHOST_SLOT {
      * bus-master bit, and both are needed after initialisation. */
     struct _SD_MINIPORT *Miniport;
 
+    /* Direct PCI BUS_INTERFACE_STANDARD queried from the lower PCI PDO so the
+     * driver can reach GL9755's extended config space (WT unlock at 0x800) at
+     * <= DISPATCH_LEVEL; SdPortGetPciConfigSpace is limited to UCHAR offsets. */
+    BUS_INTERFACE_STANDARD PciBusInterface;
+    BOOLEAN PciBusInterfaceValid;
+
+    LONG GliVendorStatus;
+    ULONG GliWtValue;
+    ULONG GliPeconfBefore;
+    ULONG GliPeconfAfter;
+    ULONG GliSerdesAfter;
+    ULONG PreInvertPresentState;
+    ULONG CdSettleMs;
+    ULONG InitClockControl;
+    volatile LONG ToggleEventsSequence;
+    ULONG LastToggleEventMask;
+    ULONG LastToggleEnable;
+    volatile LONG CardChangeIsrSequence;
+    ULONG LastCardChangeBits;
+    ULONG LastCardChangePresentState;
+    volatile LONG CardDetectQuerySequence;
+    ULONG LastCardDetectPresentState;
+
     LONG DartProbeStatus;
     struct ntasi_sd_dart_snapshot DartSnapshot;
+    ULONGLONG DartPhysicalBase;
+    ULONG DartRegisterLength;
+    ULONG DartDiscoverySource;
+    enum apple_dart_gen DartGen;
+    ULONG DartSid;
+    ULONG DartSidSource;
+    BOOLEAN DartIsT8110;
 
-    /* Full bypass for the GL9755's own dart-apcie1 stream.  Until this
+    /* Full bypass for the GL9755's own dart-apcie stream.  Until this
      * succeeds the controller's scatter/gather addresses are translated by a
      * DART with no table for them, so every DMA would fault; DMA is advertised
      * only once bypass is proved by read-back. */
@@ -208,12 +245,29 @@ typedef struct _APPLE_SDHOST_SLOT {
     NTSTATUS PendingStatus;
 
     BOOLEAN Stopping;
+    BOOLEAN Suspended;
+    BOOLEAN GliInvertCached;
+    ULONG GliInvertCd;
+    ULONG GliInvertWp;
+    PCALLBACK_OBJECT PowerStateCallbackObject;
+    PVOID PowerStateCallbackHandle;
+    struct ntasi_sdhost_s4_restore S4Restore;
+    KEVENT S4RestoreDoneEvent;
+    volatile LONG S4RestoreSequence;
+    volatile LONG CleanedUp;
 
     /* The completion drain.  MSI never delivers on this platform, so this
      * timer -- not the ISR -- is what finishes every request. */
     KTIMER PollTimer;
     KDPC PollDpc;
     KDPC PollKickDpc;
+    KTIMER BootstrapTimer;
+    KDPC BootstrapDpc;
+    KTIMER CardReinsertTimer;
+    KDPC CardReinsertDpc;
+    KDPC TelemetryKickDpc;
+    volatile LONG EmptyBootBootstrapState;
+    volatile LONG CardRemovalSeen;
     EX_RUNDOWN_REF DpcRundown;
     ULONG PollIntervalMs;
     BOOLEAN PollArmed;

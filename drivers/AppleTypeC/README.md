@@ -91,6 +91,95 @@ copy of the seam's `test_apple_tps6598x.c`, updated only to include
 -Werror`, then repeats it under Clang ASan/UBSan when `clang` is available.
 No WDK is required — this is the acceptance gate for this driver.
 
+## Hibernation (failure model written before the change)
+
+On S4 resume iBoot and aura cold-boot the SoC, and Windows restores the
+driver context from the image. KMDF sends D0Entry only; PrepareHardware does
+not run again. What can go wrong:
+
+- H1: the port context still says what the PHY did before the image was
+  written (`ActivePhyMode`, `PipeState`, `DpAuxOn`, `DpXbarLinkUp`,
+  `DpLinkRateMbps`, `DpActivePairs`). The forced re-apply in D0Entry then
+  stops a DP link, turns off AUX and drops an xbar link that do not exist
+  on reset hardware. It waits for acks that never come, and the xbar is
+  left in a state the first-boot path never sees.
+- H2: a stale `ActivePhyMode == USB4` makes the re-apply quiesce AppleUsb4
+  and power off an ACIO PHY that iBoot already reset.
+- H3: `ReconfigCount != 0` skips the USB2 power-cycle that the first
+  configure does, so USB2 host bring-up runs on a PHY in its reset state
+  without the settle delay.
+- H4: `HpmAwake` stays TRUE, but the HPM was reset and must be woken again.
+  D0Entry already wakes it every time, so this only needs clearing.
+- H5: the reset must not run after plain sleep. With S2R the hardware may
+  still hold the state the context describes, and resetting it would skip
+  the DP/USB4 teardown that is still needed.
+- H6: the reset must keep what the user set (`OverrideMode`,
+  `ForceFlip`/`ForcedFlipped`), the mapped apertures and the handoff
+  mapping. aura publishes the handoff again at the same ACPI-declared
+  address.
+
+The change: D0Exit records whether the system power action is
+`PowerActionHibernate` (as AppleAopSensors does). D0Entry after such a D3
+resets the per-port soft state, under the lock and before the forced
+re-apply, to the values PrepareHardware leaves. It does not touch hardware.
+Known gap: with hybrid sleep, a power loss resumes from the image after a
+`PowerActionSleep` exit. That case keeps the old behaviour.
+
+Cross-driver calls during sleep and hibernation (also written before the
+change):
+
+- Q1: AppleUsb4's poll work item sends `IOCTL_APPLE_TYPEC_GET_STATUS`
+  synchronously, and its D0Exit flushes that work item. The default queue
+  here was power-managed, so once this device is in D3 the request is held
+  until the next D0. If AppleTypeC reaches D3 first (sibling ACPI devices
+  have no fixed order), AppleUsb4's D0Exit waits forever, and sleep or
+  hibernation hangs until the power watchdog fires (0x9F).
+- Q2: the same applies to `IOCTL_APPLE_TYPEC_SET_PIPE` from AppleUsb4's
+  port stop, and in the other direction to `IOCTL_APPLE_USB4_QUIESCE` from
+  this driver.
+- Q3: if the queue is not power-managed, a request can arrive while the
+  device is out of D0, or before PrepareHardware has mapped anything. Every
+  request that touches hardware must then see `Stopping` under the lock it
+  runs under and fail with `STATUS_DEVICE_NOT_READY`.
+- Q4: D0Exit sets `Stopping` without holding the locks. A request that was
+  already past the check could still touch hardware after D0Exit returns.
+  D0Exit therefore takes and releases both locks after setting it.
+
+The change: the default queue is `PowerManaged = WdfFalse`. `Stopping`
+starts TRUE in DeviceAdd. The telemetry IOCTLs (`GET_STATUS`,
+`DP_GET_STATE`) read only the context and are always answered. Every other
+IOCTL fails with `STATUS_DEVICE_NOT_READY` while `Stopping`. AppleUsb4 got
+the same change for its queue.
+
+## Sleep of the SoC (failure model)
+
+In Modern Standby the whole SoC can lose its power while Windows keeps this
+device in D0. Nothing calls D0Exit or D0Entry, and only the poll timer stops
+with the display and starts again with it. What can go wrong:
+
+- S1: the port context still says "USB3" while the PHY and the pipe handler
+  are back at their reset values. The port controller reports the same plug as
+  before, so the poll sees nothing to do and the USB3 link stays away until the
+  plug is pulled. The USB2 side of the port is not affected.
+- S2: in USB2 and off mode the driver powers the PHY core down itself. It reads
+  the same as a lost one, so a check there would set the port up again on every
+  poll. Only USB3 and DisplayPort ports are checked.
+- S3: a sleep that kept the power must not touch a working link. The check goes
+  by the registers, not by the sleep.
+- S4: the loader may already have parked the pipe handler on the dummy PHY
+  while the PHY core still looks set up. The multiplexer is therefore read as
+  well when the driver had switched it to USB3.
+- S5: the setup can fail. The port is then in "off" and is no longer checked;
+  the normal retry with its pause goes on from there.
+- S6: a DisplayPort link on the port is gone as well. `DpConnGen` counts up, so
+  that the display driver sees an interruption.
+- S7: a USB4 port also needs AppleUsb4 to start over. It is left as it was.
+
+The change: each poll first asks whether a USB3 or DisplayPort port lost its
+setup. If it did, the port state goes back to what PrepareHardware leaves and
+the poll applies the mode again, as after a hibernation. The T6050 combo PHY,
+the fixed HDMI port and a port shared with the loader are not checked.
+
 ## Building the KMDF driver
 
 ```text

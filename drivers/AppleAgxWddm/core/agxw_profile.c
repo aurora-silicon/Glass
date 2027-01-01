@@ -77,7 +77,217 @@ static const struct agxw_hardware_profile profiles[] = {
      0,
      0,
      AGXW_VM_USER_START},
+    /* [5] J514s (T6030, G15S, 26B123/26C60): 42/42 UAT with dual 32 MiB-aligned KMD
+     * driver ranges matching J516c G15C layout (live-verified on J514s). */
+    {AGXW_PROFILE_J514S,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J516C_DRIVER_START,
+     AGXW_J516C_DRIVER_END,
+     AGXW_J516C_DRIVER2_START,
+     AGXW_J516C_DRIVER2_END,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    /* [6] J804 / J873 (T8152, Apple M6 G18G, 26A428 / 26B123): 42/42 UAT sharing
+     * Mesa's HAL300 / M5 42-bit VA layout. All 0x70_xxxx_xxxx G18 kernel-lower
+     * aliases live strictly in context 0 (ttb0), leaving user main/shader heaps
+     * completely uncontested. */
+    {AGXW_PROFILE_J804,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J813_DRIVER_START,
+     AGXW_J813_DRIVER_END,
+     0,
+     0,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    /* Wave 1 — agxw_g14_v27_2 LAYOUT_G14G (T8112 39/40; T6000/T6001/T6002 39/42). */
+    {AGXW_PROFILE_T8112,
+     {39, 40},
+     AGXW_VM_USER_START,
+     AGXW_VM_USER_END,
+     AGXW_J313_DRIVER_START,
+     AGXW_J313_DRIVER_END,
+     AGXW_VM_KERNEL_CARVEOUT_BASE,
+     AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE,
+     0,
+     0,
+     AGXW_VM_USER_START},
+    {AGXW_PROFILE_T6000_V27,
+     {39, 42},
+     AGXW_VM_USER_START,
+     AGXW_VM_USER_END,
+     AGXW_J313_DRIVER_START,
+     AGXW_J313_DRIVER_END,
+     AGXW_VM_KERNEL_CARVEOUT_BASE,
+     AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE,
+     0,
+     0,
+     AGXW_VM_USER_START},
+    {AGXW_PROFILE_T6001,
+     {39, 42},
+     AGXW_VM_USER_START,
+     AGXW_VM_USER_END,
+     AGXW_J313_DRIVER_START,
+     AGXW_J313_DRIVER_END,
+     AGXW_VM_KERNEL_CARVEOUT_BASE,
+     AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE,
+     0,
+     0,
+     AGXW_VM_USER_START},
+    {AGXW_PROFILE_T6002,
+     {39, 42},
+     AGXW_VM_USER_START,
+     AGXW_VM_USER_END,
+     AGXW_J313_DRIVER_START,
+     AGXW_J313_DRIVER_END,
+     AGXW_VM_KERNEL_CARVEOUT_BASE,
+     AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE,
+     0,
+     0,
+     AGXW_VM_USER_START},
+    /* Wave 2 — agxw_g15 31-obj single-ASC 26B123 (T8122, T8132; T6030 is [5] J514S). */
+    {AGXW_PROFILE_T8122,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J516C_DRIVER_START,
+     AGXW_J516C_DRIVER_END,
+     AGXW_J516C_DRIVER2_START,
+     AGXW_J516C_DRIVER2_END,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    {AGXW_PROFILE_T8132,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J516C_DRIVER_START,
+     AGXW_J516C_DRIVER_END,
+     AGXW_J516C_DRIVER2_START,
+     AGXW_J516C_DRIVER2_END,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    /* Wave 3 — agxw_g14_v27_2 LAYOUT_G14X (T6020/T6021/T6022 39/42) + T8140 + J704. */
+    {AGXW_PROFILE_T6020,
+     {39, 42},
+     AGXW_VM_USER_START,
+     AGXW_VM_USER_END,
+     AGXW_J313_DRIVER_START,
+     AGXW_J313_DRIVER_END,
+     AGXW_VM_KERNEL_CARVEOUT_BASE,
+     AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE,
+     0,
+     0,
+     AGXW_VM_USER_START},
+    {AGXW_PROFILE_T6021,
+     {39, 42},
+     AGXW_VM_USER_START,
+     AGXW_VM_USER_END,
+     AGXW_J313_DRIVER_START,
+     AGXW_J313_DRIVER_END,
+     AGXW_VM_KERNEL_CARVEOUT_BASE,
+     AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE,
+     0,
+     0,
+     AGXW_VM_USER_START},
+    {AGXW_PROFILE_T6022,
+     {39, 42},
+     AGXW_VM_USER_START,
+     AGXW_VM_USER_END,
+     AGXW_J313_DRIVER_START,
+     AGXW_J313_DRIVER_END,
+     AGXW_VM_KERNEL_CARVEOUT_BASE,
+     AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE,
+     0,
+     0,
+     AGXW_VM_USER_START},
+    {AGXW_PROFILE_T8140,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J516C_DRIVER_START,
+     AGXW_J516C_DRIVER_END,
+     AGXW_J516C_DRIVER2_START,
+     AGXW_J516C_DRIVER2_END,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    {AGXW_PROFILE_J704,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J813_DRIVER_START,
+     AGXW_J813_DRIVER_END,
+     0,
+     0,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    /* Wave 4 — M5 Pro/Max/Ultra (T6050) + M4 Pro/Max (T6040/T6041). */
+    {AGXW_PROFILE_T6050_S,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J813_DRIVER_START,
+     AGXW_J813_DRIVER_END,
+     0,
+     0,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    {AGXW_PROFILE_T6050_C,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J813_DRIVER_START,
+     AGXW_J813_DRIVER_END,
+     0,
+     0,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    {AGXW_PROFILE_T6050_D,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J813_DRIVER_START,
+     AGXW_J813_DRIVER_END,
+     0,
+     0,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    {AGXW_PROFILE_T6040,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J516C_DRIVER_START,
+     AGXW_J516C_DRIVER_END,
+     AGXW_J516C_DRIVER2_START,
+     AGXW_J516C_DRIVER2_END,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
+    {AGXW_PROFILE_T6041,
+     {42, 42},
+     UINT64_C(0x4000),
+     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+     AGXW_J516C_DRIVER_START,
+     AGXW_J516C_DRIVER_END,
+     AGXW_J516C_DRIVER2_START,
+     AGXW_J516C_DRIVER2_END,
+     UINT64_C(0x1100000000),
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
 };
+_Static_assert(sizeof(profiles) / sizeof(profiles[0]) == AGXW_PROFILE_T6041 + 1u,
+               "profiles[] indices must match enum agxw_profile_id");
 
 const struct agxw_hardware_profile *agxw_profile_lookup(uint32_t id)
 {
@@ -88,22 +298,263 @@ int agxw_profile_valid(const struct agxw_hardware_profile *profile)
 {
     /* Only immutable source-defined profiles; never dereference a foreign
      * pointer to decide whether that pointer was valid. */
-    return profile == &profiles[0] || profile == &profiles[1] ||
-           profile == &profiles[2] || profile == &profiles[3] ||
-           profile == &profiles[4];
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++)
+    {
+        if (profile == &profiles[i])
+            return 1;
+    }
+    return 0;
 }
 
 int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile)
 {
-    return agxw_profile_valid(profile) &&
-           (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J516C);
+    return agxw_profile_valid(profile) && profile->uat.l0_bit == 42u;
 }
 
 int agxw_profile_is_unified(const struct agxw_hardware_profile *profile)
 {
     return agxw_profile_valid(profile) &&
-           (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J516C ||
-            profile->id == AGXW_PROFILE_J313);
+           profile->id != AGXW_PROFILE_G14 &&
+           profile->id != AGXW_PROFILE_T6000_G13;
+}
+
+int agxw_profile_is_g14_v27_2(const struct agxw_hardware_profile *profile)
+{
+    if (!agxw_profile_valid(profile))
+        return 0;
+    switch (profile->id) {
+    case AGXW_PROFILE_J313:
+    case AGXW_PROFILE_T8112:
+    case AGXW_PROFILE_T6000_V27:
+    case AGXW_PROFILE_T6001:
+    case AGXW_PROFILE_T6002:
+    case AGXW_PROFILE_T6020:
+    case AGXW_PROFILE_T6021:
+    case AGXW_PROFILE_T6022:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int agxw_profile_is_g15(const struct agxw_hardware_profile *profile)
+{
+    if (!agxw_profile_valid(profile))
+        return 0;
+    switch (profile->id) {
+    case AGXW_PROFILE_J516C:
+    case AGXW_PROFILE_J514S:
+    case AGXW_PROFILE_T8122:
+    case AGXW_PROFILE_T8132:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int agxw_profile_is_g16x(const struct agxw_hardware_profile *profile)
+{
+    if (!agxw_profile_valid(profile))
+        return 0;
+    return profile->id == AGXW_PROFILE_T6040 || profile->id == AGXW_PROFILE_T6041;
+}
+
+int agxw_profile_is_agx3_dual(const struct agxw_hardware_profile *profile)
+{
+    if (!agxw_profile_valid(profile))
+        return 0;
+    switch (profile->id) {
+    case AGXW_PROFILE_J813:
+    case AGXW_PROFILE_J704:
+    case AGXW_PROFILE_T8140:
+    case AGXW_PROFILE_T6050_S:
+    case AGXW_PROFILE_T6050_C:
+    case AGXW_PROFILE_T6050_D:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int agxw_profile_is_g18(const struct agxw_hardware_profile *profile)
+{
+    return agxw_profile_valid(profile) && profile->id == AGXW_PROFILE_J804;
+}
+
+int agxw_profile_uses_post_office(const struct agxw_hardware_profile *profile)
+{
+    return agxw_profile_gpu_generation(profile) >= 18u;
+}
+
+int agxw_profile_is_single_asc(const struct agxw_hardware_profile *profile)
+{
+    return agxw_profile_is_g14_v27_2(profile) || agxw_profile_is_g15(profile) ||
+           agxw_profile_is_g16x(profile);
+}
+
+int agxw_profile_needs_uat_clean(const struct agxw_hardware_profile *profile)
+{
+    /* G13/G14/G15/G16 and T6050 (M5 Pro/Max/Ultra) GPU UAT table walkers do not
+     * snoop CPU caches (Linux asahi hw/t6050.rs clean_tables: true, mmu.rs
+     * clean_poc: true). J813/J704/T8140/G18 snoop coherently. */
+    if (!agxw_profile_valid(profile))
+        return 0;
+    return agxw_profile_is_single_asc(profile) ||
+           profile->id == AGXW_PROFILE_T6050_S ||
+           profile->id == AGXW_PROFILE_T6050_C ||
+           profile->id == AGXW_PROFILE_T6050_D;
+}
+
+uint32_t agxw_profile_chip_id(const struct agxw_hardware_profile *profile)
+{
+    if (!agxw_profile_valid(profile))
+        return 0u;
+    switch (profile->id) {
+    case AGXW_PROFILE_J313: return 0x8103u;
+    case AGXW_PROFILE_T8112: return 0x8112u;
+    case AGXW_PROFILE_T6000_G13:
+    case AGXW_PROFILE_T6000_V27: return 0x6000u;
+    case AGXW_PROFILE_T6001: return 0x6001u;
+    case AGXW_PROFILE_T6002: return 0x6002u;
+    case AGXW_PROFILE_G14:
+    case AGXW_PROFILE_T6020: return 0x6020u;
+    case AGXW_PROFILE_T6021: return 0x6021u;
+    case AGXW_PROFILE_T6022: return 0x6022u;
+    case AGXW_PROFILE_T8122: return 0x8122u;
+    case AGXW_PROFILE_J514S: return 0x6030u;
+    case AGXW_PROFILE_J516C: return 0x6031u;
+    case AGXW_PROFILE_T8132: return 0x8132u;
+    case AGXW_PROFILE_T6040: return 0x6040u;
+    case AGXW_PROFILE_T6041: return 0x6041u;
+    case AGXW_PROFILE_T8140: return 0x8140u;
+    case AGXW_PROFILE_J813:
+    case AGXW_PROFILE_J704: return 0x8142u;
+    case AGXW_PROFILE_T6050_S:
+    case AGXW_PROFILE_T6050_C:
+    case AGXW_PROFILE_T6050_D: return 0x6050u;
+    case AGXW_PROFILE_J804: return 0x8152u;
+    default: return 0u;
+    }
+}
+
+uint32_t agxw_profile_gpu_generation(const struct agxw_hardware_profile *profile)
+{
+    if (!agxw_profile_valid(profile))
+        return 0u;
+    switch (profile->id) {
+    case AGXW_PROFILE_J313:
+    case AGXW_PROFILE_T6000_G13:
+    case AGXW_PROFILE_T6000_V27:
+    case AGXW_PROFILE_T6001:
+    case AGXW_PROFILE_T6002: return 13u;
+    case AGXW_PROFILE_G14:
+    case AGXW_PROFILE_T8112:
+    case AGXW_PROFILE_T6020:
+    case AGXW_PROFILE_T6021:
+    case AGXW_PROFILE_T6022: return 14u;
+    case AGXW_PROFILE_T8122:
+    case AGXW_PROFILE_J514S:
+    case AGXW_PROFILE_J516C: return 15u;
+    case AGXW_PROFILE_T8132:
+    case AGXW_PROFILE_T6040:
+    case AGXW_PROFILE_T6041: return 16u;
+    case AGXW_PROFILE_T8140:
+    case AGXW_PROFILE_J813:
+    case AGXW_PROFILE_J704:
+    case AGXW_PROFILE_T6050_S:
+    case AGXW_PROFILE_T6050_C:
+    case AGXW_PROFILE_T6050_D: return 17u;
+    case AGXW_PROFILE_J804: return 18u;
+    default: return 0u;
+    }
+}
+
+uint32_t agxw_profile_chip_variant(const struct agxw_hardware_profile *profile)
+{
+    if (!agxw_profile_valid(profile))
+        return 0u;
+    switch (profile->id) {
+    case AGXW_PROFILE_J313:
+    case AGXW_PROFILE_T8112:
+    case AGXW_PROFILE_T8122:
+    case AGXW_PROFILE_T8132:
+    case AGXW_PROFILE_J813:
+    case AGXW_PROFILE_J704:
+    case AGXW_PROFILE_J804: return (uint32_t)'G';
+    case AGXW_PROFILE_T6000_G13:
+    case AGXW_PROFILE_T6000_V27:
+    case AGXW_PROFILE_G14:
+    case AGXW_PROFILE_T6020:
+    case AGXW_PROFILE_J514S:
+    case AGXW_PROFILE_T6040:
+    case AGXW_PROFILE_T6050_S: return (uint32_t)'S';
+    case AGXW_PROFILE_T6001:
+    case AGXW_PROFILE_T6021:
+    case AGXW_PROFILE_J516C:
+    case AGXW_PROFILE_T6041:
+    case AGXW_PROFILE_T6050_C: return (uint32_t)'C';
+    case AGXW_PROFILE_T6002:
+    case AGXW_PROFILE_T6022:
+    case AGXW_PROFILE_T6050_D: return (uint32_t)'D';
+    case AGXW_PROFILE_T8140: return (uint32_t)'P';
+    default: return 0u;
+    }
+}
+
+uint32_t agxw_profile_t6050_variant_byte(const struct agxw_hardware_profile *profile)
+{
+    if (!agxw_profile_valid(profile))
+        return 0u;
+    switch (profile->id) {
+    case AGXW_PROFILE_T6050_S: return 3u;
+    case AGXW_PROFILE_T6050_C: return 4u;
+    case AGXW_PROFILE_T6050_D: return 6u;
+    default: return 0u;
+    }
+}
+
+/* Use the same GPU generation and ASCII variant that GET_PARAMS reports.
+ * A chip ID alone cannot distinguish every variant, even on one SoC. */
+int agxw_gpu_architecture(const struct agxw_adapter_identity *identity,
+                          wchar_t name[AGXW_ARCH_NAME_CCH])
+{
+    const uint32_t gen = identity->gpu_generation;
+    const uint32_t variant = identity->gpu_variant;
+
+    if (gen < 10u || gen > 99u || variant < 'A' || variant > 'Z') {
+        name[0] = L'A';
+        name[1] = L'G';
+        name[2] = L'X';
+        name[3] = L'\0';
+        return 0;
+    }
+    name[0] = L'G';
+    name[1] = (wchar_t)(L'0' + gen / 10u);
+    name[2] = (wchar_t)(L'0' + gen % 10u);
+    name[3] = (wchar_t)variant;
+    name[4] = L'\0';
+    return 1;
+}
+
+void agxw_adapter_name(const struct agxw_adapter_identity *identity,
+                       wchar_t name[AGXW_ADAPTER_NAME_CCH])
+{
+    static const wchar_t prefix[] = L"Apple Silicon AGX GPU";
+    wchar_t arch[AGXW_ARCH_NAME_CCH];
+    size_t n = 0;
+
+    _Static_assert(sizeof(prefix) / sizeof(prefix[0]) + AGXW_ARCH_NAME_CCH <=
+                   AGXW_ADAPTER_NAME_CCH, "adapter name does not fit");
+    while (prefix[n] != L'\0') {
+        name[n] = prefix[n];
+        n++;
+    }
+    if (agxw_gpu_architecture(identity, arch)) {
+        name[n++] = L' ';
+        for (size_t i = 0; arch[i] != L'\0'; i++)
+            name[n++] = arch[i];
+    }
+    name[n] = L'\0';
 }
 
 int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,

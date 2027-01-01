@@ -6,8 +6,15 @@
 #include <stdint.h>
 
 #define APPLE_BCM_WIFI_VENDOR_ID              0x14e4u
+#define APPLE_BCM4378_WIFI_DEVICE_ID           0x4425u
 #define APPLE_BCM4387_WIFI_DEVICE_ID           0x4433u
 #define APPLE_BCM4388_WIFI_DEVICE_ID           0x4434u
+
+#define APPLE_BCM_WIFI_4378_RAM_BASE           0x00352000u
+#define APPLE_BCM_WIFI_4387_RAM_BASE           0x00740000u
+#define APPLE_BCM_WIFI_4387_RAM_SIZE           0x001f9000u
+#define APPLE_BCM_WIFI_4388_RAM_BASE           0x00200000u
+#define APPLE_BCM_WIFI_4388_RAM_SIZE           0x002e0000u
 
 #define APPLE_BCM_WIFI_SYNTHETIC_BAR0_SIZE      0x00010000u
 #define APPLE_BCM_WIFI_SYNTHETIC_BAR2_SIZE      0x00800000u
@@ -1602,8 +1609,10 @@ int AppleBcmWifiParseWifiOtpPage(const uint8_t *Page, size_t PageSize,
 /* ChipCommon "chipid" register (chip in bits[15:0], revision in
  * bits[19:16]) -> B0/C0 family letter per the documented rev<=3/rev>=4
  * threshold. Returns 1 and fills *RevisionLetter ('B' or 'C') if the chip
- * field matches 0x4388, 0 otherwise. */
+ * field matches 0x4378, 0x4387 or 0x4388, 0 otherwise. */
 int AppleBcmWifiWifiRevisionLetter(uint32_t ChipCommonId, char *RevisionLetter);
+uint32_t AppleBcmWifiRamBaseForChip(uint32_t ChipCommonId);
+uint32_t AppleBcmWifiRamSizePriorForChip(uint32_t ChipCommonId);
 /* Bluetooth OTP (BAR0 +0x415c, 0xe0 bytes) shares the same TLV/SYS_VENDOR
  * layout with chip tag 's' (stepping) and board tag 'V' (vendor). Exposed
  * here only for shared testing of the TLV parser; AppleBcmBluetooth.sys
@@ -1699,6 +1708,15 @@ struct apple_bcm_wifi_manifest {
         files[APPLE_BCM_WIFI_MANIFEST_ROLE_COUNT];
 };
 
+/* Optional live-ADT machine identity passed by the Windows driver so any
+ * Broadcom MacBook board whose live ADT target-type + brcm,board-type /
+ * module-instance matches the staged manifest is admitted dynamically. */
+struct apple_bcm_wifi_adt_identity {
+    char target[APPLE_BCM_WIFI_MANIFEST_FIELD];
+    char compatible[APPLE_BCM_WIFI_MANIFEST_FIELD];
+    char board_type[APPLE_BCM_WIFI_MANIFEST_FIELD];
+};
+
 /* Parses and validates Json[0..JsonLength) against the schema-2 contract
  * (identity fields, OTP field patterns, firmware_source.wifi_family
  * derivation, and per-role source_name conventions for the Wi-Fi roles).
@@ -1710,6 +1728,10 @@ struct apple_bcm_wifi_manifest {
 int AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
                               struct apple_bcm_wifi_manifest *Out,
                               char *Error, size_t ErrorSize);
+int AppleBcmWifiManifestParseForMachine(
+    const char *Json, size_t JsonLength,
+    const struct apple_bcm_wifi_adt_identity *LiveMachine,
+    struct apple_bcm_wifi_manifest *Out, char *Error, size_t ErrorSize);
 /* Convenience accessor mirroring the Python validator's role lookup. */
 const struct apple_bcm_wifi_manifest_file *AppleBcmWifiManifestGetFile(
     const struct apple_bcm_wifi_manifest *Manifest,
@@ -1756,8 +1778,11 @@ int AppleBcmWifiManifestVerifyRole(
 #define APPLE_BCM_WIFI_WSEC_SWFLAG 0x0008u
 
 #define APPLE_BCM_WIFI_WPA_AUTH_DISABLED 0x0000u
+#define APPLE_BCM_WIFI_WPA_AUTH_UNSPECIFIED 0x0002u
 #define APPLE_BCM_WIFI_WPA_AUTH_PSK 0x0004u
+#define APPLE_BCM_WIFI_WPA2_AUTH_UNSPECIFIED 0x0040u
 #define APPLE_BCM_WIFI_WPA2_AUTH_PSK 0x0080u
+#define APPLE_BCM_WIFI_WPA2_AUTH_1X_SHA256 0x1000u
 #define APPLE_BCM_WIFI_WPA2_AUTH_PSK_SHA256 0x8000u
 #define APPLE_BCM_WIFI_WPA3_AUTH_SAE_PSK 0x40000u
 
@@ -1872,7 +1897,21 @@ enum apple_bcm_wifi_security {
      * AppleBcmWifiBuildAddCipherKeyOp().
      */
     APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST,
+    /*
+     * 802.1X Enterprise with the Windows host supplicant (WPA2-Enterprise and
+     * WPA3-Enterprise 128-bit): Windows runs EAP + 4-way handshake over 0x888E
+     * EAPOL and pushes PTK/GTK/IGTK via WDI_SET_ADD_CIPHER_KEYS.
+     *   - WPA2_ENTERPRISE_HOST:        wpa_auth = 0x0040 (AKM 00-0F-AC:01)
+     *   - WPA2_ENTERPRISE_SHA256_HOST: wpa_auth = 0x1000 (AKM 00-0F-AC:05)
+     */
+    APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_HOST,
+    APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST,
 };
+
+#define APPLE_BCM_WIFI_SECURITY_IS_HOST_RSN(s) \
+    ((s) == (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST || \
+     (s) == (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_HOST || \
+     (s) == (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST)
 
 /* One IOVAR/FIL command ready to submit over the msgbuf IOCTL channel:
  * Command is a BRCMF_C_* id (SET_VAR for a named iovar, or a direct
@@ -1978,9 +2017,12 @@ int AppleBcmWifiBuildJoinFallbackOp(const uint8_t *Ssid, size_t SsidLength,
 struct apple_bcm_wifi_connect_options {
     uint8_t join_version;
     uint8_t vendor;
-    uint8_t mfp_hint;
+    uint8_t mfp_hint; /* 0 = none, 1 = CAPABLE, 2 = REQUIRED */
     const uint8_t *ie;
     size_t ie_length;
+    uint8_t have_bip_suite;
+    uint8_t bip_suite[4];
+    uint8_t group_tkip; /* 1 = enable TKIP_ENABLED alongside AES_ENABLED for mixed-mode GTK */
 };
 
 /* Worst case the versioned builder can emit: wpaie, infra, auth, wsec, mfp,
@@ -2166,12 +2208,29 @@ enum apple_bcm_wifi_key_kind {
  * a multicast peer MAC, each of which would install a key the firmware
  * accepts and never uses.
  */
+/*
+ * Packs a Windows WDI STA TKIP key (16-byte temporal key + 16-byte
+ * [TX_MIC(8) | RX_MIC(8)] or 8-byte RX-only group MIC) into the 32-byte
+ * Broadcom wsec_key.data[] layout ([TK(16) | TX_MIC(8) | RX_MIC(8)]).
+ * Unlike Linux nl80211 (which passes IEEE 802.11i [AP->STA | STA->AP] order
+ * and therefore swaps in brcmf_cfg80211_add_key), Windows WDI already delivers
+ * STA-perspective [TX_MIC(8) | RX_MIC(8)] matching Broadcom firmware directly.
+ */
+int AppleBcmWifiFormatStaTkipKey(const uint8_t *TkipKey, size_t TkipKeyLength,
+                                 const uint8_t *TkipMic, size_t TkipMicLength,
+                                 uint8_t OutKey[APPLE_BCM_WIFI_MAX_KEY_LEN]);
+
 int AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
                                     size_t KeyLength, uint32_t Algo,
                                     enum apple_bcm_wifi_key_kind Kind,
                                     const uint8_t PeerMac[6],
                                     const uint8_t *Rsc, size_t RscLength,
                                     struct apple_bcm_wifi_iovar_op *Op);
+
+int AppleBcmWifiBuildDeleteCipherKeyOp(uint32_t KeyIndex,
+                                       enum apple_bcm_wifi_key_kind Kind,
+                                       const uint8_t PeerMac[6],
+                                       struct apple_bcm_wifi_iovar_op *Op);
 
 
 
@@ -2528,6 +2587,17 @@ int AppleBcmWifiParseEvent(const uint8_t *Buffer, size_t Length,
  */
 int AppleBcmWifiPollShouldDrain(int RingsLive, int FirmwareMayPost,
                                 int TokenTaken);
+
+/*
+ * Whether a word read from the device-to-host mailbox in chip memory may be
+ * acted on (FAILURE-MODES-WINDOW-LOCK W8). The reference driver names
+ * four bits (pcie.c:265-268): D3 ack 0x1, deep-sleep request 0x2, deep-sleep
+ * exit 0x4, firmware halt 0x10000000. A word with any other bit is not a
+ * mailbox word. All ones is what a device that is gone reads as; it is
+ * passed on.
+ */
+#define APPLE_BCM_WIFI_D2H_KNOWN_BITS 0x10000007u
+int AppleBcmWifiMailboxWordIsValid(uint32_t Word);
 
 /* ==========================================================================
  * THE TCM APERTURE SIZING QUIRK'S PRECONDITION GATE (0.32.0.0)

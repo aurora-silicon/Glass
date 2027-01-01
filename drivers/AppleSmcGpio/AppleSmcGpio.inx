@@ -76,7 +76,17 @@ Provider = %ProviderName%
 ;   the key family the board publishes in the SMCG _DSD
 ;   ("ntasp,smc-gpio-key-format": "gP%02x" apple,smc-gpio, or "gp%02x"
 ;   apple,smc-low-gpio, J514s); absent or anything else keeps "gP%02x".
-DriverVer = 12/10/2026,0.7.8.0
+; 0.7.9.0: the SMC role in the SoC sleep gate; it binds only when Aura accepts the
+;   SMC buffer (AURASTBY op 7, winsleep=5), so the thermal poll keeps its cadence otherwise.
+; 0.7.12.0: the firmware's OSLog write count is echoed, as in Linux; one left
+;   unanswered keeps the SMC from going idle for a SoC sleep.
+; 0.7.14.0: a charge limit no longer switches the forced discharge on, and the
+;   last one set in Windows is put back after a restart.
+; 0.7.15.0: add diagnostic function SET_POWER_MODE (zETM low-power notice) for
+;   AppleCpuFreqPep power budgets.
+; 0.7.16.0: replaced while Windows runs, the driver goes on with the running SMC,
+;   which says HELLO only once.
+DriverVer = 01/01/2027,0.7.16.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

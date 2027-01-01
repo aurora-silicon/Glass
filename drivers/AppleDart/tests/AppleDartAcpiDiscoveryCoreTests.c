@@ -379,6 +379,138 @@ static void test_plan(void)
                                         TEST_RESERVATION_SIZE) ==
               NTASI_DART_ACPI_ERR_ARGUMENT,
           "null plan rejected");
+
+    /*
+     * Wildcard mode (expected_dart_base == 0): cross-Mac unification for M1/M2/
+     * M3/M4 machines whose PCIe DART aperture is not J414s's 0x594000000.
+     * Must enforce >= 4 GiB floor, 16-KiB alignment, non-overflow, exact
+     * dart_length (0x4000), and disjointness from the carveout.
+     */
+    plan.dart_base = UINT64_C(0x694000000);
+    plan.dart_length = TEST_DART_LENGTH;
+    plan.reservation_base = TEST_RESERVATION_BASE;
+    plan.reservation_size = TEST_RESERVATION_SIZE;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_OK,
+          "wildcard accepts a valid non-J414s 16-KiB-aligned >=4GiB DART base");
+
+    /* Original J414s aperture also validates under wildcard. */
+    plan.dart_base = TEST_DART_BASE;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_OK,
+          "wildcard accepts J414s DART base");
+
+    /* Zero base is still rejected as ZERO. */
+    plan.dart_base = 0u;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_BASE_ZERO,
+          "wildcard rejects zero DRTB");
+
+    /* Truncated 32-bit DRTB (< 4 GiB) is rejected as TRUNCATED even though it
+     * is 16-KiB aligned. */
+    plan.dart_base = TEST_DART_BASE & 0xffffffffu;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_BASE_TRUNCATED,
+          "wildcard rejects 32-bit-truncated DRTB below 4 GiB");
+
+    /* Misaligned (4-KiB) DART base rejected. */
+    plan.dart_base = UINT64_C(0x694001000);
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_BASE_ALIGN,
+          "wildcard rejects 4-KiB-aligned DRTB");
+
+    /* Overflow on dart_base + dart_length rejected. */
+    plan.dart_base = UINT64_MAX - 0x3fffu;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW,
+          "wildcard rejects DRTB + DRTL 64-bit wrap");
+
+    /* Below minimum aperture length rejected, larger >= 0x4000 16-KiB-aligned
+     * apertures (e.g. 0x8000 / 0x10000 for DART v2.2+/v2.4 exception regs)
+     * accepted, and misaligned / oversized lengths rejected. */
+    plan.dart_base = UINT64_C(0x694000000);
+    plan.dart_length = 0x2000u;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_LENGTH,
+          "wildcard rejects dart_length below minimum 0x4000");
+    plan.dart_length = 0x5000u;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_LENGTH,
+          "wildcard rejects non-16-KiB-aligned dart_length");
+    plan.dart_length = 0x8000u;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_OK,
+          "wildcard accepts v2.2+/v2.4 0x8000 exception aperture");
+    plan.dart_length = 0x20000u;
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_OK,
+          "wildcard accepts 0x20000 aperture");
+    plan.dart_length = UINT64_C(0x200000);
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_DART_LENGTH,
+          "wildcard rejects excessively large dart_length");
+    /* Overlap check must use the real wider dart_length (0x8000). */
+    plan.dart_length = 0x8000u;
+    plan.reservation_base = UINT64_C(0x694004000);
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_RESERVATION_OVERLAPS_DART,
+          "wildcard catches reservation overlapping extended 0x8000 aperture");
+    plan.reservation_base = TEST_RESERVATION_BASE;
+    plan.dart_length = TEST_DART_LENGTH;
+
+    /* Overlap between arbitrary wildcard DART aperture and carveout rejected. */
+    plan.reservation_base = UINT64_C(0x694000000);
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_RESERVATION_OVERLAPS_DART,
+          "wildcard rejects carveout overlapping DART aperture");
+    plan.reservation_base = UINT64_C(0x693ff4000);
+    check(ntasi_dart_acpi_plan_validate(&plan, 0u, TEST_DART_LENGTH,
+                                        TEST_RESERVATION_SIZE) ==
+              NTASI_DART_ACPI_ERR_RESERVATION_OVERLAPS_DART,
+          "wildcard rejects carveout tail overlapping DART aperture");
+
+    /* Live-ADT base membership validation: accepts any SoC DART PA in ADT,
+     * rejects bogus aligned >=4GiB PAs and empty ADT sets. */
+    {
+        static const uint64_t t6031_darts[2] = {
+            UINT64_C(0x694000000),
+            UINT64_C(0x695000000),
+        };
+        plan.dart_base = UINT64_C(0x694000000);
+        plan.dart_length = TEST_DART_LENGTH;
+        plan.reservation_base = TEST_RESERVATION_BASE;
+        plan.reservation_size = TEST_RESERVATION_SIZE;
+        check(ntasi_dart_acpi_plan_validate_adt(&plan, t6031_darts, 2u,
+                                                TEST_DART_LENGTH,
+                                                TEST_RESERVATION_SIZE) ==
+                  NTASI_DART_ACPI_OK,
+              "ADT validator accepts non-J414s DART PA present in ADT");
+        plan.dart_base = UINT64_C(0x700000000);
+        check(ntasi_dart_acpi_plan_validate_adt(&plan, t6031_darts, 2u,
+                                                TEST_DART_LENGTH,
+                                                TEST_RESERVATION_SIZE) ==
+                  NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT,
+              "ADT validator rejects bogus aligned PA absent from ADT");
+        plan.dart_base = UINT64_C(0x694000000);
+        check(ntasi_dart_acpi_plan_validate_adt(&plan, NULL, 0u,
+                                                TEST_DART_LENGTH,
+                                                TEST_RESERVATION_SIZE) ==
+                  NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT,
+              "ADT validator fails closed on empty ADT inventory");
+    }
 }
 
 static void test_crs_cross_check(void)
@@ -425,6 +557,10 @@ static void test_status_text(void)
         NTASI_DART_ACPI_ERR_HIGH_HALF_MISMATCH,
         NTASI_DART_ACPI_ERR_DART_BASE_ZERO,
         NTASI_DART_ACPI_ERR_DART_BASE_MISMATCH,
+        NTASI_DART_ACPI_ERR_DART_BASE_ALIGN,
+        NTASI_DART_ACPI_ERR_DART_BASE_TRUNCATED,
+        NTASI_DART_ACPI_ERR_DART_BASE_OVERFLOW,
+        NTASI_DART_ACPI_ERR_DART_BASE_NOT_IN_ADT,
         NTASI_DART_ACPI_ERR_DART_LENGTH,
         NTASI_DART_ACPI_ERR_RESERVATION_ZERO,
         NTASI_DART_ACPI_ERR_RESERVATION_SIZE,

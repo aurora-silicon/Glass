@@ -64,7 +64,20 @@ Provider = %ProviderName%
 ; 0.5.2.0: battery IOCTLs reach battc as raw IRPs (WDM preprocess), never as
 ;          WDFREQUESTs battc completes behind KMDF: query-remove (driver
 ;          update) hung forever on J815 and held the PnP engine.
-DriverVer = 12/07/2026,0.5.2.0
+; 0.5.3.0: the pause with the display off (30 s, already in the source of
+;          0.5.2.0 but in no build with that stamp) is five minutes above 20 %
+;          charge, without the registry record, so that the SoC can sleep.
+; 0.5.5.0: a battery that Windows was told is gone, because it asked for a
+;          reading that had grown old in a deep sleep, comes back with the next
+;          good pass and not only when the charge changes.
+; 0.5.5.1: run a 500 ms display-on fast probe of the charge/AC state keys
+;          between full polls (reusing the per-session width cache) so
+;          MagSafe/USB-C plug and unplug reach Windows within ~0.5 s instead
+;          of waiting up to 30 s, while keeping Modern Standby dark cadence
+;          and registry write throttling unchanged.
+; 0.5.6.0: AppleSmcGpio can be replaced while Windows runs; the battery lets go
+;          of it and finds the next one.
+DriverVer = 01/01/2027,0.5.6.0
 CatalogFile = AppleSmcBattery.cat
 PnpLockdown = 1
 

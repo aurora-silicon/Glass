@@ -18,6 +18,7 @@
 #include "agxw_agx3_boot.h"
 
 #include "agxw_dma_copy.h"
+#include "agxw_shadow_digest.h"
 
 #define AGXW_ALLOCATION_POOL_TAG 'AWGA'
 #define AGXW_RESOURCE_POOL_TAG   'RWGA'
@@ -114,6 +115,7 @@ struct _AGXW_ALLOCATION {
     struct _AGXW_ALLOCATION_FALLBACK_RECORD *FallbackRecords;
     ULONG OpenCount;
     uint32_t OwnerVmId;
+    HANDLE OwnerKmdProcess;
     uint32_t ShadowBucketVmId;
     BOOLEAN ShadowBucketLatched;
     volatile LONG DisplayReferenceCount;
@@ -179,6 +181,7 @@ struct _AGXW_ALLOCATION {
     BOOLEAN PrimaryCpuWriteCompleted;
     BOOLEAN PrimaryCpuWriteFailed;
     BOOLEAN StandardGpuActive;
+    BOOLEAN AccessedPhysically;
     /* Ruling 2: set by a map or unmap that found this primary's owner busy;
      * the kernel's CPU writers of its pages do not start, and drop out at
      * their next row, while it is set. Cleared when the allocation is mapped
@@ -195,6 +198,14 @@ struct _AGXW_ALLOCATION {
     SIZE_T CpuAuthShadowMaxPage;
     struct _AGXW_ALLOCATION *CpuAuthShadowPrev;
     struct _AGXW_ALLOCATION *CpuAuthShadowNext;
+    /* v143: O(1) intrusive primary-only doubly-linked list (DeviceLock),
+     * linked iff Plan.primary != 0 so QueryAdapterInfo never walks
+     * AllocationList across thousands of non-primary allocations. */
+    struct _AGXW_ALLOCATION *PrimaryPrev;
+    struct _AGXW_ALLOCATION *PrimaryNext;
+    /* A direct-scanout 4:2:0 picture (core/agxw_video_plane.h). Fixed at
+     * creation, before the pages are leased. */
+    BOOLEAN VideoPicture;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
@@ -212,7 +223,20 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     uint64_t LastCopyInSyncEpoch;
     volatile LONG DisplayReferenceCount;
     ULONG NonPrimaryWriteRefs;
+    ULONG UatLeafRefCount;
+    struct _AGXW_ALLOCATION_FALLBACK_RECORD *DeferredReleaseNext;
+    BOOLEAN DeferredReleasePending;
     BOOLEAN TransactionReserve;
+    /* Private-allocation (Plan.shareable == 0u) 16 KiB shadow content digest
+     * used to elide unmodified GPU->CPU copy-out on completion.  Always kept
+     * FALSE for shareable allocations so sibling aliases on a shared physical
+     * slab can never skip copy-out against a stale per-record digest.
+     * ShadowSourceDiverged is set whenever shadow backing may differ from CPU
+     * source (e.g., failed copy-out or unverified direct backing write) and
+     * suppresses lazy acquire-time digesting until a full sync proves them equal. */
+    BOOLEAN ShadowDigestValid;
+    BOOLEAN ShadowSourceDiverged;
+    uint64_t ShadowDigest[2];
 } AGXW_ALLOCATION_FALLBACK_RECORD,
     *PAGXW_ALLOCATION_FALLBACK_RECORD;
 
@@ -236,6 +260,8 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_BLOCK {
     MEMORY_CACHING_TYPE PoolCacheType;
     BOOLEAN PoolLeaseActive;
     BOOLEAN G17PrimaryLease;
+    BOOLEAN G17PrimaryVideo; /* the lease counts for the video share */
+    ULONG *G17PrimaryIndices;
     AGXW_ALLOCATION_FALLBACK_RECORD Records[ANYSIZE_ARRAY];
 } AGXW_ALLOCATION_FALLBACK_BLOCK,
     *PAGXW_ALLOCATION_FALLBACK_BLOCK;
@@ -280,12 +306,25 @@ struct agxw_aperture_resolve_diag {
 #include "agxw_unified_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
 #include "agxw_unified_snapshot_slot.h" /* and U1a's slot record */
 #include "agxw_unified_refill_origin.h" /* and the origin counter's record */
-#define AGXW_G17_PRIMARY_PAGES_J313 4096u  /* 64 MiB: lean for 8 GiB J313 (2560x1600) */
-#define AGXW_G17_PRIMARY_PAGES_J813 8192u
-#define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
-#define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
+/* Desktop pool sizing is computed dynamically at init by
+ * agxw_compute_g17_primary_pool_pages() within [64 MiB, 384 MiB].
+ * Keep AGXW_G17_PRIMARY_PAGES_J516C as the handover-v3 desktop ceiling alias
+ * so AGXW_G17_PRIMARY_CHUNKS_MAX in handover-layout.json stays unchanged. */
+#define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: desktop pool ceiling */
+/* What a video on its own display layer may use, on top of the desktop's
+ * pages (FAILURE-MODES-video-plane.md P12). 64 MiB: five 4K NV12 buffers. */
+#define AGXW_G17_PRIMARY_PAGES_VIDEO 4096u
+#define AGXW_G17_PRIMARY_PAGES_MAX \
+    (AGXW_G17_PRIMARY_PAGES_J516C + AGXW_G17_PRIMARY_PAGES_VIDEO)
 #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u
 #define AGXW_G17_PRIMARY_CHUNKS_MAX (AGXW_G17_PRIMARY_PAGES_MAX / AGXW_G17_PRIMARY_CHUNK_PAGES)
+_Static_assert(AGXW_G17_PRIMARY_POOL_MIN_PAGES + AGXW_G17_PRIMARY_PAGES_VIDEO <= AGXW_G17_PRIMARY_PAGES_MAX &&
+               AGXW_G17_PRIMARY_POOL_MAX_PAGES + AGXW_G17_PRIMARY_PAGES_VIDEO <= AGXW_G17_PRIMARY_PAGES_MAX &&
+               AGXW_G17_PRIMARY_POOL_CHUNK_PAGES == AGXW_G17_PRIMARY_CHUNK_PAGES &&
+               AGXW_G17_PRIMARY_POOL_PAGE_BYTES == NTASI_AGX_BO_UAT_PAGE_SIZE &&
+               (AGXW_G17_PRIMARY_POOL_MIN_PAGES % AGXW_G17_PRIMARY_CHUNK_PAGES) == 0u &&
+               (AGXW_G17_PRIMARY_POOL_MAX_PAGES % AGXW_G17_PRIMARY_CHUNK_PAGES) == 0u,
+               "every pool fits its arrays, here and in a hand-over");
 #define AGXW_G17_PRIMARY_CHUNK_BYTES ((AGXW_G17_PRIMARY_CHUNK_PAGES + 1u) * NTASI_AGX_BO_UAT_PAGE_SIZE)
 #define AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES 2048u /* one DCP 32 MiB window */
 /* U1a (0.20.3.0) mode 1: each slot's own write-combined chunks, the pool's
@@ -347,6 +386,17 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     PVOID Cpu[AGXW_G17_PRIMARY_PAGES_MAX];
     uint64_t Physical[AGXW_G17_PRIMARY_PAGES_MAX];
     ULONG Leased;
+    ULONG HighWaterPages;
+    ULONG ActiveLeaseCount;
+    ULONG LeaseSuccessCount;
+    ULONG LeaseReleaseCount;
+    ULONG NonContiguousLeaseCount;
+    /* The part of TotalPages that only video pictures may use, and no more
+     * than it. Zero with the switch off. */
+    ULONG VideoShare;
+    ULONG VideoLeased;
+    ULONG VideoPeak;
+    ULONG VideoRefused;
     AGXW_STANDARD_SNAPSHOT Snapshots[2];
     uint64_t SnapshotSerial;
     /* Fix (b) visibility (AgxwSnapshotCopyV1), under DeviceLock. */
@@ -382,6 +432,16 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     const AGXW_STANDARD_SNAPSHOT *SnapTarget;
     const UCHAR *SnapSrc;
     SIZE_T SnapPieceFrom;
+    BOOLEAN SnapSwizzleRb;
+    BOOLEAN SnapBltActive;
+    PUCHAR SnapBltDst;
+    const UCHAR *SnapBltSrc;
+    SIZE_T SnapBltDstPitch;
+    SIZE_T SnapBltSrcPitch;
+    SIZE_T SnapBltPixels;
+    BOOLEAN SnapBltSwapRb;
+    BOOLEAN SnapBltForceOpaque;
+    BOOLEAN SnapBltCleanDstPoc;
     SIZE_T SnapSliceFrom[AGXW_SNAP_HELPER_THREADS];
     SIZE_T SnapSliceTo[AGXW_SNAP_HELPER_THREADS];
 #endif
@@ -439,6 +499,18 @@ struct _AGXW_PRIMARY_WRITE_SET {
     BOOLEAN HasNonPrimaryShadowWrites;
     uint64_t AcquiredUatGeneration;
     uint64_t AcquiredShadowGeneration;
+    uint32_t DirectWriteRangeCount;
+    struct {
+        uint64_t StartVa;
+        uint64_t EndVa;
+    } DirectWriteRanges[20];
+    uint32_t DirectScanoutPinCount;
+    struct {
+        PAGXW_ALLOCATION Allocation;
+        uint64_t StartVa;
+        uint64_t EndVa;
+        BOOLEAN Write;
+    } DirectScanoutPins[8];
     struct {
         uint64_t VirtualAddress, PhysicalAddress;
         BOOLEAN Write;
@@ -494,6 +566,12 @@ BOOLEAN AgxwAllocationValid(const AGXW_ALLOCATION *Allocation,
                                     const PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwAllocationOwnsCanonicalBacking(
     const AGXW_ALLOCATION *Allocation);
+BOOLEAN AgxwAllocationShadowGpuAuthoritative(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    const struct ntasi_agx_bo_shadow_page *Page);
+BOOLEAN AgxwAllocationShadowCanPublishLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    PAGXW_ALLOCATION_FALLBACK_RECORD Record);
 VOID AgxwMemoryLock(PAGXW_ADAPTER Adapter);
 VOID AgxwMemoryUnlock(PAGXW_ADAPTER Adapter);
 AGXW_ALLOCATION *AgxwAllocationFromDriverHandle(
@@ -516,7 +594,32 @@ VOID AgxwStandardSnapshotCopyRange(
     const UCHAR *whole_bytes,
     SIZE_T piece_from,
     SIZE_T slice_from,
-    SIZE_T slice_to);
+    SIZE_T slice_to,
+    BOOLEAN swizzle_rb);
+#if defined(__clang__) && defined(_M_ARM64) && defined(_KERNEL_MODE)
+#define AGXW_USER_BLT_NO_SIMD __attribute__((target("no-fp-armv8,no-neon")))
+#else
+#define AGXW_USER_BLT_NO_SIMD
+#endif
+AGXW_USER_BLT_NO_SIMD
+VOID AgxwUserBltCopyRow(
+    PUCHAR Dst,
+    const UCHAR *Src,
+    SIZE_T Pixels,
+    BOOLEAN SwapRb,
+    BOOLEAN ForceOpaque);
+AGXW_USER_BLT_NO_SIMD
+VOID AgxwUserBltCopyBand(
+    PUCHAR Dst,
+    SIZE_T DstPitch,
+    const UCHAR *Src,
+    SIZE_T SrcPitch,
+    SIZE_T Pixels,
+    SIZE_T RowFrom,
+    SIZE_T RowTo,
+    BOOLEAN SwapRb,
+    BOOLEAN ForceOpaque,
+    BOOLEAN CleanDstPoc);
 NTSTATUS AgxwStandardSnapshotsReserve(PAGXW_ADAPTER Adapter, ULONG Pages);
 BOOLEAN AgxwG17PrimaryPlanValid(const struct agxw_allocation_plan *Plan);
 BOOLEAN AgxwG17StandardPrimaryPlanValid(const struct agxw_allocation_plan *Plan);
@@ -585,16 +688,67 @@ NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
     PAGXW_ADAPTER Adapter,
     const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
     const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES],
-    PAGXW_KERNEL_ALLOCATION Backing);
+    PAGXW_KERNEL_ALLOCATION Backing,
+    _Out_writes_opt_(2) uint64_t OutDigest[2]);
 NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex);
 BOOLEAN AgxwAllocationSourcePagesMapped(
     const AGXW_ADAPTER *Adapter, const AGXW_ALLOCATION *Allocation,
     const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES]);
+BOOLEAN AgxwShadowSlabHasActiveGpuWriteLocked(
+    const AGXW_ADAPTER *Adapter, uint64_t PhysicalAddress);
+
+/* Non-primary allocations whose fragmented Aperture / implicit system-memory
+ * 16 KiB shadow slabs must stay coherent with the underlying 4 KiB Windows OS
+ * source pages. agxw_allocation_plan_g17_local() clears Plan.cpu_visible on
+ * shareable allocations solely so dxgmms2 permits LOCAL|APERTURE residency;
+ * when VidMm places or evicts such a shared allocation into fragmented system
+ * memory (e.g. shared with WARP / IddCx on an external display), external
+ * readers access the OS 4 KiB source pages directly rather than our private
+ * shadow slabs. Local Segment 2 allocations never bind shadow slabs and pay
+ * zero overhead. */
+static __forceinline BOOLEAN AgxwAllocationShadowNeedsSourceCoherency(
+    const AGXW_ALLOCATION *Allocation)
+{
+    if (Allocation == NULL || Allocation->Plan.primary ||
+        Allocation->DirectScanout)
+        return FALSE;
+    return (Allocation->Plan.cpu_visible != 0u ||
+            (Allocation->Plan.shareable != 0u &&
+             (Allocation->Plan.flags & AGXW_ALLOC_NO_CPU_MAP) == 0u))
+               ? TRUE
+               : FALSE;
+}
+
+/* Source-lifetime check for copying a bound shadow slab back into its 4 KiB
+ * Windows source pages:
+ *  - AccessedPhysically == TRUE: VidMm tracks source residency via
+ *    MAP_APERTURE_SEGMENT / UNMAP_APERTURE_SEGMENT (ApertureMappings ledger).
+ *  - AccessedPhysically == FALSE: VidMm uses implicit system memory (Segment 0)
+ *    with no MAP_APERTURE_SEGMENT entries; the 4 KiB OS PFNs stay pinned for
+ *    as long as the UAT leaf stays bound (and unmap is blocked while
+ *    SubmissionReferenceCount > 0). */
+static __forceinline BOOLEAN AgxwAllocationShadowSourceLiveLocked(
+    const AGXW_ADAPTER *Adapter,
+    const AGXW_ALLOCATION *Allocation,
+    const AGXW_ALLOCATION_FALLBACK_RECORD *Record)
+{
+    if (Adapter == NULL || Allocation == NULL || Record == NULL ||
+        Record->Page.bound == 0u || Record->Alias.Mdl == NULL ||
+        !AgxwMemorySourceAliasMatches(&Record->Alias, Record->Page.source_pa))
+        return FALSE;
+    if (!Allocation->AccessedPhysically)
+        return TRUE;
+    return AgxwAllocationSourcePagesMapped(
+        Adapter, Allocation, Record->Page.source_pa);
+}
 NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex);
+NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
+    SIZE_T FirstPage, SIZE_T PageCount);
 NTSTATUS AgxwMemoryCopyShadowToSourcePageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex);
@@ -625,5 +779,136 @@ BOOLEAN AgxwStandardQuarantined(const AGXW_ALLOCATION *Allocation);
 NTSTATUS AgxwStandardSnapshotAcquireLocked(PAGXW_ADAPTER Adapter,
     PAGXW_ALLOCATION Allocation, SIZE_T Length,
     PAGXW_DISPLAY_PHYSICAL_REFERENCE References, SIZE_T Capacity, SIZE_T *Count);
+
+static __forceinline VOID AgxwShadowCopy16K(PUCHAR Dst, const UCHAR *Src)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if ((((uintptr_t)Dst | (uintptr_t)Src) & 15u) == 0u) {
+        SIZE_T blocks = NTASI_AGX_BO_UAT_PAGE_SIZE >> 7;
+        PUCHAR d = Dst;
+        const UCHAR *s = Src;
+        while (blocks-- != 0u) {
+            uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+            uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+            __asm__ __volatile__(
+                "ldp %0, %1, [%16, #0]\n\t"
+                "ldp %2, %3, [%16, #16]\n\t"
+                "ldp %4, %5, [%16, #32]\n\t"
+                "ldp %6, %7, [%16, #48]\n\t"
+                "ldp %8, %9, [%16, #64]\n\t"
+                "ldp %10, %11, [%16, #80]\n\t"
+                "ldp %12, %13, [%16, #96]\n\t"
+                "ldp %14, %15, [%16, #112]\n\t"
+                "stp %0, %1, [%17, #0]\n\t"
+                "stp %2, %3, [%17, #16]\n\t"
+                "stp %4, %5, [%17, #32]\n\t"
+                "stp %6, %7, [%17, #48]\n\t"
+                "stp %8, %9, [%17, #64]\n\t"
+                "stp %10, %11, [%17, #80]\n\t"
+                "stp %12, %13, [%17, #96]\n\t"
+                "stp %14, %15, [%17, #112]\n\t"
+                : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+                  "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
+                  "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
+                  "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
+                : "r"(s), "r"(d)
+                : "memory");
+            s += 128u;
+            d += 128u;
+        }
+        return;
+    }
+#endif
+    RtlCopyMemory(Dst, Src, NTASI_AGX_BO_UAT_PAGE_SIZE);
+}
+
+static __forceinline VOID AgxwShadowCleanPageNoDsb(const VOID *Ptr)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    uintptr_t addr = (uintptr_t)Ptr & ~(uintptr_t)63u;
+    uintptr_t end = (uintptr_t)Ptr + NTASI_AGX_BO_UAT_PAGE_SIZE;
+    __dsb(_ARM64_BARRIER_ISHST);
+    while (addr < end) {
+        /* Clean to PoC without invalidating: CPU->GPU shadow copy-in only needs
+         * dirty lines pushed to PoC (clean lines cannot evict-overwrite GPU
+         * writes, and all GPU->CPU readback/zero/lease paths use dc civac).
+         * Keeping lines clean in L1/L2 avoids write-allocate DRAM misses on
+         * repeated copy-ins into reused shadow slabs. */
+        __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
+        addr += 64u;
+    }
+#else
+    UNREFERENCED_PARAMETER(Ptr);
+#endif
+}
+
+static __forceinline VOID AgxwShadowPageDigest16K(
+    const VOID *Ptr,
+    uint64_t Out[2])
+{
+    agxw_shadow_page_digest_16k(Ptr, Out);
+}
+
+static __forceinline VOID AgxwShadowCopyAndDigest16K(
+    PUCHAR Dst,
+    const UCHAR *Src,
+    uint64_t Out[2])
+{
+    agxw_shadow_copy_and_digest_16k(Dst, Src, Out);
+}
+
+static __forceinline VOID AgxwShadowCopySlice(
+    const UCHAR *SourceMapping,
+    const AGXW_SHADOW_COPY_IN_ITEM *Items,
+    ULONG Start,
+    ULONG End,
+    BOOLEAN SkipClean)
+{
+    ULONG i;
+
+    for (i = Start; i < End; i++) {
+        PAGXW_ALLOCATION alloc = Items[i].Allocation;
+        SIZE_T page_index = Items[i].PageIndex;
+        PAGXW_ALLOCATION_FALLBACK_RECORD rec =
+            &alloc->FallbackRecords[page_index];
+        PAGXW_KERNEL_ALLOCATION backing = AgxwMemoryShadowBackingAt(
+            alloc, page_index);
+        const UCHAR *src_page =
+            SourceMapping + (SIZE_T)i * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
+        if (alloc->Plan.shareable == 0u &&
+            backing->Size >= NTASI_AGX_BO_UAT_PAGE_SIZE) {
+            AgxwShadowCopyAndDigest16K(
+                (PUCHAR)backing->CpuAddress, src_page, rec->ShadowDigest);
+            rec->ShadowDigestValid = TRUE;
+        } else {
+            AgxwShadowCopy16K((PUCHAR)backing->CpuAddress, src_page);
+            rec->ShadowDigestValid = FALSE;
+        }
+        rec->ShadowSourceDiverged = FALSE;
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+        if (!SkipClean && backing->CacheType == MmCached)
+            AgxwShadowCleanPageNoDsb(backing->CpuAddress);
+#else
+        if (!SkipClean && backing->CacheType == MmCached)
+            KeFlushIoBuffers(backing->Mdl, FALSE, TRUE);
+#endif
+    }
+}
+
+static __forceinline VOID AgxwFlushShadowBackingForCpu(
+    _In_opt_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_KERNEL_ALLOCATION *Backing,
+    _In_ BOOLEAN ReadOperation)
+{
+    if (Backing == NULL)
+        return;
+    if (Backing->CacheType == MmCached && Backing->CpuAddress != NULL &&
+        Backing->Size != 0u) {
+        if (Adapter == NULL || !AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(Backing->CpuAddress, Backing->Size);
+    } else if (Backing->Mdl != NULL) {
+        KeFlushIoBuffers(Backing->Mdl, ReadOperation, TRUE);
+    }
+}
 
 #endif /* APPLE_AGX_WDDM_MEMORY_INTERNAL_H */

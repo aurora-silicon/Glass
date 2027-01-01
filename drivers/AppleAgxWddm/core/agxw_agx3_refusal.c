@@ -105,18 +105,14 @@ static int name_admit(const struct agxw_g17_render_command *c, struct named *n)
         return set(n, 0x96u, c->height);
     if (c->layers < 1u || c->layers > 2048u)
         return set(n, 0x98u, c->layers);
-    if (c->samples != 1u && c->samples != 2u && c->samples != 4u)
+    if (c->samples != 1u && c->samples != 2u && c->samples != 4u && c->samples != 8u)
         return set(n, 0x9eu, c->samples);
-    if ((c->samples == 1u && utile != 0x2020u && utile != 0x1020u && utile != 0x1010u) ||
-        (c->samples == 2u && utile != 0x2020u && utile != 0x1020u && utile != 0x1010u) ||
-        (c->samples == 4u && utile != 0x1020u && utile != 0x1010u))
+    if ((utile != 0x2020u && utile != 0x1020u && utile != 0x1010u) ||
+        (c->samples > 1u && (uint32_t)c->utile_width * c->utile_height * c->samples >
+                                AGXW_G17_M5_MAX_TILE_SAMPLES))
         return set(n, 0x9cu, utile);
-    if ((c->samples == 2u && (c->sample_size < 8u || c->sample_size > 64u || (c->sample_size & 7u) != 0u)) ||
-        (c->samples == 4u && (c->sample_size < 8u || c->sample_size > 32u || (c->sample_size & 7u) != 0u)))
+    if (c->samples > 1u && (c->sample_size < 8u || (c->sample_size & 7u) != 0u))
         return set(n, 0x9fu, c->sample_size);
-    if ((c->samples == 2u && c->multisample_control != 0x44ccu) ||
-        (c->samples == 4u && c->multisample_control != UINT64_C(0xeaa26e26)))
-        return set(n, 0x80u, c->multisample_control);
     if (c->sampler_heap != 0u)
         return set(n, 0x88u, c->sampler_heap);
     if (c->sampler_count != 0u)
@@ -142,7 +138,7 @@ static int name_depth(const struct agxw_g17_render_command *c, struct named *n)
         return set(n, 0x96u, c->height);
     if (c->layers < 1u || c->layers > 2048u)
         return set(n, 0x98u, c->layers);
-    if (c->samples != 1u && c->samples != 2u && c->samples != 4u)
+    if (c->samples != 1u && c->samples != 2u && c->samples != 4u && c->samples != 8u)
         return set(n, 0x9eu, c->samples);
     if (has_zls)
     {
@@ -174,7 +170,7 @@ static int name_depth(const struct agxw_g17_render_command *c, struct named *n)
             return set(n, at + 0x08u, z->compression_base);
         if (z->compression_base == 0u && z->compression_stride != 0u)
             return set(n, at + 0x14u, z->compression_stride);
-        if (z->compression_base != 0u && (sw < 16u || sh < 16u))
+        if (z->compression_base != 0u && (sw < 16u || sh < 16u || c->samples == 8u))
             return set(n, at + 0x08u, z->compression_base);
         if (c->layers > 1u && (z->stride & 0x3fffu) > 1u)
             return set(n, at + 0x10u, z->stride);

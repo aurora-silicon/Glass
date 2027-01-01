@@ -79,13 +79,15 @@ static void fixture_fini(struct fixture *fixture)
     memset(fixture, 0, sizeof(*fixture));
 }
 
-static struct ntasi_agx_queue_reservation submit(
+static struct ntasi_agx_queue_reservation submit_pipe(
     struct fixture *fixture, uint32_t queue_id, uint32_t fence_id,
-    uint32_t *owner_slot, bool publish)
+    uint32_t *owner_slot, bool publish, unsigned pipe)
 {
     struct ntasi_agx_queue_reservation reservation;
-    const uint32_t counts[NTASI_AGX_QUEUE_PIPE_COUNT] = {0u, 1u, 0u};
+    uint32_t counts[NTASI_AGX_QUEUE_PIPE_COUNT] = {0};
     uint32_t generation;
+
+    counts[pipe] = 1u;
 
     memset(&reservation, 0, sizeof(reservation));
     check(ntasi_agx_queue_create(
@@ -117,6 +119,13 @@ static struct ntasi_agx_queue_reservation submit(
               "publish queue and scheduler ownership");
     }
     return reservation;
+}
+
+static struct ntasi_agx_queue_reservation submit(
+    struct fixture *fixture, uint32_t queue_id, uint32_t fence_id,
+    uint32_t *owner_slot, bool publish)
+{
+    return submit_pipe(fixture, queue_id, fence_id, owner_slot, publish, 1u);
 }
 
 static struct ntasi_agx_queue_reservation submit_multi_pipe(
@@ -458,6 +467,46 @@ static void test_reversible_owner_and_poison_boundary(void)
     fixture_fini(&fixture);
 }
 
+static void test_compute_timeout_reset_owner(void)
+{
+    struct agxw_completion_timeout_identity identity = {0};
+    enum agxw_completion_timeout_decision decision =
+        AGXW_COMPLETION_TIMEOUT_MISMATCH;
+    struct agxw_completion_transaction transaction = {0};
+    struct agxw_completion_notification notification = {0};
+    struct ntasi_agx_queue_reservation reservation;
+    struct fixture fixture;
+    uint32_t owner;
+
+    fixture_init(&fixture);
+    reservation = submit_pipe(&fixture, 72u, 78796u, &owner, true, 2u);
+    post_timeout(&fixture, 0u, reservation.event_slot[2], 1u);
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+          agxw_completion_event_timeout_probe(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &transaction, &decision, &identity) == AGXW_COMPLETION_OK &&
+          decision == AGXW_COMPLETION_TIMEOUT_WAIT &&
+          agxw_completion_reset_owns_halt(true, decision, &identity),
+          "unreached G13 compute timeout leaves the halt to reset");
+    check(!agxw_completion_reset_owns_halt(false, decision, &identity) &&
+          !agxw_completion_reset_owns_halt(
+              true, AGXW_COMPLETION_TIMEOUT_SUPERSEDED, &identity),
+          "other hardware and proved late Flags retain worker recovery");
+    check(agxw_completion_event_apply(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+          agxw_completion_notification_begin(
+              &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+          !notification.succeeded &&
+          notification.fault == NTASI_AGX_QUEUE_FAULT_TIMEOUT &&
+          notification.submission_fence_id == 78796u,
+          "the original compute fence faults without fabricated completion");
+    fixture_fini(&fixture);
+}
+
 static void test_timeout_recovery_precedes_late_flag_grace(void)
 {
     struct agxw_completion_timeout_identity identity;
@@ -486,6 +535,7 @@ static void test_timeout_recovery_precedes_late_flag_grace(void)
               &transaction, &decision, &identity) ==
                   AGXW_COMPLETION_OK &&
               decision == AGXW_COMPLETION_TIMEOUT_WAIT &&
+              !agxw_completion_reset_owns_halt(true, decision, &identity) &&
               identity.queue_id == reservation.queue_id &&
               identity.queue_generation == reservation.queue_generation &&
               identity.event_slot == slot && identity.pipe == 1u &&
@@ -1401,6 +1451,65 @@ static void test_rx_ring_discards_only_sampled_prefix(void)
           "RX commit rejects a changed AP cursor");
 }
 
+static void test_video_node_early_tags_and_preempt_order(void)
+{
+    struct agxw_video_early_tags ring;
+    uint32_t i;
+
+    agxw_video_early_tags_reset(&ring);
+    check(ring.count == 0u && ring.head == 0u, "early tag ring resets empty");
+    check(!agxw_video_early_tags_record(&ring, 0u), "zero tag rejected on record");
+    check(!agxw_video_early_tags_consume(&ring, 0u), "zero tag rejected on consume");
+    check(!agxw_video_early_tags_consume(&ring, 0x1001u), "consume misses when empty");
+
+    /* Basic early-complete before SubmitCommandVirtual. */
+    check(agxw_video_early_tags_record(&ring, 0x1001u), "record early tag 1");
+    check(!agxw_video_early_tags_record(&ring, 0x1001u), "duplicate early tag deduplicated");
+    check(ring.count == 1u, "count tracks unique early tag");
+    check(agxw_video_early_tags_consume(&ring, 0x1001u), "consume early tag 1");
+    check(ring.count == 0u, "count returns to zero after consume");
+    check(!agxw_video_early_tags_consume(&ring, 0x1001u), "consumed tag cannot match twice");
+
+    /* Concurrent decoders / PIDs arriving and draining out of order. */
+    check(agxw_video_early_tags_record(&ring, (UINT64_C(100) << 32) | 1u), "record pid 100 seq 1");
+    check(agxw_video_early_tags_record(&ring, (UINT64_C(200) << 32) | 1u), "record pid 200 seq 1");
+    check(agxw_video_early_tags_record(&ring, (UINT64_C(100) << 32) | 2u), "record pid 100 seq 2");
+    check(ring.count == 3u, "three concurrent early tags tracked");
+    check(agxw_video_early_tags_consume(&ring, (UINT64_C(200) << 32) | 1u), "consume middle tag");
+    check(ring.count == 2u, "count decremented after middle consume");
+    check(agxw_video_early_tags_consume(&ring, (UINT64_C(100) << 32) | 2u), "consume newest tag");
+    check(agxw_video_early_tags_consume(&ring, (UINT64_C(100) << 32) | 1u), "consume oldest tag");
+    check(ring.count == 0u, "all concurrent tags consumed");
+
+    /* Wrap-around past capacity keeps exact count and newest CAP entries. */
+    agxw_video_early_tags_reset(&ring);
+    for (i = 1u; i <= AGXW_VIDEO_EARLY_TAG_CAPACITY + 10u; i++) {
+        check(agxw_video_early_tags_record(&ring, (uint64_t)i), "record wrap tag");
+    }
+    check(ring.count == AGXW_VIDEO_EARLY_TAG_CAPACITY, "count saturates at capacity");
+    for (i = 1u; i <= 10u; i++) {
+        check(!agxw_video_early_tags_consume(&ring, (uint64_t)i), "evicted oldest tag misses");
+    }
+    for (i = 11u; i <= AGXW_VIDEO_EARLY_TAG_CAPACITY + 10u; i++) {
+        check(agxw_video_early_tags_consume(&ring, (uint64_t)i), "retained newest tag consumes");
+    }
+    check(ring.count == 0u, "count returns to zero after full drain");
+
+    /* Preempt fence notification ordering handles wrap and rejects stale fences. */
+    check(agxw_video_preempt_fence_should_notify(false, 0u, 0u),
+          "first preempt fence notifies");
+    check(!agxw_video_preempt_fence_should_notify(true, 5u, 5u),
+          "duplicate preempt fence suppressed");
+    check(!agxw_video_preempt_fence_should_notify(true, 5u, 6u),
+          "stale older preempt fence suppressed");
+    check(agxw_video_preempt_fence_should_notify(true, 6u, 5u),
+          "newer preempt fence notifies");
+    check(agxw_video_preempt_fence_should_notify(true, 0u, UINT32_MAX),
+          "wrapped preempt fence notifies across UINT32_MAX");
+    check(!agxw_video_preempt_fence_should_notify(true, UINT32_MAX, 0u),
+          "pre-wrap stale preempt fence suppressed after wrap");
+}
+
 int main(void)
 {
     test_success_retry_and_exact_retirement();
@@ -1408,6 +1517,7 @@ int main(void)
     test_host_failure_uses_same_fence_route();
     test_failstop_backing_failure_retains_accepted_owner();
     test_reversible_owner_and_poison_boundary();
+    test_compute_timeout_reset_owner();
     test_timeout_recovery_precedes_late_flag_grace();
     test_timeout_grace_ineligible_and_expiry_stay_fatal();
     test_timeout_multi_pipe_flag_reordering();
@@ -1421,6 +1531,7 @@ int main(void)
     test_dpc_mailbox_and_completion_demand();
     test_mailbox_runtime_ownership_precedes_public_start();
     test_rx_ring_discards_only_sampled_prefix();
+    test_video_node_early_tags_and_preempt_order();
     printf("AgxwCompletionTests: PASS (%u checks)\n", checks);
     return 0;
 }

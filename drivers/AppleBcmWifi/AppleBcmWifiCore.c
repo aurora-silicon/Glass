@@ -2052,10 +2052,41 @@ AppleBcmWifiWifiRevisionLetter(uint32_t ChipCommonId, char *RevisionLetter)
     uint32_t chip = ChipCommonId & 0xffffu;
     uint32_t revision = (ChipCommonId >> 16) & 0xfu;
 
-    if (chip != 0x4388u || RevisionLetter == NULL)
+    if ((chip != APPLE_BCM_WIFI_CHIP_ID_4378 &&
+         chip != APPLE_BCM_WIFI_CHIP_ID_4387 &&
+         chip != APPLE_BCM_WIFI_CHIP_ID_4388) ||
+        RevisionLetter == NULL)
         return 0;
     *RevisionLetter = (revision <= 3u) ? 'B' : 'C';
     return 1;
+}
+
+uint32_t
+AppleBcmWifiRamBaseForChip(uint32_t ChipCommonId)
+{
+    switch (ChipCommonId & 0xffffu) {
+    case APPLE_BCM_WIFI_CHIP_ID_4378:
+        return APPLE_BCM_WIFI_4378_RAM_BASE;
+    case APPLE_BCM_WIFI_CHIP_ID_4387:
+        return APPLE_BCM_WIFI_4387_RAM_BASE;
+    case APPLE_BCM_WIFI_CHIP_ID_4388:
+        return APPLE_BCM_WIFI_4388_RAM_BASE;
+    default:
+        return 0u;
+    }
+}
+
+uint32_t
+AppleBcmWifiRamSizePriorForChip(uint32_t ChipCommonId)
+{
+    switch (ChipCommonId & 0xffffu) {
+    case APPLE_BCM_WIFI_CHIP_ID_4387:
+        return APPLE_BCM_WIFI_4387_RAM_SIZE;
+    case APPLE_BCM_WIFI_CHIP_ID_4388:
+        return APPLE_BCM_WIFI_4388_RAM_SIZE;
+    default:
+        return 0u;
+    }
 }
 
 /* Bluetooth OTP is BAR0+0x415c, 0xe0 bytes, same TLV/SYS_VENDOR layout with
@@ -2781,21 +2812,211 @@ UpperSubstringContains(const char *Haystack, const char *NeedleUpper)
     return 0;
 }
 
-/* "P-{tokara,jura}[-ANTENNA]_M-MODULE_V-VENDOR__m-VERSION.txt", per
+struct manifest_platform {
+    const char *target;
+    const char *compatible;
+    const char *board_type;
+    const char *board_token;
+    const char *board_token_upper;
+    const char *board_file_prefix;
+    const char *pci_wifi;
+    const char *pci_bluetooth;
+    const char *chip;
+};
+
+static const struct manifest_platform kManifestPlatforms[] = {
+    /* M1 (BCM4378 / 14e4:4425) */
+    {"J313", "apple,j313", "apple,shikoku", "shikoku", "SHIKOKU",
+     "shikoku-X3", "14e4:4425", "14e4:5f69", "BCM4378"},
+    {"J293", "apple,j293", "apple,honshu", "honshu", "HONSHU",
+     "honshu", "14e4:4425", "14e4:5f69", "BCM4378"},
+    /* M2 13" MBP (BCM4378 / 14e4:4425) */
+    {"J493", "apple,j493", "apple,kyushu", "kyushu", "KYUSHU",
+     "kyushu", "14e4:4425", "14e4:5f69", "BCM4378"},
+    /* M1 Pro/Max & M2 Air (BCM4387 / 14e4:4433) */
+    {"J314s", "apple,j314s", "apple,maldives", "maldives", "MALDIVES",
+     "maldives", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J314c", "apple,j314c", "apple,maldives", "maldives", "MALDIVES",
+     "maldives", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J316s", "apple,j316s", "apple,madagascar", "madagascar", "MADAGASCAR",
+     "madagascar", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J316c", "apple,j316c", "apple,madagascar", "madagascar", "MADAGASCAR",
+     "madagascar", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J413", "apple,j413", "apple,hokkaido", "hokkaido", "HOKKAIDO",
+     "hokkaido", "14e4:4433", "14e4:5f71", "BCM4387"},
+    {"J415", "apple,j415", "apple,snake", "snake", "SNAKE",
+     "snake", "14e4:4433", "14e4:5f71", "BCM4387"},
+    /* M2 Pro/Max (BCM4388 / 14e4:4434) */
+    {"J414s", "apple,j414s", "apple,tokara", "tokara", "TOKARA", "tokara",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J414c", "apple,j414c", "apple,tokara", "tokara", "TOKARA", "tokara",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J416s", "apple,j416s", "apple,amami", "amami", "AMAMI", "amami",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J416c", "apple,j416c", "apple,amami", "amami", "AMAMI", "amami",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    /* M3 Air / Base MBP / Pro / Max (BCM4388 / 14e4:4434) */
+    {"J504", "apple,j504", "apple,tresco", "tresco", "TRESCO", "tresco",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J613", "apple,j613", "apple,dnieper", "dnieper", "DNIEPER", "dnieper",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J615", "apple,j615", "apple,tuzla", "tuzla", "TUZLA", "tuzla",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J514s", "apple,j514s", "apple,texa", "texa", "TEXA", "texa",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J514c", "apple,j514c", "apple,texa", "texa", "TEXA", "texa",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J514m", "apple,j514m", "apple,texa", "texa", "TEXA", "texa",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J516s", "apple,j516s", "apple,jura", "jura", "JURA", "jura",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J516c", "apple,j516c", "apple,jura", "jura", "JURA", "jura",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J516m", "apple,j516m", "apple,jura", "jura", "JURA", "jura",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    /* M4 Air / Base MBP / Pro / Max (BCM4388 / 14e4:4434) */
+    {"J713", "apple,j713", "apple,garden", "garden", "GARDEN", "garden",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J715", "apple,j715", "apple,kos", "kos", "KOS", "kos",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J604", "apple,j604", "apple,guam", "guam", "GUAM", "guam",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J614s", "apple,j614s", "apple,mriya", "mriya", "MRIYA", "mriya",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J614c", "apple,j614c", "apple,mriya", "mriya", "MRIYA", "mriya",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J616s", "apple,j616s", "apple,hostomel", "hostomel", "HOSTOMEL",
+     "hostomel", "14e4:4434", "14e4:5f72", "BCM4388"},
+    {"J616c", "apple,j616c", "apple,hostomel", "hostomel", "HOSTOMEL",
+     "hostomel", "14e4:4434", "14e4:5f72", "BCM4388"},
+    /* M5 Base MBP 14" (BCM4388 / 14e4:4434) */
+    {"J704", "apple,j704", "apple,linosa", "linosa", "LINOSA", "linosa",
+     "14e4:4434", "14e4:5f72", "BCM4388"},
+};
+
+struct manifest_dynamic_platform {
+    struct manifest_platform platform;
+    char board_token[APPLE_BCM_WIFI_MANIFEST_FIELD];
+    char board_token_upper[APPLE_BCM_WIFI_MANIFEST_FIELD];
+};
+
+static const struct manifest_platform *
+ManifestPlatformFor(const struct apple_bcm_wifi_manifest *Manifest)
+{
+    size_t i;
+
+    if (Manifest == NULL)
+        return NULL;
+    for (i = 0; i < sizeof(kManifestPlatforms) / sizeof(kManifestPlatforms[0]);
+         i++) {
+        const struct manifest_platform *platform = &kManifestPlatforms[i];
+
+        if (strcmp(Manifest->machine_target, platform->target) == 0 &&
+            strcmp(Manifest->machine_compatible, platform->compatible) == 0 &&
+            strcmp(Manifest->machine_board_type, platform->board_type) == 0)
+            return platform;
+    }
+    return NULL;
+}
+
+static const struct manifest_platform *
+ManifestPlatformResolve(
+    const struct apple_bcm_wifi_manifest *Manifest,
+    const struct apple_bcm_wifi_adt_identity *LiveMachine,
+    struct manifest_dynamic_platform *DynStorage)
+{
+    const struct manifest_platform *known;
+
+    if (Manifest == NULL)
+        return NULL;
+
+    known = ManifestPlatformFor(Manifest);
+    if (LiveMachine != NULL && DynStorage != NULL &&
+        LiveMachine->target[0] != '\0' &&
+        LiveMachine->compatible[0] != '\0' &&
+        LiveMachine->board_type[0] != '\0' &&
+        strlen(Manifest->machine_target) == strlen(LiveMachine->target) &&
+        CaseInsensitiveEqualN(Manifest->machine_target, LiveMachine->target,
+                              strlen(LiveMachine->target)) &&
+        strcmp(Manifest->machine_compatible, LiveMachine->compatible) == 0 &&
+        strcmp(Manifest->machine_board_type, LiveMachine->board_type) == 0) {
+        const char *token;
+        size_t token_len;
+        const char *pci_wifi = NULL;
+        const char *pci_bt = NULL;
+        const char *chip = NULL;
+
+        /* Prefer known entry when present so board-specific file prefixes
+         * (e.g. shikoku-X3 on J313) are preserved verbatim. */
+        if (known != NULL)
+            return known;
+
+        if (strncmp(LiveMachine->board_type, "apple,", 6u) != 0)
+            return NULL;
+        token = LiveMachine->board_type + 6u;
+        token_len = strlen(token);
+        if (token_len == 0 || token_len >= sizeof(DynStorage->board_token))
+            return NULL;
+        if (strcmp(Manifest->pci_chip, "BCM4378") == 0) {
+            pci_wifi = "14e4:4425";
+            pci_bt = "14e4:5f69";
+            chip = "BCM4378";
+        } else if (strcmp(Manifest->pci_chip, "BCM4387") == 0) {
+            pci_wifi = "14e4:4433";
+            pci_bt = "14e4:5f71";
+            chip = "BCM4387";
+        } else if (strcmp(Manifest->pci_chip, "BCM4388") == 0) {
+            pci_wifi = "14e4:4434";
+            pci_bt = "14e4:5f72";
+            chip = "BCM4388";
+        } else {
+            return NULL;
+        }
+
+        memcpy(DynStorage->board_token, token, token_len + 1u);
+        ToUpperAscii(token, DynStorage->board_token_upper,
+                     sizeof(DynStorage->board_token_upper));
+        DynStorage->platform.target = Manifest->machine_target;
+        DynStorage->platform.compatible = Manifest->machine_compatible;
+        DynStorage->platform.board_type = Manifest->machine_board_type;
+        DynStorage->platform.board_token = DynStorage->board_token;
+        DynStorage->platform.board_token_upper = DynStorage->board_token_upper;
+        DynStorage->platform.board_file_prefix = DynStorage->board_token;
+        DynStorage->platform.pci_wifi = pci_wifi;
+        DynStorage->platform.pci_bluetooth = pci_bt;
+        DynStorage->platform.chip = chip;
+        return &DynStorage->platform;
+    }
+
+    return known;
+}
+
+static int
+SourceNameIsBoardFile(const char *SourceName, const char *Board,
+                      const char *Extension)
+{
+    size_t board_len = strlen(Board);
+    size_t extension_len = strlen(Extension);
+
+    return strlen(SourceName) == board_len + 1u + extension_len &&
+           strncmp(SourceName, Board, board_len) == 0 &&
+           SourceName[board_len] == '.' &&
+           strcmp(SourceName + board_len + 1u, Extension) == 0;
+}
+
+/* "P-<board>[-ANTENNA]_M-MODULE_V-VENDOR__m-VERSION.txt", per
  * WIFI_NVRAM_SOURCE in tools/validate-apple-bcm-wireless-firmware.py. */
 static int
 ValidateWifiNvramSourceName(const char *SourceName,
                             const struct apple_bcm_wifi_manifest *Manifest,
+                            const struct manifest_platform *Platform,
                             char *Error, size_t ErrorSize)
 {
+    const struct manifest_platform *platform =
+        Platform != NULL ? Platform : ManifestPlatformFor(Manifest);
     const char *p = SourceName;
-    const char *expected_prefix =
-        strcmp(Manifest->machine_board_type, "apple,jura") == 0
-            ? "P-jura"
-            : (strcmp(Manifest->machine_board_type, "apple,texa") == 0
-                   ? "P-texa"
-                   : "P-tokara");
-    size_t expected_prefix_len = strlen(expected_prefix);
+    const char *board;
+    size_t board_len;
     const char *module_start;
     const char *vendor_start;
     const char *version_start;
@@ -2804,13 +3025,20 @@ ValidateWifiNvramSourceName(const char *SourceName,
     char antenna[APPLE_BCM_WIFI_MANIFEST_FIELD];
     size_t antenna_len = 0;
 
-    if (strncmp(p, expected_prefix, expected_prefix_len) != 0) {
+    if (platform == NULL) {
+        ManifestSetError(Error, ErrorSize,
+                         "wifi_nvram source has no board identity");
+        return 0;
+    }
+    board = platform->board_token;
+    board_len = strlen(board);
+    if (strncmp(p, "P-", 2u) != 0 || strncmp(p + 2, board, board_len) != 0) {
         ManifestSetError(Error, ErrorSize,
                          "wifi_nvram.source_name is not a board-matched Apple "
                          "NVRAM name");
         return 0;
     }
-    p += expected_prefix_len;
+    p += 2u + board_len;
     if (*p == '-') {
         const char *antenna_start = p + 1;
         const char *scan = antenna_start;
@@ -2829,8 +3057,8 @@ ValidateWifiNvramSourceName(const char *SourceName,
     }
     if (strncmp(p, "_M-", 3) != 0) {
         ManifestSetError(Error, ErrorSize,
-                         "wifi_nvram.source_name is not a Tokara Apple "
-                         "NVRAM name");
+                         "wifi_nvram.source_name is not a board-matched "
+                         "Apple NVRAM name");
         return 0;
     }
     p += 3;
@@ -2840,8 +3068,8 @@ ValidateWifiNvramSourceName(const char *SourceName,
     module_len = (size_t)(p - module_start);
     if (strncmp(p, "_V-", 3) != 0) {
         ManifestSetError(Error, ErrorSize,
-                         "wifi_nvram.source_name is not a Tokara Apple "
-                         "NVRAM name");
+                         "wifi_nvram.source_name is not a board-matched "
+                         "Apple NVRAM name");
         return 0;
     }
     p += 3;
@@ -2851,8 +3079,8 @@ ValidateWifiNvramSourceName(const char *SourceName,
     vendor_len = (size_t)(p - vendor_start);
     if (strncmp(p, "__m-", 4) != 0) {
         ManifestSetError(Error, ErrorSize,
-                         "wifi_nvram.source_name is not a Tokara Apple "
-                         "NVRAM name");
+                         "wifi_nvram.source_name is not a board-matched "
+                         "Apple NVRAM name");
         return 0;
     }
     p += 4;
@@ -2907,33 +3135,43 @@ ValidateWifiNvramSourceName(const char *SourceName,
 static int
 ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
                             const struct apple_bcm_wifi_manifest *Manifest,
+                            const struct manifest_platform *Platform,
                             char *Error, size_t ErrorSize)
 {
+    const struct manifest_platform *platform =
+        Platform != NULL ? Platform : ManifestPlatformFor(Manifest);
+    const char *chip;
+    size_t chip_len;
     size_t length = strlen(SourceName);
     size_t suffix_len = strlen(Suffix);
     char stepping_upper[3];
     char expected_vendor_name[8];
 
+    if (platform == NULL) {
+        ManifestSetError(Error, ErrorSize,
+                         "bluetooth source has no board identity");
+        return 0;
+    }
+    chip = platform->chip;
+    chip_len = strlen(chip);
     /* The Python regex (BLUETOOTH_SOURCE) is case-insensitive throughout. */
-    if (length < 10 || !CaseInsensitiveEqualN(SourceName, "BCM4388", 7)) {
+    if (length < chip_len + 3u ||
+        !CaseInsensitiveEqualN(SourceName, chip, chip_len)) {
         ManifestSetError(Error, ErrorSize,
-                         "bluetooth source_name is not a board-matched "
-                         "Tokara name");
+                         "bluetooth source_name is not a board-matched name");
         return 0;
     }
-    if (SourceName[9] != '_') {
+    if (SourceName[chip_len + 2u] != '_') {
         ManifestSetError(Error, ErrorSize,
-                         "bluetooth source_name is not a board-matched "
-                         "Tokara name");
+                         "bluetooth source_name is not a board-matched name");
         return 0;
     }
-    stepping_upper[0] = SourceName[7];
-    stepping_upper[1] = SourceName[8];
+    stepping_upper[0] = SourceName[chip_len];
+    stepping_upper[1] = SourceName[chip_len + 1u];
     stepping_upper[2] = '\0';
     if (!IsRevisionPattern(stepping_upper)) {
         ManifestSetError(Error, ErrorSize,
-                         "bluetooth source_name is not a board-matched "
-                         "Tokara name");
+                         "bluetooth source_name is not a board-matched name");
         return 0;
     }
     if (!CaseInsensitiveEqualN(stepping_upper, Manifest->otp_bluetooth_stepping,
@@ -2944,13 +3182,18 @@ ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
         return 0;
     }
     {
-        const char *board_token =
-            strcmp(Manifest->machine_board_type, "apple,jura") == 0
-                ? "_JURA_"
-                : (strcmp(Manifest->machine_board_type, "apple,texa") == 0
-                       ? "_TEXA_"
-                       : "_TOKARA_");
-        if (!UpperSubstringContains(SourceName, board_token)) {
+        char board_needle[24];
+        size_t board_len = strlen(platform->board_token_upper);
+
+        if (board_len + 3u > sizeof(board_needle)) {
+            ManifestSetError(Error, ErrorSize,
+                             "bluetooth source_name board token is too long");
+            return 0;
+        }
+        board_needle[0] = '_';
+        memcpy(board_needle + 1, platform->board_token_upper, board_len);
+        board_needle[1 + board_len] = '\0';
+        if (!UpperSubstringContains(SourceName, board_needle)) {
             ManifestSetError(Error, ErrorSize,
                              "bluetooth source_name is not a board-matched "
                              "name");
@@ -2993,9 +3236,10 @@ ValidateBluetoothSourceName(const char *SourceName, const char *Suffix,
 }
 
 int
-AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
-                          struct apple_bcm_wifi_manifest *Out, char *Error,
-                          size_t ErrorSize)
+AppleBcmWifiManifestParseForMachine(
+    const char *Json, size_t JsonLength,
+    const struct apple_bcm_wifi_adt_identity *LiveMachine,
+    struct apple_bcm_wifi_manifest *Out, char *Error, size_t ErrorSize)
 {
     struct json_cursor cursor;
     char c;
@@ -3003,6 +3247,8 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
     int have_machine = 0, have_pci = 0, have_otp = 0;
     int have_firmware_source = 0, have_files = 0;
     size_t role;
+    struct manifest_dynamic_platform dyn_platform;
+    const struct manifest_platform *platform = NULL;
     char expected_family[APPLE_BCM_WIFI_MANIFEST_MAX_NAME];
     char revision_upper[APPLE_BCM_WIFI_MANIFEST_FIELD];
 
@@ -3163,22 +3409,15 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
         ManifestSetError(Error, ErrorSize, "schema_version must be 2");
         return 0;
     }
-    if (!have_machine ||
-        !((strcmp(Out->machine_target, "J414s") == 0 &&
-           strcmp(Out->machine_compatible, "apple,j414s") == 0 &&
-           strcmp(Out->machine_board_type, "apple,tokara") == 0) ||
-          (strcmp(Out->machine_target, "J516c") == 0 &&
-           strcmp(Out->machine_compatible, "apple,j516c") == 0 &&
-           strcmp(Out->machine_board_type, "apple,jura") == 0) ||
-          (strcmp(Out->machine_target, "J514s") == 0 &&
-           strcmp(Out->machine_compatible, "apple,j514s") == 0 &&
-           strcmp(Out->machine_board_type, "apple,texa") == 0))) {
+    if (have_machine)
+        platform = ManifestPlatformResolve(Out, LiveMachine, &dyn_platform);
+    if (!have_machine || platform == NULL) {
         ManifestSetError(Error, ErrorSize, "machine identity mismatch");
         return 0;
     }
-    if (!have_pci || strcmp(Out->pci_wifi, "14e4:4434") != 0 ||
-        strcmp(Out->pci_bluetooth, "14e4:5f72") != 0 ||
-        strcmp(Out->pci_chip, "BCM4388") != 0) {
+    if (!have_pci || strcmp(Out->pci_wifi, platform->pci_wifi) != 0 ||
+        strcmp(Out->pci_bluetooth, platform->pci_bluetooth) != 0 ||
+        strcmp(Out->pci_chip, platform->chip) != 0) {
         ManifestSetError(Error, ErrorSize, "pci identity mismatch");
         return 0;
     }
@@ -3205,9 +3444,18 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
                 sizeof(revision_upper));
     {
         int written = 0;
-        const char *prefix = "C-4388__s-";
-        size_t prefix_len = strlen(prefix);
-        size_t revision_len = strlen(revision_upper);
+        const char *prefix;
+        size_t prefix_len;
+        size_t revision_len;
+
+        if (strcmp(platform->chip, "BCM4378") == 0)
+            prefix = "C-4378__s-";
+        else if (strcmp(platform->chip, "BCM4387") == 0)
+            prefix = "C-4387__s-";
+        else
+            prefix = "C-4388__s-";
+        prefix_len = strlen(prefix);
+        revision_len = strlen(revision_upper);
         if (prefix_len + revision_len < sizeof(expected_family)) {
             memcpy(expected_family, prefix, prefix_len);
             memcpy(expected_family + prefix_len, revision_upper, revision_len);
@@ -3227,8 +3475,13 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
         return 0;
     }
     for (role = 0; role < APPLE_BCM_WIFI_MANIFEST_ROLE_COUNT; role++) {
-        if (!APPLE_BCM_WIFI_ROLE_IS_OPTIONAL((enum apple_bcm_wifi_manifest_role)role) &&
-            !Out->files[role].present) {
+        int is_bcm4378 = strcmp(Out->pci_chip, "BCM4378") == 0;
+        int optional =
+            APPLE_BCM_WIFI_ROLE_IS_OPTIONAL((enum apple_bcm_wifi_manifest_role)role) ||
+            (is_bcm4378 &&
+             (role == APPLE_BCM_WIFI_ROLE_BLUETOOTH_TAURUS_BF_CALIBRATION ||
+              role == APPLE_BCM_WIFI_ROLE_BLUETOOTH_TAURUS_CALIBRATION));
+        if (!optional && !Out->files[role].present) {
             ManifestSetError(Error, ErrorSize, "missing a required role");
             return 0;
         }
@@ -3236,20 +3489,19 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
 
     /* Fixed source_name roles. */
     {
-        int is_jura = strcmp(Out->machine_board_type, "apple,jura") == 0;
-        int is_texa = strcmp(Out->machine_board_type, "apple,texa") == 0;
+        const struct {
+            enum apple_bcm_wifi_manifest_role role;
+            const char *extension;
+        } kBoardFiles[] = {
+            {APPLE_BCM_WIFI_ROLE_WIFI_FIRMWARE, "trx"},
+            {APPLE_BCM_WIFI_ROLE_WIFI_CLM, "clmb"},
+            {APPLE_BCM_WIFI_ROLE_WIFI_TXCAP, "txcb"},
+            {APPLE_BCM_WIFI_ROLE_WIFI_SIGNATURE, "sig"},
+        };
         const struct {
             enum apple_bcm_wifi_manifest_role role;
             const char *expected;
         } kFixed[] = {
-            {APPLE_BCM_WIFI_ROLE_WIFI_FIRMWARE,
-             is_jura ? "jura.trx" : (is_texa ? "texa.trx" : "tokara.trx")},
-            {APPLE_BCM_WIFI_ROLE_WIFI_CLM,
-             is_jura ? "jura.clmb" : (is_texa ? "texa.clmb" : "tokara.clmb")},
-            {APPLE_BCM_WIFI_ROLE_WIFI_TXCAP,
-             is_jura ? "jura.txcb" : (is_texa ? "texa.txcb" : "tokara.txcb")},
-            {APPLE_BCM_WIFI_ROLE_WIFI_SIGNATURE,
-             is_jura ? "jura.sig" : (is_texa ? "texa.sig" : "tokara.sig")},
             {APPLE_BCM_WIFI_ROLE_WIFI_CALIBRATION_MSF,
              "wifi-calibration-msf.bin"},
             {APPLE_BCM_WIFI_ROLE_BLUETOOTH_TAURUS_BF_CALIBRATION,
@@ -3258,15 +3510,27 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
              "bluetooth-taurus-calibration.bin"},
         };
         size_t i;
+        for (i = 0; i < sizeof(kBoardFiles) / sizeof(kBoardFiles[0]); i++) {
+            const struct apple_bcm_wifi_manifest_file *file =
+                &Out->files[kBoardFiles[i].role];
+            if (file->present &&
+                !SourceNameIsBoardFile(file->source_name,
+                                       platform->board_file_prefix,
+                                       kBoardFiles[i].extension)) {
+                ManifestSetError(Error, ErrorSize,
+                                 "source_name does not match the fixed "
+                                 "board filename for this role");
+                return 0;
+            }
+        }
         for (i = 0; i < sizeof(kFixed) / sizeof(kFixed[0]); i++) {
             const struct apple_bcm_wifi_manifest_file *file =
                 &Out->files[kFixed[i].role];
-            if (!file->present)
-                continue;
-            if (strcmp(file->source_name, kFixed[i].expected) != 0) {
+            if (file->present &&
+                strcmp(file->source_name, kFixed[i].expected) != 0) {
                 ManifestSetError(Error, ErrorSize,
                                  "source_name does not match the fixed "
-                                 "Tokara filename for this role");
+                                 "filename for this role");
                 return 0;
             }
         }
@@ -3274,18 +3538,27 @@ AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
 
     if (!ValidateWifiNvramSourceName(
             Out->files[APPLE_BCM_WIFI_ROLE_WIFI_NVRAM].source_name, Out,
-            Error, ErrorSize))
+            platform, Error, ErrorSize))
         return 0;
     if (!ValidateBluetoothSourceName(
             Out->files[APPLE_BCM_WIFI_ROLE_BLUETOOTH_FIRMWARE].source_name,
-            "bin", Out, Error, ErrorSize))
+            "bin", Out, platform, Error, ErrorSize))
         return 0;
     if (!ValidateBluetoothSourceName(
             Out->files[APPLE_BCM_WIFI_ROLE_BLUETOOTH_PTB].source_name, "ptb",
-            Out, Error, ErrorSize))
+            Out, platform, Error, ErrorSize))
         return 0;
 
     return 1;
+}
+
+int
+AppleBcmWifiManifestParse(const char *Json, size_t JsonLength,
+                          struct apple_bcm_wifi_manifest *Out, char *Error,
+                          size_t ErrorSize)
+{
+    return AppleBcmWifiManifestParseForMachine(Json, JsonLength, NULL, Out,
+                                               Error, ErrorSize);
 }
 
 const struct apple_bcm_wifi_manifest_file *
@@ -3801,7 +4074,7 @@ AppleBcmWifiBuildConnectSequenceEx(
     struct apple_bcm_wifi_iovar_op *Ops, size_t MaxOps)
 {
     static const struct apple_bcm_wifi_connect_options kDefaults = {
-        0u, (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC, 0u, NULL, 0u,
+        0u, (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC, 0u, NULL, 0u, 0u, {0u, 0u, 0u, 0u}, 0u,
     };
     size_t n = 0;
     uint32_t wsec;
@@ -3821,6 +4094,8 @@ AppleBcmWifiBuildConnectSequenceEx(
         return 0;
     if (Options->ie == NULL && Options->ie_length != 0u)
         return 0;
+    if (Options->mfp_hint > (uint8_t)APPLE_BCM_WIFI_MFP_REQUIRED)
+        return 0;
 
     switch (Security) {
     case APPLE_BCM_WIFI_SECURITY_OPEN:
@@ -3833,6 +4108,8 @@ AppleBcmWifiBuildConnectSequenceEx(
             PskLength > APPLE_BCM_WIFI_PSK_MAX_LEN)
             return 0;
         wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        if (Options->group_tkip != 0u)
+            wsec |= APPLE_BCM_WIFI_WSEC_TKIP_ENABLED;
         wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_PSK;
         auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
         break;
@@ -3857,7 +4134,25 @@ AppleBcmWifiBuildConnectSequenceEx(
         if (Psk != NULL || PskLength != 0)
             return 0;
         wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        if (Options->group_tkip != 0u)
+            wsec |= APPLE_BCM_WIFI_WSEC_TKIP_ENABLED;
         wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_PSK;
+        auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
+        break;
+    case APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_HOST:
+        if (Psk != NULL || PskLength != 0)
+            return 0;
+        wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        if (Options->group_tkip != 0u)
+            wsec |= APPLE_BCM_WIFI_WSEC_TKIP_ENABLED;
+        wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_UNSPECIFIED;
+        auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
+        break;
+    case APPLE_BCM_WIFI_SECURITY_WPA2_ENTERPRISE_SHA256_HOST:
+        if (Psk != NULL || PskLength != 0)
+            return 0;
+        wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_1X_SHA256;
         auth = APPLE_BCM_WIFI_AUTH_OPEN_SYSTEM;
         break;
     default:
@@ -3923,9 +4218,8 @@ AppleBcmWifiBuildConnectSequenceEx(
 
         if (Options->ie_length != 0u)
             mfp = DeriveMfpFromRsnIe(Options->ie, Options->ie_length);
-        if (Options->mfp_hint != 0u &&
-            mfp < (int)APPLE_BCM_WIFI_MFP_CAPABLE)
-            mfp = (int)APPLE_BCM_WIFI_MFP_CAPABLE;
+        if (Options->mfp_hint != 0u && mfp < (int)Options->mfp_hint)
+            mfp = (int)Options->mfp_hint;
 
         if (mfp >= 0) {
             if (n >= MaxOps)
@@ -3933,11 +4227,20 @@ AppleBcmWifiBuildConnectSequenceEx(
             IovarBuildLe32(&Ops[n], "mfp", (uint32_t)mfp);
             n++;
         }
-        if (mfp > (int)APPLE_BCM_WIFI_MFP_NONE && Options->ie_length != 0u) {
+        if (mfp > (int)APPLE_BCM_WIFI_MFP_NONE) {
             uint8_t suite[4];
+            int haveSuite = 0;
 
-            if (DeriveBipSuiteFromRsnIe(Options->ie, Options->ie_length,
+            if (Options->ie_length != 0u &&
+                DeriveBipSuiteFromRsnIe(Options->ie, Options->ie_length,
                                         suite)) {
+                haveSuite = 1;
+            } else if (Options->have_bip_suite != 0u) {
+                memcpy(suite, Options->bip_suite, sizeof(suite));
+                haveSuite = 1;
+            }
+
+            if (haveSuite) {
                 static const char kBipName[] = "bip";
 
                 if (n >= MaxOps)
@@ -3968,7 +4271,7 @@ AppleBcmWifiBuildConnectSequenceEx(
         if (!BuildSetPmkOp(&Ops[n], Psk, PskLength, 0))
             return 0;
         n++;
-    } else if (Security == APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST) {
+    } else if (APPLE_BCM_WIFI_SECURITY_IS_HOST_RSN((uint8_t)Security)) {
         /*
          * sup_wpa = 0, and this IS brcmfmac's own behaviour rather than a
          * divergence.
@@ -4149,6 +4452,14 @@ AppleBcmWifiPollShouldDrain(int RingsLive, int FirmwareMayPost, int TokenTaken)
 }
 
 int
+AppleBcmWifiMailboxWordIsValid(uint32_t Word)
+{
+    if (Word == 0xffffffffu)
+        return 1;
+    return Word != 0u && (Word & ~APPLE_BCM_WIFI_D2H_KNOWN_BITS) == 0u;
+}
+
+int
 AppleBcmWifiSizingQuirkPrecondition(int Bar0Mapped, uint32_t Bar0Length,
                                     uint32_t RequiredLength,
                                     uint32_t CommandStatus,
@@ -4172,6 +4483,29 @@ AppleBcmWifiSizingQuirkPrecondition(int Bar0Mapped, uint32_t Bar0Length,
  * Cipher key programming (see AppleBcmWifiCore.h for the wire layout and the
  * pairwise/group conventions this encodes)
  * ========================================================================== */
+
+int
+AppleBcmWifiFormatStaTkipKey(const uint8_t *TkipKey, size_t TkipKeyLength,
+                             const uint8_t *TkipMic, size_t TkipMicLength,
+                             uint8_t OutKey[APPLE_BCM_WIFI_MAX_KEY_LEN])
+{
+    if (TkipKey == NULL || TkipMic == NULL || OutKey == NULL ||
+        TkipKeyLength != 16u || (TkipMicLength != 16u && TkipMicLength != 8u))
+        return 0;
+
+    memcpy(OutKey, TkipKey, 16u);
+    if (TkipMicLength == 16u) {
+        /* Windows WDI TKIPMIC is already STA-perspective [TX_MIC(8) | RX_MIC(8)],
+         * matching Broadcom wsec_key.data[16..31] directly (proven on BCM4388
+         * hardware: swapping triggers BRCMF_E_MIC_ERROR on broadcast GTK RX). */
+        memcpy(OutKey + 16u, TkipMic, 16u);
+    } else {
+        /* 8-byte RX-only GTK MIC: mirror into both slots. */
+        memcpy(OutKey + 16u, TkipMic, 8u);
+        memcpy(OutKey + 24u, TkipMic, 8u);
+    }
+    return 1;
+}
 
 int
 AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
@@ -4254,6 +4588,57 @@ AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
         AppleBcmWriteLe16(key + 144, lo);
     }
 
+    if (Kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
+        memcpy(key + 156, PeerMac, 6u);
+
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    Op->payload_length =
+        (uint16_t)(name_len + APPLE_BCM_WIFI_WSEC_KEY_LE_SIZE);
+    return 1;
+}
+
+int
+AppleBcmWifiBuildDeleteCipherKeyOp(uint32_t KeyIndex,
+                                   enum apple_bcm_wifi_key_kind Kind,
+                                   const uint8_t PeerMac[6],
+                                   struct apple_bcm_wifi_iovar_op *Op)
+{
+    static const char name[] = "wsec_key";
+    const size_t name_len = sizeof(name); /* includes the NUL */
+    uint8_t *key;
+
+    if (Op == NULL || KeyIndex >= APPLE_BCM_WIFI_MAX_DEFAULT_KEYS)
+        return 0;
+    if (Kind == APPLE_BCM_WIFI_KEY_PAIRWISE) {
+        int all_zero = 1;
+        size_t i;
+
+        if (PeerMac == NULL)
+            return 0;
+        for (i = 0; i < 6u; i++) {
+            if (PeerMac[i] != 0) {
+                all_zero = 0;
+                break;
+            }
+        }
+        if (all_zero || (PeerMac[0] & 0x01u) != 0)
+            return 0;
+    } else if (Kind != APPLE_BCM_WIFI_KEY_GROUP) {
+        return 0;
+    }
+
+    if (name_len + APPLE_BCM_WIFI_WSEC_KEY_LE_SIZE >
+        APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD)
+        return 0;
+
+    memset(Op->payload, 0, sizeof(Op->payload));
+    memcpy(Op->payload, name, name_len);
+    key = Op->payload + name_len;
+
+    AppleBcmWriteLe32(key + 0, KeyIndex);
+    AppleBcmWriteLe32(key + 4, 0u); /* len = 0 deletes the slot */
+    AppleBcmWriteLe32(key + 112, APPLE_BCM_WIFI_CRYPTO_ALGO_OFF);
+    AppleBcmWriteLe32(key + 116, 0u);
     if (Kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
         memcpy(key + 156, PeerMac, 6u);
 

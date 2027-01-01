@@ -14,6 +14,7 @@
 #define APPLE_TYPEC_DOS_DEVICE_NAME     L"\\DosDevices\\AppleTypeC"
 #define APPLE_TYPEC_WIN32_DEVICE_NAME   "\\\\.\\AppleTypeC"
 #define APPLE_TYPEC_NT_DEVICE_NAME      L"\\Device\\AppleTypeC"
+#define APPLE_TYPEC_DP_CALLBACK_NAME    L"\\Callback\\AuroraTypecDpEvent"
 
 /* Shared Mu -> Windows zero-blob tunable handoff table ABI (matches Mu AuraJ813UsbDevices.h). */
 #define AURA_USBC_HANDOFF_MAGIC          0x54435541u /* 'AUCT' */
@@ -47,8 +48,17 @@
 #define AURA_USBC_SEC_APCIEC_PORT0_CFG   0x33u
 #define AURA_USBC_SEC_DART_APCIEC        0x34u
 #define AURA_USBC_SEC_PCIE_POLICY        0x35u
+#define AURA_USBC_SEC_HW_DESC            0x36u
 
 #define AURA_USBC_SEC_FLAG_RAW           0x0001u
+
+#define AURA_USBC_HW_DESC_VERSION          1u
+#define AURA_USBC_HW_DESC_FLAG_HAS_LIOA    (1u << 0)
+#define AURA_USBC_HW_DESC_FLAG_ACIO_V1     (1u << 1)
+#define AURA_USBC_HW_DESC_FLAG_HAS_AOP_CRS (1u << 2)
+#define AURA_USBC_HW_DESC_FLAG_DP_ALT_MODE (1u << 3)
+#define AURA_USBC_HW_DESC_FLAG_PMGR_LAYOUT (1u << 4)
+#define AURA_USBC_HW_DESC_FLAG_CIO_RESET   (1u << 5)
 
 #define AURA_USB4_PCIE_POLICY_VERSION    1u
 #define AURA_USB4_MAX_POLICY_PORTS       4u
@@ -110,7 +120,38 @@ typedef struct _AURA_USB4_PCIE_POLICY {
     AURA_USB4_PORT_PCI_WINDOWS Ports[AURA_USB4_MAX_POLICY_PORTS];
 } AURA_USB4_PCIE_POLICY;
 
+typedef struct _AURA_USBC_ADT_HW_DESC {
+    uint32_t Version;                             /* AURA_USBC_HW_DESC_VERSION (1) */
+    uint32_t Flags;                               /* AURA_USBC_HW_DESC_FLAG_* */
+    uint8_t  SpmiBusCount;                        /* 1 or 2 */
+    uint8_t  DpXbarKind;                          /* 0=None, 1=T6030, 2=T8142 */
+    uint8_t  DcpExtMask;                          /* bit d = /arm-io/dcpext{d} present */
+    uint8_t  Reserved0;
+    uint8_t  HpmBus[AURA_USB4_MAX_POLICY_PORTS];  /* 0=nub-spmi-a0, 1=nub-spmi-a1 */
+    uint8_t  HpmUsid[AURA_USB4_MAX_POLICY_PORTS]; /* 0xFF if absent */
+    uint8_t  DpXbarState[AURA_USB4_MAX_POLICY_PORTS];
+    uint32_t LstxPins[AURA_USB4_MAX_POLICY_PORTS]; /* 0xFFFFFFFF if absent */
+    uint64_t AopGpioPa;                           /* Translated PA of /arm-io/aop-gpio{,0} */
+    uint32_t AopGpioSize;                         /* Size of /arm-io/aop-gpio{,0} */
+    uint32_t DpXbarOffset;                        /* 0x4C000 or 0 */
+    uint32_t PmgrPortStride;
+    uint32_t PmgrCioSubOff;
+    uint32_t PmgrPcieSubOff;
+    uint32_t PmgrCioUsbSubOff;
+    uint8_t  PmgrPortSlot[AURA_USB4_MAX_POLICY_PORTS];
+    uint32_t CioResetReg;
+    uint8_t  CioReqStride;
+    uint8_t  CioBusyBaseBit;
+    uint8_t  CioBusyStride;
+    uint8_t  Reserved1;
+    uint32_t CioPreBusyMask;
+} AURA_USBC_ADT_HW_DESC;
+
 #pragma pack(pop)
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(AURA_USBC_ADT_HW_DESC) == 88u, "AURA_USBC_ADT_HW_DESC ABI size");
+#endif
 
 /* ATCPHY modes */
 #define APPLE_TYPEC_MODE_AUTO   0u
@@ -125,7 +166,8 @@ typedef struct _AURA_USB4_PCIE_POLICY {
 #define APPLE_TYPEC_PIPE_USB3   1u
 #define APPLE_TYPEC_PIPE_USB4   2u
 
-#define APPLE_TYPEC_MAX_PORTS   4u
+#define APPLE_TYPEC_MAX_PORTS          4u
+#define APPLE_TYPEC_MAGSAFE_PORT_INDEX 5u
 
 typedef struct _APPLE_TYPEC_PORT_STATUS {
     uint32_t Present;
@@ -213,6 +255,33 @@ typedef struct _APPLE_TYPEC_CMD_RESPONSE {
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_TYPEC_FORCE_POLL \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_TYPEC_GET_MAGSAFE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _APPLE_TYPEC_MAGSAFE_STATUS {
+    uint32_t Present;
+    uint32_t SpmiBus;
+    uint32_t HpmUsid;
+    uint32_t WakeStatus;
+    uint32_t SspsStatus;
+    uint32_t PreWakeMode;
+    uint32_t PreWakePowerState;
+    uint32_t PreWakeStatus;
+    uint32_t ModeFourCc;
+    uint32_t PowerState;
+    uint32_t AceStatus;
+    uint32_t AcePowerStatus;
+    uint32_t PdStatus;
+    uint32_t BootStatus;
+    uint32_t ActivePdo;
+    uint32_t ActiveRdo;
+    uint32_t IntEventLo;
+    uint32_t IntEventHi;
+    uint32_t IntMaskLo;
+    uint32_t IntMaskHi;
+    uint32_t PlugPresent;
+    uint32_t PollCount;
+} APPLE_TYPEC_MAGSAFE_STATUS;
 
 typedef struct _APPLE_TYPEC_DP_STATE_REQUEST {
     uint32_t PortIndex;
@@ -226,12 +295,19 @@ typedef struct _APPLE_TYPEC_DP_STATE_RESPONSE {
     uint32_t ActivePairs;     /* bitmask: bit0=pair0, bit1=pair1 */
     uint32_t MaxLanes;        /* 2 (USB3+DP) or 4 (DP-only) */
     uint32_t LinkRateMbps;    /* 0, 1620, 2700, 5400, 8100 */
-    uint32_t XbarState;       /* 2 (dcpext0) or 4 (dcpext1) */
+    uint32_t XbarState;       /* 0/2 (T6030) or 2/4 (T8142) */
     uint32_t XbarLinkUp;
     uint32_t RegPclkStatus;
     uint32_t RegAuxPwr;
     uint32_t RegAuxCtrl;
+    /* Extended v2 fields (optional; v1 callers pass 48-byte buffer) */
+    uint32_t HpdValid;        /* 1 = HpdLevel is the live HPD of the sink */
+    uint32_t HpdLevel;        /* 1 = HPD asserted, 0 = HPD low */
+    uint32_t ConnGen;         /* changes whenever the DP connection came, went or was interrupted */
+    uint32_t IsDp2Hdmi;       /* 1 = fixed built-in HDMI behind DP-to-HDMI PCON */
 } APPLE_TYPEC_DP_STATE_RESPONSE;
+
+#define APPLE_TYPEC_DP_STATE_RESPONSE_V1_SIZE 48u
 
 typedef struct _APPLE_TYPEC_DP_RATE_REQUEST {
     uint32_t PortIndex;

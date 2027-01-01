@@ -172,6 +172,10 @@ struct ntasi_spksafe_speaker_cfg {
 extern const struct ntasi_spksafe_speaker_cfg
     ntasi_spksafe_j414s_speakers[NTASI_SPKSAFE_SPEAKER_COUNT];
 
+/* The 16" MacBook Pro's speakers: same slots and scales, different drivers. */
+extern const struct ntasi_spksafe_speaker_cfg
+    ntasi_spksafe_j316_speakers[NTASI_SPKSAFE_SPEAKER_COUNT];
+
 /*
  * The analog gain the amplifiers are pinned to.  This is macaudio_j314_cfg's
  * .amp_gain == 15, i.e. +18.5 dBV, and it is the ceiling
@@ -390,6 +394,13 @@ uint8_t ntasi_spksafe_gain_to_dvc(ntasi_fx_t gain_db, uint8_t base_dvc);
 #define NTASI_SPKSAFE_OUTPUT_AUTHORISED 0
 #endif
 
+/*
+ * Default resting DVC for supervisor initialisation: NTASI_TAS2764_DVC_LOCKED
+ * (~-100 dB) in shipped builds where NTASI_SPKSAFE_OUTPUT_AUTHORISED == 0, or
+ * NTASI_TAS2764_DVC_FLOOR (-20 dB) when explicitly authorised at build time.
+ */
+uint8_t ntasi_spksafe_default_base_dvc(void);
+
 enum ntasi_spksafe_verdict {
     /* Output is not permitted.  All six amps must be at the locked DVC and in
      * MUTE or SHUTDOWN.  This is the power-on state and the trip state. */
@@ -405,6 +416,7 @@ struct ntasi_spksafe_supervisor {
     struct ntasi_spksafe_globals g;
     struct ntasi_spksafe_speaker_state speakers[NTASI_SPKSAFE_SPEAKER_COUNT];
     const struct ntasi_spksafe_speaker_cfg *cfg;
+    unsigned int speaker_count;                    /* active speakers (1..6) */
 
     uint8_t base_dvc;                              /* resting attenuation   */
     uint8_t dvc[NTASI_SPKSAFE_SPEAKER_COUNT];      /* what to program now   */
@@ -423,10 +435,22 @@ struct ntasi_spksafe_supervisor {
 };
 
 /*
- * Initialise the supervisor.  Post-condition, asserted by a host test:
- * armed == false, tripped == false, verdict == MUTED, and every entry of
- * `dvc` is the locked resting value.  A driver that forgets to call anything
- * else can still not make a sound.
+ * Initialise the supervisor for `speaker_count` speakers (1..NTASI_SPKSAFE_SPEAKER_COUNT)
+ * matching `g->channels == speaker_count * 2`.  Fails closed (tripped) if
+ * `speaker_count` or `g->channels` is invalid or inconsistent.
+ */
+void ntasi_spksafe_supervisor_init_n(struct ntasi_spksafe_supervisor *sup,
+                                     const struct ntasi_spksafe_globals *g,
+                                     const struct ntasi_spksafe_speaker_cfg *cfg,
+                                     unsigned int speaker_count,
+                                     uint8_t base_dvc, bool assume_hot,
+                                     uint64_t now_100ns);
+
+/*
+ * Initialise the supervisor for 6 speakers (J414s/J316s default).  Post-condition,
+ * asserted by a host test: armed == false, tripped == false, verdict == MUTED,
+ * and every entry of `dvc` is the locked resting value.  A driver that forgets
+ * to call anything else can still not make a sound.
  */
 void ntasi_spksafe_supervisor_init(struct ntasi_spksafe_supervisor *sup,
                                    const struct ntasi_spksafe_globals *g,

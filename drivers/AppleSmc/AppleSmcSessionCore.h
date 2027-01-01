@@ -44,6 +44,30 @@
  *    operation fails with ERR_CRASHED;
  *  - the session never stops or sleeps the SMC coprocessor: it is the
  *    system PMU and must keep running after the driver detaches.
+ *
+ * So the next driver finds it running. An SMC that has a session sends no
+ * HELLO, whoever asks; only a sleep or a reset of it ends the session. The
+ * boot then adopts the session: SMC_INITIALIZE alone gives a new buffer.
+ * What can go wrong there, answered below by the number:
+ *
+ *  A1  no HELLO, because a driver before this one left the SMC running;
+ *  A2  the SMC sleeps, as at every start of the machine: it is booted with
+ *      HELLO as ever, and hears nothing it did not hear before;
+ *  A3  messages nobody read since come ahead of HELLO or of the address: a
+ *      notification, an answer, a log message. None is taken for either,
+ *      and the log messages are echoed, or the SoC could not sleep;
+ *  A4  an answer to the driver before comes after the address. One per id is
+ *      dropped, until this session used the id itself. Taken for the answer to
+ *      a command of this session it would be only if it was later than its own
+ *      wait and the wait for HELLO together, and then met its id again;
+ *  A5  the SMC crashed while nobody listened;
+ *  A6  the SMC is dead: both waits end;
+ *  A7  the CPU did not run before, so there is no session to adopt;
+ *  A8  HELLO comes after the wait for it: neither a boot nor a session;
+ *  A9  messages without end: each counts against the limit of the wait;
+ *  A10 the session is adopted again and again, also by the same driver
+ *      (AppleSmcGpioCore.h W6);
+ *  A11 the address is not in the SRAM, or no address.
  */
 
 #include "../AppleRtkit/AppleAscCore.h"
@@ -115,6 +139,11 @@ struct ntasi_smc_session {
     uint32_t msgid;
     bool outstanding[NTASI_SMC_NUM_IDS];
     uint64_t completion[NTASI_SMC_NUM_IDS];
+    /* Ids whose command timed out: the SMC may still answer them.  A late answer or a boot
+     * clears the bit (AppleSmcGpioCore.h W2). */
+    uint16_t timed_out_ids;
+    /* A4: ids the SMC may still answer the driver before for. They keep the SoC from no sleep. */
+    uint16_t adopted_ids;
 
     uint32_t notification_count;
     uint32_t last_notification;
@@ -122,7 +151,27 @@ struct ntasi_smc_session {
 
     bool booted;
     bool crashed;
+    /* The SMC sent no HELLO: this session goes on with one it already had (A1). While the boot
+     * still waits for HELLO, true when there may be one. */
+    bool adopted;
+    bool address_due; /* SMC_INITIALIZE is out */
 };
+
+/* AppleSmcGpioCore.h W2: true while a command that timed out may still be answered. */
+static inline bool ntasi_smc_session_answer_owed(const struct ntasi_smc_session *session)
+{
+    return session != NULL && session->timed_out_ids != 0;
+}
+
+/* AppleSmcGpioCore.h W7: the id the next command takes, after a sleep in which Aura spoke to
+ * the SMC for us.  Refuses anything that is not an id. */
+static inline bool ntasi_smc_session_set_next_id(struct ntasi_smc_session *session, uint32_t id)
+{
+    if (session == NULL || id >= NTASI_SMC_NUM_IDS)
+        return false;
+    session->msgid = id;
+    return true;
+}
 
 int ntasi_smc_session_init(struct ntasi_smc_session *session,
                            struct ntasi_asc_transport *asc,
@@ -133,7 +182,8 @@ int ntasi_smc_session_init(struct ntasi_smc_session *session,
                            uint64_t sram_size);
 
 /*
- * Full bring-up: ASC CPU start (idempotent for the already-running SMC),
+ * Adopts the session of an SMC that already has one (A1); otherwise the
+ * full bring-up: ASC CPU start (idempotent for the already-running SMC),
  * IOP INIT, HELLO negotiation, EPMAP acknowledgement (endpoint 0x20 must be
  * advertised), system endpoint starts, IOP/AP power-on, endpoint 0x20
  * start, SMC_INITIALIZE, and shared-memory capture + validation.
@@ -151,6 +201,15 @@ int ntasi_smc_session_service(struct ntasi_smc_session *session);
 int ntasi_smc_session_write_u32(struct ntasi_smc_session *session,
                                 uint32_t key, uint32_t value);
 
+/* smc_write_u64: 8-byte write through shared memory (pKW8 SMC power keys). */
+int ntasi_smc_session_write_u64(struct ntasi_smc_session *session,
+                                uint32_t key, uint64_t value);
+
+/* smc_rw_u32: write 4 bytes through shared memory and read 4 bytes back inline
+ * (used on SMC GPIO keys with CMD_OUTPUT to query the pin's output latch). */
+int ntasi_smc_session_rw_u32(struct ntasi_smc_session *session,
+                             uint32_t key, uint32_t wvalue, uint32_t *out);
+
 /*
  * WRITE_KEY with the key's own width, 1..4 bytes -- the same shared-memory
  * shape as write_u32 but sized to the firmware's declared key width (fan
@@ -162,6 +221,19 @@ int ntasi_smc_session_write_u32(struct ntasi_smc_session *session,
 int ntasi_smc_session_write_small(struct ntasi_smc_session *session,
                                   uint32_t key, const uint8_t *data,
                                   uint8_t size);
+
+/*
+ * The machine's power mode, for the SMC's own fan and power decisions: one
+ * WRITE_KEY of a whole record.  The record is a type and a version, the count
+ * of the writes, zeros, and two float32 that are 1.0 while their mode is on:
+ * Low Power and High Power.  This is the only write above 4 bytes, and its
+ * content is not the caller's.  The caller checks first that GET_KEY_INFO
+ * gives the key this size.
+ */
+#define NTASI_SMC_POWER_MODE_KEY "zETM"
+#define NTASI_SMC_POWER_MODE_SIZE 120u
+int ntasi_smc_session_write_power_mode(struct ntasi_smc_session *session,
+                                       uint8_t count, bool low_power);
 
 /* READ_KEY. size 1..NTASI_SMC_MAX_XFER; <= 4 returns inline result VALUE
  * bytes (little-endian, macsmc.c:164-165), larger reads come from shared

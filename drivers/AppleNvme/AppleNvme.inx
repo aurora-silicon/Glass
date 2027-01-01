@@ -10,7 +10,7 @@ Provider = %ProviderName%
 ; kernel debugger. The .sys bytes change, so the version must move -- dism
 ; keeps the old image when the DriverVer matches, and this project has already
 ; shipped two different AppleDart.sys files under one version.
-DriverVer = 12/05/2026,0.24.0.0
+DriverVer = 01/01/2027,0.27.14.3
 CatalogFile = AppleNvme.cat
 PnpLockdown = 1
 
@@ -30,6 +30,7 @@ AppleNvme.sys = 1,,
 %AppleNvme.T8015.DeviceDesc% = AppleNvme_T8015, ACPI\NTAS1000
 %AppleNvme.Sart2.DeviceDesc% = AppleNvme_Sart2, ACPI\NTAS2002
 %AppleNvme.Sart3.DeviceDesc% = AppleNvme_Sart3, ACPI\NTAS2003
+%AppleNvme.Sart4.DeviceDesc% = AppleNvme_Sart4, ACPI\NTAS2004
 
 [AppleNvme_T8015.NT]
 CopyFiles = DriverCopyFiles
@@ -40,6 +41,9 @@ CopyFiles = DriverCopyFiles
 [AppleNvme_Sart3.NT]
 CopyFiles = DriverCopyFiles
 
+[AppleNvme_Sart4.NT]
+CopyFiles = DriverCopyFiles
+
 [AppleNvme_T8015.NT.HW]
 AddReg = AppleNvme_InterruptPolicy
 
@@ -47,6 +51,9 @@ AddReg = AppleNvme_InterruptPolicy
 AddReg = AppleNvme_InterruptPolicy
 
 [AppleNvme_Sart3.NT.HW]
+AddReg = AppleNvme_InterruptPolicy
+
+[AppleNvme_Sart4.NT.HW]
 AddReg = AppleNvme_InterruptPolicy
 
 [AppleNvme_InterruptPolicy]
@@ -59,10 +66,13 @@ AppleNvme.sys
 AddService = AppleNvmeT8015, %SPSVCINST_ASSOCSERVICE%, AppleNvme_T8015_Service
 
 [AppleNvme_Sart2.NT.Services]
-AddService = AppleNvmeSart2, %SPSVCINST_ASSOCSERVICE%, AppleNvme_Sart2_Service
+AddService = AppleNvmeSart2, %SPSVCINST_ASSOCSERVICE_NOCLOBBER_STARTTYPE%, AppleNvme_Sart2_Service
 
 [AppleNvme_Sart3.NT.Services]
-AddService = AppleNvmeSart3, %SPSVCINST_ASSOCSERVICE%, AppleNvme_Sart3_Service
+AddService = AppleNvmeSart3, %SPSVCINST_ASSOCSERVICE_NOCLOBBER_STARTTYPE%, AppleNvme_Sart3_Service
+
+[AppleNvme_Sart4.NT.Services]
+AddService = AppleNvmeSart4, %SPSVCINST_ASSOCSERVICE_NOCLOBBER_STARTTYPE%, AppleNvme_Sart4_Service
 
 [AppleNvme_T8015_Service]
 DisplayName = %AppleNvme.ServiceDesc%
@@ -73,42 +83,30 @@ LoadOrderGroup = "SCSI Miniport"
 ServiceBinary = %13%\AppleNvme.sys
 AddReg = AppleNvme_T8015_Parameters
 
-; StartType 3 (DEMAND), NOT 0 (BOOT_START).
+; StartType 3 (DEMAND) by default; sealed to 0 (BOOT_START) ONLY when the
+; package builder is explicitly invoked with NTASI_APPLE_NVME_INTERNAL_BOOT=1
+; and NTASI_APPLE_NVME_BOOT_SART=sart2 (or all) for M1 (T8103 / ACPI\NTAS2002)
+; internal-boot installations.
 ;
-; MEASURED 2026-07-31: this section declared StartType = 0. The offline deploy
-; lane patches the registry afterwards (Sart2 -> 0x4 disabled, Sart3 -> 0x3
-; demand) and VERIFIES it from a fresh hive reload, which is why every deploy
-; reported "CONFIRMED". But `dism /Add-Driver` and any later PnP install from
-; the driver store re-run this AddService section, which puts StartType back to
-; 0. So the registry patch survives exactly the boot after a deploy and then
-; silently reverts -- and the NEXT boot bugchecks INACCESSIBLE_BOOT_DEVICE
-; 0x7B, because the boot disk is the USB SSD and a failing boot-start SCSI
-; miniport takes the boot storage path down with it.
-;
-; The INF is the only durable place to fix this: a post-hoc registry edit
-; cannot outlive the INF that keeps re-asserting itself. DEMAND is also
-; correct on the merits -- these services exist to bind a PnP device, so if
-; ACPI\NTAS2002 is absent (J414s/T6020 is SART v3) the service simply never
-; starts instead of failing at boot.
+; MEASURED 2026-07-31: stamping StartType = 0 unconditionally caused an unused
+; SART2 service on SART3 machines (J414s/T6020) to revert registry edits on
+; `dism /Add-Driver` and bugcheck INACCESSIBLE_BOOT_DEVICE 0x7B. Sealing each
+; SART generation independently via $SART{2,3,4}_START_TYPE$ ensures unused
+; SART services remain DEMAND (3) while allowing per-SoC internal boot on M1
+; (SART2), M1 Pro..M5 (SART3), and M5 Pro/Max..M6 (SART4).
 [AppleNvme_Sart2_Service]
 DisplayName = %AppleNvme.ServiceDesc%
 ServiceType = 1
-StartType = 3
+StartType = $SART2_START_TYPE$
 ErrorControl = 1
 LoadOrderGroup = "SCSI Miniport"
 ServiceBinary = %13%\AppleNvme.sys
 AddReg = AppleNvme_Sart2_Parameters
 
-; J414s/T6020 hardware is SART v3 (live ADT sart-version = 3; Asahi t602x sart
-; is apple,t6000-sart = v3), so ACPI\NTAS2003 is the node that hosts its
-; internal boot disk.
-;
-; This value is deliberately sealed by the package builder. External-boot
-; and read-only validation packages substitute 3 (DEMAND), retaining the
-; measured 2026-07-31 behavior above. The explicit internal-boot package
-; substitutes 0 (BOOT_START), because winload must preload this Storport
-; miniport before it can mount the NTFS system volume behind ANS. Never infer
-; this from the device ID alone: it is an OS boot-source ownership decision.
+; J414s/T6020 and M1 Pro..M5 hardware use SART v3 (ACPI\NTAS2003). Sealed by
+; the package builder: 3 (DEMAND) for external-boot/read-only packages or
+; non-SART3 internal-boot packages; 0 (BOOT_START) when explicitly selected for
+; internal boot. Never infer this from the device ID alone.
 [AppleNvme_Sart3_Service]
 DisplayName = %AppleNvme.ServiceDesc%
 ServiceType = 1
@@ -118,27 +116,60 @@ LoadOrderGroup = "SCSI Miniport"
 ServiceBinary = %13%\AppleNvme.sys
 AddReg = AppleNvme_Sart3_Parameters
 
+; T6050/T6051 (M5 Pro/Max) and T8152 (M6) use SART v4 under ACPI\NTAS2004.
+; Sealed independently via $SART4_START_TYPE$ so SART3 packages keep SART4 at
+; DEMAND (3) and SART4 internal-boot packages stamp ONLY SART4 to BOOT_START (0).
+[AppleNvme_Sart4_Service]
+DisplayName = %AppleNvme.ServiceDesc%
+ServiceType = 1
+StartType = $SART4_START_TYPE$
+ErrorControl = 1
+LoadOrderGroup = "SCSI Miniport"
+ServiceBinary = %13%\AppleNvme.sys
+AddReg = AppleNvme_Sart4_Parameters
+
+; $DRIVER_PARAMETER_FLAGS$ is sealed by the package builder:
+;   0x00000000 (overwrite) for read-only validation packages so installing one
+;     always enforces readonly=1;
+;   0x00000002 (FLG_ADDREG_NOCLOBBER) for standard and internal-boot packages
+;     so driver upgrades preserve operator-configured DriverParameter tokens
+;     such as hiber=1, write_ranges=..., and qd=N while still writing the
+;     default profile on a fresh install.
 [AppleNvme_T8015_Parameters]
-HKR,"Parameters\Device","DriverParameter",0x00000000,"profile=t8015;sart=0$READONLY_PARAMETER$"
+HKR,"Parameters\Device","DriverParameter",$DRIVER_PARAMETER_FLAGS$,"profile=t8015;sart=0$READONLY_PARAMETER$"
 HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
 HKR,"Parameters","BusType",0x00010001,17
 
 [AppleNvme_Sart2_Parameters]
-HKR,"Parameters\Device","DriverParameter",0x00000000,"profile=modern;sart=2$READONLY_PARAMETER$"
+HKR,"Parameters\Device","DriverParameter",$DRIVER_PARAMETER_FLAGS$,"profile=modern;sart=2$READONLY_PARAMETER$"
 HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
 HKR,"Parameters","BusType",0x00010001,17
 
 [AppleNvme_Sart3_Parameters]
-HKR,"Parameters\Device","DriverParameter",0x00000000,"profile=modern;sart=3$READONLY_PARAMETER$"
+HKR,"Parameters\Device","DriverParameter",$DRIVER_PARAMETER_FLAGS$,"profile=modern;sart=3$READONLY_PARAMETER$"
+HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
+HKR,"Parameters","BusType",0x00010001,17
+
+[AppleNvme_Sart4_Parameters]
+HKR,"Parameters\Device","DriverParameter",$DRIVER_PARAMETER_FLAGS$,"profile=modern;sart=4$READONLY_PARAMETER$"
 HKR,"Parameters\Device","UncachedExtAlignment",0x00010001,14
 HKR,"Parameters","BusType",0x00010001,17
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
+; SPSVCINST_ASSOCSERVICE (0x00000002) | SPSVCINST_NOCLOBBER_STARTTYPE (0x00000010)
+; from Windows SDK SetupAPI.h: marks the service as the device's function driver
+; while preserving an existing service's Start value on upgrade. Fresh installs
+; still honor the package's sealed $SART*_START_TYPE$ (0 for internal-boot, 3
+; for external-boot/standard), while upgrading an already boot-start (Start=0)
+; internal-boot machine with a default (StartType=3) package preserves Start=0
+; and prevents 0x7B INACCESSIBLE_BOOT_DEVICE on the next reboot.
+SPSVCINST_ASSOCSERVICE_NOCLOBBER_STARTTYPE = 0x00000012
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple ANS storage driver"
 AppleNvme.T8015.DeviceDesc = "Apple ANS NVMe controller (T8015/SARTv0)"
 AppleNvme.Sart2.DeviceDesc = "Apple ANS NVMe controller (SARTv2)"
 AppleNvme.Sart3.DeviceDesc = "Apple ANS NVMe controller (SARTv3)"
+AppleNvme.Sart4.DeviceDesc = "Apple ANS NVMe controller (T8152/SARTv4)"
 AppleNvme.ServiceDesc = "Apple ANS NVMe boot storage miniport"

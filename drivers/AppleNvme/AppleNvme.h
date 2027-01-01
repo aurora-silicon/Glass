@@ -5,23 +5,30 @@
 #include <ntddk.h>
 #include <storport.h>
 
+#include "AppleNvmeAsyncCore.h"
 #include "AppleNvmeBlockCore.h"
 #include "AppleNvmeControllerCore.h"
+#include "AppleNvmeHibernateCore.h"
 #include "AppleNvmePrpCore.h"
 #include "AppleNvmeScsiPolicyCore.h"
+#include "AppleNvmeSleepCore.h"
 #include "AppleNvmeTelemetry.h"
 #include "../AppleDart/AppleSartRuntimeCore.h"
 #include "../AppleRtkit/AppleRtkitRuntimeCore.h"
 
 #define APPLE_NVME_MAILBOX_OFFSET       0x8000u
 #define APPLE_NVME_MAILBOX_REQUIRED     0x8840u
+#define APPLE_NVME_POSTOFFICE_MIN_SIZE  0x80u
+#define APPLE_NVME_T8152_CPU_REQUIRED   0x100u
 #define APPLE_NVME_NVME_REQUIRED        0x28124u
+#define APPLE_NVME_T8152_NVME_REQUIRED  0x28140u
 /* Mu publishes reg[9] from an ASC wrapper v6 `nvme-secure-bar` node as the
  * fourth ACPI memory range.  Require the complete firmware-described BAR so
  * a truncated resource can never be mistaken for this hardware contract. */
 #define APPLE_NVME_NVME_CTRL_REQUIRED   0x10000u
 #define APPLE_NVME_SART_V02_REQUIRED    0x80u
 #define APPLE_NVME_SART_V3_REQUIRED     0xc0u
+#define APPLE_NVME_SART_V4_REQUIRED     0x100u
 #define APPLE_NVME_PMGR_RESET_REQUIRED  0x4u
 /* One 4 KiB page covers every pmgr_east ANS domain word: the block base is
  * page-aligned and the largest offset in ntasi_ans_pmgr_power_sequence[] is
@@ -57,7 +64,11 @@
  * The dump path adopts the already-running RTKit session and therefore never
  * allocates crashlog/syslog/IOReport buffers from this region.
  */
-#define APPLE_NVME_DUMP_POOL_SIZE       (128u * 1024u)
+#define APPLE_NVME_DUMP_POOL_MIN_SIZE   (128u * 1024u)
+#define APPLE_NVME_DUMP_POOL_ALIGNED_MIN (112u * 1024u)
+#define APPLE_NVME_DUMP_POOL_SIZE       (256u * 1024u)
+#define APPLE_NVME_DUMP_POOL_REQUEST    (384u * 1024u)
+#define APPLE_NVME_DUMP_BOUNCE_SIZE     (64u * 1024u)
 #define APPLE_NVME_MAX_TRANSFER         (1024u * 1024u)
 #define APPLE_NVME_MAX_BREAKS           257u
 #define APPLE_NVME_PRP_LIST_PAGES       2u
@@ -65,6 +76,14 @@
 #define APPLE_NVME_ASYNC_COMP_RING      128u
 #define APPLE_NVME_ASYNC_COMP_MASK      (APPLE_NVME_ASYNC_COMP_RING - 1u)
 #define APPLE_NVME_POLL_LIMIT           2000000u
+/*
+ * How long a drain waits for the controller to finish the commands it owns:
+ * 1,000,000 x 10 us = 10 s, the flush bound aura uses on T8142 (a write can
+ * sit behind the drive's cache and background work for seconds).
+ */
+#define APPLE_NVME_DRAIN_POLLS          1000000u
+#define APPLE_NVME_DRAIN_POLL_US        10u
+#define APPLE_NVME_DUMP_POLL_LIMIT      1000000u
 #define APPLE_NVME_ASC_STOP_SETTLE_POLLS 1000u
 #define APPLE_NVME_NAMESPACE_ID         1u
 
@@ -73,6 +92,7 @@ enum apple_nvme_profile {
     AppleNvmeProfileT8015Sart0,
     AppleNvmeProfileModernSart2,
     AppleNvmeProfileModernSart3,
+    AppleNvmeProfileModernSart4,
 };
 
 /*
@@ -124,19 +144,25 @@ typedef struct _APPLE_NVME_DMA_POOL {
 typedef struct _APPLE_NVME_ADAPTER {
     PUCHAR CpuBase;
     PUCHAR MailboxBase;
+    PUCHAR MailboxMappingBase;
     PUCHAR NvmeBase;
     PUCHAR NvmeCtrlBase;
     PUCHAR SartBase;
     PUCHAR PmgrPowerBase[APPLE_NVME_PMGR_DOMAIN_COUNT];
     /* Physical addresses, retained so bring-up can validate them pre-write. */
     ULONGLONG PmgrPowerPhysical[APPLE_NVME_PMGR_DOMAIN_COUNT];
+    ULONGLONG MailboxAperturePhysical;
     ULONG CpuLength;
+    ULONG MailboxLength;
     ULONG NvmeLength;
     ULONG NvmeCtrlLength;
     ULONG SartLength;
     ULONG PmgrPowerLength[APPLE_NVME_PMGR_DOMAIN_COUNT];
     enum apple_nvme_profile Profile;
+    ULONG DumpHwLayoutId;
     const struct ntasi_ans_pmgr_soc_layout *PmgrSoc;
+    struct ntasi_ans_pmgr_soc_layout DynamicPmgrSoc;
+    ULONG BoardQuirks;
     const struct ntasi_ans_hw *NvmeHw;
     const struct ntasi_asc_hw *AscHw;
     const struct ntasi_sart_params *SartParams;
@@ -162,6 +188,25 @@ typedef struct _APPLE_NVME_ADAPTER {
      */
     BOOLEAN CrashDumpMode;
     UCHAR DumpMode;
+    PUCHAR DumpBounceBuffer;
+    ULONGLONG DumpBounceDma;
+    ULONG DumpBounceSize;
+    ULONG DumpPollCounter;
+    /*
+     * Hibernation (S4), opt-in through the "hiber=1" DriverParameter token.
+     * HiberOptIn: the live copy may quiesce for S4 and hands DumpContext to its
+     * dump copies; a dump copy accepts DumpMode HIBER/RESUME.
+     * HibernateQuiesced: a Hibernate D3 stopped only the NVMe front end (RTKit,
+     * ASC and SART stay live for the hiber copy); the next D0 or
+     * ScsiRestartAdapter decides between an in-place restart and a full start.
+     */
+    BOOLEAN HiberOptIn;
+    BOOLEAN HibernateQuiesced;
+    UCHAR DumpFenceSource;
+    ULONG HibernateQuiesceCount;
+    ULONG HibernateRestartInPlaceCount;
+    ULONG HibernateFullStartCount;
+    struct ntasi_apple_nvme_dump_context DumpContext;
     /*
      * HwPassiveInitialize was entered, i.e. bring-up actually ran.
      *
@@ -180,6 +225,7 @@ typedef struct _APPLE_NVME_ADAPTER {
     BOOLEAN HardwareReady;
     BOOLEAN Fatal;
     BOOLEAN Stopping;
+    BOOLEAN StopFailed;
     /*
      * MMIO-safety gates.  On this SoC a load from a power-gated block does not
      * return a value -- it stalls the fabric with no bugcheck and no further
@@ -437,6 +483,11 @@ typedef struct _APPLE_NVME_ADAPTER {
      * CrashDumpMode stays on the synchronous tag-0 path inside DumpRegion).
      */
     volatile LONG AsyncIoActive;
+    /*
+     * Commands this adapter may have outstanding: "qd=N" in DriverParameter,
+     * else the hardware contract's default (ntasi_ans_queue_depth_limit).
+     */
+    ULONG QueueDepthLimit;
     ULONG AsyncSlotCount;
     volatile LONG64 AsyncFreeMask;
     volatile LONG AsyncInFlightCount;
@@ -465,6 +516,19 @@ typedef struct _APPLE_NVME_ADAPTER {
     BOOLEAN HasIdentifyController;
     BOOLEAN HasIdentifyNamespace;
     BOOLEAN HasSmartLog;
+    /*
+     * The SoC sleep (AppleNvmeSleepCore.h, include/AppleSocSleepGate.h): off unless the service
+     * key's Parameters\SocSleep is 1 and a gate is bound. Parked: HardwareReady is FALSE, the
+     * controller is shut down with CC.EN kept and RTKit runs for Aura's last check.
+     */
+    BOOLEAN SleepParked;
+    BOOLEAN SleepForbidReset; /* the RTKIT return: never the ps_ans2 reset (R3) */
+    BOOLEAN SleepReturnFailed; /* R14: failed return must refuse later cold restarts */
+    ULONG SleepParks;
+    ULONG SleepReturns;
+    ULONG SleepRefusals;
+    LONG SleepLastStatus;
+    struct ntasi_ans_sleep Sleep;
 } APPLE_NVME_ADAPTER, *PAPPLE_NVME_ADAPTER;
 
 DRIVER_INITIALIZE DriverEntry;

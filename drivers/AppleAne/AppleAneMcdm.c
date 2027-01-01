@@ -18,6 +18,7 @@
 
 #include "AppleAneIoctl.h"
 #include "AppleAneHw.h"
+#include "../../common/smc/AppleSmcClient.h"
 
 #define ANE_MCDM_POOL_TAG          'MNAE'
 #define ANE_MCDM_NODE_COUNT        1u
@@ -75,6 +76,12 @@ typedef struct _ANE_MCDM_ADAPTER {
     ANE_MCDM_WORK_ITEM WorkRing[ANE_MCDM_WORK_RING_SIZE];
     ULONG WorkHead;
     ULONG WorkTail;
+    /* The job the worker runs cannot be interrupted. All under WorkLock. */
+    BOOLEAN WorkRunning;
+    BOOLEAN WorkAborted;    /* its engine was reset: never report its fence */
+    BOOLEAN PreemptPending; /* answer this preemption when the job is done */
+    UINT PreemptFenceId;
+    UINT PreemptNode;
 } ANE_MCDM_ADAPTER;
 
 typedef struct _ANE_MCDM_PROCESS {
@@ -169,26 +176,17 @@ AneSyncNotifyCallback(_In_ PVOID Context)
 }
 
 static VOID
-AneMcdmCompleteFence(_In_ ANE_MCDM_ADAPTER *Adapter, _In_ UINT NodeOrdinal, _In_ UINT FenceId)
+AneMcdmNotify(_In_ ANE_MCDM_ADAPTER *Adapter, _Inout_ ANE_SYNC_NOTIFY_CTX *Ctx)
 {
-    if (!Adapter || !Adapter->Started || Adapter->Stopping)
-        return;
-
-    ANE_SYNC_NOTIFY_CTX ctx;
-    RtlZeroMemory(&ctx, sizeof(ctx));
-    ctx.Adapter = Adapter;
-    ctx.Data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
-    ctx.Data.DmaCompleted.SubmissionFenceId = FenceId;
-    ctx.Data.DmaCompleted.NodeOrdinal = NodeOrdinal;
-    ctx.Data.DmaCompleted.EngineOrdinal = 0u;
-
     BOOLEAN cbRet = FALSE;
     NTSTATUS st = STATUS_UNSUCCESSFUL;
+
+    Ctx->Adapter = Adapter;
     if (Adapter->HasInterrupt && Adapter->DxgkInterface.DxgkCbSynchronizeExecution) {
         st = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
             Adapter->DxgkInterface.DeviceHandle,
             AneSyncNotifyCallback,
-            &ctx,
+            Ctx,
             0u,
             &cbRet);
     }
@@ -198,12 +196,86 @@ AneMcdmCompleteFence(_In_ ANE_MCDM_ADAPTER *Adapter, _In_ UINT NodeOrdinal, _In_
          * notify at DISPATCH_LEVEL under NotifyLock. */
         KIRQL oldIrql;
         KeAcquireSpinLock(&Adapter->NotifyLock, &oldIrql);
-        (VOID)AneSyncNotifyCallback(&ctx);
+        (VOID)AneSyncNotifyCallback(Ctx);
         KeReleaseSpinLock(&Adapter->NotifyLock, oldIrql);
     }
+}
 
-    InterlockedExchange(&Adapter->LastCompletedFence, (LONG)FenceId);
-    InterlockedIncrement(&Adapter->FencesCompleted);
+static VOID
+AneMcdmNotifyPreempted(_In_ ANE_MCDM_ADAPTER *Adapter, _In_ UINT NodeOrdinal, _In_ UINT FenceId)
+{
+    UINT lastCompleted = (UINT)InterlockedCompareExchange(&Adapter->LastCompletedFence, 0, 0);
+    InterlockedExchange(&Adapter->LastSubmittedFence, (LONG)lastCompleted);
+
+    ANE_SYNC_NOTIFY_CTX ctx;
+    RtlZeroMemory(&ctx, sizeof(ctx));
+    ctx.Data.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
+    ctx.Data.DmaPreempted.PreemptionFenceId = FenceId;
+    ctx.Data.DmaPreempted.NodeOrdinal = NodeOrdinal;
+    ctx.Data.DmaPreempted.EngineOrdinal = 0u;
+    ctx.Data.DmaPreempted.LastCompletedFenceId = lastCompleted;
+    AneMcdmNotify(Adapter, &ctx);
+}
+
+/*
+ * The worker is done with a job. Report its fence, then a preemption that came
+ * while it ran. Both under WorkLock: a fence that Windows was told is preempted
+ * or aborted must not complete any more (bug check 0x119, invalid fence ID).
+ */
+static VOID
+AneMcdmFinishWork(_In_ ANE_MCDM_ADAPTER *Adapter, _In_ UINT NodeOrdinal, _In_ UINT FenceId)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&Adapter->WorkLock, &oldIrql);
+    BOOLEAN report = Adapter->Started && !Adapter->Stopping;
+
+    if (report && !Adapter->WorkAborted) {
+        ANE_SYNC_NOTIFY_CTX ctx;
+        RtlZeroMemory(&ctx, sizeof(ctx));
+        ctx.Data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+        ctx.Data.DmaCompleted.SubmissionFenceId = FenceId;
+        ctx.Data.DmaCompleted.NodeOrdinal = NodeOrdinal;
+        ctx.Data.DmaCompleted.EngineOrdinal = 0u;
+        InterlockedExchange(&Adapter->LastCompletedFence, (LONG)FenceId);
+        InterlockedIncrement(&Adapter->FencesCompleted);
+        AneMcdmNotify(Adapter, &ctx);
+    }
+    if (report && Adapter->PreemptPending)
+        AneMcdmNotifyPreempted(Adapter, Adapter->PreemptNode, Adapter->PreemptFenceId);
+
+    Adapter->WorkRunning = FALSE;
+    Adapter->WorkAborted = FALSE;
+    Adapter->PreemptPending = FALSE;
+    KeReleaseSpinLock(&Adapter->WorkLock, oldIrql);
+}
+
+/* Windows reset the engine: none of the jobs it had given us may complete. */
+static UINT
+AneMcdmAbortWork(_In_ ANE_MCDM_ADAPTER *Adapter)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&Adapter->WorkLock, &oldIrql);
+    Adapter->WorkTail = Adapter->WorkHead;
+    Adapter->WorkAborted = Adapter->WorkRunning;
+    Adapter->PreemptPending = FALSE;
+    UINT last = (UINT)InterlockedCompareExchange(&Adapter->LastSubmittedFence, 0, 0);
+    InterlockedExchange(&Adapter->LastCompletedFence, (LONG)last);
+    KeReleaseSpinLock(&Adapter->WorkLock, oldIrql);
+    return last;
+}
+
+/* Serialize adapter teardown with the worker and DDI callbacks under WorkLock. */
+static VOID
+AneMcdmBeginStop(_In_ ANE_MCDM_ADAPTER *Adapter)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&Adapter->WorkLock, &oldIrql);
+    Adapter->Stopping = TRUE;
+    Adapter->Started = FALSE;
+    Adapter->WorkTail = Adapter->WorkHead;
+    Adapter->WorkAborted = Adapter->WorkRunning;
+    Adapter->PreemptPending = FALSE;
+    KeReleaseSpinLock(&Adapter->WorkLock, oldIrql);
 }
 
 static VOID
@@ -214,56 +286,64 @@ AneMcdmQueueWork(
     _In_opt_ const ANE_SUBMIT_EXEC_REQ *ExecReq)
 {
     KIRQL oldIrql;
+    BOOLEAN queued = FALSE;
     KeAcquireSpinLock(&Adapter->WorkLock, &oldIrql);
-    ULONG nextHead = (Adapter->WorkHead + 1u) % ANE_MCDM_WORK_RING_SIZE;
-    if (nextHead != Adapter->WorkTail) {
-        ANE_MCDM_WORK_ITEM *item = &Adapter->WorkRing[Adapter->WorkHead];
-        item->NodeOrdinal = NodeOrdinal;
-        item->FenceId = FenceId;
-        if (ExecReq && ExecReq->Magic == ANE_SUBMIT_MAGIC) {
-            item->HasExecReq = TRUE;
-            item->ExecReq = *ExecReq;
-        } else {
-            item->HasExecReq = FALSE;
-            RtlZeroMemory(&item->ExecReq, sizeof(item->ExecReq));
+    if (!Adapter->Stopping) {
+        ULONG nextHead = (Adapter->WorkHead + 1u) % ANE_MCDM_WORK_RING_SIZE;
+        if (nextHead != Adapter->WorkTail) {
+            ANE_MCDM_WORK_ITEM *item = &Adapter->WorkRing[Adapter->WorkHead];
+            item->NodeOrdinal = NodeOrdinal;
+            item->FenceId = FenceId;
+            if (ExecReq && ExecReq->Magic == ANE_SUBMIT_MAGIC) {
+                item->HasExecReq = TRUE;
+                item->ExecReq = *ExecReq;
+            } else {
+                item->HasExecReq = FALSE;
+                RtlZeroMemory(&item->ExecReq, sizeof(item->ExecReq));
+            }
+            Adapter->WorkHead = nextHead;
+            InterlockedExchange(&Adapter->LastSubmittedFence, (LONG)FenceId);
+            InterlockedIncrement(&Adapter->FencesSubmitted);
+            queued = TRUE;
         }
-        Adapter->WorkHead = nextHead;
-        InterlockedExchange(&Adapter->LastSubmittedFence, (LONG)FenceId);
-        InterlockedIncrement(&Adapter->FencesSubmitted);
     }
     KeReleaseSpinLock(&Adapter->WorkLock, oldIrql);
-    KeSetEvent(&Adapter->WorkEvent, IO_NO_INCREMENT, FALSE);
+    if (queued)
+        KeSetEvent(&Adapter->WorkEvent, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID
 AneMcdmWorkerThread(_In_ PVOID StartContext)
 {
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)StartContext;
-    PVOID waitObjs[2] = { &a->WorkEvent, &a->StopEvent };
+    PVOID waitObjs[2] = { &a->StopEvent, &a->WorkEvent };
 
     for (;;) {
         NTSTATUS wt = KeWaitForMultipleObjects(2u, waitObjs, WaitAny, Executive,
                                                KernelMode, FALSE, NULL, NULL);
-        if (wt == STATUS_WAIT_1)
+        if (wt == STATUS_WAIT_0)
             break;
 
+        BOOLEAN stopping = FALSE;
         for (;;) {
             ANE_MCDM_WORK_ITEM item;
             BOOLEAN haveItem = FALSE;
             KIRQL oldIrql;
 
             KeAcquireSpinLock(&a->WorkLock, &oldIrql);
-            if (a->WorkTail != a->WorkHead) {
+            stopping = a->Stopping;
+            if (!stopping && a->WorkTail != a->WorkHead) {
                 item = a->WorkRing[a->WorkTail];
                 a->WorkTail = (a->WorkTail + 1u) % ANE_MCDM_WORK_RING_SIZE;
+                a->WorkRunning = TRUE;
                 haveItem = TRUE;
             }
             KeReleaseSpinLock(&a->WorkLock, oldIrql);
 
-            if (!haveItem)
+            if (stopping || !haveItem)
                 break;
 
-            if (item.HasExecReq && a->Hw && !a->Stopping) {
+            if (item.HasExecReq && a->Hw) {
                 /* Run genuine Apple H17 ANE hardware inference while WDDM Node 0 fence is in flight. */
                 (VOID)AneHwExecuteExisting(
                     a->Hw,
@@ -272,10 +352,10 @@ AneMcdmWorkerThread(_In_ PVOID StartContext)
                     item.ExecReq.RepeatCount);
             }
 
-            AneMcdmCompleteFence(a, item.NodeOrdinal, item.FenceId);
+            AneMcdmFinishWork(a, item.NodeOrdinal, item.FenceId);
         }
 
-        if (a->Stopping)
+        if (stopping)
             break;
     }
 
@@ -284,9 +364,13 @@ AneMcdmWorkerThread(_In_ PVOID StartContext)
 
 /* --------------------------------------------------------- Lifecycle DDIs */
 
+static PDRIVER_OBJECT gAneDriverObject;
+static APPLE_SMC_CLIENT gAneSmc; /* used under gAneTempBusy */
+
 static VOID
 AneDdiUnload(VOID)
 {
+    AppleSmcClientClose(&gAneSmc);
     AneDiagNote(NULL, 99u, STATUS_SUCCESS);
 }
 
@@ -365,9 +449,10 @@ AneDdiStartDevice(
     RtlCopyMemory(&a->DxgkInterface, DxgkInterface, copySz);
 
     /* Query device info to check if ACPI/PnP provided a hardware interrupt resource
-     * and capture the primary ANE engine MMIO base for SoC profile selection. */
+     * and capture all _CRS memory windows (engine + optional post-office/PMGR). */
     a->HasInterrupt = FALSE;
-    uint64_t enginePhys = 0ULL;
+    ANE_HW_MEM_WINDOW memWindows[8];
+    uint32_t memCount = 0u;
     if (a->DxgkInterface.DxgkCbGetDeviceInformation) {
         RtlZeroMemory(&a->DeviceInfo, sizeof(a->DeviceInfo));
         if (NT_SUCCESS(a->DxgkInterface.DxgkCbGetDeviceInformation(
@@ -381,16 +466,19 @@ AneDdiStartDevice(
                     if (desc->Type == CmResourceTypeInterrupt) {
                         a->HasInterrupt = TRUE;
                     } else if (desc->Type == CmResourceTypeMemory &&
-                               enginePhys == 0ULL &&
-                               desc->u.Memory.Length >= 0x1000000u) {
-                        enginePhys = (uint64_t)desc->u.Memory.Start.QuadPart;
+                               desc->u.Memory.Start.QuadPart > 0 &&
+                               desc->u.Memory.Length > 0u &&
+                               memCount < RTL_NUMBER_OF(memWindows)) {
+                        memWindows[memCount].Base = (uint64_t)desc->u.Memory.Start.QuadPart;
+                        memWindows[memCount].Length = desc->u.Memory.Length;
+                        memCount++;
                     }
                 }
             }
         }
     }
-    if (enginePhys != 0ULL && a->Hw) {
-        AneHwConfigureFromResources(a->Hw, enginePhys);
+    if (memCount > 0u && a->Hw) {
+        AneHwConfigureFromResourcesEx(a->Hw, memWindows, memCount);
     }
 
     /* MCDM ComputeOnly adapter: 0 video sources, 0 display children */
@@ -398,11 +486,22 @@ AneDdiStartDevice(
     *NumberOfChildren = 0u;
 
     /* Start completion worker thread before VidMm/VidSch begins submitting paging fences */
-    a->Stopping = FALSE;
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&a->WorkLock, &oldIrql);
+        a->Started = FALSE;
+        a->Stopping = FALSE;
+        a->WorkHead = 0u;
+        a->WorkTail = 0u;
+        a->WorkRunning = FALSE;
+        a->WorkAborted = FALSE;
+        a->PreemptPending = FALSE;
+        InterlockedExchange(&a->LastSubmittedFence, 0);
+        InterlockedExchange(&a->LastCompletedFence, 0);
+        KeReleaseSpinLock(&a->WorkLock, oldIrql);
+    }
     KeClearEvent(&a->StopEvent);
     KeClearEvent(&a->WorkEvent);
-    a->WorkHead = 0u;
-    a->WorkTail = 0u;
 
     HANDLE threadHandle = NULL;
     NTSTATUS st = PsCreateSystemThread(&threadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL,
@@ -415,6 +514,7 @@ AneDdiStartDevice(
                                    (PVOID *)&a->WorkerThread, NULL);
     ZwClose(threadHandle);
     if (!NT_SUCCESS(st)) {
+        AneMcdmBeginStop(a);
         KeSetEvent(&a->StopEvent, IO_NO_INCREMENT, FALSE);
         AneDiagNote(a, 22u, st);
         return st;
@@ -446,7 +546,18 @@ AneDdiStartDevice(
         }
     }
 
-    a->Started = TRUE;
+    /* Offer the ISP its peer endpoint (MLVNR) once the firmware serves requests. */
+    if (NT_SUCCESS(a->StartHwStatus)) {
+        NTSTATUS pst = AneHwPeerStart(a->Hw);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerStartStatus", (ULONG)pst);
+    }
+
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&a->WorkLock, &oldIrql);
+        a->Started = TRUE;
+        KeReleaseSpinLock(&a->WorkLock, oldIrql);
+    }
     AneDiagNote(a, 29u, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
@@ -458,9 +569,27 @@ AneDdiStopDevice(_In_ PVOID MiniportDeviceContext)
     if (!a)
         return STATUS_SUCCESS;
 
-    a->Stopping = TRUE;
-    a->Started = FALSE;
+    /*
+     * Serialize stop with the worker under WorkLock before cancelling any
+     * in-flight RepeatCount burst or revoking the ISP peer: no further work
+     * is dequeued, and an aborted burst cannot report a fence.
+     */
+    AneMcdmBeginStop(a);
+    if (a->Hw)
+        AneHwRequestStop(a->Hw);
     KeSetEvent(&a->StopEvent, IO_NO_INCREMENT, FALSE);
+
+    /* The ISP lets go of its endpoint while this engine is still up. */
+    if (a->Hw) {
+        ANE_HW_PEER_STATS ps;
+        AneHwPeerStats(a->Hw, &ps);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerMapped", ps.Mapped);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerReports", ps.Reports);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerErrors", ps.Errors);
+        AneDiagWriteDword(&a->ServiceRegPath, L"PeerLastError", ps.LastError);
+        AneHwPeerStop(a->Hw);
+    }
+
     if (a->WorkerThread) {
         KeWaitForSingleObject(a->WorkerThread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(a->WorkerThread);
@@ -488,13 +617,19 @@ AneDdiInterruptRoutine(_In_ PVOID MiniportDeviceContext, _In_ ULONG MessageNumbe
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
     if (!a || !a->Hw)
         return FALSE;
-    return AneHwIsrAck(a->Hw);
+    BOOLEAN mine = AneHwIsrAck(a->Hw);
+    /* The ISP peer's work arrives while nothing waits: let the DPC wake its service. */
+    if (mine && AneHwPeerActive(a->Hw) && a->DxgkInterface.DxgkCbQueueDpc)
+        (VOID)a->DxgkInterface.DxgkCbQueueDpc(a->DxgkInterface.DeviceHandle);
+    return mine;
 }
 
 static VOID
 AneDdiDpcRoutine(_In_ PVOID MiniportDeviceContext)
 {
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
+    if (a && a->Hw)
+        AneHwPeerKick(a->Hw);
     if (a && a->DxgkInterface.DxgkCbNotifyDpc && a->DxgkInterface.DeviceHandle) {
         a->DxgkInterface.DxgkCbNotifyDpc(a->DxgkInterface.DeviceHandle);
     }
@@ -535,10 +670,22 @@ static NTSTATUS
 AneDdiSetPowerState(_In_ PVOID MiniportDeviceContext, _In_ ULONG DeviceUid,
                     _In_ DEVICE_POWER_STATE DevicePowerState, _In_ POWER_ACTION ActionType)
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)MiniportDeviceContext;
+
     UNREFERENCED_PARAMETER(DeviceUid);
-    UNREFERENCED_PARAMETER(DevicePowerState);
     UNREFERENCED_PARAMETER(ActionType);
+
+    if (!a || !a->Hw)
+        return STATUS_SUCCESS;
+
+    /*
+     * The engine is stopped on the way down, so D0 can always boot it from the
+     * powered-off state: after a short D3, an aborted sleep and hibernation alike.
+     */
+    if (DevicePowerState != PowerDeviceD0)
+        AneHwSuspend(a->Hw);
+    else
+        a->StartHwStatus = AneHwResume(a->Hw);
     return STATUS_SUCCESS;
 }
 
@@ -596,85 +743,61 @@ AneDdiControlInterrupt2(_In_ CONST HANDLE hAdapter,
  * hotspot (SMC TVD0, else the hottest Tf*6 key) as AppleAgxWddm does when
  * its GPU keys are unpowered. Read through AppleSmcGpio's diagnostic IOCTL,
  * at most once a second, PASSIVE_LEVEL only; any failure reports 0 (N/A). */
-static const GUID kAneSmcGuid = {
-    0x7f3ea6f2u, 0x96a4u, 0x4c0fu,
-    { 0xb6u, 0xa8u, 0x2au, 0x8au, 0x55u, 0xe0u, 0xbeu, 0x26u }
-};
-typedef struct { ULONG Version, Function; UCHAR Key[4]; ULONG Size, FanIndex, TargetRpmBits; } ANE_SMC_IN;
-typedef struct { ULONG SessionUp, Crashed; ULONGLONG ShmemAddress; ULONG NotificationCount, LastResultCode;
-                 ULONGLONG ConnectedMask; ULONG Size; UCHAR Data[32]; ULONG KeySize; UCHAR KeyTypeCode[4];
-                 ULONG KeyFlags; } ANE_SMC_OUT;
 static volatile LONG gAneTempBusy;
 static volatile LONG gAneTempDeciC;
 static volatile LONG64 gAneTempStamp;
 
-static BOOLEAN AneFloatToDeciC(ULONG Bits, LONG *Out)
+static BOOLEAN AneSmcReadTemp(const char *Key, LONG *Out)
 {
-    LONG e = (LONG)((Bits >> 23) & 0xFFu) - 127;
-    ULONGLONG sig, deci;
-    if ((Bits >> 31) || e < 2 || e > 8)
-        return FALSE;
-    sig = (1ULL << 23) | (Bits & 0x7FFFFFu);
-    deci = (((sig * 10ULL) << (ULONG)e) + (1ULL << 22)) >> 23;
-    if (deci < 50ULL || deci > 1350ULL)
-        return FALSE;
-    *Out = (LONG)deci;
-    return TRUE;
-}
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS st;
+    uint32_t bits;
+    int32_t dc = 0;
 
-static BOOLEAN AneSmcReadTemp(PDEVICE_OBJECT Dev, PFILE_OBJECT File, const char *Key, LONG *Out)
-{
-    ANE_SMC_IN in; ANE_SMC_OUT out; IO_STATUS_BLOCK iosb; KEVENT evt; PIRP irp; NTSTATUS st;
-    LARGE_INTEGER timeout;
-    RtlZeroMemory(&in, sizeof in); RtlZeroMemory(&out, sizeof out);
-    in.Version = 3u; in.Function = 2u; in.Size = 4u;
-    RtlCopyMemory(in.Key, Key, 4);
-    KeInitializeEvent(&evt, NotificationEvent, FALSE);
-    irp = IoBuildDeviceIoControlRequest(0x480008u, Dev, &in, sizeof in, &out, sizeof out, FALSE, &evt, &iosb);
-    if (irp == NULL)
-        return FALSE;
-    IoGetNextIrpStackLocation(irp)->FileObject = File;
-    st = IoCallDriver(Dev, irp);
-    if (st == STATUS_PENDING) {
-        timeout.QuadPart = -10LL * 1000 * 500; /* 500 ms; the IRP is ours, so wait it out after */
-        if (KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT) {
-            IoCancelIrp(irp);
-            (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
-        }
-        st = iosb.Status;
-    }
+    RtlZeroMemory(&in, sizeof(in));
+    in.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    in.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
+    in.Size = 4u;
+    RtlCopyMemory(in.Key, Key, 4u);
+
+    st = AppleSmcClientCall(&gAneSmc, &in, &out,
+                            APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
     if (!NT_SUCCESS(st) || out.Size < 4u)
         return FALSE;
-    return AneFloatToDeciC((ULONG)out.Data[0] | ((ULONG)out.Data[1] << 8) |
-                           ((ULONG)out.Data[2] << 16) | ((ULONG)out.Data[3] << 24), Out);
+    bits = (uint32_t)out.Data[0] | ((uint32_t)out.Data[1] << 8) |
+           ((uint32_t)out.Data[2] << 16) | ((uint32_t)out.Data[3] << 24);
+    if (!AppleSmcFloatBitsToDeciC(bits, &dc) || dc > 1350)
+        return FALSE;
+    *Out = (LONG)dc;
+    return TRUE;
 }
 
 static ULONG AneDieTempDeciC(void)
 {
-    static const char *const keys[] = { "TVD0", "Tf06", "Tf16", "Tf26", "Tf36", "Tf46" };
+    /* Live die/fabric SMC keys (avoid boot-latched peak-hold Tf*6 keys). */
+    static const char *const keys[] = {
+        "TVD0", "Tp0b", "Tp2A", "Tf04", "Tf14", "Tf24", "Tf34", "Tf44"
+    };
     LONG64 now = (LONG64)KeQueryInterruptTime();
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         now - InterlockedCompareExchange64(&gAneTempStamp, 0, 0) < 10000000LL ||
         InterlockedCompareExchange(&gAneTempBusy, 1, 0) != 0)
         return (ULONG)InterlockedCompareExchange(&gAneTempDeciC, 0, 0);
     {
-        PZZWSTR links = NULL; LONG best = 0; ULONG i;
-        if (NT_SUCCESS(IoGetDeviceInterfaces(&kAneSmcGuid, NULL, 0u, &links)) && links && links[0]) {
-            UNICODE_STRING path; PFILE_OBJECT file = NULL; PDEVICE_OBJECT dev = NULL;
-            RtlInitUnicodeString(&path, links);
-            if (NT_SUCCESS(IoGetDeviceObjectPointer(&path, FILE_READ_DATA, &file, &dev))) {
-                for (i = 0; i < RTL_NUMBER_OF(keys); i++) {
-                    LONG dc = 0;
-                    if (AneSmcReadTemp(dev, file, keys[i], &dc) && dc > best)
-                        best = dc;
-                    if (i == 0 && best > 0)
-                        break;
-                }
-                ObDereferenceObject(file);
+        LONG best = 0;
+        ULONG i;
+
+        if (NT_SUCCESS(AppleSmcClientOpen(&gAneSmc, gAneDriverObject, FILE_READ_DATA))) {
+            for (i = 0; i < RTL_NUMBER_OF(keys); i++) {
+                LONG dc = 0;
+                if (AneSmcReadTemp(keys[i], &dc) && dc > best)
+                    best = dc;
+                if (i == 0 && best > 0)
+                    break;
             }
+            AppleSmcClientDrop(&gAneSmc); /* nobody may look again for hours */
         }
-        if (links)
-            ExFreePool(links);
         InterlockedExchange(&gAneTempDeciC, best);
         InterlockedExchange64(&gAneTempStamp, now);
         InterlockedExchange(&gAneTempBusy, 0);
@@ -945,8 +1068,8 @@ AneDdiQueryAdapterInfo(_In_ CONST HANDLE hAdapter,
         }
         DXGK_GPUVERSION *ver = (DXGK_GPUVERSION *)pQueryAdapterInfo->pOutputData;
         RtlZeroMemory(ver, pQueryAdapterInfo->OutputDataSize);
-        const WCHAR *bios = L"Apple H17 RTKit";
-        const WCHAR *arch = L"Apple M5 ANE (T8142 H17)";
+        const WCHAR *bios = L"Apple ANE RTKit";
+        const WCHAR *arch = L"Apple Neural Engine";
         AneHwGetVersionStrings(a->Hw, &bios, &arch);
         SIZE_T biosBytes = (wcslen(bios) + 1u) * sizeof(WCHAR);
         SIZE_T archBytes = (wcslen(arch) + 1u) * sizeof(WCHAR);
@@ -1328,28 +1451,22 @@ AneDdiPreemptCommand(_In_ CONST HANDLE hAdapter,
     if (!a || !pPreemptCommand)
         return STATUS_INVALID_PARAMETER;
 
-    ANE_SYNC_NOTIFY_CTX ctx;
-    RtlZeroMemory(&ctx, sizeof(ctx));
-    ctx.Adapter = a;
-    ctx.Data.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
-    ctx.Data.DmaPreempted.PreemptionFenceId = pPreemptCommand->PreemptionFenceId;
-    ctx.Data.DmaPreempted.NodeOrdinal = pPreemptCommand->NodeOrdinal;
-    ctx.Data.DmaPreempted.EngineOrdinal = 0u;
-    ctx.Data.DmaPreempted.LastCompletedFenceId =
-        (UINT)InterlockedCompareExchange(&a->LastCompletedFence, 0, 0);
-
-    BOOLEAN cbRet = FALSE;
-    NTSTATUS st = STATUS_UNSUCCESSFUL;
-    if (a->HasInterrupt && a->DxgkInterface.DxgkCbSynchronizeExecution) {
-        st = a->DxgkInterface.DxgkCbSynchronizeExecution(
-            a->DxgkInterface.DeviceHandle, AneSyncNotifyCallback, &ctx, 0u, &cbRet);
+    /* Jobs that wait go back to Windows, which submits them again. The one that
+     * runs ends first: we preempt at a DMA buffer boundary, as our caps say. */
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&a->WorkLock, &oldIrql);
+    a->WorkTail = a->WorkHead;
+    if (a->Started && !a->Stopping) {
+        if (a->WorkRunning && !a->WorkAborted) {
+            a->PreemptNode = pPreemptCommand->NodeOrdinal;
+            a->PreemptFenceId = pPreemptCommand->PreemptionFenceId;
+            a->PreemptPending = TRUE;
+        } else {
+            AneMcdmNotifyPreempted(a, pPreemptCommand->NodeOrdinal,
+                                   pPreemptCommand->PreemptionFenceId);
+        }
     }
-    if (!NT_SUCCESS(st) || !cbRet) {
-        KIRQL oldIrql;
-        KeAcquireSpinLock(&a->NotifyLock, &oldIrql);
-        (VOID)AneSyncNotifyCallback(&ctx);
-        KeReleaseSpinLock(&a->NotifyLock, oldIrql);
-    }
+    KeReleaseSpinLock(&a->WorkLock, oldIrql);
     return STATUS_SUCCESS;
 }
 
@@ -1454,15 +1571,15 @@ AneDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *pRese
     ANE_MCDM_ADAPTER *a = (ANE_MCDM_ADAPTER *)hAdapter;
     if (!a || !pResetEngine)
         return STATUS_INVALID_PARAMETER;
-    pResetEngine->LastAbortedFenceId =
-        (UINT)InterlockedCompareExchange(&a->LastSubmittedFence, 0, 0);
+    pResetEngine->LastAbortedFenceId = AneMcdmAbortWork(a);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 AneDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    if (hAdapter)
+        (VOID)AneMcdmAbortWork((ANE_MCDM_ADAPTER *)hAdapter);
     return STATUS_SUCCESS;
 }
 
@@ -1553,6 +1670,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         return STATUS_INVALID_PARAMETER;
 
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+    gAneDriverObject = DriverObject;
+    AppleSmcClientInit(&gAneSmc);
 
     if (RegistryPath->Length > 0 && RegistryPath->Length < sizeof(g_ServiceRegBuf)) {
         RtlCopyMemory(g_ServiceRegBuf, RegistryPath->Buffer, RegistryPath->Length);

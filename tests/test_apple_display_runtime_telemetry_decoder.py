@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-HEADER = REPO / "drivers/AppleDisplay/AppleDisplayRuntimeTelemetry.h"
+HEADER = REPO / "common/display/AppleDisplayRuntimeTelemetry.h"
 DECODER = REPO / "tools/decode-apple-display-runtime-telemetry.py"
 
 _spec = importlib.util.spec_from_file_location("aurora_display_runtime", DECODER)

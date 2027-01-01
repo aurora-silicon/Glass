@@ -13,6 +13,7 @@
 #include "agxw_agx3_translate.h"
 #include "agxw_agx3_uapi.h"
 #include "agxw_kernel_uat.h"
+#include "../../../tests/image_pointers.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,11 @@
 #define TEST_REGISTRATION (0x127430u - 0x4c000u)
 #define TEST_SCHEDULER_POINTERS (0x1257e0u - 0x4c000u)
 #define TEST_CTX 5u
+/* Submitted counts of the job's allocators: shader pool and parameter buffer. */
+#define TEST_POOL_SUBMITTED 0x20000u
+#define TEST_POOL_COMPLETED 0x1c054u
+#define TEST_POOL_DONE 0x1234u /* what the firmware counted before a reset; one more after it */
+#define TEST_PB_SUBMITTED 0x14000u
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -105,6 +111,18 @@ struct test_env
     uint8_t *uma_table;
     uint32_t pending_poll_reports;
     uint32_t pending_poll_frag_signals;
+    /* The allocators' submitted counts as they stood at the newest doorbell. */
+    uint64_t pool_at_doorbell;
+    uint32_t pb_at_doorbell;
+    /* The firmware's own GPU recovery (agxw_g17_job_recover). */
+    int recoverable;
+    int halted;
+    int recover_status;    /* what the handshake returns once a halt is answered */
+    int recover_stuck;     /* the queues do not follow their targets */
+    uint32_t recover_again; /* resets that end in another halt */
+    int recover_keep_list; /* the scheduler lists still name an ended job */
+    uint32_t recoveries;
+    uint32_t doorbells_at_recovery;
 };
 
 static uint8_t *env_alloc(struct test_env *e, uint64_t bytes, uint64_t *pa_out)
@@ -231,6 +249,11 @@ int agxw_g17_boot_send_control(struct agxw_g17_boot *b, uint32_t role, uint64_t 
     if (e != NULL)
     {
         e->doorbells++;
+        if (e->job.graph.cpu != NULL)
+        {
+            e->pool_at_doorbell = rd64(e->job.graph.cpu, TEST_POOL_SUBMITTED);
+            e->pb_at_doorbell = rd32(e->job.graph.cpu, TEST_PB_SUBMITTED);
+        }
         /* First doorbell during agxw_g17_job_open is install(): acknowledge queues 10/11. */
         if (!e->auto_install_done && e->job.queues.cpu != NULL)
         {
@@ -274,7 +297,91 @@ int agxw_g17_boot_poll(struct agxw_g17_boot *b)
             b->signalled[0] |= (UINT64_C(1) << 10) | (UINT64_C(1) << 11);
             g_active_env->pending_poll_frag_signals = 0u;
         }
+        if (g_active_env->halted)
+            return AGXW_G17_BOOT_ERR_REPORT;
     }
+    return 0;
+}
+
+int agxw_g17_boot_recoverable(const struct agxw_g17_boot *b)
+{
+    return b != NULL && !b->faulted && g_active_env != NULL && g_active_env->recoverable;
+}
+
+int agxw_g17_boot_recovery_pending(const struct agxw_g17_boot *b)
+{
+    return b != NULL && g_active_env != NULL && g_active_env->halted;
+}
+
+struct agxw_g17_recovery_event *agxw_g17_boot_recovery_event(struct agxw_g17_boot *b)
+{
+    if (b == NULL || b->recovery_log.count == 0u)
+        return NULL;
+    return &b->recovery_log.events[(b->recovery_log.count - 1u) % AGXW_G17_RECOVERY_LOG_EVENTS];
+}
+
+static void recovery_event(struct agxw_g17_boot *b, uint32_t kind)
+{
+    struct agxw_g17_recovery_event *event;
+    b->recovery_log.count++;
+    event = agxw_g17_boot_recovery_event(b);
+    memset(event, 0, sizeof(*event));
+    event->ordinal = b->recovery_log.count;
+    event->kind = kind;
+}
+
+void agxw_g17_boot_recovery_no_halt(struct agxw_g17_boot *b)
+{
+    if (agxw_g17_boot_recoverable(b))
+        recovery_event(b, AGXW_G17_RECOVERY_EVENT_NO_HALT);
+}
+
+/* The firmware's side: with the host's targets published it resets the GPU and
+ * leaves every queue at its target, its kicks consumed. */
+int agxw_g17_boot_recover(struct agxw_g17_boot *b, void (*on_halted)(void *ctx), void *ctx)
+{
+    static const uint32_t ptr_at[2] = {0x4000u, 0xc000u};
+    struct test_env *e = g_active_env;
+    if (b == NULL || e == NULL || !e->recoverable || !e->halted)
+        return AGXW_G17_BOOT_ERR_BUSY;
+    e->recoveries++;
+    e->doorbells_at_recovery = e->doorbells;
+    recovery_event(b, AGXW_G17_RECOVERY_EVENT_HALT);
+    wr64(e->job.graph.cpu, TEST_POOL_COMPLETED, TEST_POOL_DONE);
+    on_halted(ctx);
+    wr64(e->job.graph.cpu, TEST_POOL_COMPLETED, TEST_POOL_DONE + 1u);
+    if (e->recover_status != 0)
+        return e->recover_status;
+    if (e->recover_again != 0u)
+    {
+        e->recover_again--;
+        return 0;
+    }
+    e->halted = 0;
+    if (e->recover_stuck)
+        return 0;
+    if (e->job.graphics_ready)
+    {
+        for (uint32_t s = 0; s < 2u; s++)
+        {
+            const uint32_t target = rd32(e->job.queues.cpu, ptr_at[s] + 0x50u);
+            wr32(e->job.queues.cpu, ptr_at[s] + 0x00u, target);
+            wr32(e->job.queues.cpu, ptr_at[s] + 0x30u, target);
+        }
+        wr64(e->job.job_list.cpu, 0u, e->recover_keep_list ? TEST_JOB_HIGH + 0x8100u : 0u);
+        wr64(e->job.job_list.cpu, 8u, e->recover_keep_list ? TEST_JOB_HIGH + 0x8100u : TEST_JOB_LIST);
+    }
+    if (e->job.compute_installed)
+    {
+        uint8_t *g = e->job.compute_graph.cpu;
+        const uint32_t target = rd32(g, AGXW_G17_COMPUTE_POINTERS + 0x50u);
+        wr32(g, AGXW_G17_COMPUTE_POINTERS + 0x00u, target);
+        wr32(g, AGXW_G17_COMPUTE_POINTERS + 0x30u, target);
+        wr64(e->job.compute_list.cpu, 0u, e->recover_keep_list ? UINT64_C(0xdeadbeef) : 0u);
+        wr64(e->job.compute_list.cpu, 8u, AGXW_G17_COMPUTE_LIST);
+    }
+    wr32(e->priv_cluster, TEST_OUTER_STATE + 0u * TEST_OUTER_SPACING, e->job.outer_head);
+    wr32(e->priv_cluster, TEST_OUTER_STATE + 1u * TEST_OUTER_SPACING, e->job.outer_head);
     return 0;
 }
 
@@ -332,6 +439,46 @@ void agxw_g17_boot_invalidate_asid(struct agxw_g17_boot *b, uint32_t asid)
 {
     (void)b;
     (void)asid;
+}
+
+int agxw_g17_boot_m5_host_port_render(struct agxw_g17_boot *boot, uint8_t frag_qid,
+                                      uint64_t frag_va, uint8_t ta_qid, uint64_t ta_va,
+                                      uint8_t priority, int configured)
+{
+    (void)boot;
+    (void)frag_qid;
+    (void)frag_va;
+    (void)ta_qid;
+    (void)ta_va;
+    (void)priority;
+    (void)configured;
+    return 0;
+}
+
+int agxw_g17_boot_m5_host_port_compute(struct agxw_g17_boot *boot, uint8_t qid, uint64_t va,
+                                       uint8_t priority, int configure)
+{
+    (void)boot;
+    (void)qid;
+    (void)va;
+    (void)priority;
+    (void)configure;
+    return 0;
+}
+
+int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *boot, uint8_t qid)
+{
+    (void)boot;
+    (void)qid;
+    return 0;
+}
+
+uint64_t agxw_g17_initdata_doorbell(uint64_t va, int *valid)
+{
+    (void)va;
+    if (valid != NULL)
+        *valid = 0;
+    return 0u;
 }
 
 /* ---- Build a valid drm_asahi_cmd_render payload ---- */
@@ -444,6 +591,15 @@ static int setup_env(struct test_env *e)
     wr64(e->ttbs, (size_t)TEST_CTX * 16u + 8u,
          uempty.physical_address | 1u | ((uint64_t)TEST_CTX << 48));
     return 0;
+}
+
+/* Every render counts two shader pool stages and one parameter buffer use, every
+ * dispatch one stage, and the newest doorbell already saw them. */
+static int submissions_counted(const struct test_env *e, uint32_t renders, uint32_t dispatches)
+{
+    const uint64_t pool = 2u * (uint64_t)renders + dispatches;
+    return rd64(e->job.graph.cpu, TEST_POOL_SUBMITTED) == pool && e->pool_at_doorbell == pool &&
+           rd32(e->job.graph.cpu, TEST_PB_SUBMITTED) == renders && e->pb_at_doorbell == renders;
 }
 
 /* Simulate firmware completing generation `gen`.
@@ -565,6 +721,7 @@ static void test_pipeline_depth2_depth4_depth8(void)
     }
     check(e->job.desc_ring.cpu != NULL && e->job.desc_ring.bytes == TEST_DESC_RING_BYTES,
           "desc_ring allocated");
+    check(submissions_counted(e, 1u, 0u), "gen 1 counted on both allocators before the install doorbell");
     {
         uint64_t pa_hi = 0, pte_hi = 0, pa_lo = 0, pte_lo = 0;
         check(agxw_kernel_uat_translate(&e->boot.mapper, TEST_DESC_RING_HIGH, &pa_hi, &pte_hi) == 0 &&
@@ -584,6 +741,7 @@ static void test_pipeline_depth2_depth4_depth8(void)
     r = agxw_g17_job_submit(&e->job, NULL, 0u, 0x1001u, NULL);
     check(r == 0 && e->job.inflight_count == 1u && e->job.inflight_generation == 1u,
           "gen 1 submitted solo");
+    check(submissions_counted(e, 1u, 0u), "gen 1 is counted once");
     check(agxw_g17_job_can_pipeline(&e->job, cmd_same, sizeof(cmd_same)) == 0,
           "cannot pipeline behind gen 1 before gen 1 retires");
 
@@ -604,6 +762,7 @@ static void test_pipeline_depth2_depth4_depth8(void)
     check(r == 0 && e->job.inflight_count == 1u && e->job.inflight_generation == 2u &&
               e->job.submitted_generation == 2u,
           "gen 2 submitted to slot 1");
+    check(submissions_counted(e, 2u, 0u), "gen 2 counted on both allocators");
 
     /* Geometry-mismatch and split-mode refusal checks while in flight. */
     check(agxw_g17_job_can_pipeline(&e->job, cmd_same2, sizeof(cmd_same2)) == 1,
@@ -795,6 +954,7 @@ static void test_pipeline_depth2_depth4_depth8(void)
         check(e->job.inflight_count == 0u && e->job.generation == wrap_end &&
                   agxw_g17_job_retirement_proven(&e->job) == 1,
               "full-depth pipeline drained cleanly to idle");
+        check(submissions_counted(e, wrap_end, 0u), "every accepted render counted, the refused one not");
     }
 
     env_free_all(e);
@@ -1288,7 +1448,11 @@ static void test_compute_matrix_descriptor_and_sksm(void)
 {
     uint8_t *desc = (uint8_t *)calloc(1u, AGXW_G17_COMPUTE_DESCRIPTOR_OBJECT_BYTES);
     uint8_t *sigs = (uint8_t *)calloc(1u, AGXW_G17_COMPUTE_SIGNALS_OBJECT_BYTES);
-    struct agxw_g17_compute_owner owner = {UINT64_C(0x1000200000), 5u, UINT64_C(0xfffffc20c101c000)};
+    struct agxw_g17_compute_owner owner = {
+        .storage = UINT64_C(0x1000200000),
+        .context_id = 5u,
+        .usc_control = UINT64_C(0xfffffc20c101c000),
+    };
     struct agxw_g17_translated_compute cmd;
     struct agxw_g17_sksm_prepared sksm_plain, sksm_mat;
 
@@ -1311,8 +1475,8 @@ static void test_compute_matrix_descriptor_and_sksm(void)
     check(rd32(desc, 0x748u) == ((40u * 12u) << 16 | 40u),
           "matrix desc: plain register header encodes 40 regs");
     check(rd32(desc, 0x40u + 10u * 12u) == 0x1a458u &&
-              rd64(desc, 0x40u + 10u * 12u + 4u) == UINT64_C(0x10c08860),
-          "matrix desc: 25G76 descriptor_flag_60a=0 encodes 0x10c08860");
+              rd64(desc, 0x40u + 10u * 12u + 4u) == UINT64_C(0x14c08a60),
+          "matrix desc: the single-cluster parts dispatch with 0x14c08a60");
     check(rd32(desc, 0x40u + 22u * 12u) == 0x107a1u &&
               rd64(desc, 0x40u + 22u * 12u + 4u) == UINT64_C(0xff0000),
           "matrix desc: plain 0x107a1 omits bit 25");
@@ -1345,6 +1509,34 @@ static void test_compute_matrix_descriptor_and_sksm(void)
     check((rd64(sksm_plain.bytes, 0u) & (UINT64_C(1) << 63)) == 0u &&
               (rd64(sksm_mat.bytes, 0u) & (UINT64_C(1) << 63)) != 0u,
           "matrix desc: SKSM flag_bit63 set only when matrix_ops!=0");
+
+    /* T8140 A18 Pro (g17p_regs=1, m5_graph=0) must NOT receive base-M5 single-cluster
+     * descriptor extensions or event_mask[1] pool holds, while base M5 (g17p_regs=0,
+     * m5_graph=0) keeps them. */
+    {
+        struct agxw_g17_compute_owner g17p_owner = owner;
+        struct agxw_g17_sksm_prepared sksm_m5, sksm_g17p;
+        g17p_owner.g17p_regs = 1u;
+        g17p_owner.num_clusters = 1u;
+        g17p_owner.cores_per_cluster = 6u;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.control_stream_base = UINT64_C(0x1000100000);
+        cmd.control_stream_end = UINT64_C(0x1000100030);
+        cmd.control_stream_terminator = UINT64_C(0x100010002c);
+        check(agxw_g17_compute_encode_descriptor_object(desc, &g17p_owner, &cmd, 2u) == 0,
+              "g17p desc: A18 Pro encode succeeded");
+        check(rd32(desc, 0x748u) == ((36u * 12u) << 16 | 36u),
+              "g17p desc: A18 Pro register header encodes 36 regs");
+        check(rd64(desc, 4u) == 0u && rd32(desc, 0xf70u) == 0u &&
+                  rd64(desc, 0xfb2u + 0x21u) == 1u && desc[0xfb2u + 0x09u + 2u] == 0u,
+              "g17p desc: A18 Pro keeps submit_sequence=0, work_ordinal=0, completion_identity=1");
+        check(agxw_g17_compute_prepare_entry_slot_ex(2u, 0u, 0u, &owner, &sksm_m5) == 0 &&
+                  rd64(sksm_m5.bytes, 0x130u) == (UINT64_C(1) << owner.context_id),
+              "m5 sksm: base M5 sets event_mask[1] bit for context");
+        check(agxw_g17_compute_prepare_entry_slot_ex(2u, 0u, 0u, &g17p_owner, &sksm_g17p) == 0 &&
+                  rd64(sksm_g17p.bytes, 0x130u) == 0u,
+              "g17p sksm: A18 Pro omits base-M5 event_mask[1] hold");
+    }
 
     free(sigs);
     free(desc);
@@ -1400,6 +1592,7 @@ static void test_compute_pipeline_depth8_and_wrap(void)
     build_compute_cmd(comp_cmd, AGXW_G17_COMPUTE_VISIBLE_COMPLETION, cdm_va, 48u);
     check(agxw_g17_job_submit_compute_ex(&e->job, comp_cmd, sizeof(comp_cmd), NULL, 201u) == 0,
           "compute pipe: compute gen 1 (install) submitted");
+    check(submissions_counted(e, 1u, 1u), "compute pipe: gen 1 counted before the install doorbell");
     check(agxw_g17_job_can_pipeline_compute(&e->job) == 0,
           "compute pipe: cannot pipeline during COMPUTE_INSTALL");
     fw_ack_compute_install(e);
@@ -1505,6 +1698,7 @@ static void test_compute_pipeline_depth8_and_wrap(void)
               agxw_g17_job_retirement_proven(&e->job) == 1 &&
               agxw_g17_job_handoff_ready(&e->job) == 1,
           "compute pipe: full drain proven and handoff ready");
+    check(submissions_counted(e, 1u, 13u), "compute pipe: every dispatch counted once");
 
     env_free_all(e);
     free(e);
@@ -1663,7 +1857,735 @@ static void test_layered_render_and_zls(void)
                   &prof_p, &prof_c, &out_p, &out_c, usc_req) == 0 &&
                   out_p.aux_fb_flags == UINT64_C(0x14c000),
               "M5 reference render with DBIAS_IS_INT propagates bit 18 into aux_fb_flags");
+
+        /* 5. Multisample passes: what a tile holds decides, not the sample
+         * count alone. */
+        {
+            static const struct
+            {
+                uint8_t samples, utile_width, utile_height, sample_size;
+                uint64_t positions;
+                uint64_t allocation; /* 0: refused */
+            } ms[] = {
+                {2u, 32u, 32u, 8u, 0x44ccu, 0x20000u},
+                {2u, 16u, 16u, 120u, 0x44ccu, 0x40000u},
+                {4u, 32u, 16u, 8u, UINT64_C(0xeaa26e26), 0x40000u},
+                {4u, 16u, 16u, 64u, UINT64_C(0xeaa26e26), 0x40000u},
+                {8u, 16u, 16u, 8u, UINT64_C(0x1ffb71d3359db759), 0x40000u},
+                {8u, 16u, 16u, 32u, UINT64_C(0x0123456789abcdef), 0x40000u},
+                {8u, 32u, 16u, 8u, UINT64_C(0x1ffb71d3359db759), 0u}, /* 4096 samples */
+                {8u, 16u, 16u, 40u, UINT64_C(0x1ffb71d3359db759), 0u}, /* 80 KiB */
+                {4u, 32u, 32u, 8u, UINT64_C(0xeaa26e26), 0u},          /* 4096 samples */
+                {2u, 16u, 16u, 12u, 0x44ccu, 0u},                      /* not whole units */
+                {16u, 16u, 16u, 8u, 0u, 0u},
+            };
+            int ok = 1;
+
+            for (size_t i = 0; i < sizeof(ms) / sizeof(ms[0]); i++)
+            {
+                int status;
+
+                build_render_cmd(raw_cmd, 64u, 64u, 1u, ms[i].samples, UINT64_C(0x1000100000));
+                raw_cmd[0x9cu] = ms[i].utile_width;
+                raw_cmd[0x9du] = ms[i].utile_height;
+                raw_cmd[0x9fu] = ms[i].sample_size;
+                wr64(raw_cmd, 0x80u, ms[i].positions);
+                memset(&out_p, 0, sizeof(out_p));
+                memset(&out_c, 0, sizeof(out_c));
+                status = agxw_g17_translate_render(raw_cmd, sizeof(raw_cmd), NULL, NULL,
+                                                   &full_space, &prof_p, &prof_c, &out_p, &out_c,
+                                                   usc_req);
+                if (ms[i].allocation == 0u)
+                    ok &= status != 0;
+                else
+                    ok &= status == 0 && out_p.tib_blocks == ms[i].allocation &&
+                          out_p.multisample_control == ms[i].positions &&
+                          (1u << (out_p.utile_config & 3u)) == ms[i].samples;
+            }
+            check(ok, "M5 multisample passes follow the tile's sample and byte limits");
+        }
     }
+
+    /* 6. Eight samples of D32F make a 32 byte element: 16 KiB hold 32x16. */
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.width = 64u;
+    cmd.height = 64u;
+    cmd.layers = 1u;
+    cmd.samples = 8u;
+    cmd.depth_dimensions = 63u | (63u << 16);
+    cmd.zls_control = 0x88000u;
+    cmd.depth_clear = 0x3f800000u;
+    cmd.depth.base = bounds[0] + bounds[1] - 0x20000u;
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) == 0,
+          "ZLS admits 64x64 D32F at eight samples in 128 KiB");
+    cmd.depth.base += 0x80u;
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) != 0,
+          "ZLS refuses eight samples of depth past the end of the mapping");
+    cmd.depth.base = bounds[0];
+    cmd.depth.compression_base = bounds[0] + 0x20000u;
+    cmd.zls_control = 0x88044u;
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) == AGXW_G17_TRANSLATE_ZLS_FIELDS,
+          "ZLS refuses compressed depth at eight samples");
+}
+
+/* A desktop's order: a dispatch opens the job, the first render installs the
+ * graphics queues later. */
+static void test_compute_first_submission_counts(void)
+{
+    struct test_env *e = (struct test_env *)calloc(1u, sizeof(*e));
+    struct agxw_g17_job_vm vm;
+    struct agxw_g17_job_ops jops;
+    uint8_t render_cmd[AGXW_G17_UAPI_RENDER_SIZE];
+    uint8_t comp_cmd[AGXW_G17_UAPI_COMPUTE_SIZE];
+    uint8_t *cdm_page;
+    uint64_t cdm_pa = 0u, tag = 0u;
+    const uint64_t cdm_va = UINT64_C(0x1000108000);
+    static const struct ntasi_agx_uat_prot rw = {1, 2, 1, 0, 2, 0, 1};
+    struct ntasi_agx_uat_path_snapshot journal[1];
+
+    check(e != NULL && setup_env(e) == 0, "compute first: setup_env succeeded");
+    if (e == NULL)
+        return;
+    cdm_page = env_alloc(e, TEST_PAGE, &cdm_pa);
+    write_valid_cdm_stream(cdm_page);
+    check(agxw_kernel_uat_map_pages(&e->user_vm, cdm_va, &cdm_pa, 1u, &rw, journal, 1u) == 0,
+          "compute first: CDM stream page mapped");
+    memset(&vm, 0, sizeof(vm));
+    vm.mapper = &e->user_vm;
+    vm.context = TEST_CTX;
+    vm.ttb0 = rd64(e->ttbs, (size_t)TEST_CTX * 16u);
+    vm.ttb1 = rd64(e->ttbs, (size_t)TEST_CTX * 16u + 8u);
+    memset(&jops, 0, sizeof(jops));
+    jops.context = e;
+    jops.allocate = job_allocate;
+    jops.read_physical = test_read_physical;
+    build_render_cmd(render_cmd, 256u, 256u, 1u, 1u, UINT64_C(0x1000100000));
+    build_compute_cmd(comp_cmd, AGXW_G17_COMPUTE_VISIBLE_COMPLETION, cdm_va, 48u);
+
+    check(agxw_g17_job_open_compute(&e->job, &e->boot, &jops, e->gfx_data, &vm, comp_cmd,
+                                    sizeof(comp_cmd)) == 0,
+          "compute first: open_compute succeeded");
+    check(agxw_g17_job_submit_compute_ex(&e->job, comp_cmd, sizeof(comp_cmd), NULL, 1u) == 0,
+          "compute first: dispatch submitted");
+    check(submissions_counted(e, 0u, 1u), "compute first: the dispatch is counted once");
+    fw_ack_compute_install(e);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_PENDING,
+          "compute first: install acknowledged");
+    fw_complete_compute_gen(e, 1u, 1, 2000u, 2500u);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED && tag == 1u,
+          "compute first: dispatch retired");
+    /* The fake firmware answers the graphics install on the next doorbell. */
+    e->auto_install_done = 0;
+    check(agxw_g17_job_prepare_graphics(&e->job, render_cmd, sizeof(render_cmd)) == 0,
+          "compute first: graphics queues installed");
+    check(agxw_g17_job_submit(&e->job, render_cmd, sizeof(render_cmd), 2u, NULL) == 0,
+          "compute first: first render submitted");
+    check(submissions_counted(e, 1u, 1u), "compute first: the first render is counted once");
+    fw_complete_gen(e, 1u, 1, 3000u, 3100u, 3200u, 3300u);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED && tag == 2u,
+          "compute first: first render retired");
+    check(agxw_g17_job_prepare_graphics(&e->job, render_cmd, sizeof(render_cmd)) == 0 &&
+              agxw_g17_job_submit(&e->job, render_cmd, sizeof(render_cmd), 3u, NULL) == 0,
+          "compute first: second render submitted");
+    check(submissions_counted(e, 2u, 1u), "compute first: the second render is counted once");
+    env_free_all(e);
+    free(e);
+    g_active_env = NULL;
+}
+
+/* ---- The firmware halted the GPU (agxw_g17_job_recover) ---- */
+
+#define RECOVER_CDM_VA UINT64_C(0x1000108000)
+
+struct recover_case
+{
+    struct test_env *e;
+    uint8_t render[AGXW_G17_UAPI_RENDER_SIZE];
+    uint8_t compute[AGXW_G17_UAPI_COMPUTE_SIZE];
+    uint32_t draw;     /* newest generation of each queue */
+    uint32_t dispatch;
+    uint64_t tag;
+};
+
+static int recover_submit_draw(struct recover_case *c)
+{
+    const int r = agxw_g17_job_submit(&c->e->job, c->draw == 0u ? NULL : c->render,
+                                      c->draw == 0u ? 0u : sizeof(c->render),
+                                      0x1000u + c->draw + 1u, NULL);
+    if (r == 0)
+        c->draw++;
+    return r;
+}
+
+static int recover_submit_dispatch(struct recover_case *c)
+{
+    const int r = agxw_g17_job_submit_compute_ex(&c->e->job, c->compute, sizeof(c->compute), NULL,
+                                                 0x2000u + c->dispatch + 1u);
+    if (r == 0)
+        c->dispatch++;
+    return r;
+}
+
+/* A running job object: one draw retired and, if asked, one dispatch. */
+static int recover_begin(struct recover_case *c, int with_compute)
+{
+    static const struct ntasi_agx_uat_prot rw = {1, 2, 1, 0, 2, 0, 1};
+    struct ntasi_agx_uat_path_snapshot journal[1];
+    struct agxw_g17_job_vm vm;
+    struct agxw_g17_job_ops jops;
+    struct test_env *e;
+    uint8_t *cdm_page;
+    uint64_t cdm_pa = 0u;
+
+    memset(c, 0, sizeof(*c));
+    c->e = e = (struct test_env *)calloc(1u, sizeof(*e));
+    if (e == NULL || setup_env(e) != 0)
+        return -1;
+    e->recoverable = 1;
+    if ((cdm_page = env_alloc(e, TEST_PAGE, &cdm_pa)) == NULL)
+        return -1;
+    write_valid_cdm_stream(cdm_page);
+    if (agxw_kernel_uat_map_pages(&e->user_vm, RECOVER_CDM_VA, &cdm_pa, 1u, &rw, journal, 1u) != 0)
+        return -1;
+    memset(&vm, 0, sizeof(vm));
+    vm.mapper = &e->user_vm;
+    vm.context = TEST_CTX;
+    vm.ttb0 = rd64(e->ttbs, (size_t)TEST_CTX * 16u);
+    vm.ttb1 = rd64(e->ttbs, (size_t)TEST_CTX * 16u + 8u);
+    memset(&jops, 0, sizeof(jops));
+    jops.context = e;
+    jops.allocate = job_allocate;
+    jops.read_physical = test_read_physical;
+    build_render_cmd(c->render, 256u, 256u, 1u, 1u, UINT64_C(0x1000100000));
+    build_compute_cmd(c->compute, AGXW_G17_COMPUTE_VISIBLE_COMPLETION, RECOVER_CDM_VA, 48u);
+    if (agxw_g17_job_open(&e->job, &e->boot, &jops, e->gfx_data, &vm, c->render,
+                          sizeof(c->render)) != 0 ||
+        recover_submit_draw(c) != 0)
+        return -1;
+    fw_complete_gen(e, 1u, 1, 1000u, 1100u, 1200u, 1300u);
+    if (agxw_g17_job_service(&e->job, &c->tag) != AGXW_G17_JOB_SERVICE_RETIRED)
+        return -1;
+    if (!with_compute)
+        return 0;
+    if (recover_submit_dispatch(c) != 0)
+        return -1;
+    fw_ack_compute_install(e);
+    if (agxw_g17_job_service(&e->job, &c->tag) != AGXW_G17_JOB_SERVICE_PENDING)
+        return -1;
+    fw_complete_compute_gen(e, 1u, 1, 2000u, 2100u);
+    return agxw_g17_job_service(&e->job, &c->tag) == AGXW_G17_JOB_SERVICE_RETIRED ? 0 : -1;
+}
+
+static void recover_end(struct recover_case *c)
+{
+    if (c->e != NULL)
+    {
+        env_free_all(c->e);
+        free(c->e);
+    }
+    g_active_env = NULL;
+}
+
+/* Which queue configuration the draw's two kicks name. The shared record never asks
+ * for a registration; the one of the first draw after a reset does, and names the
+ * draw before it as the point the queue stands at. */
+static int recover_config(const struct recover_case *c, uint32_t generation, int rearmed)
+{
+    static const uint32_t config_at[2] = {0xa800u, 0x12800u};
+    static const uint32_t items_at[2] = {0x8000u, 0x10000u};
+    const uint8_t *q = c->e->job.queues.cpu;
+    for (uint32_t s = 0; s < 2u; s++)
+    {
+        const uint32_t absolute = 1u + (generation - 1u) * 3u + 1u;
+        const size_t item = items_at[s] + (size_t)(absolute % AGXW_G17_GRAPHICS_POINTER_COUNT) * 8u;
+        const size_t steady = config_at[s] + 0x100u, rearm = config_at[s] + 0x600u;
+        if (rd32(q, steady + 0x52u) != 0u || rd32(q, steady + 0x62u) != 1u)
+            return 0;
+        if (rd64(q, item) != UINT64_C(0xfffffc20c0000000) + (rearmed ? rearm : steady))
+            return 0;
+        if (rearmed && (rd32(q, rearm + 0x26u) != 1u || rd32(q, rearm + 0x52u) != 1u ||
+                        rd32(q, rearm + 0x62u) != 1u ||
+                        rd64(q, rearm + 0x2au) != ((UINT64_C(1) << 40) | (generation - 1u))))
+            return 0;
+    }
+    return 1;
+}
+
+/* The next draw (and dispatch) after a reset runs and retires like any other. */
+static int recover_usable(struct recover_case *c, int with_compute)
+{
+    struct test_env *e = c->e;
+    if (recover_submit_draw(c) != 0)
+        return 0;
+    fw_complete_gen(e, c->draw, 1, 5000u, 5100u, 5200u, 5300u);
+    if (agxw_g17_job_service(&e->job, &c->tag) != AGXW_G17_JOB_SERVICE_RETIRED ||
+        c->tag != 0x1000u + c->draw || !agxw_g17_job_retirement_proven(&e->job))
+        return 0;
+    if (!with_compute)
+        return 1;
+    if (recover_submit_dispatch(c) != 0)
+        return 0;
+    fw_complete_compute_gen(e, c->dispatch, 1, 6000u, 6100u);
+    return agxw_g17_job_service(&e->job, &c->tag) == AGXW_G17_JOB_SERVICE_RETIRED &&
+           c->tag == 0x2000u + c->dispatch && agxw_g17_job_retirement_proven(&e->job);
+}
+
+/* Draws in flight: the finished head retires as usual, the rest ends with the reset. */
+static void test_recover_draws(uint32_t depth, uint32_t finished, int keep_list)
+{
+    struct recover_case c;
+    struct test_env *e;
+    check(recover_begin(&c, 0) == 0, "recover draws: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    for (uint32_t i = 0; i < depth; i++)
+        check(recover_submit_draw(&c) == 0, "recover draws: draw submitted");
+    check(agxw_g17_job_recover(&e->job) == AGXW_G17_JOB_ERR_BUSY && e->recoveries == 0u &&
+              e->job.inflight_count == depth && !e->job.faulted &&
+              e->job.recovery.attempts == 0u && e->boot.recovery_log.count == 1u &&
+              e->boot.recovery_log.events[0].kind == AGXW_G17_RECOVERY_EVENT_NO_HALT &&
+              e->boot.recovery_log.events[0].draws == depth &&
+              e->boot.recovery_log.events[0].newest[0] == c.draw,
+          "recover draws: a GPU that was not halted is left alone, and the wait logged");
+    for (uint32_t i = 0; i < finished; i++)
+        fw_complete_gen(e, 2u + i, 0, 1000u, 1100u, 1200u, 1300u);
+    if (finished < depth)
+        e->boot.signalled[0] = 0u;
+    e->halted = 1;
+    e->recover_keep_list = keep_list;
+    for (uint32_t i = 0; i < finished; i++)
+    {
+        e->boot.signalled[0] |= (UINT64_C(1) << 10) | (UINT64_C(1) << 11);
+        check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_SERVICE_RETIRED &&
+                  c.tag == 0x1002u + i,
+              "recover draws: a draw that finished before the halt retires");
+    }
+    check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_ERR_HALTED && !e->job.faulted &&
+              !e->boot.faulted && e->job.inflight_count == depth - finished,
+          "recover draws: service reports the halt and keeps the queue");
+    check(agxw_g17_job_recover(&e->job) == 0 && e->recoveries == 1u &&
+              e->job.inflight_count == 0u && !e->job.faulted && !e->boot.faulted,
+          "recover draws: reset, nothing in flight");
+    check(e->job.recovery.completed == 1u && e->job.recovery.ended_draws == depth - finished &&
+              e->job.recovery.ended_computes == 0u &&
+              (e->job.recovery.list[0] != 0u) == (keep_list != 0) &&
+              rd64(e->job.job_list.cpu, 0u) == 0u && rd64(e->job.job_list.cpu, 8u) == TEST_JOB_LIST,
+          "recover draws: what ended is recorded and the scheduler list is empty");
+    check(e->boot.recovery_log.count == 2u &&
+              e->boot.recovery_log.events[1].kind == AGXW_G17_RECOVERY_EVENT_HALT &&
+              e->boot.recovery_log.events[1].draws == depth - finished &&
+              e->boot.recovery_log.events[1].computes == 0u &&
+              e->boot.recovery_log.events[1].newest[0] == c.draw,
+          "recover draws: the halt is logged with what it met");
+    check(e->job.recovery.pool_submitted == 2u * (1u + depth) &&
+              e->job.recovery.pool_completed[0] == TEST_POOL_DONE &&
+              e->job.recovery.pool_completed[1] == TEST_POOL_DONE + 1u,
+          "recover draws: the shader pool's counts are recorded");
+    for (uint32_t g = 2u + finished; g <= 1u + depth; g++)
+        check(agxw_g17_job_generation_retired_proven(&e->job, g),
+              "recover draws: every ended draw is retired");
+    check(agxw_g17_job_retirement_proven(&e->job) && recover_usable(&c, 0),
+          "recover draws: the next draw runs");
+    check(recover_config(&c, c.draw, 1), "recover draws: and registers its queues again");
+    check(recover_usable(&c, 0) && recover_config(&c, c.draw, 0),
+          "recover draws: only that one does");
+    recover_end(&c);
+}
+
+/* Two draws behind a reset, and a second reset before the first of them is done. */
+static void test_recover_rearm(void)
+{
+    struct recover_case c;
+    struct test_env *e;
+    check(recover_begin(&c, 0) == 0, "recover rearm: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    for (uint32_t round = 1u; round <= 3u; round++)
+    {
+        check(recover_submit_draw(&c) == 0 && recover_submit_draw(&c) == 0 &&
+                  recover_config(&c, c.draw - 1u, round != 1u) && recover_config(&c, c.draw, 0),
+              "recover rearm: the first of two draws registers the queues");
+        e->boot.signalled[0] = 0u;
+        e->halted = 1;
+        check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_ERR_HALTED &&
+                  agxw_g17_job_recover(&e->job) == 0 && e->job.recovery.completed == round &&
+                  e->job.inflight_count == 0u,
+              "recover rearm: both ended by a reset");
+    }
+    check(recover_usable(&c, 0) && recover_config(&c, c.draw, 1) && recover_usable(&c, 0) &&
+              recover_config(&c, c.draw, 0),
+          "recover rearm: the next draws run");
+    recover_end(&c);
+}
+
+/* Draws and dispatches in flight together, and the same again. */
+static void test_recover_mixed(void)
+{
+    struct recover_case c;
+    struct test_env *e;
+    check(recover_begin(&c, 1) == 0, "recover mixed: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    for (uint32_t round = 1u; round <= 3u; round++)
+    {
+        const uint32_t draws = e->job.recovery.ended_draws;
+        const uint32_t computes = e->job.recovery.ended_computes;
+        check(recover_submit_dispatch(&c) == 0 && recover_submit_dispatch(&c) == 0,
+              "recover mixed: dispatches submitted");
+        /* Round 2: dispatches alone, behind a draw that retired as usual. */
+        if (round != 2u)
+            check(recover_submit_draw(&c) == 0, "recover mixed: draw behind them submitted");
+        e->halted = 1;
+        e->recover_keep_list = round == 3u;
+        check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_ERR_HALTED,
+              "recover mixed: service reports the halt");
+        check(agxw_g17_job_recover(&e->job) == 0 && e->job.recovery.completed == round &&
+                  e->job.recovery.ended_computes == computes + 2u &&
+                  e->job.recovery.ended_draws == draws + (round != 2u) &&
+                  e->job.inflight_count == 0u,
+              "recover mixed: reset, all of them ended");
+        check(rd32(e->job.compute_graph.cpu, AGXW_G17_COMPUTE_CONFIG + 0x100u + 0x52u) == 1u &&
+                  rd64(e->job.compute_list.cpu, 0u) == 0u,
+              "recover mixed: the compute queue is ready for its next kick");
+        check(agxw_g17_job_retirement_proven(&e->job) &&
+                  agxw_g17_job_compute_generation_retired_proven(&e->job, c.dispatch) &&
+                  recover_usable(&c, 1),
+              "recover mixed: the next draw and dispatch run");
+    }
+    recover_end(&c);
+}
+
+/* A halt found with nothing in flight is answered before the next command. */
+static void test_recover_idle(void)
+{
+    struct recover_case c;
+    struct test_env *e;
+    check(recover_begin(&c, 1) == 0, "recover idle: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    e->halted = 1;
+    check(recover_usable(&c, 1) && e->recoveries == 1u && e->job.recovery.completed == 1u,
+          "recover idle: the next draw resets the GPU first");
+    e->halted = 1;
+    check(recover_submit_dispatch(&c) == 0 && e->recoveries == 2u,
+          "recover idle: the next dispatch resets the GPU first");
+    fw_complete_compute_gen(e, c.dispatch, 1, 1u, 2u);
+    check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_SERVICE_RETIRED,
+          "recover idle: and runs");
+    recover_end(&c);
+}
+
+static int recover_filled(const struct agxw_g17_job_object *o, uint8_t value)
+{
+    const uint8_t *p = (const uint8_t *)o->memory.cpu;
+    for (uint64_t i = 0; i < o->bytes; i++)
+        if (p[i] != value)
+            return 0;
+    return o->bytes != 0u;
+}
+
+/* The target of a draw the reset ended starts over; one whose draws all finished,
+ * and everything when only dispatches ended, keeps its tile lists. */
+static void test_recover_targets(void)
+{
+    struct recover_case c;
+    struct test_env *e;
+    struct agxw_g17_job *j;
+    check(recover_begin(&c, 1) == 0, "recover targets: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    j = &e->job;
+    build_render_cmd(c.render, 512u, 256u, 1u, 1u, UINT64_C(0x1000100000));
+    check(recover_usable(&c, 0) && j->target_cache_count == 2u && j->active_target_slot == 1u,
+          "recover targets: a second target");
+    for (uint32_t round = 0u; round < 2u; round++)
+    {
+        const struct agxw_g17_job_object *lists[2] = {&j->target, &j->target_cache_extra[0].target};
+        const struct agxw_g17_job_object *tpc[2] = {&j->tpc, &j->target_cache_extra[0].tpc};
+        const uint8_t left = round == 0u ? 0xa5u : 0u;
+        uint8_t deflake[64];
+        check((round == 0u ? recover_submit_dispatch(&c) : recover_submit_draw(&c)) == 0,
+              "recover targets: work submitted");
+        for (uint32_t s = 0; s < 2u; s++)
+        {
+            memset(lists[s]->memory.cpu, 0xa5, (size_t)lists[s]->bytes);
+            memset(tpc[s]->memory.cpu, 0xa5, (size_t)tpc[s]->bytes);
+        }
+        memcpy(deflake, j->target_cache_extra[0].deflake.memory.cpu, sizeof(deflake));
+        if (round != 0u)
+            memset(j->target_cache_extra[0].deflake.memory.cpu, 0xa5, sizeof(deflake));
+        memset(j->ta_status.memory.cpu, 0xa5, (size_t)j->ta_status.bytes);
+        memset(j->fragment_status.memory.cpu, 0xa5, (size_t)j->fragment_status.bytes);
+        memset(j->auxiliary.memory.cpu, 0xa5, (size_t)j->auxiliary.bytes);
+        if (round != 0u) /* the draw's; before it, the last finished one's */
+            e->boot.signalled[0] = 0u;
+        e->halted = 1;
+        check(agxw_g17_job_recover(j) == 0 && j->recovery.completed == round + 1u &&
+                  j->recovery.targets_cleared == (round == 0u ? 0u : 2u),
+              "recover targets: reset");
+        check(recover_filled(lists[0], 0xa5u) && recover_filled(tpc[0], 0xa5u),
+              "recover targets: a finished target is left alone");
+        check(recover_filled(lists[1], left) && recover_filled(tpc[1], left) &&
+                  recover_filled(&j->ta_status, left) && recover_filled(&j->fragment_status, left) &&
+                  recover_filled(&j->auxiliary, left) &&
+                  memcmp(deflake, j->target_cache_extra[0].deflake.memory.cpu, sizeof(deflake)) == 0,
+              "recover targets: an interrupted one starts over");
+    }
+    check(recover_usable(&c, 1), "recover targets: the next draw runs");
+    recover_end(&c);
+}
+
+/* What the reset cannot fix ends the job object, once, like any other fault. */
+static void test_recover_failures(void)
+{
+    for (uint32_t kind = 0u; kind < 4u; kind++)
+    {
+        struct recover_case c;
+        struct test_env *e;
+        int r;
+        check(recover_begin(&c, kind == 3u) == 0, "recover failures: job object running");
+        e = c.e;
+        if (e == NULL)
+            return;
+        check(recover_submit_draw(&c) == 0, "recover failures: draw submitted");
+        e->boot.signalled[0] = 0u;
+        e->halted = 1;
+        if (kind == 0u)
+            e->recover_status = AGXW_G17_BOOT_ERR_TIMEOUT;
+        else if (kind == 1u)
+            e->recover_stuck = 1;
+        else if (kind == 2u)
+            e->recoverable = 0;
+        else
+            e->job.inflight[e->job.inflight_head].phase = AGXW_G17_JOB_PHASE_TA;
+        r = agxw_g17_job_recover(&e->job);
+        if (kind == 0u)
+            check(r == AGXW_G17_JOB_ERR_FIRMWARE, "recover failures: the handshake timed out");
+        else if (kind == 1u)
+            check(r == AGXW_G17_JOB_ERR_FIRMWARE && e->recoveries == 1u,
+                  "recover failures: a queue is not at its target");
+        else if (kind == 2u)
+            check(r == AGXW_G17_JOB_ERR_BUSY && e->recoveries == 0u,
+                  "recover failures: no recovery on this firmware");
+        else
+            check(r == AGXW_G17_JOB_ERR_STATE && e->recoveries == 0u,
+                  "recover failures: a half kicked draw is not recoverable");
+        check(e->job.inflight_count == 1u && e->job.recovery.completed == 0u,
+              "recover failures: the queue is kept for the caller");
+        agxw_g17_job_fail_stop(&e->job, r);
+        check(e->job.faulted && e->boot.faulted, "recover failures: fail-stop faults the job object");
+        check(recover_submit_draw(&c) != 0, "recover failures: nothing is accepted afterwards");
+        recover_end(&c);
+    }
+}
+
+/* Halted again before the queues stood at their targets: answered once more, not forever. */
+static void test_recover_again(void)
+{
+    for (uint32_t again = 1u; again <= 2u; again++)
+    {
+        struct recover_case c;
+        struct test_env *e;
+        int r;
+        check(recover_begin(&c, 0) == 0, "recover again: job object running");
+        e = c.e;
+        if (e == NULL)
+            return;
+        check(recover_submit_draw(&c) == 0, "recover again: draw submitted");
+        e->boot.signalled[0] = 0u;
+        e->halted = 1;
+        e->recover_again = again;
+        r = agxw_g17_job_recover(&e->job);
+        check(e->recoveries == 2u && e->job.recovery.repeats == 1u,
+              "recover again: the second halt is answered, a third is not");
+        if (again == 1u)
+            check(r == 0 && e->job.inflight_count == 0u && recover_usable(&c, 0),
+                  "recover again: the next draw runs");
+        else
+            check(r == AGXW_G17_JOB_ERR_FIRMWARE && e->job.recovery.failed == 1u,
+                  "recover again: a GPU that keeps halting is given up");
+        recover_end(&c);
+    }
+}
+
+/* The first dispatch installs queue 12: a halt there has no target to go on from. */
+static void test_recover_compute_install(void)
+{
+    struct recover_case c;
+    struct test_env *e;
+    check(recover_begin(&c, 0) == 0, "recover install: job object running");
+    e = c.e;
+    if (e == NULL)
+        return;
+    check(recover_submit_dispatch(&c) == 0, "recover install: first dispatch submitted");
+    e->halted = 1;
+    check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_ERR_FIRMWARE && e->job.faulted &&
+              e->recoveries == 0u,
+          "recover install: a halt during the install stays fatal");
+    recover_end(&c);
+}
+
+/* ---- A driver update without a restart (FAILURE-MODES-live-update.md) ---- */
+
+/* The updated driver: its own callbacks, address space and context. */
+struct next_driver
+{
+    struct test_env *e;
+    struct agxw_kernel_uat_mapper vm;
+    uint32_t allocations;
+    uint32_t reads;
+};
+
+static int next_allocate(void *ctx, uint32_t purpose, uint64_t bytes, struct agxw_g17_job_memory *out)
+{
+    struct next_driver *d = (struct next_driver *)ctx;
+    d->allocations++;
+    return job_allocate(d->e, purpose, bytes, out);
+}
+
+static int next_read_physical(void *ctx, uint64_t pa, void *out, uint32_t bytes)
+{
+    struct next_driver *d = (struct next_driver *)ctx;
+    d->reads++;
+    return test_read_physical(d->e, pa, out, bytes);
+}
+
+/* A client of the updated driver: the same buffers at the same addresses, in
+ * page tables of its own, published for the job's context. */
+static int next_client(struct next_driver *d, struct agxw_g17_job_vm *vm)
+{
+    static const uint64_t buffers[] = {UINT64_C(0x1000100000), UINT64_C(0x1000104000),
+                                       UINT64_C(0x1000180000), UINT64_C(0x10002d8000),
+                                       UINT64_C(0x10000170000), RECOVER_CDM_VA};
+    static const struct ntasi_agx_uat_params geom = {42, 42};
+    static const struct ntasi_agx_uat_prot rw = {1, 2, 1, 0, 2, 0, 1};
+    struct agxw_kernel_uat_ops uops = {d->e, uat_alloc_page, uat_free_page,
+                                       uat_read64, uat_write64, uat_barrier, NULL};
+    struct ntasi_agx_uat_path_snapshot journal[1];
+    struct agxw_kernel_uat_page root, empty;
+
+    if (uat_alloc_page(d->e, 0u, &root) != 0 || uat_alloc_page(d->e, 0u, &empty) != 0)
+        return -1;
+    agxw_kernel_uat_init(&d->vm, &uops);
+    if (agxw_kernel_uat_configure_geometry(&d->vm, &root, &empty, UINT64_C(0x4000),
+                                           (UINT64_C(1) << 42) - UINT64_C(0x8000), &geom) != 0)
+        return -1;
+    for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
+    {
+        uint64_t pa = 0u, pte = 0u;
+        if (agxw_kernel_uat_translate(&d->e->user_vm, buffers[i], &pa, &pte) != 0 ||
+            agxw_kernel_uat_map_pages(&d->vm, buffers[i], &pa, 1u, &rw, journal, 1u) != 0)
+            return -1;
+    }
+    vm->mapper = &d->vm;
+    vm->context = TEST_CTX;
+    vm->ttb0 = root.physical_address | 1u | ((uint64_t)TEST_CTX << 48);
+    vm->ttb1 = empty.physical_address | 1u | ((uint64_t)TEST_CTX << 48);
+    wr64(d->e->ttbs, (size_t)TEST_CTX * 16u, vm->ttb0);
+    wr64(d->e->ttbs, (size_t)TEST_CTX * 16u + 8u, vm->ttb1);
+    return 0;
+}
+
+static int refused_untouched(struct agxw_g17_job *job, struct agxw_g17_job *copy)
+{
+    memcpy(copy, job, sizeof(*copy));
+    return agxw_g17_job_handover_detach(job) == AGXW_G17_JOB_ERR_STATE &&
+           memcmp(copy, job, sizeof(*copy)) == 0;
+}
+
+/* U9-U11, U18, U19, U21: a job with draws and dispatches behind it goes from
+ * driver to driver, twice, and its generations go on. */
+static void test_handover_between_drivers(void)
+{
+    struct agxw_g17_job *copy = (struct agxw_g17_job *)malloc(sizeof(*copy));
+    struct next_driver *d[2] = {(struct next_driver *)calloc(1u, sizeof(struct next_driver)),
+                                (struct next_driver *)calloc(1u, sizeof(struct next_driver))};
+    struct agxw_g17_job_ops ops;
+    struct agxw_g17_job_vm vm;
+    struct recover_case c;
+    struct test_env *e;
+    uint64_t empty = 0u;
+
+    check(copy != NULL && d[0] != NULL && d[1] != NULL && recover_begin(&c, 1) == 0,
+          "handover: a job with both queues in use");
+    e = c.e;
+    if (copy == NULL || d[0] == NULL || d[1] == NULL || e == NULL ||
+        env_alloc(e, TEST_PAGE, &empty) == NULL)
+        return;
+    empty |= 1u | ((uint64_t)TEST_CTX << 48);
+    d[0]->e = d[1]->e = e;
+    check(refused_untouched(&e->job, copy), "handover U19: a client's root is published: refused");
+    for (uint32_t n = 0u; n < 2u; n++)
+    {
+        const uint64_t root = rd64(e->ttbs, (size_t)TEST_CTX * 16u);
+        const uint32_t pb = e->job.ops.pb_block_count, low = e->job.ops.doorbell_low;
+
+        check(recover_submit_draw(&c) == 0, "handover: a draw is in flight");
+        wr64(e->ttbs, (size_t)TEST_CTX * 16u, empty);
+        check(refused_untouched(&e->job, copy), "handover U9: work in flight: refused");
+        wr64(e->ttbs, (size_t)TEST_CTX * 16u, root);
+        fw_complete_gen(e, c.draw, 1, 3000u, 3100u, 3200u, 3300u);
+        check(agxw_g17_job_service(&e->job, &c.tag) == AGXW_G17_JOB_SERVICE_RETIRED,
+              "handover: the draw retired");
+        wr64(e->ttbs, (size_t)TEST_CTX * 16u, empty);
+        e->job.doorbell_pending = 1u;
+        check(refused_untouched(&e->job, copy), "handover U9: a doorbell owed: refused");
+        e->job.doorbell_pending = 0u;
+
+        memset(&ops, 0, sizeof(ops));
+        ops.context = d[n];
+        ops.allocate = next_allocate;
+        ops.read_physical = next_read_physical;
+        ops.pb_block_count = AGXW_G17_JOB_PB_BLOCKS_MAX;
+        ops.doorbell_low = 0x9u;
+        check(agxw_g17_job_handover_adopt(&e->job, &e->boot, &ops, e->gfx_data) ==
+                  AGXW_G17_JOB_ERR_STATE,
+              "handover U13: a job that still has a driver is not taken");
+        check(agxw_g17_job_handover_detach(&e->job) == 0, "handover: the last driver lets go");
+        check(image_pointer(&e->job, sizeof(e->job), e, sizeof(*e)) == SIZE_MAX &&
+                  image_pointer(&e->job, sizeof(e->job), &c, sizeof(c)) == SIZE_MAX &&
+                  image_pointer(&e->job, sizeof(e->job), d[!n], sizeof(*d[!n])) == SIZE_MAX,
+              "handover U11: no pointer into the last driver, its context or a command");
+
+        ops.allocate = NULL;
+        check(agxw_g17_job_handover_adopt(&e->job, &e->boot, &ops, e->gfx_data) ==
+                  AGXW_G17_JOB_ERR_ARGUMENT,
+              "handover: a driver that cannot allocate is refused");
+        ops.allocate = next_allocate;
+        check(agxw_g17_job_handover_adopt(&e->job, &e->boot, &ops, e->gfx_data) == 0,
+              "handover: the updated driver takes the job");
+        check(e->job.ops.pb_block_count == pb && e->job.ops.doorbell_low == low,
+              "handover U18: the job keeps what shaped it");
+        check(agxw_g17_job_submit(&e->job, c.render, sizeof(c.render), 0x9999u, NULL) != 0 &&
+                  !e->job.faulted,
+              "handover: without a client nothing is submitted, and nothing breaks");
+        check(agxw_g17_job_handoff_ready(&e->job) == 1 && next_client(d[n], &vm) == 0 &&
+                  agxw_g17_job_handoff(&e->job, &vm) == 0,
+              "handover: the first client of the updated driver gets the job");
+        /* The last driver's clients and memory are gone. */
+        memset(&e->user_vm, 0, sizeof(e->user_vm));
+        if (n != 0u)
+            memset(d[0], 0, sizeof(*d[0]));
+        check(recover_usable(&c, 1) && d[n]->reads != 0u,
+              "handover: the next draw and dispatch run and retire");
+        build_render_cmd(c.render, (uint16_t)(1024u + 512u * n), 1024u, 1u, 1u,
+                         UINT64_C(0x1000100000));
+        check(recover_usable(&c, 1) && d[n]->allocations != 0u,
+              "handover: a larger target gets its memory from the updated driver");
+        check(submissions_counted(e, c.draw, c.dispatch) && !e->job.faulted,
+              "handover: both allocators count on");
+        /* Where the next round finds the clients' buffers. */
+        e->user_vm = d[n]->vm;
+    }
+    recover_end(&c);
+    free(d[0]);
+    free(d[1]);
+    free(copy);
 }
 
 int main(void)
@@ -1675,7 +2597,19 @@ int main(void)
     test_compute_resource_planning();
     test_compute_matrix_descriptor_and_sksm();
     test_compute_pipeline_depth8_and_wrap();
+    test_compute_first_submission_counts();
+    for (uint32_t depth = 1u; depth <= 8u; depth++)
+        for (uint32_t finished = 0u; finished < depth; finished += 3u)
+            test_recover_draws(depth, finished, (depth & 1u) != 0u);
+    test_recover_rearm();
+    test_recover_mixed();
+    test_recover_idle();
+    test_recover_targets();
+    test_recover_failures();
+    test_recover_again();
+    test_recover_compute_install();
     test_layered_render_and_zls();
+    test_handover_between_drivers();
     if (g_failures != 0)
     {
         fprintf(stderr, "agxw-g17-pipeline: FAILED (%d/%d checks failed)\n", g_failures, g_checks);

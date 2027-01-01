@@ -366,3 +366,30 @@ void mesa_bio_enroll_discard(mesa_bio_enroll_t *e)
     memset(e, 0, sizeof(*e));
     e->state = MESA_BIO_ENROLL_IDLE;
 }
+
+static uint16_t ascii_upper_u16(uint16_t ch)
+{
+    if (ch >= (uint16_t)'a' && ch <= (uint16_t)'z')
+        return (uint16_t)(ch - ((uint16_t)'a' - (uint16_t)'A'));
+    return ch;
+}
+
+int mesa_bio_enumerator_is_root_utf16(const uint16_t *name, size_t bytes)
+{
+    size_t units;
+
+    if (name == NULL || bytes < 4u * sizeof(uint16_t) || (bytes & 1u) != 0u)
+        return 0;
+
+    units = bytes / sizeof(uint16_t);
+    if (ascii_upper_u16(name[0]) != (uint16_t)'R' ||
+        ascii_upper_u16(name[1]) != (uint16_t)'O' ||
+        ascii_upper_u16(name[2]) != (uint16_t)'O' ||
+        ascii_upper_u16(name[3]) != (uint16_t)'T')
+        return 0;
+
+    if (units > 4u && name[4] != 0u)
+        return 0;
+
+    return 1;
+}

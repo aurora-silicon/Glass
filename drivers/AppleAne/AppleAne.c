@@ -28,14 +28,17 @@
 #include <intrin.h>
 
 #include "AppleDartCore.h"
-#include "AppleAdtCore.h"
+#include "AppleAdtWin.h"
+#include "AppleAneAdt.h"
 #include "AppleAneIoctl.h"
 #include "AppleAneHw.h"
+#include "AppleAnePeer.h"
+#include "AppleMemoryFloorInterface.h"
 
 #define ANE_POOL_TAG                  'enAA'
 
-/* T8142 (J813 / M5) hardware physical addresses (t8142-peripherals.dtsi) */
-#define ANE_ENGINE_BASE_PHYS          0x420000000ULL
+/* Legacy fallback T8142 (J813 / M5) hardware physical addresses (live ADT preferred) */
+#define ANE_ENGINE_BASE_PHYS          APPLE_ANE_ADT_LEGACY_T8142_ENGINE_PA
 #define ANE_ENGINE_MAP_SIZE           0x2000000u
 #define ANE_PMGR_BASE_PHYS            0x380700000ULL
 #define ANE_PMGR_MAP_SIZE             0x18000u
@@ -50,52 +53,11 @@
 #define ANE_DART_COUNT                3u
 #define ANE_DART_MAX_COUNT            4u
 
-/* J804 (T8152 / M6) H18 ANE handoff + HVC constants */
-#define ANE_T8152_ENGINE_BASE_PHYS    0x418000000ULL
+/* Legacy fallback T8152 (M6) H18 ANE constants + Gen3 DART TLBI HVC (live ADT preferred) */
+#define ANE_T8152_ENGINE_BASE_PHYS    APPLE_ANE_ADT_LEGACY_T8152_ENGINE_PA
 #define ANE_T8152_ENGINE_MAP_SIZE     0x1970000u
-#define ANE_T8152_PMGR0_BASE_PHYS     0x300700000ULL
-#define ANE_T8152_PMGR_SUB_PHYS       0x30070C000ULL
-#define ANE_T8152_PSD_BASE_PHYS       0x303A10000ULL
-#define ANE_T8152_HANDOFF_PA          0xF7002C000ULL
-#define ANE_T8152_HANDOFF_SIZE        0x4000u
-#define ANE_T8152_HANDOFF_MAGIC       0x454E384Au /* "J8NE" */
-#define ANE_T8152_MBOX_ALIAS_PA       0xF70034000ULL
-#define ANE_T8152_MBOX_ALIAS_SIZE     0x4000u
-#define ANE_T8152_MEDIA_CAPS_CALL     0x4A384D4544434150ULL /* "J8MEDCAP" */
-#define ANE_T8152_MEDIA_CAPS_ACK      0x4A384D45444F4BULL   /* "J8MEDOK\0" */
-#define ANE_T8152_MEDIA_CAP_ANE       (1ULL << 4)
 #define ANE_T8152_TLBI_CALL           0x414E45544C420001ULL /* "ANETLB\0\1" */
-
-#pragma pack(push, 1)
-typedef struct _ANE_J804_DAPF_ENTRY {
-    uint64_t Start;
-    uint64_t End;
-} ANE_J804_DAPF_ENTRY;
-
-typedef struct _ANE_J804_HANDOFF {
-    uint32_t Magic;
-    uint32_t Version;
-    uint32_t ChipId;
-    uint32_t Flags;
-    uint64_t TextPhys;
-    uint64_t TextIova;
-    uint32_t TextSize;
-    uint32_t TextCrc32;
-    uint64_t DataPhys;
-    uint64_t DataIova;
-    uint32_t DataSize;
-    uint32_t AneType;
-    uint64_t EnginePa;
-    uint64_t MboxAliasPa;
-    uint64_t PsdPa;
-    uint64_t Pmgr0Pa;
-    uint64_t PmgrSubPa;
-    uint64_t TlbiHvcCall;
-    uint32_t DapfCount;
-    uint32_t Reserved;
-    ANE_J804_DAPF_ENTRY Dapf[5];
-} ANE_J804_HANDOFF;
-#pragma pack(pop)
+#define ANE_T8152_POSTMBOX_MIN_SIZE   0x80u
 
 /* PMGR offsets */
 #define ANE_PMGR_SYS_OFF              0x02e8u
@@ -199,14 +161,30 @@ typedef struct _ANE_J804_HANDOFF {
 #define ANE_CMD_INIT4                 0x0004u
 #define ANE_CMD_POWER_DOWN            0x000bu
 #define ANE_CMD_RESOURCE_INFO         0x0022u
+#define ANE_CMD_MCACHE_SIZE_GET       0x0026u
 #define ANE_CMD_SET_PMU_BASE          0x0029u
+#define ANE_CMD_IPC_ENDPOINT_SET2     0x002au
+#define ANE_CMD_IPC_ENDPOINT_UNSET2   0x002bu
 #define ANE_CMD_POWER_GATE            0x002du
+#define ANE_CMD_MCACHE_DSID_SET       0x002eu
+#define ANE_CMD_LOAD_AFPP             0x0205u
+#define ANE_CMD_UNLOAD_AFPP           0x0206u
 #define ANE_CMD_LOAD_PROGRAM          0x0200u
 #define ANE_CMD_UNLOAD_PROGRAM        0x0201u
 #define ANE_CMD_CREATE_PROCESS        0x0202u
 #define ANE_CMD_TERMINATE_PROCESS     0x0203u
 #define ANE_CMD_EXECUTE               0x020cu
 #define ANE_CMD_EVENT_REPORT          0x0300u
+
+/* Peer endpoint command sizes (Linux ane_h16_program.h) */
+#define ANE_MCACHE_SIZE_GET_SIZE      0x0cu
+#define ANE_MCACHE_DSID_SET_SIZE      0x20u
+#define ANE_AFPP_CMD_SIZE             0x38u
+#define ANE_ENDPOINT_CMD_SIZE         0x30u
+#define ANE_PEER_SETTLE_QUIET_US      10000ULL
+#define ANE_PEER_SETTLE_LIMIT_US      100000ULL
+#define ANE_PEER_POLL_100NS           (-20000LL)     /* 2 ms */
+#define ANE_PEER_REF_WAIT_100NS       (-300000000LL) /* 30 s */
 
 /* H16/H17 command sizes & offsets */
 #define ANE_LOAD_SIZE                 0x1c0u
@@ -271,8 +249,11 @@ static const ANE_BRIDGE_OP g_T8142BridgeOps[] = {
     { 0x400cu, 0x00000001u, 0x00000000u },
 };
 
-/* Default T8142 DAPF ranges from t8142-peripherals.dtsi (overridden by live ADT if present) */
-#define ANE_T6031_ENGINE_BASE_PHYS    0x3C8000000ULL
+/* Legacy fallback H15 physical bases (live ADT preferred) */
+#define ANE_T6030_ENGINE_BASE_PHYS    APPLE_ANE_ADT_LEGACY_T6030_ENGINE_PA
+#define ANE_T6030_PMGR_BASE_PHYS      0x350700000ULL
+#define ANE_T6030_PMGR_MAP_SIZE       0x10000u
+#define ANE_T6031_ENGINE_BASE_PHYS    APPLE_ANE_ADT_LEGACY_T6031_ENGINE_PA
 #define ANE_T6031_PMGR_BASE_PHYS      0x292280000ULL
 #define ANE_T6031_PMGR_MAP_SIZE       0x10000u
 #define ANE_CUSTOM_BAR_STRIDE         24u
@@ -282,7 +263,6 @@ typedef struct _ANE_SOC_PROFILE {
     uint32_t ChipFamily;
     uint32_t AneType;
     uint32_t HwxSubtype;
-    uint32_t AdtMapBytes;
 
     uint64_t EnginePhys;
     uint32_t EngineMapSize;
@@ -309,7 +289,7 @@ typedef struct _ANE_SOC_PROFILE {
     BOOLEAN  HasH17Telemetry;
     BOOLEAN  SendPmuBase;
     BOOLEAN  NativeFree;
-    BOOLEAN  UseHandoff;
+    BOOLEAN  DirectTextMap;
     BOOLEAN  UsePmgr2Psd;
     BOOLEAN  UsePostOfficeMbox;
 
@@ -324,10 +304,21 @@ typedef struct _ANE_SOC_PROFILE {
 
     const WCHAR *BiosStr;
     const WCHAR *ArchStr;
+
+    /* The ISP peer endpoint (MLVNR): the engine's doorbell for the peer, 0 for none. */
+    uint32_t PeerDoorbellOff;
+    uint32_t PeerDoorbellValue;
+    uint32_t PeerSpillDsid;
+
+    /*
+     * Power the engine off after this long without work; 0 keeps it on. Linux'
+     * autosuspend delay: the next request waits 10-18 ms for a cold boot.
+     */
+    uint32_t IdleOffMs;
 } ANE_SOC_PROFILE;
 
 static const ANE_SOC_PROFILE g_ProfileT8142 = {
-    0x8142u, 17u, 0x210u, 9u, APPLE_ADT_MAP_BYTES_DEFAULT,
+    0x8142u, 17u, 0x210u, 9u,
     ANE_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_PMGR_BASE_PHYS, ANE_PMGR_MAP_SIZE,
     TRUE, ANE_PWGATE_BASE_PHYS, ANE_PWGATE_PAGE_OFF,
     3u, { 0x1800000u, 0x1820000u, 0x1840000u, 0u },
@@ -346,10 +337,36 @@ static const ANE_SOC_PROFILE g_ProfileT8142 = {
     },
     L"Apple H17 RTKit",
     L"Apple M5 ANE (T8142 H17)",
+    0x1660000u, 1u, 0x0eu,
+    2000u,
+};
+
+static const ANE_SOC_PROFILE g_ProfileT6030 = {
+    0x6030u, 15u, 0xc0u, 6u,
+    ANE_T6030_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_T6030_PMGR_BASE_PHYS, ANE_T6030_PMGR_MAP_SIZE,
+    FALSE, 0ULL, 0u,
+    3u, { 0x1800000u, 0x1810000u, 0x1820000u, 0u },
+    0x1804000u, ~3ULL,
+    0x1400044u, 0x1400048u, 0x1408000u,
+    0x1840050u, 0x1844000u, 0x184c000u, 0x1850000u,
+    FALSE, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE, FALSE,
+    0x0498u, 0xc008u, 0xc000u, 0xc010u, 0xc018u,
+    5u,
+    {
+        { 0x350700498ULL, 0x35070049bULL },
+        { 0x35070c000ULL, 0x35070c01bULL },
+        { 0x350726c6cULL, 0x350726c6fULL },
+        { 0x2c9468000ULL, 0x2c9468003ULL },
+        { 0x292468000ULL, 0x292468003ULL },
+    },
+    L"Apple H15 RTKit",
+    L"Apple M3 Pro ANE (T6030 H15)",
+    0u, 0u, 0u,
+    0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6031 = {
-    0x6031u, 15u, 0xe0u, 6u, APPLE_ADT_MAP_BYTES_LARGE,
+    0x6031u, 15u, 0xe0u, 6u,
     ANE_T6031_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_T6031_PMGR_BASE_PHYS, ANE_T6031_PMGR_MAP_SIZE,
     FALSE, 0ULL, 0u,
     3u, { 0x1800000u, 0x1810000u, 0x1820000u, 0u },
@@ -368,11 +385,37 @@ static const ANE_SOC_PROFILE g_ProfileT6031 = {
     },
     L"Apple H15 RTKit",
     L"Apple M3 Max ANE (T6031 H15)",
+    0u, 0u, 0u,
+    0u,
+};
+
+static const ANE_SOC_PROFILE g_ProfileT6034 = {
+    0x6034u, 15u, 0xe0u, 6u,
+    ANE_T6031_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_T6031_PMGR_BASE_PHYS, ANE_T6031_PMGR_MAP_SIZE,
+    FALSE, 0ULL, 0u,
+    3u, { 0x1800000u, 0x1810000u, 0x1820000u, 0u },
+    0x1804000u, ~3ULL,
+    0x1400044u, 0x1400048u, 0x1408000u,
+    0x1840050u, 0x1844000u, 0x184c000u, 0x1850000u,
+    FALSE, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE, FALSE,
+    0x0520u, 0x05a8u, 0x05a0u, 0x05b8u, 0x05c0u,
+    5u,
+    {
+        { 0x292280520ULL, 0x292280523ULL },
+        { 0x2922805a0ULL, 0x2922805c3ULL },
+        { 0x292829a9cULL, 0x292829a9fULL },
+        { 0x38d468000ULL, 0x38d468003ULL },
+        { 0x40a468000ULL, 0x40a468003ULL },
+    },
+    L"Apple H15 RTKit",
+    L"Apple M3 Max ANE (T6034 H15)",
+    0u, 0u, 0u,
+    0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT8152 = {
-    0x8152u, 18u, 0x310u, 10u, APPLE_ADT_MAP_BYTES_DEFAULT,
-    ANE_T8152_ENGINE_BASE_PHYS, ANE_T8152_ENGINE_MAP_SIZE, ANE_T8152_PMGR0_BASE_PHYS, 0x4000u,
+    0x8152u, 18u, 0x310u, 10u,
+    ANE_T8152_ENGINE_BASE_PHYS, ANE_T8152_ENGINE_MAP_SIZE, 0ULL, 0x4000u,
     FALSE, 0ULL, 0u,
     4u, { 0x1800000u, 0x1820000u, 0x1840000u, 0x1860000u },
     ANE_DAPF_BASE_OFF, ~0ULL,
@@ -390,6 +433,8 @@ static const ANE_SOC_PROFILE g_ProfileT8152 = {
     },
     L"Apple H18 RTKit",
     L"Apple M6 ANE (T8152 H18)",
+    0u, 0u, 0u,
+    0u,
 };
 
 typedef struct _ANE_RTK_TX {
@@ -449,6 +494,16 @@ typedef struct _ANE_SHARED_ALLOC {
     BOOLEAN Retired;
 } ANE_SHARED_ALLOC;
 
+/* A peer ring, networks file or surface mapped into the firmware's window. */
+#define ANE_PEER_MAPS_MAX             128u
+
+typedef struct _ANE_PEER_MAP {
+    BOOLEAN Used;
+    uint32_t Id;          /* the peer's surface ID; 0 for its rings and networks */
+    uint64_t Dva;
+    uint64_t Size;
+} ANE_PEER_MAP;
+
 typedef struct _ANE_PROGRAM {
     BOOLEAN Active;
     uint32_t Handle;
@@ -461,13 +516,19 @@ typedef struct _ANE_PROGRAM {
     ANE_DMA_BUF Regions[ANE_MAX_REGIONS];
     ANE_DMA_BUF Aux[ANE_AUX_COUNT];
     ANE_SURFACE_DESC Surfaces[ANE_MAX_SURFACES];
+    /* What a newly booted firmware needs to take the program again. */
+    BOOLEAN OnFirmware;                       /* the running firmware knows the IDs above */
+    PUCHAR RegionImage[ANE_MAX_REGIONS];      /* file content of the writable regions */
+    uint32_t RegionImageSize[ANE_MAX_REGIONS];
+    uint8_t LoadCmd[ANE_LOAD_SIZE];
 } ANE_PROGRAM;
 
 typedef struct _ANE_DEVICE_STATE {
     PDEVICE_OBJECT DeviceObject;
     FAST_MUTEX Lock;
+    APPLE_MEMORY_FLOOR_INTERFACE *Floor;      /* AppleCpuFreqPep: who works on memory, or NULL */
     const ANE_SOC_PROFILE *Profile;
-    BOOLEAN ProfilePinned;
+    uint32_t DetectedSocId;
 
     /* Mapped MMIO apertures */
     PUCHAR Engine;
@@ -478,6 +539,20 @@ typedef struct _ANE_DEVICE_STATE {
     PUCHAR PwgatePage;
     PUCHAR Pwgate;
     PUCHAR Dart[ANE_DART_MAX_COUNT];
+    BOOLEAN DartOwnedMap[ANE_DART_MAX_COUNT];
+
+    /* Runtime _CRS / live-ADT MMIO bases & mapped sizes */
+    uint64_t EnginePhys;
+    uint32_t EngineMapSize;
+    uint64_t DartPhys[ANE_DART_MAX_COUNT];
+    uint64_t PmgrPhys;
+    uint32_t PmgrMapSize;
+    uint64_t PmgrSubPhys;
+    uint32_t PmgrSubMapSize;
+    uint64_t PsdPhys;
+    uint32_t PsdMapSize;
+    uint64_t PostMboxPhys;
+    uint32_t PostMboxMapSize;
 
     /* Live ADT info & preloaded firmware snapshots */
     APPLE_ADT_INFO Adt;
@@ -541,6 +616,67 @@ typedef struct _ANE_DEVICE_STATE {
 
     /* Latched hardware IRQ status bits ACKed by DIRQL ISR */
     volatile LONG LatchedIrqPending;
+
+    /* mcache spill DSID set at this firmware boot (needed by the peer's networks) */
+    BOOLEAN McacheReady;
+    uint32_t McacheSize;
+
+    /*
+     * The ISP peer endpoint (MLVNR, Linux ane_fw_cold_peer_attach). PeerOn and
+     * the map table change under Lock; PeerOn is also read unlocked by the
+     * ISR/DPC and the service thread as a hint.
+     */
+    volatile BOOLEAN PeerOn;
+    BOOLEAN GateHeld;
+    APPLE_ANE_PEER Peer;            /* page lists are not kept: NULL after attach */
+    /*
+     * The attached peer's Revoke, kept until the peer detaches itself. A detach
+     * on the engine side (power-down, reset) clears Peer but not the peer's hold.
+     */
+    PAPPLE_ANE_PEER_REVOKE PeerRevoke;
+    PVOID PeerRevokeContext;
+    uint64_t PeerTxDva;
+    uint64_t PeerRxDva;
+    uint64_t PeerAfppDva;
+    uint64_t PeerAfppSize;
+    ANE_PEER_MAP PeerMaps[ANE_PEER_MAPS_MAX];
+    uint64_t PeerReports;
+    uint64_t PeerMapped;
+    uint64_t PeerUnmapped;
+    uint32_t PeerErrors;
+    uint32_t PeerLastError;
+
+    /* Peer interface plumbing: callback object, references, service thread */
+    PCALLBACK_OBJECT PeerCallbackObject;
+    PVOID PeerCallbackRegistration;
+    KSPIN_LOCK PeerRefLock;
+    LONG PeerRefs;
+    BOOLEAN PeerStopping;
+    BOOLEAN PeerPlumbed;
+    KEVENT PeerRefsZero;
+    KEVENT PeerWake;
+    KEVENT PeerExit;
+    PKTHREAD PeerThread;
+
+    /* 0 while the engine may be without power: the ISR must not read it. */
+    volatile LONG IrqLive;
+
+    /* D3: stopped and powered off, nothing may start it before D0. */
+    BOOLEAN Suspended;
+    BOOLEAN ResumeToReady;
+
+    /*
+     * Idle power-off (Profile->IdleOffMs), changed under Lock. IdleOff: a READY
+     * engine that is powered off until the next request; Stage stays READY and
+     * the programs and their handles stay valid. IdleSince: interrupt time of
+     * the last work, 0 when no power-off is due.
+     */
+    BOOLEAN IdleOff;
+    volatile ULONGLONG IdleSince;
+    uint32_t IdleOffCount;
+
+    /* Set lock-free by AneHwRequestStop() so multi-repeat bursts abort at once. */
+    volatile LONG Stopping;
 } ANE_DEVICE_STATE;
 
 #ifndef APPLE_ANE_MCDM
@@ -750,7 +886,7 @@ AneDartTableDesc(_In_ uint64_t Phys)
 static __forceinline const ANE_SOC_PROFILE *
 AneProf(_In_ const ANE_DEVICE_STATE *Dev)
 {
-    return (Dev && Dev->Profile) ? Dev->Profile : &g_ProfileT8142;
+    return Dev ? Dev->Profile : NULL;
 }
 
 static void
@@ -828,20 +964,6 @@ AneRtkReceive(_Inout_ ANE_RTK_STATE *Rtk, _In_ uint64_t Word0, _In_ uint64_t Wor
     }
 }
 
-static BOOLEAN
-AneQueryJ804MediaCap(VOID)
-{
-#if defined(_M_ARM64) && defined(__clang__)
-    register ULONGLONG x0 __asm__("x0") = ANE_T8152_MEDIA_CAPS_CALL;
-    register ULONGLONG x1 __asm__("x1") = 0ULL;
-    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
-    return (x0 == ANE_T8152_MEDIA_CAPS_ACK && (x1 & ANE_T8152_MEDIA_CAP_ANE) != 0ULL)
-               ? TRUE : FALSE;
-#else
-    return FALSE;
-#endif
-}
-
 static void
 AneInvokeGen3TlbiHvc(VOID)
 {
@@ -851,6 +973,31 @@ AneInvokeGen3TlbiHvc(VOID)
     __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
     (void)x0;
     (void)x1;
+#endif
+}
+
+static __forceinline void
+AnePostMboxRead128(_In_ PUCHAR Base, _Out_ uint64_t *Lo, _Out_ uint64_t *Hi)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    uint64_t lo = 0ULL, hi = 0ULL;
+    __asm__ __volatile__("ldp %0, %1, [%2]" : "=r"(lo), "=r"(hi) : "r"(Base) : "memory");
+    *Lo = lo;
+    *Hi = hi;
+#else
+    *Lo = AneRd64(Base, 0x00u);
+    *Hi = AneRd64(Base, 0x08u);
+#endif
+}
+
+static __forceinline void
+AnePostMboxWrite128(_In_ PUCHAR Base, _In_ uint64_t Lo, _In_ uint64_t Hi)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    __asm__ __volatile__("stp %0, %1, [%2]" : : "r"(Lo), "r"(Hi), "r"(Base + 0x10u) : "memory");
+#else
+    AneWr64(Base, 0x10u, Lo);
+    AneWr64(Base, 0x18u, Hi);
 #endif
 }
 
@@ -869,9 +1016,9 @@ AnePumpMailbox(_Inout_ ANE_DEVICE_STATE *Dev)
         for (uint32_t i = 0; i < 16u; ++i) {
             if ((AneRd32(mb, 0x20u) & 0x0fu) == 0u)
                 break;
-            uint64_t w0 = AneRd64(mb, 0x00u);
+            uint64_t w0 = 0ULL, w1 = 0ULL;
+            AnePostMboxRead128(mb, &w0, &w1);
             __dsb(_ARM64_BARRIER_SY);
-            uint64_t w1 = AneRd64(mb, 0x08u);
             if (!Dev->Rtk.Failed)
                 AneRtkReceive(&Dev->Rtk, w0, w1);
         }
@@ -879,9 +1026,7 @@ AnePumpMailbox(_Inout_ ANE_DEVICE_STATE *Dev)
             if (((AneRd32(mb, 0x20u) >> 8) & 0x0fu) == 0u)
                 break;
             uint32_t idx = Dev->Rtk.TxRead % RTL_NUMBER_OF(Dev->Rtk.Tx);
-            AneWr64(mb, 0x10u, Dev->Rtk.Tx[idx].Word0);
-            __dsb(_ARM64_BARRIER_SY);
-            AneWr64(mb, 0x18u, Dev->Rtk.Tx[idx].Word1);
+            AnePostMboxWrite128(mb, Dev->Rtk.Tx[idx].Word0, Dev->Rtk.Tx[idx].Word1);
             __dsb(_ARM64_BARRIER_SY);
             Dev->Rtk.TxRead++;
         }
@@ -965,7 +1110,7 @@ static void
 AneDartCaptureErrors(_Inout_ ANE_DEVICE_STATE *Dev)
 {
     const ANE_SOC_PROFILE *prof = AneProf(Dev);
-    if (!Dev->Powered)
+    if (!prof || !Dev->Powered)
         return;
     for (uint32_t d = 0; d < prof->DartCount; ++d) {
         PUCHAR dart = Dev->Dart[d];
@@ -1415,6 +1560,10 @@ static NTSTATUS
 AnePowerUp(_Inout_ ANE_DEVICE_STATE *Dev)
 {
     const ANE_SOC_PROFILE *prof = AneProf(Dev);
+    if (!prof) {
+        Dev->FailStep = 10u;
+        return STATUS_NOT_SUPPORTED;
+    }
 
     if (prof->UsePmgr2Psd) {
         /* T8152 (J804): PMGR2 PSD services 30 & 31, then ANE0_SYS (+0x9e0),
@@ -1520,6 +1669,7 @@ AnePowerUp(_Inout_ ANE_DEVICE_STATE *Dev)
         }
     }
 
+    InterlockedExchange(&Dev->IrqLive, 1);
     Dev->Stage = ANE_STAGE_POWERED;
     return STATUS_SUCCESS;
 }
@@ -1528,8 +1678,13 @@ static NTSTATUS
 AnePowerDown(_Inout_ ANE_DEVICE_STATE *Dev)
 {
     const ANE_SOC_PROFILE *prof = AneProf(Dev);
-    if (!Dev->Powered)
+    if (!prof || !Dev->Powered)
         return STATUS_SUCCESS;
+
+    /* The firmware is stopped. Let an ISR that is already running leave the engine. */
+    InterlockedExchange(&Dev->IrqLive, 0);
+    KeMemoryBarrier();
+    AneSleepUs(100u);
 
     if (prof->UsePmgr2Psd) {
         if (Dev->PmgrSub) {
@@ -1731,6 +1886,140 @@ AnePollIrq(_Inout_ ANE_DEVICE_STATE *Dev, _Out_opt_ uint32_t *OutPending)
     return STATUS_SUCCESS;
 }
 
+/* --------------------------------------------------------- ISP Peer Surface Maps */
+
+/*
+ * Map a peer's pages (its rings, its networks file, or a surface its firmware
+ * named by ID) into the firmware's window. Cacheable like Linux IOMMU_CACHE:
+ * the ISP's surfaces are cached memory its own DART maps coherently.
+ */
+static NTSTATUS
+AnePeerMapPages(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Id,
+                _In_reads_(PageCount) const uint64_t *Phys, _In_ uint32_t PageCount,
+                _Out_ uint64_t *OutDva)
+{
+    *OutDva = 0ULL;
+    if (!Phys || PageCount == 0u || PageCount > (512u * 1024u * 1024u / ANE_PAGE_SIZE))
+        return STATUS_INVALID_PARAMETER;
+    for (uint32_t i = 0; i < PageCount; ++i) {
+        if ((Phys[i] & (ANE_PAGE_SIZE - 1ULL)) != 0ULL || Phys[i] == 0ULL ||
+            Phys[i] >= Dev->DartPaLimit)
+            return STATUS_INVALID_ADDRESS;
+    }
+
+    uint32_t slot = ANE_PEER_MAPS_MAX;
+    for (uint32_t i = 0; i < ANE_PEER_MAPS_MAX; ++i) {
+        if (!Dev->PeerMaps[i].Used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == ANE_PEER_MAPS_MAX)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    uint64_t size = (uint64_t)PageCount << ANE_PAGE_SHIFT;
+    uint64_t dva = 0ULL;
+    NTSTATUS st = AneIovaAlloc(Dev, size, &dva);
+    if (!NT_SUCCESS(st))
+        return st;
+    st = AneDartMapPages(Dev, dva, Phys, PageCount, 0ULL);
+    if (!NT_SUCCESS(st)) {
+        AneDartUnmapRange(Dev, dva, size);
+        AneIovaFree(Dev, dva, size);
+        return st;
+    }
+    __dsb(_ARM64_BARRIER_SY);
+    Dev->PeerMaps[slot].Used = TRUE;
+    Dev->PeerMaps[slot].Id = Id;
+    Dev->PeerMaps[slot].Dva = dva;
+    Dev->PeerMaps[slot].Size = size;
+    *OutDva = dva;
+    return STATUS_SUCCESS;
+}
+
+/* Unmap one peer map; the surface reference goes back to the peer (PutSurface). */
+static void
+AnePeerUnmapOne(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Slot)
+{
+    ANE_PEER_MAP *m = &Dev->PeerMaps[Slot];
+    if (!m->Used)
+        return;
+    AneDartUnmapRange(Dev, m->Dva, m->Size);
+    AneIovaFree(Dev, m->Dva, m->Size);
+    if (m->Id != 0u && Dev->Peer.PutSurface)
+        Dev->Peer.PutSurface(Dev->Peer.Context, m->Id);
+    RtlZeroMemory(m, sizeof(*m));
+}
+
+static void
+AnePeerUnmapAll(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    for (uint32_t i = 0; i < ANE_PEER_MAPS_MAX; ++i)
+        AnePeerUnmapOne(Dev, i);
+}
+
+/* SHAREDMALLOC asks for the peer's surface Id (w0 = 0, w1 = 0, w2 = Id). */
+static NTSTATUS
+AnePeerMapSurface(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Id,
+                  _Out_ uint64_t *OutDva, _Out_ uint64_t *OutSize)
+{
+    *OutDva = 0ULL;
+    *OutSize = 0ULL;
+    if (!Dev->PeerOn || Id == 0u || !Dev->Peer.GetSurface)
+        return STATUS_DEVICE_NOT_CONNECTED;
+
+    ULONGLONG *phys = NULL;
+    ULONG pages = 0u;
+    ULONGLONG bytes = 0ULL;
+    NTSTATUS st = Dev->Peer.GetSurface(Dev->Peer.Context, Id, &phys, &pages, &bytes);
+    if (!NT_SUCCESS(st))
+        return st;
+    if (!phys || pages == 0u || bytes == 0ULL ||
+        bytes != ((uint64_t)pages << ANE_PAGE_SHIFT)) {
+        st = STATUS_DEVICE_PROTOCOL_ERROR;
+    } else {
+        st = AnePeerMapPages(Dev, Id, (const uint64_t *)phys, (uint32_t)pages, OutDva);
+    }
+    if (phys)
+        ExFreePoolWithTag(phys, APPLE_ANE_PEER_POOL_TAG);
+    if (!NT_SUCCESS(st)) {
+        if (Dev->Peer.PutSurface)
+            Dev->Peer.PutSurface(Dev->Peer.Context, Id);
+        return st;
+    }
+    *OutSize = bytes;
+    Dev->PeerMapped++;
+    return STATUS_SUCCESS;
+}
+
+/* A FREE of a DVA AnePeerMapSurface returned; STATUS_NOT_FOUND for any other. */
+static NTSTATUS
+AnePeerUnmapSurface(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint64_t Dva)
+{
+    for (uint32_t i = 0; i < ANE_PEER_MAPS_MAX; ++i) {
+        if (Dev->PeerMaps[i].Used && Dev->PeerMaps[i].Id != 0u && Dev->PeerMaps[i].Dva == Dva) {
+            AnePeerUnmapOne(Dev, i);
+            Dev->PeerUnmapped++;
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_NOT_FOUND;
+}
+
+/* Answer a peer SHAREDMALLOC entry in place (Linux ane_fw_transport_peer_reply). */
+static void
+AnePeerSharedReply(_Inout_ ANE_DEVICE_STATE *Dev, _In_ PUCHAR Slot,
+                   _In_ uint64_t W0, _In_ uint64_t W1, _In_ uint64_t W2)
+{
+    AnePut64(Slot + 8u, W1);
+    AnePut64(Slot + 16u, W2);
+    __dsb(_ARM64_BARRIER_SY);
+    AnePut64(Slot, W0);
+    __dsb(_ARM64_BARRIER_SY);
+    AneRingDoorbell(Dev, ANE_CH_SHAREDMALLOC);
+    AneRingAdvance(Dev, ANE_CH_SHAREDMALLOC);
+}
+
 static NTSTATUS
 AneServiceSharedMalloc(_Inout_ ANE_DEVICE_STATE *Dev)
 {
@@ -1750,6 +2039,31 @@ AneServiceSharedMalloc(_Inout_ ANE_DEVICE_STATE *Dev)
     uint64_t w2 = AneGet64(p + 16u);
     if ((w0 & 1ULL) != 0ULL || (w0 == 0ULL && w1 == 0ULL && w2 == 0ULL))
         return STATUS_PENDING;
+
+    if (w0 != 0ULL && w1 == 0ULL && w2 == 0ULL) {
+        /* FREE of a peer surface: answered (1, 0, 0), as macOS does. */
+        NTSTATUS pst = AnePeerUnmapSurface(Dev, w0);
+        if (NT_SUCCESS(pst)) {
+            AnePeerSharedReply(Dev, p, 1ULL, 0ULL, 0ULL);
+            return STATUS_SUCCESS;
+        }
+    }
+
+    if (w0 == 0ULL && w1 == 0ULL && Dev->PeerOn) {
+        /* The peer's firmware named one of its surfaces: map it (w2 = its ID). */
+        uint64_t dva = 0ULL, bytes = 0ULL;
+        NTSTATUS pst = (w2 > 0xffffffffULL) ? STATUS_INVALID_PARAMETER :
+                       AnePeerMapSurface(Dev, (uint32_t)w2, &dva, &bytes);
+        if (NT_SUCCESS(pst) && (dva == 0ULL || (dva & 1ULL) != 0ULL || bytes == 0ULL))
+            pst = STATUS_DEVICE_PROTOCOL_ERROR;
+        if (!NT_SUCCESS(pst)) {
+            Dev->PeerErrors++;
+            Dev->PeerLastError = (uint32_t)pst;
+            return pst;
+        }
+        AnePeerSharedReply(Dev, p, dva | 1ULL, bytes, w2);
+        return STATUS_SUCCESS;
+    }
 
     if (w0 != 0ULL) {
         /* SHAREDMALLOC FREE: retire matching surface and reply dva|1. */
@@ -1961,6 +2275,317 @@ AneSendCommand(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Ch,
     }
 }
 
+/* --------------------------------------------------------- ISP Peer Endpoint (MLVNR) */
+
+/*
+ * One command the firmware answers in place with a reply of the same length:
+ * the u32 at +0 stays 0, the u16 at +4 echoes the command, the u16 at +6 is
+ * its status (Linux h16_reply_header).
+ */
+static NTSTATUS
+AnePeerCall(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Ch,
+            _Inout_updates_bytes_(Size) uint8_t *Cmd, _In_ uint32_t Size)
+{
+    uint16_t id = AneGet16(Cmd + 4u);
+    NTSTATUS st = AneSendCommand(Dev, Ch, Cmd, Size, FALSE, ANE_FW_TIMEOUT_US);
+    if (!NT_SUCCESS(st))
+        return st;
+    if (AneGet32(Cmd) != 0u || AneGet16(Cmd + 4u) != id) {
+        Dev->LastError = 0xE0040000u | id;
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AnePeerGate(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Value)
+{
+    uint8_t cmd[ANE_GATE_SIZE] = {0};
+    AnePut16(cmd + 4u, ANE_CMD_POWER_GATE);
+    AnePut32(cmd + 8u, Value);
+    return AnePeerCall(Dev, ANE_CH_DATA_CHAIN_H2T, cmd, sizeof(cmd));
+}
+
+/* LOAD_AFPP / UNLOAD_AFPP: two words macOS sets to 1, then the buffer (Linux ane_h16_afpp_encode). */
+static NTSTATUS
+AnePeerAfpp(_Inout_ ANE_DEVICE_STATE *Dev, _In_ BOOLEAN Load)
+{
+    uint8_t cmd[ANE_AFPP_CMD_SIZE] = {0};
+    AnePut16(cmd + 4u, Load ? ANE_CMD_LOAD_AFPP : ANE_CMD_UNLOAD_AFPP);
+    AnePut32(cmd + 0x08u, 1u);
+    AnePut32(cmd + 0x18u, 1u);
+    AnePut64(cmd + 0x20u, Dev->PeerAfppDva);
+    AnePut64(cmd + 0x28u, Dev->PeerAfppSize);
+    return AnePeerCall(Dev, ANE_CH_IO, cmd, sizeof(cmd));
+}
+
+/*
+ * IPC_ENDPOINT_SET2 / UNSET2, packed: index, the ring the engine reads (the
+ * peer writes it: rx) and the ring it writes (tx), then the peer's doorbell
+ * and value. The u64 at +0x0c and +0x24 are only 4-byte aligned (Linux
+ * ane_h16_endpoint_encode).
+ */
+static NTSTATUS
+AnePeerEndpoint(_Inout_ ANE_DEVICE_STATE *Dev, _In_ BOOLEAN Set)
+{
+    uint8_t cmd[ANE_ENDPOINT_CMD_SIZE] = {0};
+    AnePut16(cmd + 4u, Set ? ANE_CMD_IPC_ENDPOINT_SET2 : ANE_CMD_IPC_ENDPOINT_UNSET2);
+    AnePut32(cmd + 0x08u, 0u);
+    AnePut64(cmd + 0x0cu, Dev->PeerRxDva);
+    AnePut32(cmd + 0x14u, Dev->Peer.RingSize);
+    AnePut64(cmd + 0x18u, Dev->PeerTxDva);
+    AnePut32(cmd + 0x20u, Dev->Peer.RingSize);
+    AnePut64(cmd + 0x24u, Dev->Peer.Doorbell);
+    AnePut32(cmd + 0x2cu, Dev->Peer.DoorbellValue);
+    return AnePeerCall(Dev, ANE_CH_IO, cmd, sizeof(cmd));
+}
+
+/*
+ * Take one IO_T2H report and drop it. With the endpoint set the firmware posts
+ * reports for the peer's work while nothing waits; an unread report holds one
+ * of its command slots, and once all of them are held the firmware stops a few
+ * seconds into an MLVNR stream.
+ */
+static NTSTATUS
+AnePeerDropT2H(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    PUCHAR p = AneRingSlot(Dev, ANE_CH_IO_T2H);
+    __dsb(_ARM64_BARRIER_SY);
+    uint64_t w0 = AneGet64(p);
+    __dsb(_ARM64_BARRIER_SY);
+    uint64_t w1 = AneGet64(p + 8u);
+    if ((w0 & 1ULL) != 0ULL || (w0 == 0ULL && w1 == 0ULL))
+        return STATUS_PENDING;
+    __dsb(_ARM64_BARRIER_SY);
+    AnePut64(p, w0 | 1ULL);
+    AneRingDoorbell(Dev, ANE_CH_IO_T2H);
+    AneRingAdvance(Dev, ANE_CH_IO_T2H);
+    Dev->PeerReports++;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Serve the firmware outside any request (Linux ane_h16_session_service):
+ * SHAREDMALLOC until empty, then every IO_T2H report, then TERMINAL.
+ */
+static NTSTATUS
+AnePeerServiceLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    if (!Dev->Booted || Dev->Stage != ANE_STAGE_READY)
+        return STATUS_SUCCESS;
+    NTSTATUS st = AnePollIrq(Dev, NULL);
+    if (!NT_SUCCESS(st))
+        return st;
+    for (uint32_t n = 0; n < 256u; ++n) {
+        st = AneServiceSharedMalloc(Dev);
+        if (st == STATUS_PENDING)
+            break;
+        if (!NT_SUCCESS(st))
+            return st;
+    }
+    for (uint32_t n = 0; n < 256u; ++n) {
+        st = AnePeerDropT2H(Dev);
+        if (st == STATUS_PENDING)
+            break;
+    }
+    AneDrainTerminal(Dev);
+    return STATUS_SUCCESS;
+}
+
+/*
+ * After UNSET2 the firmware asks to unmap the peer's surfaces and waits for
+ * the answers: serve SHAREDMALLOC until it has been quiet for 10 ms, at most
+ * 100 ms (Linux ane_fw_transport_settle).
+ */
+static void
+AnePeerSettleLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    uint64_t start = AneNowUs(), last = start;
+    for (;;) {
+        if (!NT_SUCCESS(AnePollIrq(Dev, NULL)))
+            return;
+        NTSTATUS st = AneServiceSharedMalloc(Dev);
+        uint64_t now = AneNowUs();
+        if (NT_SUCCESS(st))
+            last = now;
+        else if (st != STATUS_PENDING)
+            return;
+        while (AnePeerDropT2H(Dev) == STATUS_SUCCESS)
+            ;
+        AneDrainTerminal(Dev);
+        if (now - last >= ANE_PEER_SETTLE_QUIET_US || now - start >= ANE_PEER_SETTLE_LIMIT_US)
+            return;
+        AneSleepUs(200u);
+    }
+}
+
+static BOOLEAN
+AnePeerPagesValid(_In_ const APPLE_ANE_PEER_PAGES *Pages, _In_ uint64_t Bytes)
+{
+    return Pages->Phys != NULL && Pages->PageCount != 0u &&
+           (uint64_t)Pages->PageCount * ANE_PAGE_SIZE >= Bytes;
+}
+
+/*
+ * Give the firmware the peer's endpoint, as macOS does when the camera starts
+ * (Linux ane_fw_cold_peer_attach + ane_h16_session_peer_set): map the rings
+ * and the networks, hold the power gate open, mcache if this boot has none,
+ * LOAD_AFPP (the firmware takes no networks once the endpoint is set), SET2.
+ */
+static NTSTATUS
+AnePeerAttachLocked(_Inout_ ANE_DEVICE_STATE *Dev, _In_ const APPLE_ANE_PEER *Peer,
+                    _Out_ uint64_t *Doorbell, _Out_ uint32_t *DoorbellValue,
+                    _Out_opt_ APPLE_ANE_PEER_ATTACH_INFO *Info)
+{
+    const ANE_SOC_PROFILE *prof = AneProf(Dev);
+    NTSTATUS st;
+
+    *Doorbell = 0ULL;
+    *DoorbellValue = 0u;
+    if (Info)
+        RtlZeroMemory(Info, sizeof(*Info));
+    if (!Peer || Peer->Size < sizeof(APPLE_ANE_PEER) || !Peer->GetSurface ||
+        !Peer->PutSurface || Peer->RingSize == 0u ||
+        (Peer->RingSize & (ANE_PAGE_SIZE - 1u)) != 0u || Peer->Doorbell == 0ULL ||
+        !AnePeerPagesValid(&Peer->Tx, Peer->RingSize) ||
+        !AnePeerPagesValid(&Peer->Rx, Peer->RingSize) ||
+        (Peer->Networks.PageCount != 0u &&
+         (Peer->NetworksSize == 0ULL || Peer->NetworksSize > (64ULL << 20) ||
+          !AnePeerPagesValid(&Peer->Networks, Peer->NetworksSize))))
+        return STATUS_INVALID_PARAMETER;
+    if (prof->PeerDoorbellOff == 0u)
+        return STATUS_NOT_SUPPORTED;
+    if (Dev->Stage != ANE_STAGE_READY || !Dev->Booted || !Dev->Powered)
+        return STATUS_DEVICE_NOT_READY;
+    if (Dev->PeerOn)
+        return STATUS_DEVICE_BUSY;
+
+    /* Leftovers of a detach that could not reach the firmware. */
+    AnePeerUnmapAll(Dev);
+
+    Dev->Peer = *Peer;
+    Dev->Peer.Tx.Phys = NULL;
+    Dev->Peer.Rx.Phys = NULL;
+    Dev->Peer.Networks.Phys = NULL;
+    Dev->PeerTxDva = Dev->PeerRxDva = Dev->PeerAfppDva = 0ULL;
+    Dev->PeerAfppSize = 0ULL;
+
+    st = AnePeerMapPages(Dev, 0u, Peer->Tx.Phys, Peer->RingSize / ANE_PAGE_SIZE, &Dev->PeerTxDva);
+    if (NT_SUCCESS(st))
+        st = AnePeerMapPages(Dev, 0u, Peer->Rx.Phys, Peer->RingSize / ANE_PAGE_SIZE,
+                             &Dev->PeerRxDva);
+    if (NT_SUCCESS(st) && Peer->Networks.PageCount != 0u) {
+        uint32_t pages = (uint32_t)(AneAlignUp64(Peer->NetworksSize, ANE_PAGE_SIZE) >> ANE_PAGE_SHIFT);
+        st = AnePeerMapPages(Dev, 0u, Peer->Networks.Phys, pages, &Dev->PeerAfppDva);
+        if (NT_SUCCESS(st))
+            Dev->PeerAfppSize = Peer->NetworksSize;
+    }
+    if (!NT_SUCCESS(st))
+        goto unmap;
+
+    /* Map requests may follow SET2 at once. */
+    Dev->PeerOn = TRUE;
+    if (!Dev->GateHeld) {
+        st = AnePeerGate(Dev, 0u);
+        if (!NT_SUCCESS(st))
+            goto off;
+        Dev->GateHeld = TRUE;
+    }
+    if (!Dev->McacheReady && prof->PeerSpillDsid != 0u) {
+        uint8_t cmd[ANE_MCACHE_DSID_SET_SIZE] = {0};
+        AnePut16(cmd + 4u, ANE_CMD_MCACHE_SIZE_GET);
+        st = AnePeerCall(Dev, ANE_CH_IO, cmd, ANE_MCACHE_SIZE_GET_SIZE);
+        if (!NT_SUCCESS(st))
+            goto off;
+        Dev->McacheSize = AneGet32(cmd + 8u);
+        RtlZeroMemory(cmd, sizeof(cmd));
+        AnePut16(cmd + 4u, ANE_CMD_MCACHE_DSID_SET);
+        AnePut32(cmd + 0x08u, 2u);
+        AnePut32(cmd + 0x10u, 3u);
+        AnePut32(cmd + 0x14u, 0u);
+        AnePut32(cmd + 0x18u, 4u);
+        AnePut32(cmd + 0x1cu, prof->PeerSpillDsid);
+        st = AnePeerCall(Dev, ANE_CH_IO, cmd, ANE_MCACHE_DSID_SET_SIZE);
+        if (!NT_SUCCESS(st))
+            goto off;
+        Dev->McacheReady = TRUE;
+    }
+    if (Dev->PeerAfppSize != 0ULL) {
+        st = AnePeerAfpp(Dev, TRUE);
+        if (!NT_SUCCESS(st))
+            goto off;
+    }
+    st = AnePeerEndpoint(Dev, TRUE);
+    if (!NT_SUCCESS(st))
+        goto off;
+
+    *Doorbell = prof->EnginePhys + prof->PeerDoorbellOff;
+    *DoorbellValue = prof->PeerDoorbellValue;
+    if (Info) {
+        Info->TxDva = Dev->PeerTxDva;
+        Info->RxDva = Dev->PeerRxDva;
+        Info->NetworksDva = Dev->PeerAfppDva;
+        Info->McacheSize = Dev->McacheSize;
+    }
+    return STATUS_SUCCESS;
+
+off:
+    Dev->PeerOn = FALSE;
+    if (Info)
+        Info->FwStatus = Dev->LastError;
+    if (Dev->GateHeld) {
+        (void)AnePeerGate(Dev, 1u);
+        Dev->GateHeld = FALSE;
+    }
+unmap:
+    AnePeerUnmapAll(Dev);
+    RtlZeroMemory(&Dev->Peer, sizeof(Dev->Peer));
+    Dev->PeerErrors++;
+    Dev->PeerLastError = (uint32_t)st;
+    return st;
+}
+
+/*
+ * UNSET2, serve the unmaps the firmware asks for right after, UNLOAD_AFPP (as
+ * macOS unloads them, after the endpoint), unmap whatever is left and let
+ * the gate close again (Linux ane_fw_cold_peer_detach).
+ */
+static void
+AnePeerDetachLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    if (!Dev->PeerOn) {
+        AnePeerUnmapAll(Dev);
+        return;
+    }
+    BOOLEAN hwOn = Dev->Powered && Dev->Booted && Dev->Stage == ANE_STAGE_READY;
+    if (hwOn) {
+        NTSTATUS st = AnePeerEndpoint(Dev, FALSE);
+        if (NT_SUCCESS(st))
+            AnePeerSettleLocked(Dev);
+        else {
+            Dev->PeerErrors++;
+            Dev->PeerLastError = (uint32_t)st;
+        }
+        if (NT_SUCCESS(st) && Dev->PeerAfppSize != 0ULL) {
+            st = AnePeerAfpp(Dev, FALSE);
+            if (!NT_SUCCESS(st)) {
+                Dev->PeerErrors++;
+                Dev->PeerLastError = (uint32_t)st;
+            }
+        }
+    }
+    Dev->PeerOn = FALSE;
+    AnePeerUnmapAll(Dev);
+    if (Dev->GateHeld) {
+        if (hwOn)
+            (void)AnePeerGate(Dev, 1u);
+        Dev->GateHeld = FALSE;
+    }
+    RtlZeroMemory(&Dev->Peer, sizeof(Dev->Peer));
+    Dev->PeerTxDva = Dev->PeerRxDva = Dev->PeerAfppDva = 0ULL;
+    Dev->PeerAfppSize = 0ULL;
+}
+
 /* --------------------------------------------------------- Firmware Boot & Startup */
 
 static NTSTATUS
@@ -1985,7 +2610,7 @@ AneBootAndStartup(_Inout_ ANE_DEVICE_STATE *Dev)
     const ANE_SOC_PROFILE *prof = AneProf(Dev);
 
     /* Restore pristine __DATA, zero heap_tail/pool and reset RTKit ep0 state. */
-    if (!prof->UseHandoff && Dev->FwText.Cpu && Dev->PristineText)
+    if (!prof->DirectTextMap && Dev->FwText.Cpu && Dev->PristineText)
         RtlCopyMemory(Dev->FwText.Cpu, Dev->PristineText, Dev->PristineTextSize);
     RtlCopyMemory(Dev->FwData.Cpu, Dev->PristineData, Dev->PristineDataSize);
     if (Dev->FwHeapTail.Cpu)
@@ -2155,6 +2780,31 @@ AneBootAndStartup(_Inout_ ANE_DEVICE_STATE *Dev)
     }
     RtlCopyMemory(Dev->ResourceInfo, cmd, 100u);
 
+    /*
+     * Configure mcache spill DSID once at cold boot before any user process
+     * exists (matches Linux ane_fw_startup() for H17/T8142 ISP MLVNR readiness).
+     */
+    Dev->McacheReady = FALSE;
+    Dev->McacheSize = 0u;
+    if (prof->HasH17Telemetry && prof->PeerSpillDsid != 0u) {
+        RtlZeroMemory(cmd, sizeof(cmd));
+        AnePut16(cmd + 4u, ANE_CMD_MCACHE_SIZE_GET);
+        if (NT_SUCCESS(AneSendCommand(Dev, ANE_CH_IO, cmd, ANE_MCACHE_SIZE_GET_SIZE, FALSE,
+                                      ANE_FW_TIMEOUT_US))) {
+            Dev->McacheSize = AneGet32(cmd + 8u);
+            RtlZeroMemory(cmd, sizeof(cmd));
+            AnePut16(cmd + 4u, ANE_CMD_MCACHE_DSID_SET);
+            AnePut32(cmd + 0x08u, 2u);
+            AnePut32(cmd + 0x10u, 3u);
+            AnePut32(cmd + 0x14u, 0u);     /* prefetch DSID = 0 */
+            AnePut32(cmd + 0x18u, 4u);
+            AnePut32(cmd + 0x1cu, prof->PeerSpillDsid);
+            if (NT_SUCCESS(AneSendCommand(Dev, ANE_CH_IO, cmd, ANE_MCACHE_DSID_SET_SIZE, FALSE,
+                                          ANE_FW_TIMEOUT_US)))
+                Dev->McacheReady = TRUE;
+        }
+    }
+
     if (prof->HasH17Telemetry) {
         /* Host sleep flags macOS sets once H17 firmware is up */
         AneWr32(Dev->Engine, prof->ScratchOff + 0x38u, 1u);
@@ -2171,7 +2821,7 @@ static NTSTATUS
 AneCleanStop(_Inout_ ANE_DEVICE_STATE *Dev)
 {
     const ANE_SOC_PROFILE *prof = AneProf(Dev);
-    if (!Dev->Powered)
+    if (!prof || !Dev->Powered)
         return STATUS_SUCCESS;
 
     if (prof->HasH17Telemetry) {
@@ -2264,8 +2914,11 @@ AneCleanStop(_Inout_ ANE_DEVICE_STATE *Dev)
 static void
 AneFreeProgramResources(_Inout_ ANE_DEVICE_STATE *Dev, _Inout_ ANE_PROGRAM *Prog)
 {
-    for (uint32_t i = 0; i < ANE_MAX_REGIONS; ++i)
+    for (uint32_t i = 0; i < ANE_MAX_REGIONS; ++i) {
         AneDmaFree(Dev, &Prog->Regions[i]);
+        if (Prog->RegionImage[i])
+            ExFreePoolWithTag(Prog->RegionImage[i], ANE_POOL_TAG);
+    }
     for (uint32_t i = 0; i < ANE_AUX_COUNT; ++i)
         AneDmaFree(Dev, &Prog->Aux[i]);
     RtlZeroMemory(Prog, sizeof(*Prog));
@@ -2280,7 +2933,7 @@ AneUnloadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Handle)
     if (!p->Active)
         return STATUS_NOT_FOUND;
 
-    if (Dev->Booted) {
+    if (Dev->Booted && p->OnFirmware) {
         uint8_t termCmd[ANE_TERMINATE_SIZE] = {0};
         AnePut16(termCmd + 4u, ANE_CMD_TERMINATE_PROCESS);
         AnePut32(termCmd + 8u, p->FwProgramId);
@@ -2296,6 +2949,80 @@ AneUnloadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t Handle)
 
     AneFreeProgramResources(Dev, p);
     return STATUS_SUCCESS;
+}
+
+/* LOAD_PROGRAM and CREATE_PROCESS: hand the program's mapped sections to the running firmware. */
+static NTSTATUS
+AneStartProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev, _Inout_ ANE_PROGRAM *Prog,
+                      _Out_ uint32_t *FailStep)
+{
+    uint8_t loadCmd[ANE_LOAD_SIZE];
+    RtlCopyMemory(loadCmd, Prog->LoadCmd, sizeof(loadCmd));
+    *FailStep = 0u;
+    Prog->OnFirmware = FALSE;
+
+    /* Keep LOAD_PROGRAM and CREATE_PROCESS in the command pool for program lifetime. */
+    NTSTATUS st = AneSendCommand(Dev, ANE_CH_IO, loadCmd, sizeof(loadCmd), TRUE, ANE_FW_TIMEOUT_US);
+    if (!NT_SUCCESS(st)) {
+        *FailStep = 110u;
+        return st;
+    }
+
+    uint32_t fwProgId = AneGet32(loadCmd + ANE_LOAD_ID_OFF);
+    if (fwProgId == ANE_LOAD_ID_REQ) {
+        *FailStep = 111u;
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+
+    /* CREATE_PROCESS (0x0202, 0x258 bytes) */
+    uint8_t createCmd[ANE_CREATE_SIZE];
+    RtlZeroMemory(createCmd, sizeof(createCmd));
+    AnePut16(createCmd + 4u, ANE_CMD_CREATE_PROCESS);
+    AnePut32(createCmd + 8u, fwProgId);
+
+    st = AneSendCommand(Dev, ANE_CH_IO, createCmd, sizeof(createCmd), TRUE, ANE_FW_TIMEOUT_US);
+    if (!NT_SUCCESS(st)) {
+        uint8_t unlCmd[ANE_UNLOAD_SIZE] = {0};
+        AnePut16(unlCmd + 4u, ANE_CMD_UNLOAD_PROGRAM);
+        AnePut32(unlCmd + 8u, fwProgId);
+        (void)AneSendCommand(Dev, ANE_CH_IO, unlCmd, sizeof(unlCmd), FALSE, ANE_FW_TIMEOUT_US);
+        *FailStep = 112u;
+        return st;
+    }
+
+    Prog->FwProgramId = fwProgId;
+    Prog->FwProcessId = AneGet32(createCmd + 12u);
+    Prog->OnFirmware = TRUE;
+    Dev->BarKnown = FALSE;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Put the writable regions back to what the first LOAD saw. The read-only ones
+ * cannot have changed: the DART refuses the engine's writes. A region without
+ * file content that holds an input or an output keeps the client's data.
+ */
+static void
+AneResetProgramRegions(_Inout_ ANE_PROGRAM *Prog)
+{
+    for (uint32_t i = 0; i < Prog->RegionCount; ++i) {
+        ANE_DMA_BUF *buf = &Prog->Regions[i];
+        if (!buf->Cpu)
+            continue;
+        if (Prog->RegionImage[i]) {
+            RtlZeroMemory(buf->Cpu, (SIZE_T)buf->AllocSize);
+            RtlCopyMemory(buf->Cpu, Prog->RegionImage[i], Prog->RegionImageSize[i]);
+            continue;
+        }
+        for (uint32_t s = 0; s < Prog->SurfaceCount; ++s) {
+            if (Prog->Surfaces[s].RegionIndex == i &&
+                Prog->Surfaces[s].Direction == ANE_DIR_SCRATCH) {
+                RtlZeroMemory(buf->Cpu, (SIZE_T)buf->AllocSize);
+                break;
+            }
+        }
+    }
+    __dsb(_ARM64_BARRIER_SY);
 }
 
 static NTSTATUS
@@ -2356,6 +3083,18 @@ AneLoadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev,
         if (r->FileSize > 0ULL) {
             RtlCopyMemory(prog->Regions[i].Cpu, payload + r->FileOffset, (SIZE_T)r->FileSize);
             __dsb(_ARM64_BARRIER_SY);
+        }
+        if (r->FileSize > 0ULL && r->Writable != 0u) {
+            /* The engine can change this region; a replay needs the original. */
+            prog->RegionImage[i] = (PUCHAR)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, (SIZE_T)r->FileSize, ANE_POOL_TAG);
+            if (!prog->RegionImage[i]) {
+                AneFreeProgramResources(Dev, prog);
+                Out->FailStep = 104u;
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            RtlCopyMemory(prog->RegionImage[i], payload + r->FileOffset, (SIZE_T)r->FileSize);
+            prog->RegionImageSize[i] = (uint32_t)r->FileSize;
         }
     }
 
@@ -2430,45 +3169,18 @@ AneLoadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev,
     }
     AnePut32(loadCmd + ANE_LOAD_ID_OFF, ANE_LOAD_ID_REQ);
 
-    /* Keep LOAD_PROGRAM and CREATE_PROCESS in the command pool for program lifetime. */
-    NTSTATUS st = AneSendCommand(Dev, ANE_CH_IO, loadCmd, sizeof(loadCmd), TRUE, ANE_FW_TIMEOUT_US);
+    RtlCopyMemory(prog->LoadCmd, loadCmd, sizeof(prog->LoadCmd));
+
+    NTSTATUS st = AneStartProgramLocked(Dev, prog, &Out->FailStep);
     if (!NT_SUCCESS(st)) {
         AneFreeProgramResources(Dev, prog);
-        Out->FailStep = 110u;
-        Out->LastError = (uint32_t)st;
+        if (Out->FailStep != 111u)
+            Out->LastError = (uint32_t)st;
         return st;
     }
 
-    uint32_t fwProgId = AneGet32(loadCmd + ANE_LOAD_ID_OFF);
-    if (fwProgId == ANE_LOAD_ID_REQ) {
-        AneFreeProgramResources(Dev, prog);
-        Out->FailStep = 111u;
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    }
-
-    /* CREATE_PROCESS (0x0202, 0x258 bytes) */
-    uint8_t createCmd[ANE_CREATE_SIZE];
-    RtlZeroMemory(createCmd, sizeof(createCmd));
-    AnePut16(createCmd + 4u, ANE_CMD_CREATE_PROCESS);
-    AnePut32(createCmd + 8u, fwProgId);
-
-    st = AneSendCommand(Dev, ANE_CH_IO, createCmd, sizeof(createCmd), TRUE, ANE_FW_TIMEOUT_US);
-    if (!NT_SUCCESS(st)) {
-        uint8_t unlCmd[ANE_UNLOAD_SIZE] = {0};
-        AnePut16(unlCmd + 4u, ANE_CMD_UNLOAD_PROGRAM);
-        AnePut32(unlCmd + 8u, fwProgId);
-        (void)AneSendCommand(Dev, ANE_CH_IO, unlCmd, sizeof(unlCmd), FALSE, ANE_FW_TIMEOUT_US);
-        AneFreeProgramResources(Dev, prog);
-        Out->FailStep = 112u;
-        Out->LastError = (uint32_t)st;
-        return st;
-    }
-
-    uint32_t fwProcId = AneGet32(createCmd + 12u);
     prog->Active = TRUE;
     prog->Handle = slotIdx + 1u;
-    prog->FwProgramId = fwProgId;
-    prog->FwProcessId = fwProcId;
     prog->RegionCount = In->RegionCount;
     prog->SurfaceCount = In->SurfaceCount;
     prog->CustomBarCount = (In->CustomBarCount <= ANE_MAX_CUSTOM_BARS) ? In->CustomBarCount : 0u;
@@ -2477,8 +3189,8 @@ AneLoadProgramLocked(_Inout_ ANE_DEVICE_STATE *Dev,
     Dev->BarKnown = FALSE;
 
     Out->ProgramHandle = prog->Handle;
-    Out->FwProgramId = fwProgId;
-    Out->FwProcessId = fwProcId;
+    Out->FwProgramId = prog->FwProgramId;
+    Out->FwProcessId = prog->FwProcessId;
     Out->SharedAllocCount = Dev->SharedCount;
     Out->LoadElapsedUs = AneNowUs() - t0;
     return STATUS_SUCCESS;
@@ -2548,12 +3260,18 @@ AneExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
 
     uint64_t t0 = AneNowUs();
 
-    /* Step 1: POWER_GATE(0) on DATA_CHAIN_H2T to open the engine gate. */
+    /*
+     * Step 1: POWER_GATE(0) on DATA_CHAIN_H2T to open the engine gate. With
+     * the ISP peer attached the gate is already held open (AnePeerAttachLocked)
+     * and stays so until the peer detaches.
+     */
     uint8_t gateCmd[ANE_GATE_SIZE] = {0};
     AnePut16(gateCmd + 4u, ANE_CMD_POWER_GATE);
     AnePut32(gateCmd + 8u, 0u);
-    NTSTATUS st = AneSendCommand(Dev, ANE_CH_DATA_CHAIN_H2T, gateCmd, sizeof(gateCmd),
-                                 FALSE, ANE_FW_TIMEOUT_US);
+    NTSTATUS st = STATUS_SUCCESS;
+    if (!Dev->GateHeld)
+        st = AneSendCommand(Dev, ANE_CH_DATA_CHAIN_H2T, gateCmd, sizeof(gateCmd),
+                            FALSE, ANE_FW_TIMEOUT_US);
     if (!NT_SUCCESS(st)) {
         Out->FailStep = 210u;
         Out->LastError = Dev->LastError ? Dev->LastError : (uint32_t)st;
@@ -2697,11 +3415,13 @@ AneExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
     uint64_t hostUs = AneNowUs() - t0;
 
     /* Step 4: POWER_GATE(1) on DATA_CHAIN_H2T to re-enable idle power gating. */
-    RtlZeroMemory(gateCmd, sizeof(gateCmd));
-    AnePut16(gateCmd + 4u, ANE_CMD_POWER_GATE);
-    AnePut32(gateCmd + 8u, 1u);
-    (void)AneSendCommand(Dev, ANE_CH_DATA_CHAIN_H2T, gateCmd, sizeof(gateCmd),
-                         FALSE, ANE_FW_TIMEOUT_US);
+    if (!Dev->GateHeld) {
+        RtlZeroMemory(gateCmd, sizeof(gateCmd));
+        AnePut16(gateCmd + 4u, ANE_CMD_POWER_GATE);
+        AnePut32(gateCmd + 8u, 1u);
+        (void)AneSendCommand(Dev, ANE_CH_DATA_CHAIN_H2T, gateCmd, sizeof(gateCmd),
+                             FALSE, ANE_FW_TIMEOUT_US);
+    }
 
     AneDartCaptureErrors(Dev);
     __dsb(_ARM64_BARRIER_SY);
@@ -2741,68 +3461,140 @@ AneExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
     }
 }
 
+/*
+ * The same, with AppleCpuFreqPep told about it: it keeps the memory and the CPUs that feed the engine
+ * fast enough while it works. AneExecuteLocked waits for the end, so the engine is idle after it.
+ */
+static NTSTATUS
+AneExecuteReportedLocked(_Inout_ ANE_DEVICE_STATE *Dev,
+                         _In_ const ANE_EXECUTE_IN *In,
+                         _In_ uint32_t TotalInBytes,
+                         _Out_ ANE_EXECUTE_OUT *Out,
+                         _In_ uint32_t TotalOutBytes,
+                         _Out_ uint32_t *OutWritten)
+{
+    NTSTATUS status;
+
+    if (Dev->Floor != NULL)
+        Dev->Floor->Report(AppleMemoryFloorAne, true);
+    status = AneExecuteLocked(Dev, In, TotalInBytes, Out, TotalOutBytes, OutWritten);
+    if (Dev->Floor != NULL)
+        Dev->Floor->Report(AppleMemoryFloorAne, false);
+    return status;
+}
+
 /* --------------------------------------------------------- Hardware Init & Cleanup */
+
+static const ANE_SOC_PROFILE *
+AneLookupProfileBySoc(_In_ uint32_t SocId)
+{
+    switch (SocId) {
+    case 0x6030u: return &g_ProfileT6030;
+    case 0x6031u: return &g_ProfileT6031;
+    case 0x6034u: return &g_ProfileT6034;
+    case 0x8142u: return &g_ProfileT8142;
+    case 0x8152u: return &g_ProfileT8152;
+    default:      return NULL;
+    }
+}
 
 static NTSTATUS
 AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
 {
-    if ((!Dev->ProfilePinned && AneQueryJ804MediaCap()) || AneProf(Dev)->UseHandoff) {
-        PHYSICAL_ADDRESS hpa;
-        hpa.QuadPart = (LONGLONG)ANE_T8152_HANDOFF_PA;
-        PVOID hva = MmMapIoSpace(hpa, ANE_T8152_HANDOFF_SIZE, MmCached);
-        if (!hva) {
-            Dev->FailStep = 9u;
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        ANE_J804_HANDOFF ho;
-        RtlCopyMemory(&ho, hva, sizeof(ho));
-        MmUnmapIoSpace(hva, ANE_T8152_HANDOFF_SIZE);
-        if (ho.Magic == ANE_T8152_HANDOFF_MAGIC && ho.Version == 1u &&
-            ho.TextPhys != 0ULL && ho.TextSize != 0u &&
-            ho.DataPhys != 0ULL && ho.DataSize != 0u) {
-            Dev->Profile = &g_ProfileT8152;
-            Dev->ProfilePinned = TRUE;
-            RtlZeroMemory(&Dev->Adt, sizeof(Dev->Adt));
-            Dev->Adt.Valid = 1u;
-            Dev->Adt.AdtPhys = ANE_T8152_HANDOFF_PA;
-            Dev->Adt.AneFound = 1u;
-            Dev->Adt.AneType = ho.AneType ? ho.AneType : 0x310u;
-            Dev->Adt.AneText.Phys = ho.TextPhys;
-            Dev->Adt.AneText.Remap = ho.TextIova;
-            Dev->Adt.AneText.Iova = ho.TextIova;
-            Dev->Adt.AneText.Size = ho.TextSize;
-            Dev->Adt.AneData.Phys = ho.DataPhys;
-            Dev->Adt.AneData.Remap = ho.DataIova;
-            Dev->Adt.AneData.Iova = ho.DataIova;
-            Dev->Adt.AneData.Size = ho.DataSize;
-            uint32_t nd = (ho.DapfCount <= APPLE_ADT_MAX_DAPF_RANGES) ? ho.DapfCount : APPLE_ADT_MAX_DAPF_RANGES;
-            Dev->Adt.AneDapfCount = nd;
-            for (uint32_t i = 0; i < nd; ++i) {
-                Dev->Adt.AneDapf[i].Start = ho.Dapf[i].Start;
-                Dev->Adt.AneDapf[i].End = ho.Dapf[i].End;
-            }
-            return STATUS_SUCCESS;
-        }
-        if (AneProf(Dev)->UseHandoff) {
-            Dev->FailStep = 10u;
-            return STATUS_NOT_FOUND;
-        }
-    }
+    APPLE_ADT_WIN_MAP probe;
+    APPLE_ADT_WIN_MAP full;
 
-    uint32_t mapBytes = AneProf(Dev)->AdtMapBytes;
-    PHYSICAL_ADDRESS pa;
-    pa.QuadPart = (LONGLONG)APPLE_ADT_AURA_EL2_PA;
-    PVOID va = MmMapIoSpace(pa, mapBytes, MmCached);
-    if (!va) {
+    /* Probe prefix first to classify chipId before choosing full ADT map size. */
+    if (!AppleAdtWinMapProbe(&probe)) {
+        uint32_t fallbackSoc = AppleAneAdtResolveProfileSoc(0, 0u, 0u, Dev->EnginePhys);
+        Dev->Profile = AneLookupProfileBySoc(fallbackSoc);
+        if (Dev->Profile == NULL) {
+            Dev->FailStep = 10u;
+            return STATUS_NOT_SUPPORTED;
+        }
         Dev->FailStep = 9u;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    int ok = AppleAdtParseBuffer((const uint8_t *)va, mapBytes,
-                                 APPLE_ADT_AURA_EL2_PA, &Dev->Adt);
-    MmUnmapIoSpace(va, mapBytes);
+    uint32_t detectedChip = probe.ChipId;
+    AppleAdtWinUnmap(&probe);
+
+    uint32_t hintChip = detectedChip ? detectedChip : AppleAneAdtLegacySocFromEngineBase(Dev->EnginePhys);
+    if (!AppleAdtWinMapForChip(hintChip, &full)) {
+        uint32_t fallbackSoc = AppleAneAdtResolveProfileSoc(
+            detectedChip != 0u ? 1 : 0, detectedChip, 0u, Dev->EnginePhys);
+        Dev->Profile = AneLookupProfileBySoc(fallbackSoc);
+        if (Dev->Profile == NULL) {
+            Dev->FailStep = 10u;
+            return STATUS_NOT_SUPPORTED;
+        }
+        Dev->FailStep = 9u;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (detectedChip == 0u)
+        detectedChip = AppleAdtDetectChipId(full.Bytes, full.Size);
+    int ok = AppleAdtParseBuffer(full.Bytes, full.Size, full.PhysAddr, &Dev->Adt);
+    APPLE_ANE_ADT_MMIO adtMmio;
+    RtlZeroMemory(&adtMmio, sizeof(adtMmio));
+    (void)AppleAneAdtQueryMmio(full.Bytes, full.Size, &adtMmio);
+    AppleAdtWinUnmap(&full);
+
+    Dev->DetectedSocId = detectedChip ? detectedChip : adtMmio.ChipId;
+
     if (ok && Dev->Adt.AneFound) {
-        if (!Dev->ProfilePinned && Dev->Adt.AneType == 0xe0u)
-            Dev->Profile = &g_ProfileT6031;
+        uint32_t aneType = Dev->Adt.AneType ? Dev->Adt.AneType : adtMmio.AneType;
+        uint32_t matchedSoc = (Dev->DetectedSocId != 0u || aneType != 0u)
+            ? AppleAneAdtSelectSupportedSoc(Dev->DetectedSocId, aneType)
+            : AppleAneAdtResolveProfileSoc(0, 0u, 0u, Dev->EnginePhys);
+
+        Dev->Profile = AneLookupProfileBySoc(matchedSoc);
+        if (Dev->Profile == NULL) {
+            Dev->FailStep = 10u;
+            return STATUS_NOT_SUPPORTED;
+        }
+
+        /* Prefer live ADT MMIO/PMGR discovery FIRST across all SoCs, keeping
+         * _CRS windows only when live ADT did not report a corresponding range. */
+        if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_ENGINE) != 0u &&
+            adtMmio.EnginePa != 0ULL) {
+            Dev->EnginePhys = adtMmio.EnginePa;
+            if (adtMmio.EngineSize >= Dev->Profile->EngineMapSize &&
+                adtMmio.EngineSize <= 0x4000000ULL)
+                Dev->EngineMapSize = (uint32_t)adtMmio.EngineSize;
+        }
+        if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_DARTS) != 0u &&
+            adtMmio.DartCount >= Dev->Profile->DartCount) {
+            for (uint32_t d = 0u; d < Dev->Profile->DartCount && d < ANE_DART_MAX_COUNT; ++d) {
+                Dev->DartPhys[d] = adtMmio.DartPa[d];
+            }
+        }
+        if (Dev->Profile->UsePmgr2Psd) {
+            if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_POSTMBOX) != 0u &&
+                adtMmio.PostOfficeMboxPa != 0ULL) {
+                Dev->PostMboxPhys = adtMmio.PostOfficeMboxPa;
+                Dev->PostMboxMapSize = ANE_T8152_POSTMBOX_MIN_SIZE;
+            }
+            if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_PSD) != 0u &&
+                adtMmio.PsdPa != 0ULL) {
+                Dev->PsdPhys = adtMmio.PsdPa;
+                Dev->PsdMapSize = 0x4000u;
+            }
+            if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_PMGR0) != 0u &&
+                adtMmio.Pmgr0Pa != 0ULL) {
+                Dev->PmgrPhys = adtMmio.Pmgr0Pa;
+                Dev->PmgrMapSize = 0x4000u;
+            }
+            if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_PMGR_SUB) != 0u &&
+                adtMmio.PmgrSubPa != 0ULL) {
+                Dev->PmgrSubPhys = adtMmio.PmgrSubPa;
+                Dev->PmgrSubMapSize = 0x4000u;
+            }
+        } else {
+            if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_PMGR) != 0u &&
+                !adtMmio.PmgrIsPmgr2 && adtMmio.PmgrPa != 0ULL) {
+                Dev->PmgrPhys = adtMmio.PmgrPa;
+                Dev->PmgrMapSize = Dev->Profile->PmgrMapSize;
+            }
+        }
         return STATUS_SUCCESS;
     }
     Dev->FailStep = 10u;
@@ -2825,14 +3617,14 @@ AneSnapshotPreloadedFw(_Inout_ ANE_DEVICE_STATE *Dev)
     }
 
     PHYSICAL_ADDRESS pa;
-    if (!prof->UseHandoff) {
+    if (!prof->DirectTextMap) {
         Dev->PristineText = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, textSz, ANE_POOL_TAG);
         if (!Dev->PristineText) {
             Dev->FailStep = 12u;
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         pa.QuadPart = (LONGLONG)textPa;
-        PVOID tva = MmMapIoSpace(pa, textSz, MmCached);
+        PVOID tva = MmMapIoSpaceEx(pa, textSz, PAGE_READONLY);
         if (!tva) {
             Dev->FailStep = 13u;
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -2849,7 +3641,7 @@ AneSnapshotPreloadedFw(_Inout_ ANE_DEVICE_STATE *Dev)
     }
 
     pa.QuadPart = (LONGLONG)dataPa;
-    PVOID dva = MmMapIoSpace(pa, dataSz, MmCached);
+    PVOID dva = MmMapIoSpaceEx(pa, dataSz, PAGE_READONLY);
     if (!dva) {
         Dev->FailStep = 14u;
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2898,8 +3690,8 @@ AneInitDartAndMappings(_Inout_ ANE_DEVICE_STATE *Dev)
     }
     const ANE_SOC_PROFILE *prof = AneProf(Dev);
     NTSTATUS st;
-    if (prof->UseHandoff) {
-        /* __TEXT is denied from Stage-2 on T8152; map iBoot's physical __TEXT directly RO in DART. */
+    if (prof->DirectTextMap) {
+        /* __TEXT is Stage-2 denied on T8152; map iBoot's physical __TEXT directly RO in DART. */
         uint64_t textAligned = AneAlignUp64(Dev->PristineTextSize, ANE_PAGE_SIZE);
         RtlZeroMemory(&Dev->FwText, sizeof(Dev->FwText));
         st = AneDartMapRange(Dev, textIova, Dev->Adt.AneText.Phys, textAligned,
@@ -2956,22 +3748,90 @@ AneInitDartAndMappings(_Inout_ ANE_DEVICE_STATE *Dev)
     return STATUS_SUCCESS;
 }
 
+/*
+ * Stop the engine if it has power, then boot it again on the mappings it already
+ * has and give it back every loaded program. The engine may have lost all its
+ * registers since it was stopped (hibernation): power, DART, DAPF, RVBAR and the
+ * firmware's data are written as at the first start. Handles stay valid, the
+ * firmware's program and process IDs behind them change.
+ */
+static NTSTATUS
+AneRestartLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    uint32_t failStep = 0u;
+    NTSTATUS st = STATUS_SUCCESS;
+
+    if (!AneProf(Dev))
+        return STATUS_NOT_SUPPORTED;
+
+    Dev->IdleOff = FALSE;
+    if (Dev->Powered) {
+        st = AneCleanStop(Dev);
+        if (!NT_SUCCESS(st))
+            goto fail;
+        AneSleepUs(5000u);
+    }
+
+    for (uint32_t i = 0; i < ANE_MAX_PROGRAMS; ++i)
+        Dev->Programs[i].OnFirmware = FALSE;
+    Dev->SharedReady = 0u;
+    (void)InterlockedExchange(&Dev->LatchedIrqPending, 0);
+
+    st = AnePowerUp(Dev);
+    if (NT_SUCCESS(st))
+        st = AneDartAttachSid0(Dev);
+    if (NT_SUCCESS(st))
+        st = AneProgramDapf(Dev);
+    if (NT_SUCCESS(st))
+        st = AneBootAndStartup(Dev);
+    if (!NT_SUCCESS(st))
+        goto fail;
+
+    for (uint32_t i = 0; i < ANE_MAX_PROGRAMS; ++i) {
+        ANE_PROGRAM *prog = &Dev->Programs[i];
+        if (!prog->Active)
+            continue;
+        AneResetProgramRegions(prog);
+        st = AneStartProgramLocked(Dev, prog, &failStep);
+        if (!NT_SUCCESS(st)) {
+            /* It loaded before, so the firmware is not in the state we think it is. */
+            Dev->FailStep = failStep;
+            goto fail;
+        }
+    }
+    return STATUS_SUCCESS;
+
+fail:
+    Dev->LastError = (uint32_t)st;
+    Dev->Stage = ANE_STAGE_ERROR;
+    return st;
+}
+
 static NTSTATUS
 AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
 {
     if (TargetStage == 0u || TargetStage > ANE_STAGE_READY)
         TargetStage = ANE_STAGE_READY;
 
-    if (Dev->Stage == ANE_STAGE_READY)
+    if (Dev->Suspended)
+        return STATUS_DEVICE_NOT_READY;
+    if (Dev->Stage == ANE_STAGE_READY && !Dev->IdleOff)
         return STATUS_SUCCESS;
 
     NTSTATUS st = STATUS_SUCCESS;
     Dev->FailStep = 0u;
     Dev->LastError = 0u;
 
+    if (Dev->IdleOff)
+        return AneRestartLocked(Dev);
+
+    /* The mappings of an earlier start are still there: boot on them, do not make them again. */
+    if (Dev->Stage == ANE_STAGE_ERROR && Dev->Pool.Cpu)
+        return AneRestartLocked(Dev);
+
     /* Stage 1: ADT discovery at Aura's fixed ADT_EL2_42_BIT IPA (0x5300000000). */
     if (Dev->Stage < ANE_STAGE_ADT || Dev->Stage == ANE_STAGE_ERROR) {
-        if (!Dev->Adt.Valid) {
+        if (!Dev->Adt.Valid || !Dev->Profile) {
             st = AneDiscoverAdt(Dev);
             if (!NT_SUCCESS(st)) {
                 Dev->LastError = (uint32_t)st;
@@ -2979,6 +3839,12 @@ AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
                 return st;
             }
             const ANE_SOC_PROFILE *prof = AneProf(Dev);
+            if (!prof) {
+                Dev->FailStep = 10u;
+                Dev->LastError = (uint32_t)STATUS_NOT_SUPPORTED;
+                Dev->Stage = ANE_STAGE_ERROR;
+                return STATUS_NOT_SUPPORTED;
+            }
             if (Dev->Adt.AneDapfCount == prof->DefaultDapfCount &&
                 Dev->Adt.AneDapfCount <= APPLE_ADT_MAX_DAPF_RANGES) {
                 Dev->DapfCount = Dev->Adt.AneDapfCount;
@@ -3002,7 +3868,13 @@ AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
     /* Stage 2: Snapshot preloaded firmware, map MMIO apertures, power on. */
     if (Dev->Stage < ANE_STAGE_POWERED) {
         const ANE_SOC_PROFILE *prof = AneProf(Dev);
-        if ((!prof->UseHandoff && !Dev->PristineText) || !Dev->PristineData) {
+        if (!prof) {
+            Dev->FailStep = 10u;
+            Dev->LastError = (uint32_t)STATUS_NOT_SUPPORTED;
+            Dev->Stage = ANE_STAGE_ERROR;
+            return STATUS_NOT_SUPPORTED;
+        }
+        if ((!prof->DirectTextMap && !Dev->PristineText) || !Dev->PristineData) {
             st = AneSnapshotPreloadedFw(Dev);
             if (!NT_SUCCESS(st)) {
                 Dev->LastError = (uint32_t)st;
@@ -3013,35 +3885,76 @@ AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
 
         PHYSICAL_ADDRESS pa;
         if (!Dev->Pmgr) {
-            pa.QuadPart = (LONGLONG)prof->PmgrPhys;
-            Dev->Pmgr = (PUCHAR)MmMapIoSpace(pa, prof->PmgrMapSize, MmNonCached);
+            uint64_t pmgrPa = Dev->PmgrPhys ? Dev->PmgrPhys : prof->PmgrPhys;
+            uint32_t pmgrSz = Dev->PmgrMapSize ? Dev->PmgrMapSize : prof->PmgrMapSize;
+            if (pmgrPa != 0ULL && pmgrSz != 0u) {
+                pa.QuadPart = (LONGLONG)pmgrPa;
+                Dev->Pmgr = (PUCHAR)MmMapIoSpaceEx(pa, pmgrSz, PAGE_READWRITE | PAGE_NOCACHE);
+                if (Dev->Pmgr)
+                    Dev->PmgrMapSize = pmgrSz;
+            }
         }
         if (prof->UsePmgr2Psd) {
-            if (!Dev->Psd) {
-                pa.QuadPart = (LONGLONG)ANE_T8152_PSD_BASE_PHYS;
-                Dev->Psd = (PUCHAR)MmMapIoSpace(pa, 0x4000u, MmNonCached);
+            if (!Dev->Psd && Dev->PsdPhys != 0ULL) {
+                uint32_t psdSz = Dev->PsdMapSize ? Dev->PsdMapSize : 0x4000u;
+                pa.QuadPart = (LONGLONG)Dev->PsdPhys;
+                Dev->Psd = (PUCHAR)MmMapIoSpaceEx(pa, psdSz, PAGE_READWRITE | PAGE_NOCACHE);
+                if (Dev->Psd)
+                    Dev->PsdMapSize = psdSz;
             }
-            if (!Dev->PmgrSub) {
-                pa.QuadPart = (LONGLONG)ANE_T8152_PMGR_SUB_PHYS;
-                Dev->PmgrSub = (PUCHAR)MmMapIoSpace(pa, 0x4000u, MmNonCached);
+            if (!Dev->PmgrSub && Dev->PmgrSubPhys != 0ULL) {
+                uint32_t subSz = Dev->PmgrSubMapSize ? Dev->PmgrSubMapSize : 0x4000u;
+                pa.QuadPart = (LONGLONG)Dev->PmgrSubPhys;
+                Dev->PmgrSub = (PUCHAR)MmMapIoSpaceEx(pa, subSz, PAGE_READWRITE | PAGE_NOCACHE);
+                if (Dev->PmgrSub)
+                    Dev->PmgrSubMapSize = subSz;
             }
         }
-        if (prof->UsePostOfficeMbox && !Dev->PostMbox) {
-            pa.QuadPart = (LONGLONG)ANE_T8152_MBOX_ALIAS_PA;
-            Dev->PostMbox = (PUCHAR)MmMapIoSpace(pa, ANE_T8152_MBOX_ALIAS_SIZE, MmNonCached);
+        if (prof->UsePostOfficeMbox && !Dev->PostMbox && Dev->PostMboxPhys != 0ULL) {
+            uint32_t mboxSz = Dev->PostMboxMapSize ? Dev->PostMboxMapSize : ANE_T8152_POSTMBOX_MIN_SIZE;
+            pa.QuadPart = (LONGLONG)Dev->PostMboxPhys;
+            Dev->PostMbox = (PUCHAR)MmMapIoSpaceEx(pa, mboxSz, PAGE_READWRITE | PAGE_NOCACHE);
+            if (Dev->PostMbox)
+                Dev->PostMboxMapSize = mboxSz;
         }
         if (prof->HasPwgate && !Dev->PwgatePage) {
-            pa.QuadPart = (LONGLONG)(prof->PwgatePhys & ~0xfffULL);
-            Dev->PwgatePage = (PUCHAR)MmMapIoSpace(pa, ANE_PWGATE_MAP_SIZE, MmNonCached);
+            uint64_t pwgatePa = prof->PwgatePhys;
+            if (Dev->PmgrPhys != 0ULL && prof->PmgrPhys != 0ULL &&
+                prof->PwgatePhys >= prof->PmgrPhys) {
+                pwgatePa = Dev->PmgrPhys + (prof->PwgatePhys - prof->PmgrPhys);
+            }
+            pa.QuadPart = (LONGLONG)(pwgatePa & ~0xfffULL);
+            Dev->PwgatePage = (PUCHAR)MmMapIoSpaceEx(pa, ANE_PWGATE_MAP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
             if (Dev->PwgatePage)
-                Dev->Pwgate = Dev->PwgatePage + prof->PwgatePageOff;
+                Dev->Pwgate = Dev->PwgatePage + (uint32_t)(pwgatePa & 0xfffULL);
         }
         if (!Dev->Engine) {
-            pa.QuadPart = (LONGLONG)prof->EnginePhys;
-            Dev->Engine = (PUCHAR)MmMapIoSpace(pa, prof->EngineMapSize, MmNonCached);
-            if (Dev->Engine) {
-                for (uint32_t d = 0; d < prof->DartCount; ++d)
-                    Dev->Dart[d] = Dev->Engine + prof->DartOff[d];
+            uint64_t engPa = Dev->EnginePhys ? Dev->EnginePhys : prof->EnginePhys;
+            uint32_t engSz = Dev->EngineMapSize ? Dev->EngineMapSize : prof->EngineMapSize;
+            if (engPa != 0ULL && engSz != 0u) {
+                pa.QuadPart = (LONGLONG)engPa;
+                Dev->Engine = (PUCHAR)MmMapIoSpaceEx(pa, engSz, PAGE_READWRITE | PAGE_NOCACHE);
+                if (Dev->Engine) {
+                    Dev->EngineMapSize = engSz;
+                    for (uint32_t d = 0; d < prof->DartCount; ++d) {
+                        uint64_t dartPa = Dev->DartPhys[d];
+                        if (dartPa != 0ULL && dartPa >= engPa &&
+                            (dartPa - engPa) <= (uint64_t)engSz &&
+                            ((uint64_t)engSz - (dartPa - engPa)) >= 0x4000ULL) {
+                            Dev->Dart[d] = Dev->Engine + (dartPa - engPa);
+                            Dev->DartOwnedMap[d] = FALSE;
+                        } else if (dartPa != 0ULL) {
+                            PHYSICAL_ADDRESS dpa;
+                            dpa.QuadPart = (LONGLONG)dartPa;
+                            Dev->Dart[d] = (PUCHAR)MmMapIoSpaceEx(
+                                dpa, ANE_DART_MAP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+                            Dev->DartOwnedMap[d] = (Dev->Dart[d] != NULL) ? TRUE : FALSE;
+                        } else {
+                            Dev->Dart[d] = Dev->Engine + prof->DartOff[d];
+                            Dev->DartOwnedMap[d] = FALSE;
+                        }
+                    }
+                }
             }
         }
 
@@ -3101,53 +4014,29 @@ AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
 static NTSTATUS
 AnePowerCycleLocked(_Inout_ ANE_DEVICE_STATE *Dev)
 {
+    if (Dev->Suspended || !Dev->Pool.Cpu)
+        return STATUS_DEVICE_NOT_READY;
+
+    /*
+     * The ISP's firmware rings this engine's doorbell while its endpoint is
+     * set: a write to the powered-down block hangs the fabric. The peer has
+     * to detach first.
+     */
+    if (Dev->PeerOn)
+        return STATUS_DEVICE_BUSY;
+
     /* Unload any active programs first */
     for (uint32_t i = 0; i < ANE_MAX_PROGRAMS; ++i) {
         if (Dev->Programs[i].Active)
             (void)AneUnloadProgramLocked(Dev, i + 1u);
     }
-
-    NTSTATUS st = AneCleanStop(Dev);
-    if (!NT_SUCCESS(st)) {
-        Dev->LastError = (uint32_t)st;
-        return st;
-    }
-
-    AneSleepUs(5000u);
-
-    st = AnePowerUp(Dev);
-    if (!NT_SUCCESS(st)) {
-        Dev->LastError = (uint32_t)st;
-        Dev->Stage = ANE_STAGE_ERROR;
-        return st;
-    }
-
-    st = AneDartAttachSid0(Dev);
-    if (!NT_SUCCESS(st)) {
-        Dev->LastError = (uint32_t)st;
-        Dev->Stage = ANE_STAGE_ERROR;
-        return st;
-    }
-
-    st = AneProgramDapf(Dev);
-    if (!NT_SUCCESS(st)) {
-        Dev->LastError = (uint32_t)st;
-        Dev->Stage = ANE_STAGE_ERROR;
-        return st;
-    }
-
-    st = AneBootAndStartup(Dev);
-    if (!NT_SUCCESS(st)) {
-        Dev->LastError = (uint32_t)st;
-        Dev->Stage = ANE_STAGE_ERROR;
-        return st;
-    }
-    return STATUS_SUCCESS;
+    return AneRestartLocked(Dev);
 }
 
 static void
 AneCleanupHardware(_Inout_ ANE_DEVICE_STATE *Dev)
 {
+    AnePeerDetachLocked(Dev);
     for (uint32_t i = 0; i < ANE_MAX_PROGRAMS; ++i) {
         if (Dev->Programs[i].Active)
             (void)AneUnloadProgramLocked(Dev, i + 1u);
@@ -3182,14 +4071,29 @@ AneCleanupHardware(_Inout_ ANE_DEVICE_STATE *Dev)
     if (Dev->PristineText) { ExFreePoolWithTag(Dev->PristineText, ANE_POOL_TAG); Dev->PristineText = NULL; }
     if (Dev->PristineData) { ExFreePoolWithTag(Dev->PristineData, ANE_POOL_TAG); Dev->PristineData = NULL; }
 
-    for (uint32_t d = 0; d < ANE_DART_MAX_COUNT; ++d)
+    const ANE_SOC_PROFILE *prof = AneProf(Dev);
+    for (uint32_t d = 0; d < ANE_DART_MAX_COUNT; ++d) {
+        if (Dev->Dart[d] && Dev->DartOwnedMap[d])
+            MmUnmapIoSpace(Dev->Dart[d], ANE_DART_MAP_SIZE);
         Dev->Dart[d] = NULL;
-    if (Dev->Engine) { MmUnmapIoSpace(Dev->Engine, AneProf(Dev)->EngineMapSize); Dev->Engine = NULL; }
-    if (Dev->PostMbox) { MmUnmapIoSpace(Dev->PostMbox, ANE_T8152_MBOX_ALIAS_SIZE); Dev->PostMbox = NULL; }
-    if (Dev->PmgrSub) { MmUnmapIoSpace(Dev->PmgrSub, 0x4000u); Dev->PmgrSub = NULL; }
-    if (Dev->Psd) { MmUnmapIoSpace(Dev->Psd, 0x4000u); Dev->Psd = NULL; }
+        Dev->DartOwnedMap[d] = FALSE;
+    }
+    if (Dev->Engine) {
+        uint32_t engSz = Dev->EngineMapSize ? Dev->EngineMapSize : (prof ? prof->EngineMapSize : 0u);
+        if (engSz != 0u)
+            MmUnmapIoSpace(Dev->Engine, engSz);
+        Dev->Engine = NULL;
+    }
+    if (Dev->PostMbox) { MmUnmapIoSpace(Dev->PostMbox, Dev->PostMboxMapSize ? Dev->PostMboxMapSize : ANE_T8152_POSTMBOX_MIN_SIZE); Dev->PostMbox = NULL; }
+    if (Dev->PmgrSub) { MmUnmapIoSpace(Dev->PmgrSub, Dev->PmgrSubMapSize ? Dev->PmgrSubMapSize : 0x4000u); Dev->PmgrSub = NULL; }
+    if (Dev->Psd) { MmUnmapIoSpace(Dev->Psd, Dev->PsdMapSize ? Dev->PsdMapSize : 0x4000u); Dev->Psd = NULL; }
     if (Dev->PwgatePage) { MmUnmapIoSpace(Dev->PwgatePage, ANE_PWGATE_MAP_SIZE); Dev->PwgatePage = NULL; Dev->Pwgate = NULL; }
-    if (Dev->Pmgr) { MmUnmapIoSpace(Dev->Pmgr, AneProf(Dev)->PmgrMapSize); Dev->Pmgr = NULL; }
+    if (Dev->Pmgr) {
+        uint32_t pmgrSz = Dev->PmgrMapSize ? Dev->PmgrMapSize : (prof ? prof->PmgrMapSize : 0u);
+        if (pmgrSz != 0u)
+            MmUnmapIoSpace(Dev->Pmgr, pmgrSz);
+        Dev->Pmgr = NULL;
+    }
 }
 
 static void
@@ -3202,10 +4106,10 @@ AneFillCapsLocked(_Inout_ ANE_DEVICE_STATE *Dev, _Out_ ANE_CAPS_OUT *Out)
     Out->LastError = Dev->LastError;
     Out->FailStep = Dev->FailStep;
 
-    Out->SocId = prof->SocId;
-    Out->ChipFamily = prof->ChipFamily;
-    Out->AneType = Dev->Adt.AneType ? Dev->Adt.AneType : prof->AneType;
-    Out->HwxSubtype = prof->HwxSubtype;
+    Out->SocId = prof ? prof->SocId : Dev->DetectedSocId;
+    Out->ChipFamily = prof ? prof->ChipFamily : 0u;
+    Out->AneType = Dev->Adt.AneType ? Dev->Adt.AneType : (prof ? prof->AneType : 0u);
+    Out->HwxSubtype = prof ? prof->HwxSubtype : 0u;
 
     Out->ConfigTick = Dev->ConfigTick;
     Out->SharedAllocCount = Dev->SharedCount;
@@ -3217,7 +4121,7 @@ AneFillCapsLocked(_Inout_ ANE_DEVICE_STATE *Dev, _Out_ ANE_CAPS_OUT *Out)
         if (Dev->Programs[i].Active)
             Out->ActivePrograms++;
 
-    if (Dev->Pmgr) {
+    if (prof && Dev->Pmgr) {
         Out->PmgrSys = AneRd32(Dev->Pmgr, prof->PmgrSysOff);
         PUCHAR sub = prof->UsePmgr2Psd ? Dev->PmgrSub : Dev->Pmgr;
         if (sub) {
@@ -3225,11 +4129,11 @@ AneFillCapsLocked(_Inout_ ANE_DEVICE_STATE *Dev, _Out_ ANE_CAPS_OUT *Out)
             Out->PmgrSub = AneRd32(sub, prof->PmgrSubOff);
         }
     }
-    if (prof->HasPwgate && Dev->Pwgate && Dev->Pmgr && (Out->PmgrSys & 0xffu) == 0xffu) {
+    if (prof && prof->HasPwgate && Dev->Pwgate && Dev->Pmgr && (Out->PmgrSys & 0xffu) == 0xffu) {
         Out->PwgateReq = AneRd32(Dev->Pwgate, ANE_PWGATE_REQ_OFF);
         Out->PwgateAck = AneRd32(Dev->Pwgate, ANE_PWGATE_ACK_OFF);
     }
-    if (Dev->Engine && Dev->Powered) {
+    if (prof && Dev->Engine && Dev->Powered) {
         Out->WrapperStatus = AneRd32(Dev->Engine, prof->WrapperStatusOff);
         Out->Rvbar = AneRd64(Dev->Engine, ANE_RVBAR_OFF);
         if (prof->HasCe) {
@@ -3282,6 +4186,111 @@ AneFillCapsLocked(_Inout_ ANE_DEVICE_STATE *Dev, _Out_ ANE_CAPS_OUT *Out)
 
 #ifdef APPLE_ANE_MCDM
 
+/* --------------------------------------------------------- Idle Power-Off */
+
+/*
+ * The engine used to stay on from device start to D3. Modern Standby never sends
+ * D3, so ANE_SYS was still on when the SoC was told to sleep. Off after
+ * Profile->IdleOffMs without work, as Linux' autosuspend does; the next request
+ * boots it again and gives it back its programs.
+ */
+
+/* After work, a boot or a detach: the idle time starts now. */
+static void
+AneIdleStartLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    const ANE_SOC_PROFILE *prof = AneProf(Dev);
+    ULONGLONG before = Dev->IdleSince;
+
+    if (!prof || prof->IdleOffMs == 0u || !Dev->PeerPlumbed || !Dev->Powered)
+        return;
+    Dev->IdleSince = KeQueryInterruptTime();
+    /* A thread that already has a limit looks at the new time when it ends. */
+    if (before == 0ULL)
+        KeSetEvent(&Dev->PeerWake, IO_NO_INCREMENT, FALSE);
+}
+
+/* The time left as a relative timeout, 0 when it is over. FALSE: nothing is due. */
+static BOOLEAN
+AneIdleTimeout(_In_ const ANE_DEVICE_STATE *Dev, _Out_ LARGE_INTEGER *Timeout)
+{
+    const ANE_SOC_PROFILE *prof = AneProf(Dev);
+    ULONGLONG since = Dev->IdleSince;
+
+    Timeout->QuadPart = 0;
+    if (!prof || prof->IdleOffMs == 0u || since == 0ULL)
+        return FALSE;
+    ULONGLONG limit = (ULONGLONG)prof->IdleOffMs * 10000ULL;
+    ULONGLONG spent = KeQueryInterruptTime() - since;
+    if (spent < limit)
+        Timeout->QuadPart = -(LONGLONG)(limit - spent);
+    return TRUE;
+}
+
+static void
+AneIdlePowerOffLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    LARGE_INTEGER left;
+    BOOLEAN ready;
+
+    /* A peer's detach and a resume start the time again. */
+    if (!Dev->Powered || Dev->PeerOn || Dev->Suspended) {
+        Dev->IdleSince = 0ULL;
+        return;
+    }
+    if (!AneIdleTimeout(Dev, &left) || left.QuadPart != 0)
+        return;
+
+    ready = Dev->Stage == ANE_STAGE_READY && Dev->Booted;
+    (void)AneCleanStop(Dev);
+    for (uint32_t i = 0; i < ANE_MAX_PROGRAMS; ++i)
+        Dev->Programs[i].OnFirmware = FALSE;
+    Dev->IdleSince = 0ULL;
+    Dev->IdleOff = ready;
+    /* An engine that failed goes off as well, but only an init starts it again. */
+    if (!ready)
+        Dev->Stage = ANE_STAGE_ERROR;
+    Dev->IdleOffCount++;
+}
+
+/* Before anything that needs the engine. */
+static NTSTATUS
+AneWakeLocked(_Inout_ ANE_DEVICE_STATE *Dev)
+{
+    if (!Dev->IdleOff)
+        return STATUS_SUCCESS;
+    if (Dev->Suspended)
+        return STATUS_DEVICE_NOT_READY;
+    Dev->FailStep = 0u;
+    Dev->LastError = 0u;
+    return AneRestartLocked(Dev);
+}
+
+/*
+ * AppleCpuFreqPep starts with the boot drivers and never unloads, so what it hands out stays valid. Its
+ * answer to Attach is of no interest here: this driver never held a floor of its own.
+ */
+static APPLE_MEMORY_FLOOR_INTERFACE *
+AneFindFloor(VOID)
+{
+    APPLE_MEMORY_FLOOR_INTERFACE *floor = NULL;
+    PCALLBACK_OBJECT callback = NULL;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+
+    RtlInitUnicodeString(&name, APPLE_MEMORY_FLOOR_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&callback, &oa, FALSE, TRUE)))
+        return NULL;
+    ExNotifyCallback(callback, APPLE_MEMORY_FLOOR_HELLO, &floor);
+    ObDereferenceObject(callback);
+    if (floor == NULL || floor->Version != APPLE_MEMORY_FLOOR_VERSION ||
+        floor->Size < FIELD_OFFSET(APPLE_MEMORY_FLOOR_INTERFACE, GpuPowerCapMw))
+        return NULL;
+    (VOID)floor->Attach(AppleMemoryFloorAne);
+    return floor;
+}
+
 NTSTATUS
 AneHwCreate(_Out_ ANE_HW_HANDLE *OutHandle)
 {
@@ -3295,29 +4304,49 @@ AneHwCreate(_Out_ ANE_HW_HANDLE *OutHandle)
         return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(dev, sizeof(*dev));
     ExInitializeFastMutex(&dev->Lock);
-    dev->Profile = &g_ProfileT8142;
+    dev->Floor = AneFindFloor();
     *OutHandle = dev;
     return STATUS_SUCCESS;
 }
 
 VOID
-AneHwConfigureFromResources(_In_ ANE_HW_HANDLE Handle, _In_ uint64_t EnginePhysBase)
+AneHwConfigureFromResourcesEx(
+    _In_ ANE_HW_HANDLE Handle,
+    _In_reads_(WindowCount) const ANE_HW_MEM_WINDOW *Windows,
+    _In_ uint32_t WindowCount)
 {
     ANE_DEVICE_STATE *dev = Handle;
-    if (!dev)
+    if (!dev || !Windows || WindowCount == 0u)
         return;
     ExAcquireFastMutex(&dev->Lock);
-    if (EnginePhysBase == ANE_T6031_ENGINE_BASE_PHYS) {
-        dev->Profile = &g_ProfileT6031;
-        dev->ProfilePinned = TRUE;
-    } else if (EnginePhysBase == ANE_ENGINE_BASE_PHYS) {
-        dev->Profile = &g_ProfileT8142;
-        dev->ProfilePinned = TRUE;
-    } else if (EnginePhysBase == ANE_T8152_ENGINE_BASE_PHYS) {
-        dev->Profile = &g_ProfileT8152;
-        dev->ProfilePinned = TRUE;
+    for (uint32_t i = 0u; i < WindowCount; ++i) {
+        uint64_t base = Windows[i].Base;
+        uint32_t len = Windows[i].Length;
+        if (base == 0ULL || len == 0u)
+            continue;
+        if (len >= 0x1000000u && dev->EnginePhys == 0ULL) {
+            /* Record _CRS engine window only; SoC profile selection happens
+             * ADT-first in AneDiscoverAdt() with legacy _CRS fallback only
+             * when live ADT is unavailable. */
+            dev->EnginePhys = base;
+            dev->EngineMapSize = len;
+        } else if (len >= ANE_T8152_POSTMBOX_MIN_SIZE && len <= 0x100u &&
+                   ((base | (uint64_t)len) & 0x7fu) == 0ULL &&
+                   dev->PostMboxPhys == 0ULL) {
+            dev->PostMboxPhys = base;
+            dev->PostMboxMapSize = len;
+        }
     }
     ExReleaseFastMutex(&dev->Lock);
+}
+
+VOID
+AneHwConfigureFromResources(_In_ ANE_HW_HANDLE Handle, _In_ uint64_t EnginePhysBase)
+{
+    ANE_HW_MEM_WINDOW win;
+    win.Base = EnginePhysBase;
+    win.Length = ANE_ENGINE_MAP_SIZE;
+    AneHwConfigureFromResourcesEx(Handle, &win, 1u);
 }
 
 VOID
@@ -3327,8 +4356,13 @@ AneHwGetVersionStrings(
     _Out_ const WCHAR **OutArch)
 {
     const ANE_SOC_PROFILE *prof = AneProf(Handle);
-    *OutBios = prof->BiosStr;
-    *OutArch = prof->ArchStr;
+    if (prof) {
+        *OutBios = prof->BiosStr;
+        *OutArch = prof->ArchStr;
+    } else {
+        *OutBios = L"Apple ANE RTKit";
+        *OutArch = L"Apple Neural Engine";
+    }
 }
 
 VOID
@@ -3350,7 +4384,80 @@ AneHwInit(_In_ ANE_HW_HANDLE Handle, _In_ uint32_t TargetStage)
     if (!dev)
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&dev->Lock);
+    InterlockedExchange(&dev->Stopping, 0);
     NTSTATUS st = AneInitHardwareStaged(dev, TargetStage);
+    AneIdleStartLocked(dev);
+    ExReleaseFastMutex(&dev->Lock);
+    return st;
+}
+
+VOID
+AneHwRequestStop(_In_opt_ ANE_HW_HANDLE Handle)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    if (dev)
+        InterlockedExchange(&dev->Stopping, 1);
+}
+
+/*
+ * D3: stop the firmware and power the engine off. Mappings and programs stay.
+ * The ISP has to let go of its endpoint first, while the engine still answers:
+ * its firmware rings this engine's doorbell as long as the endpoint is set, and
+ * a write to the powered-down block hangs the fabric. It attaches again at the
+ * next stream start after D0.
+ */
+VOID
+AneHwSuspend(_In_ ANE_HW_HANDLE Handle)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    PAPPLE_ANE_PEER_REVOKE revoke;
+    PVOID ctx;
+
+    if (!dev)
+        return;
+    ExAcquireFastMutex(&dev->Lock);
+    if (dev->Suspended) {
+        ExReleaseFastMutex(&dev->Lock);
+        return;
+    }
+    dev->Suspended = TRUE;      /* refuses a new attach from here on */
+    revoke = dev->PeerRevoke;
+    ctx = dev->PeerRevokeContext;
+    ExReleaseFastMutex(&dev->Lock);
+
+    /* PASSIVE_LEVEL, no lock held: the peer detaches from inside this call. */
+    if (revoke)
+        revoke(ctx);
+
+    ExAcquireFastMutex(&dev->Lock);
+    AnePeerDetachLocked(dev);
+    dev->ResumeToReady = (dev->Stage == ANE_STAGE_READY);
+    if (dev->Powered) {
+        (void)AneCleanStop(dev);
+        /* Not READY, so nothing is loaded or executed; a later start boots again. */
+        dev->Stage = ANE_STAGE_ERROR;
+    }
+    ExReleaseFastMutex(&dev->Lock);
+}
+
+/* D0 after AneHwSuspend(). An engine that was off before, also for idleness, stays off. */
+NTSTATUS
+AneHwResume(_In_ ANE_HW_HANDLE Handle)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    NTSTATUS st = STATUS_SUCCESS;
+    if (!dev)
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&dev->Lock);
+    if (dev->Suspended) {
+        dev->Suspended = FALSE;
+        if (dev->ResumeToReady && !dev->IdleOff) {
+            dev->FailStep = 0u;
+            dev->LastError = 0u;
+            st = AneRestartLocked(dev);
+            AneIdleStartLocked(dev);
+        }
+    }
     ExReleaseFastMutex(&dev->Lock);
     return st;
 }
@@ -3394,9 +4501,12 @@ AneHwDispatch(
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
             ANE_LOAD_PROGRAM_OUT outRes;
+            /* If this fails the load refuses, with its own fail step. */
+            (void)AneWakeLocked(dev);
             status = AneLoadProgramLocked(dev, (const ANE_LOAD_PROGRAM_IN *)InBuf, InLen, &outRes);
             RtlCopyMemory(OutBuf, &outRes, sizeof(outRes));
             written = sizeof(outRes);
+            AneIdleStartLocked(dev);
         }
         break;
 
@@ -3406,8 +4516,10 @@ AneHwDispatch(
             OutLen < sizeof(ANE_EXECUTE_OUT)) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
-            status = AneExecuteLocked(dev, (const ANE_EXECUTE_IN *)InBuf, InLen,
-                                      (ANE_EXECUTE_OUT *)OutBuf, OutLen, &written);
+            (void)AneWakeLocked(dev);
+            status = AneExecuteReportedLocked(dev, (const ANE_EXECUTE_IN *)InBuf, InLen,
+                                              (ANE_EXECUTE_OUT *)OutBuf, OutLen, &written);
+            AneIdleStartLocked(dev);
         }
         break;
 
@@ -3422,6 +4534,7 @@ AneHwDispatch(
 
     case IOCTL_ANE_POWER_CYCLE:
         status = AnePowerCycleLocked(dev);
+        AneIdleStartLocked(dev);
         if (OutBuf && OutLen >= sizeof(ANE_CAPS_OUT)) {
             AneFillCapsLocked(dev, (ANE_CAPS_OUT *)OutBuf);
             written = sizeof(ANE_CAPS_OUT);
@@ -3433,6 +4546,7 @@ AneHwDispatch(
         if (InBuf && InLen >= sizeof(ANE_INIT_IN))
             target = ((const ANE_INIT_IN *)InBuf)->TargetStage;
         status = AneInitHardwareStaged(dev, target);
+        AneIdleStartLocked(dev);
         if (OutBuf && OutLen >= sizeof(ANE_CAPS_OUT)) {
             AneFillCapsLocked(dev, (ANE_CAPS_OUT *)OutBuf);
             written = sizeof(ANE_CAPS_OUT);
@@ -3495,13 +4609,23 @@ AneHwExecuteExisting(
 
     NTSTATUS st = STATUS_SUCCESS;
     ExAcquireFastMutex(&dev->Lock);
+    if (InterlockedCompareExchange(&dev->Stopping, 0, 0) != 0) {
+        ExReleaseFastMutex(&dev->Lock);
+        return STATUS_CANCELLED;
+    }
+    (void)AneWakeLocked(dev);
     for (uint32_t i = 0; i < RepeatCount; ++i) {
+        if (InterlockedCompareExchange(&dev->Stopping, 0, 0) != 0) {
+            st = STATUS_CANCELLED;
+            break;
+        }
         ANE_EXECUTE_OUT out;
         uint32_t written = 0u;
-        st = AneExecuteLocked(dev, &in, sizeof(in), &out, sizeof(out), &written);
+        st = AneExecuteReportedLocked(dev, &in, sizeof(in), &out, sizeof(out), &written);
         if (!NT_SUCCESS(st) || out.EventState != 1u)
             break;
     }
+    AneIdleStartLocked(dev);
     ExReleaseFastMutex(&dev->Lock);
     return st;
 }
@@ -3525,13 +4649,312 @@ AneHwQueryStats(
     if (SharedBytes) *SharedBytes = dev->SharedBytes;
 }
 
+/* --------------------------------------------------------- ISP Peer Interface (MCDM) */
+
+static NTSTATUS
+AnePeerIfAttach(_In_ PVOID EngineContext, _In_ const APPLE_ANE_PEER *Peer,
+                _Out_ ULONGLONG *Doorbell, _Out_ ULONG *DoorbellValue,
+                _Out_opt_ APPLE_ANE_PEER_ATTACH_INFO *Info)
+{
+    ANE_DEVICE_STATE *dev = (ANE_DEVICE_STATE *)EngineContext;
+    uint64_t db = 0ULL;
+    uint32_t dbv = 0u;
+
+    PAGED_CODE();
+    *Doorbell = 0ULL;
+    *DoorbellValue = 0u;
+    if (!dev)
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&dev->Lock);
+    NTSTATUS st = dev->PeerStopping ? STATUS_DEVICE_REMOVED :
+                  dev->Suspended ? STATUS_DEVICE_NOT_READY :
+                  AneWakeLocked(dev);
+    if (NT_SUCCESS(st))
+        st = AnePeerAttachLocked(dev, Peer, &db, &dbv, Info);
+    AneIdleStartLocked(dev);
+    if (NT_SUCCESS(st)) {
+        dev->PeerRevoke = Peer->Revoke;
+        dev->PeerRevokeContext = Peer->Context;
+    }
+    ExReleaseFastMutex(&dev->Lock);
+    if (NT_SUCCESS(st)) {
+        *Doorbell = db;
+        *DoorbellValue = dbv;
+        KeSetEvent(&dev->PeerWake, IO_NO_INCREMENT, FALSE);
+    }
+    return st;
+}
+
+static VOID
+AnePeerIfDetach(_In_ PVOID EngineContext)
+{
+    ANE_DEVICE_STATE *dev = (ANE_DEVICE_STATE *)EngineContext;
+
+    PAGED_CODE();
+    if (!dev)
+        return;
+    ExAcquireFastMutex(&dev->Lock);
+    dev->PeerRevoke = NULL;
+    dev->PeerRevokeContext = NULL;
+    AnePeerDetachLocked(dev);
+    AneIdleStartLocked(dev);
+    ExReleaseFastMutex(&dev->Lock);
+}
+
+static VOID
+AnePeerIfDereference(_In_ PVOID EngineContext)
+{
+    ANE_DEVICE_STATE *dev = (ANE_DEVICE_STATE *)EngineContext;
+    KIRQL irql;
+
+    if (!dev)
+        return;
+    KeAcquireSpinLock(&dev->PeerRefLock, &irql);
+    if (dev->PeerRefs > 0 && --dev->PeerRefs == 0)
+        KeSetEvent(&dev->PeerRefsZero, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&dev->PeerRefLock, irql);
+}
+
+/* \Callback\AuroraAnePeerV1: Argument1 = APPLE_ANE_PEER_QUERY_CODE, Argument2 = the query. */
+static VOID
+AnePeerCallback(_In_opt_ PVOID CallbackContext, _In_opt_ PVOID Argument1,
+                _In_opt_ PVOID Argument2)
+{
+    ANE_DEVICE_STATE *dev = (ANE_DEVICE_STATE *)CallbackContext;
+    APPLE_ANE_PEER_QUERY *q = (APPLE_ANE_PEER_QUERY *)Argument2;
+    KIRQL irql;
+
+    if (!dev || Argument1 != APPLE_ANE_PEER_QUERY_CODE || !q ||
+        q->Size < sizeof(*q) || q->Version != APPLE_ANE_PEER_VERSION ||
+        q->Interface.Size != 0u)
+        return;
+    /* One engine answers; the first to take the reference wins. */
+    KeAcquireSpinLock(&dev->PeerRefLock, &irql);
+    if (!dev->PeerStopping && dev->Stage == ANE_STAGE_READY) {
+        if (dev->PeerRefs++ == 0)
+            KeClearEvent(&dev->PeerRefsZero);
+        q->Interface.Version = APPLE_ANE_PEER_VERSION;
+        q->Interface.EngineContext = dev;
+        q->Interface.Attach = AnePeerIfAttach;
+        q->Interface.Detach = AnePeerIfDetach;
+        q->Interface.Dereference = AnePeerIfDereference;
+        q->Interface.Size = sizeof(q->Interface);
+    }
+    KeReleaseSpinLock(&dev->PeerRefLock, irql);
+}
+
+/*
+ * Serve the firmware while the peer is attached: the ISP's work comes while
+ * no request of ours waits. Woken by the IRQ (DPC) and every 2 ms, since the
+ * IRQ line is not guaranteed to be connected. Without a peer there is only the
+ * idle power-off, one wait after the last work; with the engine off there is no
+ * timer, which would keep the SoC from sleeping in standby. Attach sets PeerWake
+ * once PeerOn is set.
+ */
+static VOID
+AnePeerThread(_In_ PVOID StartContext)
+{
+    ANE_DEVICE_STATE *dev = (ANE_DEVICE_STATE *)StartContext;
+    PVOID objs[2] = { &dev->PeerExit, &dev->PeerWake };
+
+    for (;;) {
+        LARGE_INTEGER timeout;
+        BOOLEAN limited = AneIdleTimeout(dev, &timeout);
+        if (dev->PeerOn) {
+            timeout.QuadPart = ANE_PEER_POLL_100NS;
+            limited = TRUE;
+        }
+        NTSTATUS wt = KeWaitForMultipleObjects(2u, objs, WaitAny, Executive, KernelMode,
+                                               FALSE, limited ? &timeout : NULL, NULL);
+        if (wt == STATUS_WAIT_0)
+            break;
+        ExAcquireFastMutex(&dev->Lock);
+        if (!dev->PeerOn)
+            AneIdlePowerOffLocked(dev);
+        if (dev->PeerOn) {
+            NTSTATUS st = AnePeerServiceLocked(dev);
+            if (!NT_SUCCESS(st)) {
+                dev->PeerErrors++;
+                dev->PeerLastError = (uint32_t)st;
+            }
+        }
+        ExReleaseFastMutex(&dev->Lock);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+NTSTATUS
+AneHwPeerStart(_In_ ANE_HW_HANDLE Handle)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    if (!dev)
+        return STATUS_INVALID_PARAMETER;
+    if (dev->PeerPlumbed)
+        return STATUS_SUCCESS;
+    const ANE_SOC_PROFILE *prof = AneProf(dev);
+    if (!prof || prof->PeerDoorbellOff == 0u)
+        return STATUS_NOT_SUPPORTED;
+
+    KeInitializeSpinLock(&dev->PeerRefLock);
+    KeInitializeEvent(&dev->PeerRefsZero, NotificationEvent, TRUE);
+    KeInitializeEvent(&dev->PeerWake, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&dev->PeerExit, NotificationEvent, FALSE);
+    dev->PeerRefs = 0;
+    dev->PeerStopping = FALSE;
+
+    HANDLE th = NULL;
+    NTSTATUS st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, AnePeerThread, dev);
+    if (!NT_SUCCESS(st))
+        return st;
+    st = ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                   (PVOID *)&dev->PeerThread, NULL);
+    ZwClose(th);
+    if (!NT_SUCCESS(st)) {
+        KeSetEvent(&dev->PeerExit, IO_NO_INCREMENT, FALSE);
+        return st;
+    }
+
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    RtlInitUnicodeString(&name, APPLE_ANE_PEER_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    st = ExCreateCallback(&dev->PeerCallbackObject, &oa, TRUE, TRUE);
+    if (NT_SUCCESS(st)) {
+        dev->PeerCallbackRegistration = ExRegisterCallback(dev->PeerCallbackObject,
+                                                           AnePeerCallback, dev);
+        if (!dev->PeerCallbackRegistration) {
+            ObDereferenceObject(dev->PeerCallbackObject);
+            dev->PeerCallbackObject = NULL;
+            st = STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    if (!NT_SUCCESS(st)) {
+        KeSetEvent(&dev->PeerExit, IO_NO_INCREMENT, FALSE);
+        KeWaitForSingleObject(dev->PeerThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(dev->PeerThread);
+        dev->PeerThread = NULL;
+        return st;
+    }
+    dev->PeerPlumbed = TRUE;
+    ExAcquireFastMutex(&dev->Lock);
+    AneIdleStartLocked(dev);        /* the boot was before this thread */
+    ExReleaseFastMutex(&dev->Lock);
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Before the engine stops: no new peers, ask an attached one to let go
+ * (Revoke: it unsets its own endpoint first, then detaches), wait for every
+ * reference, then detach whatever is still attached ourselves. A peer that
+ * the engine already dropped on its side is still asked: it holds a reference
+ * until it detaches.
+ */
+VOID
+AneHwPeerStop(_In_ ANE_HW_HANDLE Handle)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    KIRQL irql;
+
+    PAGED_CODE();
+    if (!dev || !dev->PeerPlumbed)
+        return;
+
+    KeAcquireSpinLock(&dev->PeerRefLock, &irql);
+    dev->PeerStopping = TRUE;
+    KeReleaseSpinLock(&dev->PeerRefLock, irql);
+    if (dev->PeerCallbackRegistration) {
+        ExUnregisterCallback(dev->PeerCallbackRegistration);
+        dev->PeerCallbackRegistration = NULL;
+    }
+
+    PAPPLE_ANE_PEER_REVOKE revoke = NULL;
+    PVOID ctx = NULL;
+    ExAcquireFastMutex(&dev->Lock);
+    revoke = dev->PeerRevoke;
+    ctx = dev->PeerRevokeContext;
+    ExReleaseFastMutex(&dev->Lock);
+    if (revoke)
+        revoke(ctx);
+
+    /*
+     * The state must outlive every reference: a peer that still holds one may
+     * call in. Past the grace period this is counted and the wait goes on;
+     * a stop that never ends is recoverable, a freed engine in use is not.
+     */
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = ANE_PEER_REF_WAIT_100NS;
+    if (KeWaitForSingleObject(&dev->PeerRefsZero, Executive, KernelMode, FALSE, &timeout) ==
+        STATUS_TIMEOUT) {
+        ExAcquireFastMutex(&dev->Lock);
+        dev->PeerErrors++;
+        dev->PeerLastError = (uint32_t)STATUS_TIMEOUT;
+        ExReleaseFastMutex(&dev->Lock);
+        (VOID)KeWaitForSingleObject(&dev->PeerRefsZero, Executive, KernelMode, FALSE, NULL);
+    }
+
+    ExAcquireFastMutex(&dev->Lock);
+    AnePeerDetachLocked(dev);
+    ExReleaseFastMutex(&dev->Lock);
+
+    KeSetEvent(&dev->PeerExit, IO_NO_INCREMENT, FALSE);
+    if (dev->PeerThread) {
+        KeWaitForSingleObject(dev->PeerThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(dev->PeerThread);
+        dev->PeerThread = NULL;
+    }
+    if (dev->PeerCallbackObject) {
+        ObDereferenceObject(dev->PeerCallbackObject);
+        dev->PeerCallbackObject = NULL;
+    }
+    dev->PeerPlumbed = FALSE;
+}
+
+/* DIRQL: whether the DPC should wake the peer service thread. */
+BOOLEAN
+AneHwPeerActive(_In_opt_ ANE_HW_HANDLE Handle)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    return dev && dev->PeerPlumbed && dev->PeerOn;
+}
+
+/* <= DISPATCH_LEVEL */
+VOID
+AneHwPeerKick(_In_opt_ ANE_HW_HANDLE Handle)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    if (dev && dev->PeerPlumbed && dev->PeerOn)
+        KeSetEvent(&dev->PeerWake, IO_NO_INCREMENT, FALSE);
+}
+
+VOID
+AneHwPeerStats(_In_ ANE_HW_HANDLE Handle, _Out_ ANE_HW_PEER_STATS *Out)
+{
+    ANE_DEVICE_STATE *dev = Handle;
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (!dev)
+        return;
+    ExAcquireFastMutex(&dev->Lock);
+    Out->PeerOn = dev->PeerOn ? 1u : 0u;
+    Out->McacheReady = dev->McacheReady ? 1u : 0u;
+    Out->McacheSize = dev->McacheSize;
+    Out->Errors = dev->PeerErrors;
+    Out->LastError = dev->PeerLastError;
+    Out->Mapped = (uint32_t)dev->PeerMapped;
+    Out->Unmapped = (uint32_t)dev->PeerUnmapped;
+    Out->Reports = (uint32_t)dev->PeerReports;
+    ExReleaseFastMutex(&dev->Lock);
+}
+
 BOOLEAN
 AneHwIsrAck(_In_opt_ ANE_HW_HANDLE Handle)
 {
     ANE_DEVICE_STATE *dev = Handle;
-    if (!dev || !dev->Engine || !dev->Powered)
+    if (!dev || !dev->Engine || InterlockedCompareExchange(&dev->IrqLive, 0, 0) == 0)
         return FALSE;
     const ANE_SOC_PROFILE *prof = AneProf(dev);
+    if (!prof)
+        return FALSE;
     uint32_t pending = AneRd32(dev->Engine, prof->IrqStatusOff);
     if (pending == 0u || (pending & ~0xffu) != 0u)
         return FALSE;
@@ -3624,8 +5047,8 @@ AneDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             } else {
                 RtlCopyMemory(inCopy, buf, inLen);
                 uint32_t written = 0u;
-                status = AneExecuteLocked(dev, (const ANE_EXECUTE_IN *)inCopy, inLen,
-                                          (ANE_EXECUTE_OUT *)buf, outLen, &written);
+                status = AneExecuteReportedLocked(dev, (const ANE_EXECUTE_IN *)inCopy, inLen,
+                                                  (ANE_EXECUTE_OUT *)buf, outLen, &written);
                 ExFreePoolWithTag(inCopy, ANE_POOL_TAG);
                 info = written;
             }

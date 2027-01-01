@@ -60,6 +60,10 @@ static const struct ntasi_smc_battery_key plan[] = {
     PLAN_KEY('A', 'C', '-', 'i', 2, false),
 };
 
+_Static_assert(sizeof(plan) / sizeof(plan[0]) <=
+                   NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS,
+               "width cache slot table smaller than battery poll plan");
+
 size_t ntasi_smc_battery_plan_count(void)
 {
     return sizeof(plan) / sizeof(plan[0]);
@@ -81,6 +85,24 @@ const struct ntasi_smc_battery_key *ntasi_smc_battery_plan_find(uint32_t key)
             return &plan[index];
     }
     return NULL;
+}
+
+bool ntasi_smc_battery_key_is_power_state(uint32_t key)
+{
+    switch (key) {
+    case SMC_KEY4('B', 'S', 'F', 'C'):
+    case SMC_KEY4('C', 'H', 'C', 'E'):
+    case SMC_KEY4('C', 'H', 'C', 'C'):
+    case SMC_KEY4('C', 'H', 'S', 'C'):
+    case SMC_KEY4('C', 'H', 'N', 'C'):
+    case SMC_KEY4('C', 'H', '0', 'R'):
+    case SMC_KEY4('C', 'H', 'I', 'S'):
+    case SMC_KEY4('A', 'C', 'S', 't'):
+    case SMC_KEY4('A', 'C', '-', 'i'):
+        return true;
+    default:
+        return false;
+    }
 }
 
 uint32_t ntasi_smc_battery_poll_interval_ms(
@@ -113,6 +135,25 @@ uint32_t ntasi_smc_battery_poll_interval_ms(
         return NTASI_SMC_BATTERY_POLL_ACTIVE_MS;
 
     return NTASI_SMC_BATTERY_POLL_IDLE_MS;
+}
+
+uint32_t ntasi_smc_battery_dark_interval_ms(
+    const struct ntasi_smc_battery_report *report, bool publishable)
+{
+    switch (ntasi_smc_battery_poll_interval_ms(report, publishable)) {
+    case NTASI_SMC_BATTERY_POLL_RETRY_MS:
+    case NTASI_SMC_BATTERY_POLL_LOW_MS:
+        return NTASI_SMC_BATTERY_POLL_IDLE_MS;
+    default:
+        return NTASI_SMC_BATTERY_POLL_DARK_MS;
+    }
+}
+
+uint32_t ntasi_smc_battery_stale_limit_ms(uint32_t interval_ms)
+{
+    if (interval_ms <= NTASI_SMC_BATTERY_POLL_IDLE_MS)
+        return NTASI_SMC_BATTERY_STALE_LIMIT_MS;
+    return interval_ms > UINT32_MAX / 3u ? UINT32_MAX : 3u * interval_ms;
 }
 
 static uint32_t abs_diff_u32(uint32_t a, uint32_t b)
@@ -225,4 +266,136 @@ void ntasi_smc_battery_poll_stats_record(
 
     if (entry->required)
         stats->required_missing++;
+}
+
+bool ntasi_smc_battery_status_is_key_not_found(int32_t status)
+{
+    return status == NTASI_SMC_BATTERY_STATUS_UNSUCCESSFUL ||
+           status == NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND ||
+           status == NTASI_SMC_BATTERY_STATUS_NOT_FOUND;
+}
+
+bool ntasi_smc_battery_read_status_invalidates_width(int32_t status)
+{
+    return status == NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_STATE ||
+           ntasi_smc_battery_status_is_key_not_found(status);
+}
+
+bool ntasi_smc_battery_link_record_call_status(uint32_t *consecutive_failures,
+                                               int32_t status)
+{
+    if (consecutive_failures == NULL)
+        return false;
+    if (status >= 0) {
+        *consecutive_failures = 0u;
+        return false;
+    }
+    if (ntasi_smc_battery_status_is_key_not_found(status))
+        return *consecutive_failures >= NTASI_SMC_BATTERY_LINK_REOPEN_FAILURES;
+    if (*consecutive_failures < UINT32_MAX)
+        (*consecutive_failures)++;
+    return *consecutive_failures >= NTASI_SMC_BATTERY_LINK_REOPEN_FAILURES;
+}
+
+void ntasi_smc_battery_width_cache_init(
+    struct ntasi_smc_battery_width_cache *cache)
+{
+    if (cache == NULL)
+        return;
+    memset(cache, 0, sizeof(*cache));
+}
+
+void ntasi_smc_battery_width_cache_invalidate(
+    struct ntasi_smc_battery_width_cache *cache)
+{
+    if (cache == NULL)
+        return;
+    memset(cache->slots, 0, sizeof(cache->slots));
+    cache->epoch_valid = false;
+}
+
+bool ntasi_smc_battery_width_cache_sync_epoch(
+    struct ntasi_smc_battery_width_cache *cache, uint32_t epoch)
+{
+    if (cache == NULL)
+        return false;
+    if (cache->epoch_valid && cache->epoch == epoch)
+        return false;
+    memset(cache->slots, 0, sizeof(cache->slots));
+    cache->epoch = epoch;
+    cache->epoch_valid = true;
+    return true;
+}
+
+enum ntasi_smc_battery_width_state ntasi_smc_battery_width_cache_get(
+    const struct ntasi_smc_battery_width_cache *cache, size_t index,
+    uint8_t *width_out)
+{
+    enum ntasi_smc_battery_width_state state;
+
+    if (width_out != NULL)
+        *width_out = 0u;
+    if (cache == NULL || !cache->epoch_valid ||
+        index >= NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS)
+        return NTASI_SMC_BATTERY_WIDTH_UNKNOWN;
+
+    state = (enum ntasi_smc_battery_width_state)cache->slots[index].state;
+    if (state == NTASI_SMC_BATTERY_WIDTH_KNOWN) {
+        if (cache->slots[index].width == 0u)
+            return NTASI_SMC_BATTERY_WIDTH_UNKNOWN;
+        if (width_out != NULL)
+            *width_out = cache->slots[index].width;
+        return NTASI_SMC_BATTERY_WIDTH_KNOWN;
+    }
+    if (state == NTASI_SMC_BATTERY_WIDTH_ABSENT)
+        return NTASI_SMC_BATTERY_WIDTH_ABSENT;
+    return NTASI_SMC_BATTERY_WIDTH_UNKNOWN;
+}
+
+void ntasi_smc_battery_width_cache_set_known(
+    struct ntasi_smc_battery_width_cache *cache, size_t index, uint8_t width)
+{
+    if (cache == NULL || !cache->epoch_valid ||
+        index >= NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS)
+        return;
+    if (width == 0u) {
+        cache->slots[index].state = (uint8_t)NTASI_SMC_BATTERY_WIDTH_UNKNOWN;
+        cache->slots[index].width = 0u;
+        return;
+    }
+    cache->slots[index].state = (uint8_t)NTASI_SMC_BATTERY_WIDTH_KNOWN;
+    cache->slots[index].width = width;
+}
+
+void ntasi_smc_battery_width_cache_set_absent(
+    struct ntasi_smc_battery_width_cache *cache, size_t index, bool required)
+{
+    if (cache == NULL || !cache->epoch_valid ||
+        index >= NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS || required)
+        return;
+    cache->slots[index].state = (uint8_t)NTASI_SMC_BATTERY_WIDTH_ABSENT;
+    cache->slots[index].width = 0u;
+}
+
+void ntasi_smc_battery_width_cache_clear_slot(
+    struct ntasi_smc_battery_width_cache *cache, size_t index)
+{
+    if (cache == NULL || index >= NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS)
+        return;
+    cache->slots[index].state = (uint8_t)NTASI_SMC_BATTERY_WIDTH_UNKNOWN;
+    cache->slots[index].width = 0u;
+}
+
+enum ntasi_smc_battery_fast_probe_action
+ntasi_smc_battery_fast_probe_slot_action(
+    enum ntasi_smc_battery_width_state width_state,
+    uint8_t cached_width,
+    const struct ntasi_smc_battery_key *entry)
+{
+    if (entry == NULL || !ntasi_smc_battery_key_is_power_state(entry->key))
+        return NTASI_SMC_BATTERY_FAST_PROBE_SKIP;
+    if (width_state != NTASI_SMC_BATTERY_WIDTH_KNOWN ||
+        cached_width != entry->size)
+        return NTASI_SMC_BATTERY_FAST_PROBE_SKIP;
+    return NTASI_SMC_BATTERY_FAST_PROBE_READ;
 }

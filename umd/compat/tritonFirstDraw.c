@@ -4,6 +4,7 @@
  * or stays silent; nothing in this file may block or crash the compositor.
  */
 #include <windows.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -16,13 +17,143 @@
 #include "tritonFdGate.h"
 #include "tritonFirstDraw.h"
 
-static const WCHAR *const g_fd_device_keys[] = {
-    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0",
-    L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\NTAS0024\\0",
-};
-#define FD_CLASS_ROOT L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+#define FD_DISPLAY_CLASS_PATH \
+    L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}"
 #define FD_ENV "HONEYKRISP_RT_DEVICE"
 #define FD_LINE_CAP 2000
+
+static int
+tritonFdWstrContainsCi(const WCHAR *haystack, const WCHAR *needle)
+{
+    size_t nlen;
+
+    if (haystack == NULL || needle == NULL || needle[0] == L'\0')
+        return 0;
+    nlen = wcslen(needle);
+    for (; *haystack != L'\0'; ++haystack) {
+        size_t i = 0;
+        while (i < nlen && haystack[i] != L'\0') {
+            WCHAR a = haystack[i];
+            WCHAR b = needle[i];
+            if (a >= L'A' && a <= L'Z') a = (WCHAR)(a + (L'a' - L'A'));
+            if (b >= L'A' && b <= L'Z') b = (WCHAR)(b + (L'a' - L'A'));
+            if (a != b)
+                break;
+            ++i;
+        }
+        if (i == nlen)
+            return 1;
+    }
+    return 0;
+}
+
+static int
+tritonFdKeyHasAnySwitch(HKEY sub)
+{
+    static const WCHAR *const kSwitches[] = {
+        L"AgxwFirstDrawUmd",
+        L"AgxwFirstDrawAll",
+        L"AgxwFirstDrawTest",
+    };
+    size_t i;
+
+    for (i = 0; i < ARRAYSIZE(kSwitches); ++i) {
+        DWORD val = 0u, type = REG_NONE, sz = sizeof(val);
+        if (RegGetValueW(sub, NULL, kSwitches[i], RRF_RT_REG_DWORD, &type,
+                         &val, &sz) == ERROR_SUCCESS &&
+            type == REG_DWORD && sz == sizeof(val) && val != 0u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Open the active Aurora display adapter software key dynamically across all
+ * unified M1-M6 ACPI HIDs (ACPI\AURA*, ACPI\NTAS0024) and Root\AppleAgxWddm.
+ * Priority: (1) Aurora device key with a non-zero AgxwFirstDraw* switch,
+ * (2) first Aurora device key, (3) any display class key with a switch. */
+static LONG
+tritonFdOpenDriverKey(HKEY *outKey)
+{
+    HKEY cls = NULL;
+    HKEY auroraFallback = NULL;
+    HKEY switchFallback = NULL;
+    DWORD idx;
+    LONG status;
+
+    *outKey = NULL;
+    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, FD_DISPLAY_CLASS_PATH, 0,
+                           KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, &cls);
+    if (status != ERROR_SUCCESS)
+        return status;
+
+    for (idx = 0; idx < 64u; ++idx) {
+        WCHAR subname[32];
+        DWORD sublen = (DWORD)ARRAYSIZE(subname);
+        HKEY sub = NULL;
+        WCHAR matchId[128];
+        DWORD msz = sizeof(matchId);
+        int isAurora = 0;
+        int hasSwitch;
+
+        if (RegEnumKeyExW(cls, idx, subname, &sublen, NULL, NULL, NULL,
+                          NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        if (sublen != 4u || subname[0] < L'0' || subname[0] > L'9' ||
+            subname[1] < L'0' || subname[1] > L'9' ||
+            subname[2] < L'0' || subname[2] > L'9' ||
+            subname[3] < L'0' || subname[3] > L'9') {
+            continue;
+        }
+        if (RegOpenKeyExW(cls, subname, 0, KEY_QUERY_VALUE, &sub) !=
+            ERROR_SUCCESS) {
+            continue;
+        }
+
+        memset(matchId, 0, sizeof(matchId));
+        if (RegGetValueW(sub, NULL, L"MatchingDeviceId", RRF_RT_REG_SZ, NULL,
+                         matchId, &msz) == ERROR_SUCCESS &&
+            (tritonFdWstrContainsCi(matchId, L"acpi\\aura") ||
+             tritonFdWstrContainsCi(matchId, L"acpi\\ntas0024") ||
+             tritonFdWstrContainsCi(matchId, L"root\\appleagxwddm"))) {
+            isAurora = 1;
+        }
+        hasSwitch = tritonFdKeyHasAnySwitch(sub);
+
+        if (isAurora && hasSwitch) {
+            if (auroraFallback != NULL)
+                RegCloseKey(auroraFallback);
+            if (switchFallback != NULL)
+                RegCloseKey(switchFallback);
+            RegCloseKey(cls);
+            *outKey = sub;
+            return ERROR_SUCCESS;
+        }
+        if (isAurora && auroraFallback == NULL) {
+            auroraFallback = sub;
+            continue;
+        }
+        if (hasSwitch && switchFallback == NULL) {
+            switchFallback = sub;
+            continue;
+        }
+        RegCloseKey(sub);
+    }
+
+    RegCloseKey(cls);
+    if (auroraFallback != NULL) {
+        if (switchFallback != NULL)
+            RegCloseKey(switchFallback);
+        *outKey = auroraFallback;
+        return ERROR_SUCCESS;
+    }
+    if (switchFallback != NULL) {
+        *outKey = switchFallback;
+        return ERROR_SUCCESS;
+    }
+    return ERROR_FILE_NOT_FOUND;
+}
 
 _Static_assert(TRITON_FD_MAGIC == AGXW_AGREE_SWITCH_ON,
                "the DLL's switch value is the agreement's");
@@ -44,6 +175,8 @@ static LONG g_fd_present_status = ERROR_FILE_NOT_FOUND;
 static WCHAR g_fd_log[MAX_PATH];         /* AgxwFirstDrawLog, empty = silent */
 static LONG g_fd_lines;
 static LONG g_fd_env_set;                /* this DLL set FD_ENV (tail SET) */
+static SRWLOCK g_fd_env_lock = SRWLOCK_INIT;
+static DWORD g_fd_shared_bgra_only;      /* AgxwSharedBgraOnly, 0 if absent */
 
 /* One admission switch: the input tritonFdGateDecide() takes. */
 static struct triton_fd_dword
@@ -57,43 +190,19 @@ tritonFdReadSwitch(HKEY key, const WCHAR *name, LONG *status, DWORD *raw)
     return tritonFdDwordRead(*status, type, size, value);
 }
 
-/* Read-only, local registry: the device's Driver value names its driver
- * (software) key under Control\Class. Run once per process, from
- * CreateDevice or a log call, never from DllMain. */
+/* Read-only, local registry: find the active Aurora display adapter software
+ * key under Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}. Run once
+ * per process, from CreateDevice or a log call, never from DllMain. */
 static BOOL CALLBACK
 tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
-    WCHAR driver[64], path[128];
     DWORD size;
-    HKEY key;
-    LONG status = ERROR_FILE_NOT_FOUND;
-    size_t i;
+    HKEY key = NULL;
+    LONG status;
 
     (void)once; (void)param; (void)ctx;
-    g_fd_step = "open Enum\\ACPI device key";
-    for (i = 0; i < ARRAYSIZE(g_fd_device_keys) && status != ERROR_SUCCESS; i++)
-        status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_fd_device_keys[i], 0,
-                               KEY_QUERY_VALUE, &key);
-    if (status == ERROR_SUCCESS) {
-        g_fd_step = "read Driver";
-        size = sizeof(driver);
-        status = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
-                              driver, &size);
-        RegCloseKey(key);
-    }
-    if (status == ERROR_SUCCESS &&
-        (driver[0] != L'{' || wcschr(driver, L'\\') == NULL ||
-         wcslen(FD_CLASS_ROOT) + wcslen(driver) >= ARRAYSIZE(path))) {
-        g_fd_step = "Driver value shape";
-        status = ERROR_BAD_FORMAT;
-    }
-    if (status == ERROR_SUCCESS) {
-        wcscpy(path, FD_CLASS_ROOT);
-        wcscat(path, driver);
-        g_fd_step = "open driver key";
-        status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE,
-                               &key);
-    }
+    g_fd_step = "open display class driver key";
+    status = tritonFdOpenDriverKey(&key);
     if (status == ERROR_SUCCESS) {
         size = sizeof(g_fd_log);
         if (RegGetValueW(key, NULL, L"AgxwFirstDrawLog", RRF_RT_REG_SZ, NULL,
@@ -114,10 +223,21 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
                                        &g_fd_test_status, &g_fd_test_raw);
         g_fd_all = tritonFdReadSwitch(key, L"AgxwFirstDrawAll",
                                       &g_fd_all_status, &g_fd_all_raw);
+        size = sizeof(g_fd_shared_bgra_only);
+        if (RegGetValueW(key, NULL, L"AgxwSharedBgraOnly", RRF_RT_REG_DWORD,
+                         NULL, &g_fd_shared_bgra_only, &size) != ERROR_SUCCESS)
+            g_fd_shared_bgra_only = 0u;
         RegCloseKey(key);
     }
     g_fd_status = status;
     return TRUE;
+}
+
+int
+tritonFdSharedBgraOnly(void)
+{
+    InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
+    return g_fd_shared_bgra_only == 1u;
 }
 
 void
@@ -335,9 +455,11 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
     for (DWORD i = 0; i < n; ++i)
         if (text[i] < ' ' || text[i] > '~')
             text[i] = '?';
-    /* The latch is per dwm.exe process (one dwm.exe per boot, every device for
-     * its life). If Windows unloads and reloads this DLL inside the same
-     * dwm.exe PID after a device teardown, keep the latch for its owner PID. */
+    /* The latch is per dwm.exe process, with bounded restart recovery if the
+     * previous dwm.exe exited (e.g. after a TDR or display reset). If Windows
+     * unloads and reloads this DLL inside the same dwm.exe PID, keep the latch
+     * for its owner PID. If the recorded PID has exited and restart count < 8,
+     * take over the latch so DWM recovers instead of looping on 0x889800b0. */
     {
         char own[32];
         int own_n = _snprintf_s(own, sizeof(own), _TRUNCATE,
@@ -349,17 +471,66 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
             return TRUE;
         }
     }
+    {
+        unsigned long old_pid = 0;
+        unsigned long restarts = 0;
+        BOOL holder_alive = TRUE;
+
+        if (strncmp(text, "pid ", 4) == 0) {
+            char *endp = NULL;
+            old_pid = strtoul(text + 4, &endp, 10);
+            if (endp != NULL) {
+                const char *rp = strstr(endp, "restarts ");
+                if (rp != NULL)
+                    restarts = strtoul(rp + 9, NULL, 10);
+            }
+        }
+        if (old_pid != 0 && old_pid != (unsigned long)GetCurrentProcessId()) {
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                    (DWORD)old_pid);
+            if (hp != NULL) {
+                DWORD exit_code = 0;
+                if (GetExitCodeProcess(hp, &exit_code) &&
+                    exit_code != STILL_ACTIVE)
+                    holder_alive = FALSE;
+                CloseHandle(hp);
+            } else if (GetLastError() == ERROR_INVALID_PARAMETER) {
+                holder_alive = FALSE;
+            }
+        }
+        if (!holder_alive && restarts < 8ul) {
+            HANDLE wf = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (wf != INVALID_HANDLE_VALUE) {
+                unsigned long next_restarts = restarts + 1ul;
+                GetSystemTime(&now);
+                n = (DWORD)_snprintf_s(
+                    text, sizeof(text), _TRUNCATE,
+                    "pid %lu restarts %lu since %04u-%02u-%02u %02u:%02u:%02uZ",
+                    GetCurrentProcessId(), next_restarts, now.wYear, now.wMonth,
+                    now.wDay, now.wHour, now.wMinute, now.wSecond);
+                if ((int)n > 0)
+                    (void)WriteFile(wf, text, n, &n, NULL);
+                CloseHandle(wf);
+                g_fd_latch_won = TRUE;
+                tritonFdLog("gate: latch recovered from dead pid %lu (%lu/8), "
+                            "marker %ls", old_pid, next_restarts, slash + 1);
+                return TRUE;
+            }
+        }
+    }
     FD_LATCH_WHY("gate: refuse, latch held by %s", n != 0u ? text : "pid ? since ?");
     return TRUE;
 }
 
 /* ---- the shared admit tail's environment views --------------------------
- * HONEYKRISP_RT_DEVICE=1 in both views, before the backend loads: the Win32
- * block (read by tritonBridgeRuntimeDeviceRequested and by DXVK) and the
- * shared UCRT table (read by a getenv() in the Vulkan driver, which chooses
- * its runtime-device bridge by it; SetEnvironmentVariable does not refresh
- * the table once it has been filled). tritonFdEnvApply() drives these; the
- * reads here are only that tail's read-back, never an admission input. */
+ * HONEYKRISP_RT_DEVICE=1 in the shared UCRT table only, before the backend
+ * loads: tritonBridgeRuntimeDeviceRequested and the Vulkan driver, which
+ * chooses its runtime-device bridge by it, read it with getenv(). It must not
+ * stay in the Win32 block: a child process inherits that, and a Vulkan game
+ * started from Explorer would then look for a bridge it does not have.
+ * tritonFdEnvApply() drives these; the reads here are only that tail's
+ * read-back, never an admission input. */
 struct fd_env_seen {
     char win32;   /* first character the Win32 block read, '-' if none */
     char crt[4];  /* what getenv returned, "-" if NULL */
@@ -371,22 +542,31 @@ tritonFdEnvReadsOne(void *ctx)
 {
     struct fd_env_seen *seen = ctx;
     char mode[2] = {0};
-    const char *crt = getenv(FD_ENV);
-    DWORD n = GetEnvironmentVariableA(FD_ENV, mode, (DWORD)sizeof(mode));
+    char crt[8] = {0};
+    size_t crt_len = 0u;
+    errno_t crt_err = getenv_s(&crt_len, crt, sizeof(crt), FD_ENV);
+    DWORD n;
 
+    SetLastError(ERROR_SUCCESS);
+    n = GetEnvironmentVariableA(FD_ENV, mode, (DWORD)sizeof(mode));
     seen->error = GetLastError();
-    seen->win32 = n == 1u ? mode[0] : '-';
+    seen->win32 = (n == 0u && seen->error == ERROR_ENVVAR_NOT_FOUND)
+        ? '-' : ((n >= 1u && n < (DWORD)sizeof(mode) && mode[0] != '\0')
+                 ? mode[0] : '?');
     (void)_snprintf_s(seen->crt, sizeof(seen->crt), _TRUNCATE, "%s",
-                      crt != NULL ? crt : "-");
-    return n == 1u && mode[0] == '1' && crt != NULL && strcmp(crt, "1") == 0;
+                      (crt_err == 0 && crt_len > 0u) ? crt
+                      : (crt_err == ERANGE ? "?" : "-"));
+    return n == 0u && seen->error == ERROR_ENVVAR_NOT_FOUND &&
+           crt_err == 0 && crt_len == 2u && strcmp(crt, "1") == 0;
 }
 
 static void
 tritonFdEnvSetOne(void *ctx)
 {
     (void)ctx;
-    (void)SetEnvironmentVariableA(FD_ENV, "1");
+    /* _putenv_s writes both views. */
     (void)_putenv_s(FD_ENV, "1");
+    (void)SetEnvironmentVariableA(FD_ENV, NULL);
 }
 
 static void
@@ -400,7 +580,10 @@ tritonFdEnvClear(void *ctx)
 void
 tritonFdBridgeOff(unsigned generation)
 {
+    AcquireSRWLockExclusive(&g_fd_env_lock);
     tritonFdEnvClear(NULL);
+    InterlockedExchange(&g_fd_env_set, 0);
+    ReleaseSRWLockExclusive(&g_fd_env_lock);
     tritonFdLog("gate: G%u adapter has no runtime-device bridge; %s cleared, "
                 "the backend opens its own device", generation, FD_ENV);
 }
@@ -497,21 +680,24 @@ tritonFirstDrawGate(void)
               AGXW_AGREE_GEARS_IMAGE;
     else
         who = "AgxwFirstDrawAll";
-    /* The tail shared by all admissions: FD_ENV=1 in both views, read back;
-     * written once per process. */
+    /* The tail shared by all admissions: FD_ENV=1 in the UCRT table, read
+     * back; written once per process. Serialized so concurrent CreateDevice
+     * threads cannot observe the brief Win32 entry created by _putenv_s
+     * before SetEnvironmentVariableA(FD_ENV, NULL) removes it. */
     memset(&seen, 0, sizeof(seen));
+    AcquireSRWLockExclusive(&g_fd_env_lock);
     env = tritonFdEnvApply(&ops, InterlockedCompareExchange(&g_fd_env_set,
                                                             0, 0) != 0);
+    InterlockedExchange(&g_fd_env_set, env == TRITON_FD_ENV_FAILED ? 0 : 1);
+    ReleaseSRWLockExclusive(&g_fd_env_lock);
     if (env == TRITON_FD_ENV_FAILED) {
-        InterlockedExchange(&g_fd_env_set, 0);
         tritonFdLog("gate: refuse, %s: environment set failed win32=%c crt=%s "
                     "error %lu; both views cleared", who,
                     seen.win32 ? seen.win32 : '-', seen.crt[0] ? seen.crt : "-",
                     seen.error);
         return 0;
     }
-    InterlockedExchange(&g_fd_env_set, 1);
-    tritonFdLog("gate: allow, driver key %s (switch 0x%08x); %s %s win32=1 "
+    tritonFdLog("gate: allow, driver key %s (switch 0x%08x); %s %s win32=- "
                 "crt=1", who, AGXW_AGREE_SWITCH_ON, FD_ENV,
                 env == TRITON_FD_ENV_KEPT ? "kept (set earlier by this DLL)"
                                           : "set");

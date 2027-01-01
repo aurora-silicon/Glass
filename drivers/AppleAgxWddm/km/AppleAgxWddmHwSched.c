@@ -134,14 +134,9 @@ NTSTATUS AgxwResetHwEngine(
 /* ---------------------------------------------------------------------------
  * Periodic frame notifications.
  *
- * These ask the display engine to raise an interrupt a fixed offset BEFORE
- * each VSync, so a compositor can be woken just in time to produce the next
- * frame.  This driver does not own that timer: VSync here is synthesised from
- * DCP's swap-completion callbacks (see AppleAgxWddmDisplay.c), and the offset
- * a caller asks for is measured against a real scanout clock we do not read.
- * Manufacturing an approximation would produce a notification that drifts
- * against the panel, which is worse than none -- the caller would schedule
- * work for a deadline that is not the panel's.
+ * DCP exposes completed swaps but no raster scanline counter or periodic
+ * hardware vblank edge; report STATUS_NOT_SUPPORTED so DWM uses standard
+ * D590-locked CRTC_VSYNC / MPO2 retirement pacing.
  * ------------------------------------------------------------------------- */
 
 _Use_decl_annotations_

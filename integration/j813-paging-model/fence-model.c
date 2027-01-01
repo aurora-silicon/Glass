@@ -67,6 +67,9 @@ static struct {
     struct { USHORT ddi, reason; LONG status; ULONG where; ULONGLONG detail; } j[FM_JOURNAL];
     unsigned nj;
     LONG64 qpc;
+    ULONGLONG elapsed;
+    unsigned heap_blocked, heap_waits;
+    BOOLEAN stop_on_wait, preempt_on_wait;
 } fm;
 
 static unsigned fm_find(UINT fence)
@@ -312,7 +315,11 @@ static PAGXW_FENCE_DEPENDENCY_SUBMIT AgxwSubmitFenceDependencyAllocate(PAGXW_CON
     return NULL;
 }
 static BOOLEAN AgxwSubmitFenceDependencyEnqueue(PAGXW_ADAPTER Adapter, PAGXW_FENCE_DEPENDENCY_SUBMIT Record,
-                                                BOOLEAN AtContextHead, BOOLEAN ReleaseActive)
+                                                BOOLEAN AtContextHead, BOOLEAN ReleaseActive
+#ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
+                                                , BOOLEAN Wake
+#endif
+                                                )
 {
     (void)Adapter;
     (void)Record;
@@ -321,6 +328,8 @@ static BOOLEAN AgxwSubmitFenceDependencyEnqueue(PAGXW_ADAPTER Adapter, PAGXW_FEN
     return FALSE;
 }
 static VOID AgxwSubmitFenceDependencyFree(PAGXW_FENCE_DEPENDENCY_SUBMIT Record) { (void)Record; }
+static unsigned fm_flip_wakes;
+VOID AgxwQueueDisplayFlipWorker(PAGXW_ADAPTER Adapter) { (void)Adapter; fm_flip_wakes++; }
 static int AgxwSubmitFenceDependencyEvaluate(PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit)
 {
     (void)Adapter;
@@ -377,6 +386,10 @@ BOOLEAN AgxwG17RenderVmWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t
     *TtbatPhysical = 0x10000u;
     return TRUE;
 }
+int agxw_profile_is_unified(const struct agxw_hardware_profile *profile)
+{
+    return profile != NULL && profile->id != AGXW_PROFILE_G14;
+}
 int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *profile,
                                          const struct agxw_submit_private *submit, uint32_t blob_size)
 {
@@ -426,11 +439,18 @@ NTSTATUS AgxwUnifiedNoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbu
 NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context, uint32_t VmId,
                                    const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                    const struct agxw_submit_private *Private, uint32_t PrivateBytes,
-                                   UINT SubmissionFenceId, BOOLEAN *ArmPoll)
+                                   UINT SubmissionFenceId, BOOLEAN *ArmPoll
+#if defined(HARNESS_SUBMIT_WAKE_TA) && HARNESS_SUBMIT_WAKE_TA
+                                   , BOOLEAN *WakeTaWatch
+#endif
+                                   )
 {
     NTSTATUS status;
 
     (void)Context;
+#if defined(HARNESS_SUBMIT_WAKE_TA) && HARNESS_SUBMIT_WAKE_TA
+    if (WakeTaWatch != NULL) *WakeTaWatch = FALSE;
+#endif
     *ArmPoll = FALSE;
     status = AgxwUnifiedNoProducerRefuse(Adapter, Cmdbuf, CmdbufSize, Private, PrivateBytes, SubmissionFenceId);
     if (!NT_SUCCESS(status))
@@ -444,32 +464,96 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     *ArmPoll = TRUE;
     return STATUS_SUCCESS;
 }
-/* Copied from Submit.c by run.py. */
-static NTSTATUS AgxwSubmitArgumentsValidate(PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit);
-static NTSTATUS AgxwSubmitG17Locked(PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
-                                    uint8_t *Cmdbuf, SIZE_T CmdbufCapacity, uint32_t *DiagVmId, BOOLEAN *ArmPoll);
-static NTSTATUS AgxwSubmitAdapterAdmitsLocked(PAGXW_ADAPTER Adapter);
+VOID AgxwG17ProbeSyncMessageLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+VOID AgxwG17DiagNoteSync(ULONG Stage) { (void)Stage; }
+BOOLEAN AgxwG17RenderHasLiveShadowSlabs(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
+NTSTATUS AgxwBeginAllocationShadowCopyEpochLocked(PAGXW_ADAPTER Adapter, uint64_t *EpochOut)
+{ (void)Adapter; if (EpochOut != NULL) *EpochOut = 1u; return STATUS_SUCCESS; }
+NTSTATUS AgxwEndAllocationShadowCopyEpochLocked(PAGXW_ADAPTER Adapter, uint64_t Epoch)
+{ (void)Adapter; (void)Epoch; return STATUS_SUCCESS; }
+NTSTATUS AgxwFlushShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; return STATUS_SUCCESS; }
+VOID AgxwDiscardShadowCopyInQueueLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t GpuVa, uint64_t Length)
+{ (void)Adapter; (void)VmId; (void)GpuVa; (void)Length; return STATUS_SUCCESS; }
+NTSTATUS AgxwVideoNodeSubmitLegacy(PAGXW_ADAPTER Adapter, CONST DXGKARG_SUBMITCOMMAND *Submit)
+{ (void)Adapter; (void)Submit; return STATUS_INVALID_PARAMETER; }
+NTSTATUS AgxwVideoNodeSubmitVirtual(PAGXW_ADAPTER Adapter, CONST DXGKARG_SUBMITCOMMANDVIRTUAL *Submit)
+{ (void)Adapter; (void)Submit; return STATUS_INVALID_PARAMETER; }
+UINT AgxwVideoNodeQueryCurrentFence(PAGXW_ADAPTER Adapter, UINT NodeOrdinal)
+{ (void)Adapter; (void)NodeOrdinal; return 0u; }
+
+#ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
+/* Advance virtual time by the requested relative wait, never wall time. */
+#define min(a, b) ((a) < (b) ? (a) : (b))
+enum { Executive, KernelMode };
+static ULONGLONG KeQueryInterruptTime(void) { return fm.elapsed; }
+static VOID AgxwSubmitDiagDdiFinish(
+    PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    uint32_t VmId, uint32_t OwnerPid, uint64_t PlanVa,
+    LONG Stage, NTSTATUS Status)
+{
+    (void)Adapter; (void)Submit; (void)VmId; (void)OwnerPid;
+    (void)PlanVa; (void)Stage; (void)Status;
+}
+static NTSTATUS KeWaitForSingleObject(LONG *event, int reason, int mode,
+                                      BOOLEAN alertable, LARGE_INTEGER *delay)
+{
+    if (event != &fm_adapter->PriorEventRetirementEvent || delay->QuadPart >= 0)
+        abort();
+    fm.elapsed += (ULONGLONG)-delay->QuadPart;
+    fm.heap_waits++;
+    if (fm.stop_on_wait)
+        fm_adapter->SubmitStopping = TRUE;
+    if (fm.preempt_on_wait)
+        fm.preempt_closed = TRUE;
+    return STATUS_TIMEOUT;
+}
+#endif
 
 /* The real AgxwSubmitCommandVirtualInner condensed to its G17 path: the
  * argument checks, the adapter gate (a poisoned adapter; the stop gate) under
  * DeviceLock, AgxwSubmitG17Locked, and the tail, which answers
  * STATUS_INVALID_PARAMETER for every failure. The scheduler and present
  * packets ahead of it always answer STATUS_SUCCESS and are not modelled. */
-static NTSTATUS AgxwSubmitCommandVirtualInner(CONST HANDLE hAdapter, CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
+static NTSTATUS AgxwSubmitCommandVirtualInner(CONST HANDLE hAdapter, CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand
+#if defined(HARNESS_NONBLOCKING_SHADOW_GATE) && HARNESS_NONBLOCKING_SHADOW_GATE
+                                              , BOOLEAN NonBlockingShadowGate
+#endif
+#ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
+                                              , BOOLEAN AllowTrim, AGXW_VM_HEAP_RELIEF *Relief
+#endif
+                                              )
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     uint8_t cmdbuf[256];
     uint32_t vm_id = UINT32_MAX;
     BOOLEAN arm_poll = FALSE;
+#if defined(HARNESS_SUBMIT_WAKE_TA) && HARNESS_SUBMIT_WAKE_TA
+    BOOLEAN wake_ta = FALSE;
+#endif
     NTSTATUS status;
 
+#if defined(HARNESS_NONBLOCKING_SHADOW_GATE) && HARNESS_NONBLOCKING_SHADOW_GATE
+    (void)NonBlockingShadowGate;
+#endif
+#ifdef AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS
+    if (fm.heap_blocked != 0u) {
+        fm.heap_blocked--;
+        *Relief = AgxwVmHeapWaitForRetirement;
+        return STATUS_WORKING_SET_QUOTA;
+    }
+#endif
     if (fm.outcome == FM_OTHER)
         return STATUS_NOT_SUPPORTED;
     if (!NT_SUCCESS(AgxwSubmitArgumentsValidate(adapter, pSubmitCommand)))
         return STATUS_INVALID_PARAMETER;
     status = AgxwSubmitAdapterAdmitsLocked(adapter);
     if (NT_SUCCESS(status))
+#if defined(HARNESS_SUBMIT_WAKE_TA) && HARNESS_SUBMIT_WAKE_TA
+        status = AgxwSubmitG17Locked(adapter, pSubmitCommand, cmdbuf, sizeof(cmdbuf), &vm_id, &arm_poll, &wake_ta);
+#else
         status = AgxwSubmitG17Locked(adapter, pSubmitCommand, cmdbuf, sizeof(cmdbuf), &vm_id, &arm_poll);
+#endif
     return NT_SUCCESS(status) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 

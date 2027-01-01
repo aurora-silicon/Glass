@@ -402,7 +402,7 @@ def main() -> int:
 
     env = os.environ.copy()
     if "AURORA_ASAHI_WORKSPACE" not in env:
-        default_ws = Path("/Volumes/Untitled/aurora-silicon/common/build/asahi-workspace")
+        default_ws = REPO.parent / "common/build/asahi-workspace"
         if default_ws.is_dir():
             env["AURORA_ASAHI_WORKSPACE"] = str(default_ws)
 

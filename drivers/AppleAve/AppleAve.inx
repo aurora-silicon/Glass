@@ -1,0 +1,130 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 01/01/2027,0.2.2.0
+CatalogFile = AppleAve.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAve.sys = 1,,
+AuroraVideoEncMft.dll = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleAve.DeviceDesc% = AppleAve_Install, ACPI\AURAAVE0
+%AppleAve.DeviceDesc% = AppleAve_Install, ROOT\AURAAVE0
+
+[AppleAve_Install.NT]
+CopyFiles = DriverCopyFiles
+AddReg = AppleAve_Mft_AddReg
+
+[DriverCopyFiles]
+AppleAve.sys
+AuroraVideoEncMft.dll
+
+; The encoder plug-in for programs (Media Foundation), registered from the driver store. The same entries as DllRegisterServer writes in
+; mft/AuroraVideoEncMft.cpp; tests/test_ave_mft_inf.py compares the two. Attributes is the attribute store as MFTRegister saves it:
+; the hardware URL, the vendor and "asynchronous". They stay when the driver is removed: programs then find no file and use their software encoder.
+[AppleAve_Mft_AddReg]
+HKLM,"SOFTWARE\Microsoft\Windows Media Foundation\HardwareMFT","EnableEncoders",0x00010001,1
+
+HKLM,"SOFTWARE\Classes\CLSID\{A5E81420-4832-4634-8001-4155524F5241}",,,"%AppleAve.H264Name%"
+HKLM,"SOFTWARE\Classes\CLSID\{A5E81420-4832-4634-8001-4155524F5241}\InprocServer32",,,"%13%\AuroraVideoEncMft.dll"
+HKLM,"SOFTWARE\Classes\CLSID\{A5E81420-4832-4634-8001-4155524F5241}\InprocServer32","ThreadingModel",,"Both"
+HKLM,"%MftKey%\a5e81420-4832-4634-8001-4155524f5241",,,"%AppleAve.H264Name%"
+HKLM,"%MftKey%\a5e81420-4832-4634-8001-4155524f5241","MFTFlags",0x00010001,4
+HKLM,"%MftKey%\a5e81420-4832-4634-8001-4155524f5241","InputTypes",0x00000001,\
+    76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,\
+    4e,56,31,32,00,00,10,00,80,00,00,aa,00,38,9b,71,\
+    76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,\
+    49,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71
+HKLM,"%MftKey%\a5e81420-4832-4634-8001-4155524f5241","OutputTypes",0x00000001,\
+    76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,\
+    48,32,36,34,00,00,10,00,80,00,00,aa,00,38,9b,71
+HKLM,"%MftKey%\a5e81420-4832-4634-8001-4155524f5241","Attributes",0x00000001,\
+    41,46,4d,49,03,00,00,00,ac,66,b8,2f,78,b0,42,49,\
+    ab,6c,00,3d,05,cd,a6,74,1f,00,00,00,00,00,00,00,\
+    26,00,00,00,68,00,00,00,cc,b0,ec,3a,5b,03,cc,4b,\
+    81,85,2b,8d,55,1e,f3,af,1f,00,00,00,00,00,00,00,\
+    1a,00,00,00,8e,00,00,00,9a,69,1a,f8,9a,64,7d,49,\
+    8c,73,29,f8,fe,d6,ad,7a,13,00,00,00,00,00,00,00,\
+    01,00,00,00,00,00,00,00,41,00,75,00,72,00,6f,00,\
+    72,00,61,00,41,00,70,00,70,00,6c,00,65,00,41,00,\
+    76,00,65,00,48,00,32,00,36,00,34,00,00,00,56,00,\
+    45,00,4e,00,5f,00,34,00,31,00,35,00,32,00,35,00,\
+    35,00,34,00,31,00,00,00
+HKLM,"%MftKey%\Categories\%MftVideoEncoder%\a5e81420-4832-4634-8001-4155524f5241",,0x00000010
+
+HKLM,"SOFTWARE\Classes\CLSID\{A5E81420-4845-5643-8002-4155524F5241}",,,"%AppleAve.HevcName%"
+HKLM,"SOFTWARE\Classes\CLSID\{A5E81420-4845-5643-8002-4155524F5241}\InprocServer32",,,"%13%\AuroraVideoEncMft.dll"
+HKLM,"SOFTWARE\Classes\CLSID\{A5E81420-4845-5643-8002-4155524F5241}\InprocServer32","ThreadingModel",,"Both"
+HKLM,"%MftKey%\a5e81420-4845-5643-8002-4155524f5241",,,"%AppleAve.HevcName%"
+HKLM,"%MftKey%\a5e81420-4845-5643-8002-4155524f5241","MFTFlags",0x00010001,4
+HKLM,"%MftKey%\a5e81420-4845-5643-8002-4155524f5241","InputTypes",0x00000001,\
+    76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,\
+    4e,56,31,32,00,00,10,00,80,00,00,aa,00,38,9b,71,\
+    76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,\
+    49,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71
+HKLM,"%MftKey%\a5e81420-4845-5643-8002-4155524f5241","OutputTypes",0x00000001,\
+    76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,\
+    48,45,56,43,00,00,10,00,80,00,00,aa,00,38,9b,71
+HKLM,"%MftKey%\a5e81420-4845-5643-8002-4155524f5241","Attributes",0x00000001,\
+    41,46,4d,49,03,00,00,00,ac,66,b8,2f,78,b0,42,49,\
+    ab,6c,00,3d,05,cd,a6,74,1f,00,00,00,00,00,00,00,\
+    26,00,00,00,68,00,00,00,cc,b0,ec,3a,5b,03,cc,4b,\
+    81,85,2b,8d,55,1e,f3,af,1f,00,00,00,00,00,00,00,\
+    1a,00,00,00,8e,00,00,00,9a,69,1a,f8,9a,64,7d,49,\
+    8c,73,29,f8,fe,d6,ad,7a,13,00,00,00,00,00,00,00,\
+    01,00,00,00,00,00,00,00,41,00,75,00,72,00,6f,00,\
+    72,00,61,00,41,00,70,00,70,00,6c,00,65,00,41,00,\
+    76,00,65,00,48,00,65,00,76,00,63,00,00,00,56,00,\
+    45,00,4e,00,5f,00,34,00,31,00,35,00,32,00,35,00,\
+    35,00,34,00,31,00,00,00
+HKLM,"%MftKey%\Categories\%MftVideoEncoder%\a5e81420-4845-5643-8002-4155524f5241",,0x00000010
+
+[AppleAve_Install.NT.HW]
+AddReg = AppleAve_Security_AddReg
+
+[AppleAve_Security_AddReg]
+; Base PDO security (driver also applies LPAC S-1-15-2-2 DACL to FDO, PDO, and control devices at runtime).
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)"
+
+[AppleAve_Install.NT.Services]
+AddService = AppleAve, %SPSVCINST_ASSOCSERVICE%, AppleAve_Service
+
+[AppleAve_Service]
+DisplayName   = %AppleAve.ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\AppleAve.sys
+
+[AppleAve_Install.NT.Wdf]
+KmdfService = AppleAve, AppleAve_Wdf
+
+[AppleAve_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName           = "Aurora Silicon"
+ManufacturerName       = "Aurora Silicon"
+DiskName               = "Aurora Silicon Apple Video Encoder Driver Disk"
+AppleAve.DeviceDesc    = "Apple Hardware Video Encoder (AVE)"
+AppleAve.ServiceDesc   = "Apple Hardware Video Encoder (AVE) Driver"
+AppleAve.H264Name      = "Apple Silicon Hardware H.264 Encoder"
+AppleAve.HevcName      = "Apple Silicon Hardware HEVC Encoder"
+MftKey                 = "SOFTWARE\Classes\MediaFoundation\Transforms"
+MftVideoEncoder        = "f79eac7d-e545-4387-bdee-d647d7bde42a"

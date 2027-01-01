@@ -25,8 +25,9 @@
  * buffer return can never be halfway through the same ring at once.
  *
  * Slot bookkeeping is separate and finer grained: StateLock, a spin lock, is
- * the only thing the Process handler needs, so a frame copy never blocks the
- * firmware and a firmware return never blocks a frame copy.
+ * the only thing the Process handler waits for, so a frame copy never blocks the
+ * firmware and a firmware return never blocks a frame copy.  The surfaces
+ * themselves belong to the holder of RestartLock, which Process only tries.
  *
  * ==========================================================================
  * WHY THE FRAME IS COPIED
@@ -626,15 +627,41 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
 
     for (;;) {
         PVOID objects[2];
+        LARGE_INTEGER idle;
+        BOOLEAN idling;
         NTSTATUS wait;
 
         objects[0] = &device->ServiceExit;
         objects[1] = &device->ServiceWake;
 
+        /* A limit only while idle firmware waits to be powered off. */
+        idling = AppleIspDirectIdleTimeout(device, &idle);
         wait = KeWaitForMultipleObjects(2, objects, WaitAny, Executive,
-                                        KernelMode, FALSE, NULL, NULL);
+                                        KernelMode, FALSE,
+                                        idling ? &idle : NULL, NULL);
         if (wait == STATUS_WAIT_0)
             break;
+
+        /* Not only on a timeout: wakes that keep coming must not put it off. */
+        if (AppleIspDirectIdleTimeout(device, &idle) && idle.QuadPart == 0)
+            AppleIspDirectIdlePowerOff(device);
+        if (wait == STATUS_TIMEOUT)
+            continue;
+
+        if (device->Backend != NULL &&
+            InterlockedExchange(&device->Direct.BgRestartPending, 0) != 0) {
+            (VOID)KeWaitForSingleObject(&device->RestartLock, Executive,
+                                        KernelMode, FALSE, NULL);
+            if (!device->Streaming && device->CapturePin == NULL &&
+                !device->Direct.IdleOff &&
+                (device->Direct.NeedColdRestart ||
+                 device->SharedSurfaceCount > 100u ||
+                 device->Telemetry.CommandTimeouts > 0u)) {
+                (VOID)AppleIspDirectColdRestart(device);
+            }
+            (VOID)KeReleaseMutex(&device->RestartLock, FALSE);
+            continue;
+        }
 
         device->Telemetry.ServiceTicks++;
         if (device->IsT8152)
@@ -677,10 +704,13 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
             if (device->IsT8152)
                 (VOID)AppleIspT8152StreamSubmit(device, FALSE);
             else if (device->Backend != NULL)
-                (VOID)AppleIspDirectStreamSubmit(device, FALSE);
+                AppleIspDirectStreamRefill(device);
             else
                 (VOID)AppleIspStreamSubmit(device);
         }
+
+        if (device->Backend != NULL)
+            AppleIspDirectWatchStream(device);
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -789,6 +819,57 @@ typedef enum _NTASI_ISP_DELIVERY {
     NtasiIspNoClientBuffer  /* the KS side is empty */
 } NTASI_ISP_DELIVERY;
 
+static FORCEINLINE UCHAR AppleIspClampByte(_In_ LONG Value)
+{
+    if (Value < 0)
+        return 0u;
+    if (Value > 255)
+        return 255u;
+    return (UCHAR)Value;
+}
+
+/*
+ * Pure-integer NV12 -> top-down BGRA32 (MEDIASUBTYPE_RGB32) conversion.  Every
+ * backend asks the firmware for BT.709 limited range, so that is what this
+ * undoes: 1.1644 Y, 1.7927 Cr, -0.2132 Cb - 0.5329 Cr, 2.1124 Cb, times 256.
+ */
+static VOID AppleIspConvertNv12ToBgra32(_In_reads_bytes_(Stride * Height * 3 / 2) const UCHAR *SrcNv12,
+                                        _Out_writes_bytes_(Width * Height * 4) UCHAR *DstBgra,
+                                        _In_ ULONG Width,
+                                        _In_ ULONG Height,
+                                        _In_ ULONG Stride)
+{
+    const UCHAR *yPlane = SrcNv12;
+    const UCHAR *uvPlane = SrcNv12 + (SIZE_T)Stride * Height;
+    ULONG y, x;
+
+    for (y = 0; y < Height; y++) {
+        const UCHAR *yRow = yPlane + (SIZE_T)y * Stride;
+        const UCHAR *uvRow = uvPlane + (SIZE_T)(y >> 1) * Stride;
+        UCHAR *dstRow = DstBgra + (SIZE_T)y * Width * 4u;
+
+        for (x = 0; x + 1u < Width; x += 2u) {
+            LONG d = (LONG)uvRow[x] - 128;
+            LONG e = (LONG)uvRow[x + 1u] - 128;
+            LONG rAdd = 459 * e + 128;
+            LONG gAdd = -55 * d - 136 * e + 128;
+            LONG bAdd = 541 * d + 128;
+
+            LONG c0 = 298 * ((LONG)yRow[x] - 16);
+            dstRow[x * 4u + 0u] = AppleIspClampByte((c0 + bAdd) >> 8);
+            dstRow[x * 4u + 1u] = AppleIspClampByte((c0 + gAdd) >> 8);
+            dstRow[x * 4u + 2u] = AppleIspClampByte((c0 + rAdd) >> 8);
+            dstRow[x * 4u + 3u] = 0xFFu;
+
+            LONG c1 = 298 * ((LONG)yRow[x + 1u] - 16);
+            dstRow[x * 4u + 4u] = AppleIspClampByte((c1 + bAdd) >> 8);
+            dstRow[x * 4u + 5u] = AppleIspClampByte((c1 + gAdd) >> 8);
+            dstRow[x * 4u + 6u] = AppleIspClampByte((c1 + rAdd) >> 8);
+            dstRow[x * 4u + 7u] = 0xFFu;
+        }
+    }
+}
+
 /* One ready frame into one client buffer. */
 static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
                                                   _Inout_ PNTASI_ISP_DEVICE Device)
@@ -796,7 +877,10 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
     PKSSTREAM_POINTER leading;
     PKSSTREAM_HEADER header;
     const NTASI_ISP_SURFACE *surface;
-    ULONG frameBytes = Device->Geometry.total_size;
+    ULONG nv12Bytes = Device->Geometry.total_size;
+    ULONG frameBytes = Device->OutputRgb32
+                           ? (Device->Geometry.width * Device->Geometry.height * 4u)
+                           : nv12Bytes;
     ULONG slot;
     KIRQL irql;
 
@@ -817,7 +901,7 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
 
     if (leading->OffsetOut.Data == NULL ||
         leading->OffsetOut.Remaining < frameBytes ||
-        surface->Virtual == NULL || surface->Size < frameBytes) {
+        surface->Virtual == NULL || surface->Size < nv12Bytes) {
         /*
          * A client buffer too small for the negotiated format.  Do not
          * part-fill it: a half-copied NV12 frame looks like a driver bug in
@@ -838,7 +922,15 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
         return NtasiIspDelivered;
     }
 
-    RtlCopyMemory(leading->OffsetOut.Data, surface->Virtual, frameBytes);
+    if (Device->OutputRgb32) {
+        AppleIspConvertNv12ToBgra32((const UCHAR *)surface->Virtual,
+                                    (UCHAR *)leading->OffsetOut.Data,
+                                    Device->Geometry.width,
+                                    Device->Geometry.height,
+                                    Device->Geometry.stride[0]);
+    } else {
+        RtlCopyMemory(leading->OffsetOut.Data, surface->Virtual, nv12Bytes);
+    }
 
     /*
      * Pure-C COM vtable mirror of IKsReferenceClock (ks.h:3967) so we can
@@ -883,7 +975,8 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
     }
 
     header->DataUsed = frameBytes;
-    header->Duration = (LONGLONG)NTASI_ISP_FRAME_INTERVAL_100NS;
+    header->Duration = Device->FastRate ? NTASI_ISP_FAST_INTERVAL_100NS
+                                        : NTASI_ISP_FRAME_INTERVAL_100NS;
     header->PresentationTime.Time = pts;
     header->PresentationTime.Numerator = 1;
     header->PresentationTime.Denominator = 1;
@@ -913,18 +1006,34 @@ NTSTATUS AppleIspPinProcess(_In_ PKSPIN Pin)
     PKSDEVICE ksDevice = KsPinGetDevice(Pin);
     PNTASI_ISP_DEVICE device;
     NTASI_ISP_DELIVERY delivery;
+    LARGE_INTEGER now;
 
     if (ksDevice == NULL || ksDevice->Context == NULL)
         return STATUS_INVALID_DEVICE_REQUEST;
 
     device = (PNTASI_ISP_DEVICE)ksDevice->Context;
 
-    if (!device->SurfacesAllocated)
+    /*
+     * The processing mutex keeps state changes away from the surfaces, but not
+     * the service thread when it restarts a stream whose firmware died: that
+     * holds RestartLock.  Do not wait for it, there are no pictures meanwhile,
+     * and the service thread calls again when there is one.
+     */
+    now.QuadPart = 0;
+    if (KeWaitForSingleObject(&device->RestartLock, Executive, KernelMode, FALSE,
+                              &now) != STATUS_SUCCESS)
         return STATUS_PENDING;
+
+    if (!device->SurfacesAllocated) {
+        (VOID)KeReleaseMutex(&device->RestartLock, FALSE);
+        return STATUS_PENDING;
+    }
 
     do {
         delivery = AppleIspDeliverOneFrame(Pin, device);
     } while (delivery == NtasiIspDelivered);
+
+    (VOID)KeReleaseMutex(&device->RestartLock, FALSE);
 
     /*
      * Count the client-starved case.  It is the difference between "the camera

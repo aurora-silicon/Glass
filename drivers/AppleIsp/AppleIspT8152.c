@@ -10,6 +10,7 @@
  */
 
 #include "AppleIsp.h"
+#include "AppleAdtWin.h"
 
 /* ----------------------------------------------------- Setfile Search Paths */
 
@@ -84,19 +85,6 @@ static const ULONG g_T8152OwnedSids[] = { 0u, 1u, 6u, 7u, 8u, 10u, 11u };
 #define T8152_DAPF_CTRL1_VAL       0u
 #define T8152_DAPF_CTRL2_DEFAULT   0xCC3u
 #define T8152_DAPF_ENABLE_BIT      (1u << 0)
-
-/* Fallback J804 9 DAPF windows if handoff->dapf_count == 0 */
-static const struct j804_isp_dapf_win g_T8152DefaultDapf[9] = {
-    { 0x300704000ULL, 0x300704143ULL, 0xCC3u, 0u },
-    { 0x300730000ULL, 0x300733FFFULL, 0xCC3u, 0u },
-    { 0x300E1C000ULL, 0x300E1C003ULL, 0xCC3u, 0u },
-    { 0x31060C000ULL, 0x310628003ULL, 0xCC3u, 0u },
-    { 0x419618000ULL, 0x419618003ULL, 0xCC3u, 0u },
-    { 0x220104000ULL, 0x2201162FCULL, 0xCC3u, 0u },
-    { 0x3003C0000ULL, 0x3003E4000ULL, 0xCC3u, 0u },
-    { 0x302824000ULL, 0x302824004ULL, 0xCC3u, 0u },
-    { 0x3028D8000ULL, 0x3028DC000ULL, 0xCC3u, 0u },
-};
 
 /* Capture watchdog (0x36FB10000) */
 #define T8152_WDT_KICK             0x00u
@@ -429,8 +417,19 @@ static BOOLEAN T8152DartTlbiRange(_Inout_ APPLE_ISP_T8152_STATE *S,
 
 /* ----------------------------------------------------- Detection & Mapping */
 
+static uint32_t T8152IspDetectAdtChipId(VOID)
+{
+#if defined(_M_ARM64)
+    return AppleAdtWinDetectChipId();
+#else
+    return 0u;
+#endif
+}
+
 BOOLEAN AppleIspT8152Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
 {
+    ULONG memCount = 0u;
+
     if (Translated == NULL || Translated->Count == 0u)
         return FALSE;
 
@@ -438,12 +437,15 @@ BOOLEAN AppleIspT8152Detect(_In_opt_ PCM_RESOURCE_LIST Translated)
     for (ULONG i = 0; i < partial->Count; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[i];
         if (d->Type == CmResourceTypeMemory || d->Type == CmResourceTypeMemoryLarge) {
-            return ((ULONGLONG)d->u.Memory.Start.QuadPart == NTASI_ISP_T8152_ISP_PA)
-                       ? TRUE
-                       : FALSE;
+            memCount++;
         }
     }
-    return FALSE;
+
+    if (memCount != NTASI_ISP_T8152_RES_COUNT)
+        return FALSE;
+
+    const APPLE_ISP_SOC_RULE *rule = AppleIspAdtLookupSocRule(T8152IspDetectAdtChipId());
+    return (rule != NULL && rule->Backend == APPLE_ISP_BACKEND_T8152) ? TRUE : FALSE;
 }
 
 NTSTATUS AppleIspT8152MapResources(_Inout_ PNTASI_ISP_DEVICE Device,
@@ -851,7 +853,7 @@ static NTSTATUS T8152LoadHandoffAndSnapshot(_Inout_ PNTASI_ISP_DEVICE Device)
 
     if (s->Handoff.text_phys == 0ULL || s->Handoff.text_size == 0ULL ||
         s->Handoff.data_phys == 0ULL || s->Handoff.data_size == 0ULL ||
-        s->Handoff.dapf_count > J804_ISP_HANDOFF_MAX_DAPF) {
+        s->Handoff.dapf_count == 0u || s->Handoff.dapf_count > J804_ISP_HANDOFF_MAX_DAPF) {
         NTASI_ISP_ERR("T8152 handoff invalid segments/dapf (text=%I64x+%I64x data=%I64x+%I64x dapf=%u)",
                       s->Handoff.text_phys, s->Handoff.text_size,
                       s->Handoff.data_phys, s->Handoff.data_size,
@@ -861,11 +863,6 @@ static NTSTATUS T8152LoadHandoffAndSnapshot(_Inout_ PNTASI_ISP_DEVICE Device)
 
     if (s->Handoff.platform_id == 0u)
         s->Handoff.platform_id = NTASI_ISP_T8152_PLATFORM_ID;
-
-    if (s->Handoff.dapf_count == 0u) {
-        s->Handoff.dapf_count = RTL_NUMBER_OF(g_T8152DefaultDapf);
-        RtlCopyMemory(s->Handoff.dapf, g_T8152DefaultDapf, sizeof(g_T8152DefaultDapf));
-    }
 
     s->VmBase = s->Handoff.text_iova & ~NTASI_ISP_T8152_DVA_MASK;
     if (s->VmBase == 0ULL)
@@ -3815,19 +3812,36 @@ NTSTATUS AppleIspT8152StreamStart(_Inout_ PNTASI_ISP_DEVICE Device)
 VOID AppleIspT8152StreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
 {
     APPLE_ISP_T8152_STATE *s = &Device->T8152;
+    BOOLEAN wasStreaming;
+    ULONG submitted = 0u;
+    KIRQL irql;
 
     AppleIspPollStop(Device);
 
-    if (Device->Streaming) {
-        Device->Streaming = FALSE;
+    wasStreaming = Device->Streaming;
+    Device->Streaming = FALSE;
+    InterlockedExchange(&Device->ResubmitPending, 0);
 
+    KeAcquireSpinLock(&Device->StateLock, &irql);
+    for (ULONG i = 0; i < NTASI_ISP_FRAME_BUFFERS; ++i)
+        submitted += Device->FrameSlot[i].submitted ? 1u : 0u;
+    for (ULONG i = 0; i < NTASI_ISP_META_BUFFERS; ++i)
+        submitted += Device->MetaSlot[i].submitted ? 1u : 0u;
+    for (ULONG i = 0; i < NTASI_ISP_T8152_CAPMETA_BUFFERS; ++i)
+        submitted += Device->CapMetaSlot[i].submitted ? 1u : 0u;
+    KeReleaseSpinLock(&Device->StateLock, irql);
+
+    if (wasStreaming || submitted > 0u) {
         PUCHAR blk = Device->CommandBlock;
         size_t spc = (size_t)Device->Layout.cmd_space;
         if (blk && s->CmdReady && !s->Crashed) {
-            size_t len = ntasi_isp_cmd_ch_stop(blk, spc, 0u);
-            if (len && NT_SUCCESS(AppleIspT8152CommandSend(Device, (ULONG)len, 0u))) {
-                s->CilStopAnswered = TRUE;
-                s->PioStopOk = TRUE;
+            size_t len;
+            if (wasStreaming) {
+                len = ntasi_isp_cmd_ch_stop(blk, spc, 0u);
+                if (len && NT_SUCCESS(AppleIspT8152CommandSend(Device, (ULONG)len, 0u))) {
+                    s->CilStopAnswered = TRUE;
+                    s->PioStopOk = TRUE;
+                }
             }
 
             len = ntasi_isp_cmd_ch_buffer_return(blk, spc, 0u);
@@ -3836,9 +3850,8 @@ VOID AppleIspT8152StreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
                 s->PioReturnOk = TRUE;
             }
 
-            for (ULONG w = 0; w < 100u; ++w) {
+            for (ULONG w = 0; w < NTASI_ISP_STREAM_DRAIN_MS; ++w) {
                 ULONG out = 0u;
-                KIRQL irql;
                 AppleIspT8152ServiceChannels(Device);
                 KeAcquireSpinLock(&Device->StateLock, &irql);
                 for (ULONG i = 0; i < NTASI_ISP_FRAME_BUFFERS; ++i)

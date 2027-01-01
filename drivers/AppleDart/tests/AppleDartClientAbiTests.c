@@ -774,6 +774,77 @@ TestClientStepsAreNamedAndDistinct(void)
           "STEP_MAX still names the last step");
 }
 
+static void
+TestClientTableMultiGenParams(void)
+{
+    static uint64_t table[NTASI_DART_CLIENT_TABLE_ENTRIES];
+    uint64_t l1Entry = 0;
+    uint64_t decoded = 0;
+    size_t index = 0;
+    const uint64_t iova = NTASI_DART_CLIENT_TABLE_IOVA_BASE;
+    const uint64_t pa36 = UINT64_C(0x812344000);
+    const uint64_t pa42 = UINT64_C(0x103ffff0000);
+
+    /* T8020 L1 table PTE encodes 36-bit PA in bits [35:14] with VALID only
+     * (NO leaf-only DISABLE_SP bit 1, NO SP_END). */
+    CHECK(ntasi_dart_client_table_l1_entry_for_params(
+              &ntasi_dart_params_t8020, pa36, &l1Entry) ==
+              NTASI_DART_CLIENT_TABLE_OK,
+          "T8020 L1 entry encodes for 36-bit PA");
+    CHECK((l1Entry & NTASI_DART_PTE_DISABLE_SP) == 0 &&
+              l1Entry == (pa36 | NTASI_DART_PTE_VALID) &&
+              ntasi_dart_pte_decode(&ntasi_dart_params_t8020, l1Entry,
+                                    &decoded) == NTASI_DART_OK &&
+              decoded == pa36,
+          "T8020 L1 entry is VALID-only table PTE without DISABLE_SP");
+    CHECK(ntasi_dart_client_table_l1_entry_for_params(
+              &ntasi_dart_params_t8020, UINT64_C(1) << 36, &l1Entry) ==
+              NTASI_DART_CLIENT_TABLE_ERR_RANGE,
+          "T8020 L1 entry rejects PA >= 2^36");
+    CHECK(ntasi_dart_client_table_l1_entry_for_params(
+              &ntasi_dart_params_t8020, pa42, &l1Entry) ==
+              NTASI_DART_CLIENT_TABLE_ERR_RANGE,
+          "T8020 L1 entry rejects 42-bit PA");
+
+    /* T8020 leaf PTE carries DISABLE_SP + SP_END + VALID. */
+    memset(table, 0, sizeof(table));
+    CHECK(ntasi_dart_client_table_publish_for_params(
+              &ntasi_dart_params_t8020, table, iova, pa36,
+              NTASI_DART_CLIENT_PAGE_SIZE, 0) == NTASI_DART_CLIENT_TABLE_OK,
+          "T8020 leaf publish succeeds for 36-bit PA");
+    CHECK(ntasi_dart_client_table_entry_index(iova, &index) ==
+              NTASI_DART_CLIENT_TABLE_OK &&
+              (table[index] & NTASI_DART_PTE_DISABLE_SP) != 0 &&
+              ntasi_dart_pte_decode(&ntasi_dart_params_t8020, table[index],
+                                    &decoded) == NTASI_DART_OK &&
+              decoded == pa36,
+          "T8020 leaf PTE carries DISABLE_SP and decodes cleanly");
+
+    /* T6000 L1 entry uses VALID only (no SP_END/DISABLE_SP) and accepts 42-bit PA. */
+    CHECK(ntasi_dart_client_table_l1_entry_for_params(
+              &ntasi_dart_params_t6000, pa42, &l1Entry) ==
+              NTASI_DART_CLIENT_TABLE_OK &&
+              (l1Entry & NTASI_DART_PTE_VALID) != 0 &&
+              ((l1Entry >> 40) & 0xfffull) == 0 &&
+              ntasi_dart_pte_decode(&ntasi_dart_params_t6000, l1Entry,
+                                    &decoded) == NTASI_DART_OK &&
+              decoded == pa42,
+          "T6000 L1 entry encodes 42-bit PA with VALID only");
+
+    /* T6000 encodes 42-bit leaf PA in bits [39:10] without DISABLE_SP. */
+    memset(table, 0, sizeof(table));
+    CHECK(ntasi_dart_client_table_publish_for_params(
+              &ntasi_dart_params_t6000, table, iova, pa42,
+              NTASI_DART_CLIENT_PAGE_SIZE, 0) == NTASI_DART_CLIENT_TABLE_OK,
+          "T6000 publish succeeds for 42-bit PA");
+    CHECK(ntasi_dart_client_table_entry_index(iova, &index) ==
+              NTASI_DART_CLIENT_TABLE_OK &&
+              ntasi_dart_pte_decode(&ntasi_dart_params_t6000, table[index],
+                                    &decoded) == NTASI_DART_OK &&
+              decoded == pa42,
+          "T6000 published PTE decodes identically");
+}
+
 int
 main(void)
 {
@@ -786,6 +857,7 @@ main(void)
     TestClientTableL1Entry();
     TestClientTablePublishRetract();
     TestClientTableBounds();
+    TestClientTableMultiGenParams();
     TestUsableWindowExcludesGuardPages();
 
     if (failures != 0) {

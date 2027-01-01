@@ -1,9 +1,0 @@
-{
-  "date": "2026-11-21",
-  "scope": "Host build only (clang-cl, lld-link, llvm-dlltool; no WDK), unsigned. m6input.sys is byte-identical to the build of the hardware-tested source; the INF differs from it only in comments.",
-  "toolchain": "Homebrew LLVM 22 on arm64 macOS",
-  "artifacts": {
-    "m6input/m6input.sys": "fbfe188b3245a3a6979aec770710d875151f1575db8b85c41e7e889b6f74470b",
-    "m6input/m6input.inf": "c77144ed97fd08077f9d39ee642a96a772becf422fb87e8837f12fea77f8ed95"
-  }
-}

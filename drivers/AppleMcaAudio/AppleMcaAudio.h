@@ -38,6 +38,8 @@
 #include "AppleMcaDmaCore.h"
 #include "AppleMcaIoctl.h"
 #include "AppleMcaRenderCore.h"
+#include "AppleMcaSocCore.h"
+#include "AppleMcaSpeakerDspCore.h"
 #include "AppleMcaSgv2Core.h"
 #include "AppleAtspCore.h"
 #include "AppleNcoCore.h"
@@ -80,22 +82,68 @@
 #define NTASI_MCA_RES_CAPTURE_SET  12u
 #define NTASI_MCA_RES_MAX          12u
 
+/* J316s/T6001 shares GPIO and PMGR pages with other devices. Physical bases
+ * are resolved from live ADT first via ntasi_mca_resolve_j316s_shared_bases(). */
+#define NTASI_MCA_J316S_PS_SIO              0x180u
+#define NTASI_MCA_J316S_PS_SIO_CPU          0x188u
+#define NTASI_MCA_J316S_PS_SPI_P            0x1e8u
+#define NTASI_MCA_J316S_PS_UART_P           0x230u
+#define NTASI_MCA_J316S_PS_I2C2             0x1b8u
+#define NTASI_MCA_J316S_PS_AUDIO_P          0x278u
+#define NTASI_MCA_J316S_PS_SIO_ADMA         0x280u
+#define NTASI_MCA_J316S_PS_MCA0             0x288u
+#define NTASI_MCA_J316S_GPIO_SPEAKER_SDZ     178u
+#define NTASI_MCA_J316S_GPIO_NUB_JACK_RESET  4u
+#define NTASI_MCA_J316S_DART_BANKS           2u
+#define NTASI_MCA_J316S_DART_STRIDE          0x4000u
+
 /* pmgr_east power-state register offsets (docs section 2). */
-#define NTASI_MCA_PS_SIO       0x1C0u
-#define NTASI_MCA_PS_I2C1      0x208u
-#define NTASI_MCA_PS_I2C2      0x210u
-#define NTASI_MCA_PS_I2C3      0x218u
-#define NTASI_MCA_PS_AUDIO_P   0x270u
-#define NTASI_MCA_PS_SIO_ADMA  0x278u
-#define NTASI_MCA_PS_MCA0      0x398u
-#define NTASI_MCA_PS_MCA1      0x3A0u
-#define NTASI_MCA_PS_MCA2      0x3A8u
+#define NTASI_MCA_PS_SIO             0x1C0u
+#define NTASI_MCA_PS_I2C1            0x208u
+#define NTASI_MCA_PS_I2C2            0x210u
+#define NTASI_MCA_PS_I2C3            0x218u
+#define NTASI_MCA_PS_AUDIO_P         0x270u
+#define NTASI_MCA_PS_SIO_ADMA        0x278u
+#define NTASI_MCA_PS_MCA0            0x398u
+#define NTASI_MCA_PS_MCA1            0x3A0u
+#define NTASI_MCA_PS_MCA2            0x3A8u
 /*
  * ps_mca3 exists in the PMGR register map but the live ADT instantiates only
  * mca0/mca1/mca2 on this machine: there is no fourth cluster to power.  The
  * offset is recorded so nobody re-derives it, and is deliberately never used.
  */
-#define NTASI_MCA_PS_MCA3_UNUSED 0x3B0u
+#define NTASI_MCA_PS_MCA3_UNUSED     0x3B0u
+#define NTASI_MCA_PMGR_WINDOW_OFFSET 0u
+#define NTASI_MCA_NCO_REF_HZ         NTASI_NCO_J414S_REF_HZ
+
+/* T6030 (J514s) PMGR offsets from 0x350700000 and 900 MHz NCO ref clock. */
+#define NTASI_MCA_T6030_PS_SIO             0x1B8u
+#define NTASI_MCA_T6030_PS_I2C1            0x1F8u
+#define NTASI_MCA_T6030_PS_I2C2            0x200u
+#define NTASI_MCA_T6030_PS_I2C3            0x208u
+#define NTASI_MCA_T6030_PS_AUDIO_P         0x248u
+#define NTASI_MCA_T6030_PS_SIO_ADMA        0x2D8u
+#define NTASI_MCA_T6030_PS_MCA0            0x308u
+#define NTASI_MCA_T6030_PS_MCA1            0x388u
+#define NTASI_MCA_T6030_PS_MCA2            0x390u
+#define NTASI_MCA_T6030_PMGR_WINDOW_OFFSET 0x1F8u
+#define NTASI_MCA_T6030_NCO_REF_HZ         900000000u
+
+/* T6031 (J516c) PMGR offsets from 0x292280000 and 900 MHz NCO ref clock.
+ * Verified against unredacted J516c ADT; MCA0 PMGR slice starts at +0x238
+ * (I2C1) to remain disjoint from KBL0 (FPWM0 +0x218), ISP0 (+0x208), and
+ * ANE0 (+0x520). */
+#define NTASI_MCA_T6031_PS_SIO             0x1F8u
+#define NTASI_MCA_T6031_PS_I2C1            0x238u
+#define NTASI_MCA_T6031_PS_I2C2            0x240u
+#define NTASI_MCA_T6031_PS_I2C3            0x248u
+#define NTASI_MCA_T6031_PS_AUDIO_P         0x288u
+#define NTASI_MCA_T6031_PS_SIO_ADMA        0x320u
+#define NTASI_MCA_T6031_PS_MCA0            0x4E8u
+#define NTASI_MCA_T6031_PS_MCA1            0x4F0u
+#define NTASI_MCA_T6031_PS_MCA2            0x4F8u
+#define NTASI_MCA_T6031_PMGR_WINDOW_OFFSET 0x238u
+#define NTASI_MCA_T6031_NCO_REF_HZ         900000000u
 
 /* T8103 (J313) PMGR offsets from pmgr reg[0] = 0x23b700000 (live IODeviceTree). */
 #define NTASI_MCA_T8103_PS_SIO_BUSIF 0x01C0u
@@ -124,15 +172,18 @@
 #define NTASI_MCA_PMGR_TARGET_PS_MASK  0x0000000Fu
 #define NTASI_MCA_PMGR_ACTUAL_PS_MASK  0x000000F0u
 #define NTASI_MCA_PMGR_ACTUAL_PS_SHIFT 4u
+#define NTASI_MCA_PMGR_WAS_PWRGATED    (1u << 8)
+#define NTASI_MCA_PMGR_WAS_CLKGATED    (1u << 9)
+#define NTASI_MCA_PMGR_AUTO_ENABLE     (1u << 28)
 #define NTASI_MCA_PMGR_PS_ACTIVE       0xFu
 #define NTASI_MCA_PMGR_PS_PWRGATE      0x0u
 /* m1n1 pmgr.c polls for the state change with a generous timeout. */
 #define NTASI_MCA_PMGR_TIMEOUT_US      10000u
 
 /* J414s GPIO pins on pinctrl_ap (t602x-j414-j416.dtsi:58-90). */
-#define NTASI_MCA_GPIO_SPEAKER_SDZ 57u
-#define NTASI_MCA_GPIO_SPEAKER_IRQ 58u
-#define NTASI_MCA_GPIO_JACK_IRQ    59u
+#define NTASI_MCA_GPIO_SPEAKER_SDZ       57u
+#define NTASI_MCA_GPIO_SPEAKER_IRQ       58u
+#define NTASI_MCA_GPIO_JACK_IRQ          59u
 /*
  * The CS42L84's reset line is on the OTHER pin controller.  J414s overrides
  * the J314 value: `reset-gpios = <&pinctrl_nub 8>` (t602x-j414-j416.dtsi:87-90;
@@ -140,7 +191,40 @@
  * function-reset on the codec node to nub GPIO 8.  Driving pin 8 of
  * pinctrl_ap instead would reset something else entirely.
  */
-#define NTASI_MCA_GPIO_NUB_JACK_RESET 8u
+#define NTASI_MCA_GPIO_NUB_JACK_RESET    8u
+
+/* J514s (T6030) GPIO pins from live ADT (i2c1/i2c2 function-reset/interrupts). */
+#define NTASI_MCA_T6030_GPIO_SPEAKER_SDZ    171u
+#define NTASI_MCA_T6030_GPIO_SPEAKER_IRQ    195u
+#define NTASI_MCA_T6030_GPIO_JACK_IRQ       196u
+#define NTASI_MCA_T6030_GPIO_NUB_JACK_RESET 21u
+
+/* J516c (T6031) GPIO pins from unredacted ADT (i2c1/i2c2 function-reset/interrupts). */
+#define NTASI_MCA_T6031_GPIO_SPEAKER_SDZ    28u
+#define NTASI_MCA_T6031_GPIO_SPEAKER_IRQ    29u
+#define NTASI_MCA_T6031_GPIO_JACK_IRQ       30u
+#define NTASI_MCA_T6031_GPIO_NUB_JACK_RESET 58u
+
+/* M4 family (T8132 / T6040 / T6041) PMGR I2C/SIO offsets and amp/jack GPIOs
+ * verified from live 27.2 J713/J773g & 26.6.2 J616s/J616c ADTs and Linux DTS.
+ * Note: M4 drives speakers via AOP + ADMAC (no AP MCA clusters); these
+ * constants document the verified I2C/GPIO hardware profile for shared code. */
+#define NTASI_MCA_T8132_PMGR_BASE           UINT64_C(0x380700000)
+#define NTASI_MCA_T8132_PS_SIO_CPU          0x268u
+#define NTASI_MCA_T8132_PS_I2C1             0x290u
+#define NTASI_MCA_T8132_PS_I2C2             0x298u
+#define NTASI_MCA_T8132_PS_I2C3             0x2A0u
+#define NTASI_MCA_T8132_GPIO_SPEAKER_SDZ    15u
+#define NTASI_MCA_T8132_GPIO_SPEAKER_IRQ    14u
+
+#define NTASI_MCA_T604X_PMGR_BASE           UINT64_C(0x502280000)
+#define NTASI_MCA_T604X_PS_SIO              0x120u
+#define NTASI_MCA_T604X_PS_SIO_CPU          0x130u
+#define NTASI_MCA_T604X_PS_I2C1             0x158u
+#define NTASI_MCA_T604X_PS_I2C2             0x160u
+#define NTASI_MCA_T604X_PS_I2C3             0x168u
+#define NTASI_MCA_T604X_GPIO_SPEAKER_SDZ    54u
+#define NTASI_MCA_T604X_GPIO_SPEAKER_IRQ    55u
 /* DT startup-delay-us on the SDZ regulator, plus tas2764.c's own 1-2 ms. */
 #define NTASI_MCA_SDZ_SETTLE_US  5000u
 #define NTASI_MCA_RESET_SETTLE_US 2000u
@@ -181,26 +265,30 @@
 #define NTASI_MCA_MIC_PERIOD_FRAMES 1024u
 #define NTASI_MCA_MIC_PERIODS       4u
 
-/* How often the capture rings are drained.  There is no interrupt: see
- * README.md, "No interrupt by design". */
-#define NTASI_MCA_CAPTURE_TIMER_MS 10u
+/* How often the capture rings are drained when polling (no hardware IRQ, or
+ * before hardware IRQ delivery is confirmed).  2 ms divides the 10 ms
+ * (480-frame) and 5 ms (240-frame) periods cleanly.  Once ADMAC hardware IRQ
+ * delivery is active, the timer backs off to a 10 ms watchdog / jack poll. */
+#define NTASI_MCA_CAPTURE_TIMER_MS          2u
+#define NTASI_MCA_CAPTURE_WATCHDOG_MS       10u
+#define NTASI_MCA_HEADPHONE_TIMER_MS        2u
 
 /* ---- render geometry --------------------------------------------------- */
 
 /*
- * The speaker render period, chosen to match the poll cadence rather than to
- * minimise latency.  512 frames is 10.7 ms at 48 kHz, so one period completes
- * per capture-timer tick and the refill never has to catch up by more than a
- * period.  Making it smaller would not reduce latency -- the 10 ms tick would
- * still dominate -- and would only mean the timer usually finds nothing to do.
- *
- * Eight periods is 85 ms of ring, which is the slack a polled path needs when
- * the tick is late.  An underrun is not a glitch here: the amplifiers keep
- * consuming whatever the ring holds, so the ring is pre-zeroed and a late
- * refill plays silence rather than the previous period again.
+ * The speaker render period (480 frames = 10 ms at 48 kHz) matches the
+ * snapshot ABI; headphones use 240 frames (5 ms at 48 kHz).  Limiting TX
+ * descriptors in flight to 2 bounds hardware queueing delay to 1 period
+ * (5 ms on headphones, 10 ms on speakers) while keeping a full period of
+ * refill headroom.
  */
-#define NTASI_MCA_RENDER_PERIOD_FRAMES 512u
-#define NTASI_MCA_RENDER_PERIODS       8u
+#define NTASI_MCA_RENDER_PERIOD_FRAMES      480u
+#define NTASI_MCA_RENDER_PERIODS            8u
+#define NTASI_MCA_RENDER_MAX_INFLIGHT       2u
+#define NTASI_MCA_HEADPHONE_PERIOD_FRAMES   240u /* 5 ms at 48 kHz */
+#define NTASI_MCA_HEADPHONE_PERIODS         8u
+#define NTASI_MCA_JACK_POLL_TICKS           25u  /* 25 * 2 ms = 50 ms */
+#define NTASI_MCA_JACK_POLL_WATCHDOG_TICKS  5u   /* 5 * 10 ms = 50 ms */
 
 /*
  * The snapshot holds exactly one DMA period, so a verifier never has to
@@ -219,12 +307,16 @@ C_ASSERT(NTASI_MCA_RENDER_SNAPSHOT_CHANNELS == NTASI_SPKSAFE_SPEAKER_COUNT);
  * truncated, and a truncated properties package would parse as malformed and
  * fail the read closed anyway.
  */
-#define NTASI_MCA_ACPI_REPLY_BYTES        2048u
+#define NTASI_MCA_ACPI_REPLY_BYTES        4096u
 #define NTASI_MCA_ACPI_EVAL_TIMEOUT_SECONDS 5u
 
-/* Highest physical address a DART leaf PTE can express on T8110 (the offset
- * field is bits [39:10]), so the contiguous arena must live below it. */
-#define NTASI_MCA_DMA_MAX_PHYSICAL 0xFFFFFFFFFFull
+/* Highest physical address a T8110 DART TTBR can express: 28-bit page frame
+ * number shifted left by 14 (16-KiB granule) == 42-bit PA space.  Apple Silicon
+ * DRAM starts at 0x100_0000_0000 (above 40 bits), so a 40-bit cap would fail
+ * every contiguous allocation on real hardware. */
+#define NTASI_MCA_DMA_MAX_PHYSICAL 0x3FFFFFFFFFFull
+/* T6000 uses a 31-bit frame number shifted by 12. */
+#define NTASI_MCA_T6000_DMA_MAX_PHYSICAL 0x7FFFFFFFFFFull
 
 /* Per-boot telemetry.  Every field is filled during StartDevice and is the
  * evidence the hardware test order in docs section 12 asks for. */
@@ -240,10 +332,10 @@ typedef struct _NTASI_MCA_TELEMETRY {
     ULONG  SyncgenStatus[NTASI_MCA_MAX_CLUSTERS];   /* REG_SYNCGEN_STATUS */
     ULONG  NcoCtrl[NTASI_MCA_MAX_CLUSTERS];         /* NCO REG_CTRL read-back */
     ULONG  AmpProbeMask;          /* bit N set if amp N answered on I2C */
-    UCHAR  AmpTemp[NTASI_TAS2764_J414S_AMP_COUNT];  /* page 0 reg 0x56 raw */
-    UCHAR  AmpLatchedFault[NTASI_TAS2764_J414S_AMP_COUNT]; /* reg 0x49 */
-    UCHAR  AmpDvcReadback[NTASI_TAS2764_J414S_AMP_COUNT];  /* reg 0x1a */
-    UCHAR  AmpGainReadback[NTASI_TAS2764_J414S_AMP_COUNT]; /* reg 0x03 */
+    UCHAR  AmpTemp[NTASI_TAS2764_MAX_AMPS];  /* page 0 reg 0x56 raw */
+    UCHAR  AmpLatchedFault[NTASI_TAS2764_MAX_AMPS]; /* reg 0x49 */
+    UCHAR  AmpDvcReadback[NTASI_TAS2764_MAX_AMPS];  /* reg 0x1a */
+    UCHAR  AmpGainReadback[NTASI_TAS2764_MAX_AMPS]; /* reg 0x03 */
     BOOLEAN ClkMuxWindowPresent;
     BOOLEAN RenderPermitted;
     BOOLEAN AmpsInitialised;
@@ -360,7 +452,19 @@ typedef struct _NTASI_MCA_RENDER {
     /* How many periods have been handed to the controller.  Used to decide
      * how far ahead of the hardware the refill is allowed to get. */
     ULONG64 PeriodsQueued;
+
+    /* Board-calibrated fixed-point 6-speaker DSP (Bankstown + voicing/EQ +
+     * crossover + multiband bass dynamics + peak limiters; generic LR4 fallback). */
+    struct ntasi_mca_dsp_state SpeakerDsp;
 } NTASI_MCA_RENDER, *PNTASI_MCA_RENDER;
+
+#define NTASI_MCA_MAX_PENDING_NOTIFIES 16u
+
+typedef struct _NTASI_MCA_PACKET_NOTIFY {
+    PVOID     Stream;     /* ACXSTREAM, referenced while queued */
+    ULONG     Packet;
+    ULONGLONG Qpc;
+} NTASI_MCA_PACKET_NOTIFY;
 
 /* Adapter-wide context, allocated by AddDevice and shared with the miniports. */
 typedef struct _NTASI_MCA_ADAPTER {
@@ -371,11 +475,38 @@ typedef struct _NTASI_MCA_ADAPTER {
     BOOLEAN             HardwareResourcesReady;
 
     ULONG               ClusterCount;
+    struct ntasi_mca_soc_inputs       SocInputs;
+    struct ntasi_mca_soc_desc         Soc;
+    struct ntasi_mca_adt_shared_bases AdtBases;
+    struct ntasi_mca_shared_bases     SharedBases;
+    BOOLEAN                           DsdSharedBasesPresent;
+    ULONG64                           DsdApGpioBase;
+    ULONG64                           DsdNubGpioBase;
+    ULONG64                           DsdPmgrBase;
+    ULONG                             DsdPmgrLength;
+    BOOLEAN             SocValidated;
+    ULONG               PmgrWindowBaseOffset;
+    BOOLEAN             PmgrWindowBaseFromAcpi;
+    ULONG64             NcoRefHz;
     BOOLEAN             IsT8103;
+    BOOLEAN             IsT6030;
+    BOOLEAN             IsT6031;
+    ULONG               SpeakerSdzGpio;
+    BOOLEAN             SpeakerSdzGpioFromAcpi;
+    ULONG               JackResetNubGpio;
+    BOOLEAN             JackResetNubGpioFromAcpi;
+    ULONG               Sgv2ProvisionedUnit;
     ULONG               AcpiSocId;
     ULONG               AdtChipId;
     CHAR                Board[NTASI_SGV2_BOARD_MAX];
     BOOLEAN             BoardValid;
+    BOOLEAN             SpeakerBoardVerified;
+    const struct ntasi_tas2764_amp_desc *Tas2764Amps;
+    ULONG               Tas2764AmpCount;
+    struct ntasi_mca_capture_desc SenseDesc;
+    struct ntasi_mca_render_desc  RenderDesc;
+    struct ntasi_spksafe_globals  SafetyGlobals;
+    struct ntasi_spksafe_speaker_cfg SafetySpeakers[NTASI_SPKSAFE_SPEAKER_COUNT];
     UCHAR               UnitIdSha256[NTASI_SGV2_UNIT_ID_BYTES];
     BOOLEAN             UnitIdValid;
     ULONG               SpeakerId;
@@ -403,6 +534,7 @@ typedef struct _NTASI_MCA_ADAPTER {
     BOOLEAN             AcpiRenderOptIn;
     BOOLEAN             RegistryRenderOptIn;
     BOOLEAN             HardwareReady;
+    BOOLEAN             J316s;
 
     /*
      * Safety gate, part two: the voice-coil thermal protection.  This is the
@@ -413,17 +545,45 @@ typedef struct _NTASI_MCA_ADAPTER {
     struct ntasi_spksafe_supervisor Safety;
     UCHAR               SafetyProgrammedDvc[NTASI_SPKSAFE_SPEAKER_COUNT];
     WDFTIMER            SafetyTimer;
+    volatile LONG       SafetyStopping;
+    volatile LONG       CaptureStopping;
+    volatile LONG       DisplayOff;
+    PVOID               DisplayStateHandle;
 
     /*
      * ---- capture ------------------------------------------------------
      *
-     * LOCK ORDER: CaptureLock then HwLock, never the other way round.  The
-     * capture drain holds CaptureLock and calls into AppleMcaSpeakerSafety,
-     * which takes HwLock itself; nothing that holds HwLock ever reaches back
-     * into the capture path.
+     * LOCK ORDER: JackLock -> DmaResourceLock -> CaptureLock -> HwLock, never
+     * the other way round.
+     *   - JackLock (WDFWAITLOCK, PASSIVE_LEVEL): jack I2C, headset mic/headphone
+     *     start/stop, JackClockRefCount, JackReady, HeadphonePrepared.
+     *   - DmaResourceLock (WDFWAITLOCK, PASSIVE_LEVEL): dynamic Adapter->Dart
+     *     map/unmap + TLB flush and AdmacRxCarveoutBitmap / AdmacTxCarveoutBitmap.
+     *   - CaptureLock (WDFSPINLOCK, DISPATCH_LEVEL): ring state, timer drain/refill,
+     *     ADMAC/SERDES stop, JackClusterPowered.
+     *   - HwLock (WDFSPINLOCK, DISPATCH_LEVEL): thermal safety / T8103 interlock.
      */
     WDFSPINLOCK         CaptureLock;
+    WDFWAITLOCK         DmaResourceLock;
     WDFTIMER            CaptureTimer;
+    ULONG               AdmacIrqIndex;
+    BOOLEAN             AdmacIrqConnected;
+    volatile LONG       AdmacIrqEnabled;
+    volatile LONG       AdmacIrqCount;
+    LONG                LastTimerIrqCount;
+    ULONG64             LastTimerTotalPeriods;
+    BOOLEAN             CaptureTimerWatchdogMode;
+    ULONG               LastHeadphonePacketDiag[6];
+    ULONG               HeadphoneReportTicks;
+    ULONG               LastHeadphoneFlags;
+    NTSTATUS            LastHeadphoneStatus;
+    BOOLEAN             HeadphonePcmSeen;
+    ULONG               HeadphonePktCount;
+    ULONG               HeadphonePktSize;
+    ULONG               HeadphoneSetPktOk;
+    ULONG               HeadphoneSetPktLate;
+    ULONG               HeadphoneSetPktOverrun;
+    ULONG               HeadphoneSetPktOther;
 
     /* One contiguous, 16-KiB-aligned allocation holding the DART tables and
      * both ring buffers.  `Raw` is what must be freed. */
@@ -458,6 +618,17 @@ typedef struct _NTASI_MCA_ADAPTER {
      * sense drain cannot interleave on the ring bookkeeping.
      */
     NTASI_MCA_RENDER    Render;
+    NTASI_MCA_RENDER    HeadphoneRender;
+    BOOLEAN             HeadphonePortConnected;
+    BOOLEAN             HeadphonePrepared;
+    BOOLEAN             HeadphoneUnmuted;
+    BOOLEAN             HeadphoneClockHeld;
+    BOOLEAN             JackClusterPowered; /* synchronized under CaptureLock */
+    ULONG               JackClockRefCount;
+    ULONG               JackClockRate;
+    ULONG               JackPollTicks;
+    WDFWAITLOCK         JackLock;
+    WDFWORKITEM         JackPollWork;
 
     /*
      * Bring-up phase 1's evidence: one period of the six-channel data the
@@ -477,6 +648,7 @@ typedef struct _NTASI_MCA_ADAPTER {
      * runs over it. */
     SHORT              *SenseBlock;
     ULONG               SenseBlockFrames;
+    ULONG               SenseBlockChannels;
     ULONG               SenseBlocksSubmitted;
     BOOLEAN             SafetyArmed;
 
@@ -489,17 +661,42 @@ typedef struct _NTASI_MCA_ADAPTER {
     /* ACX capture endpoint, owned by AppleMcaAcx.c. */
     PVOID               AcxCircuit;      /* ACXCIRCUIT; opaque here */
     PVOID               AcxStreamContext;
+    PVOID               AcxHeadsetMicJack;
     BOOLEAN             AcxStreamRunning;
 
-    /* ACX render endpoint, owned by AppleMcaAcxRender.c.  Only ever created
-     * when RenderPermitted; see the header comment in that file. */
+    /* ACX render endpoints, owned by AppleMcaAcxRender.c.  Speaker circuit is
+     * only created when RenderPermitted; headphone circuit is independent. */
     PVOID               AcxRenderCircuit;
     PVOID               AcxRenderStreamContext;
     BOOLEAN             AcxRenderStreamRunning;
 
+    PVOID               AcxHeadphoneCircuit;
+    PVOID               AcxHeadphoneStreamContext;
+    PVOID               AcxHeadphoneJack;
+    BOOLEAN             AcxHeadphoneStreamRunning;
+
+    /* Deferred WaveRT packet-complete notifications flushed after CaptureLock release. */
+    NTASI_MCA_PACKET_NOTIFY PendingNotifies[NTASI_MCA_MAX_PENDING_NOTIFIES];
+    ULONG                   PendingNotifyCount;
+
     WDFSPINLOCK         HwLock;
     NTASI_MCA_TELEMETRY Telemetry;
 } NTASI_MCA_ADAPTER, *PNTASI_MCA_ADAPTER;
+
+static __forceinline const struct ntasi_tas2764_amp_desc *
+AppleMcaTas2764Amps(const NTASI_MCA_ADAPTER *Adapter)
+{
+    return (Adapter != NULL) ? Adapter->Tas2764Amps : NULL;
+}
+
+static __forceinline ULONG
+AppleMcaTas2764AmpCount(const NTASI_MCA_ADAPTER *Adapter)
+{
+    return (Adapter != NULL && Adapter->Tas2764Amps != NULL &&
+            Adapter->Tas2764AmpCount <= NTASI_TAS2764_MAX_AMPS)
+               ? Adapter->Tas2764AmpCount
+               : 0u;
+}
 
 /* ---- AppleMcaHw.c: MMIO / PMGR / GPIO / I2C ---------------------------- */
 
@@ -507,12 +704,14 @@ ULONG    AppleMcaRead32(PVOID Base, ULONG Offset);
 VOID     AppleMcaWrite32(PVOID Base, ULONG Offset, ULONG Value);
 VOID     AppleMcaModify32(PVOID Base, ULONG Offset, ULONG Mask, ULONG Value);
 
+BOOLEAN  AppleMcaPmgrIsActive(PNTASI_MCA_ADAPTER Adapter, ULONG Offset);
 NTSTATUS AppleMcaPmgrRaise(PNTASI_MCA_ADAPTER Adapter, ULONG Offset);
 NTSTATUS AppleMcaPmgrLower(PNTASI_MCA_ADAPTER Adapter, ULONG Offset);
 NTSTATUS AppleMcaPowerUpChain(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaPowerDownChain(PNTASI_MCA_ADAPTER Adapter);
 
 NTSTATUS AppleMcaGpioSetOutput(PNTASI_MCA_ADAPTER Adapter, ULONG Pin, BOOLEAN High);
+VOID     AppleMcaI2cInitializeJack(PVOID Bus);
 NTSTATUS AppleMcaGpioSetOutputOn(PNTASI_MCA_ADAPTER Adapter, ULONG ResourceIndex,
                                  ULONG Pin, BOOLEAN High);
 
@@ -536,7 +735,8 @@ NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
 NTSTATUS AppleMcaAmpOutputEnableT8103(PNTASI_MCA_ADAPTER Adapter);
 /* ACTIVE -> MUTE.  Takes no token, deliberately. */
 NTSTATUS AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter);
-/* Caller holds HwLock. A failed mute enters the hardware fault path. */
+/* Caller holds HwLock. Unified mute (TAS5770L + SN012776) at DVC_LOCKED. */
+NTSTATUS AppleMcaAmpMuteLocked(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaAmpMuteT8103Locked(PNTASI_MCA_ADAPTER Adapter);
 /* Caller holds HwLock and has validated the J313 audible grant. */
 NTSTATUS AppleMcaAmpApplyT8103CeilingLocked(PNTASI_MCA_ADAPTER Adapter);
@@ -583,6 +783,7 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
  * for anything but an odd (capture) ADMAC channel. */
 NTSTATUS AppleMcaDmaStartCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap);
 VOID     AppleMcaDmaStopCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap);
+VOID     AppleMcaDmaSetChannelIrq(PNTASI_MCA_ADAPTER Adapter, ULONG Channel, BOOLEAN Enable);
 
 /*
  * Drain the report ring and refill the descriptor ring.  Returns the number of
@@ -597,49 +798,61 @@ ULONG AppleMcaDmaDrain(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap,
 /* ---- render (AppleMcaDma.c) --------------------------------------------- */
 
 NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
+                                PNTASI_MCA_RENDER Ren,
                                 const struct ntasi_mca_render_desc *Desc,
                                 ULONG PeriodFrames, ULONG Periods, ULONG SampleRate);
 /* Both of these refuse without a live token: the plan builders they call do. */
 NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
+                                    PNTASI_MCA_RENDER Ren,
                                     struct ntasi_mca_render_auth Auth);
 NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
+                                PNTASI_MCA_RENDER Ren,
                                 struct ntasi_mca_render_auth Auth);
 /*
  * Set PORT_ENABLES_TX_DATA: the one write that connects the transmit SERDES to
- * the amplifier pins.  Compiled out in bring-up phase 1, where it returns
- * STATUS_NOT_SUPPORTED and the binary contains no path to the pins at all.
+ * the physical pins.  For speakers, compiled out in bring-up phase 1; for the
+ * cluster-2 CS42L84 headphone jack, permitted whenever the jack route is ready.
  */
 NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
+                                      PNTASI_MCA_RENDER Ren,
                                       struct ntasi_mca_render_auth Auth);
 NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaDmaDisconnectRenderPortLocked(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaDmaDisconnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter);
 /* Takes no token.  Silencing must never depend on being allowed to drive. */
 VOID     AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaDmaStopRenderStream(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren);
 /* Give the IOVA window and the TX SRAM carveout back.  PASSIVE_LEVEL. */
-VOID     AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter);
-ULONG    AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter,
+VOID     AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren);
+ULONG    AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren,
                                   ULONG64 *OutFirstOffset);
-NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren);
 
 /* ---- render (AppleMcaRender.c) ------------------------------------------ */
 
 NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
 VOID     AppleMcaRenderStop(PNTASI_MCA_ADAPTER Adapter);
-/* Sync T8103 hardware pin/amp audible state with the speakerguardd v2 lease (PASSIVE_LEVEL). */
+NTSTATUS AppleMcaHeadphoneStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
+VOID     AppleMcaHeadphoneStop(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaWakeCaptureTimer(PNTASI_MCA_ADAPTER Adapter);
+/* Sync hardware pin/amp audible state with the speakerguardd v2 lease (PASSIVE_LEVEL). */
+NTSTATUS AppleMcaRenderSyncAudible(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaRenderSyncAudibleT8103(PNTASI_MCA_ADAPTER Adapter);
+/* Called from AppleMcaDmaQueueRenderPeriod with CaptureLock held. */
+VOID     AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
+                                        PNTASI_MCA_RENDER Ren, ULONG64 Offset);
 /* Called from the capture timer with CaptureLock held, after the sense drain. */
 VOID     AppleMcaRenderRefillLocked(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaHeadphoneRefillLocked(PNTASI_MCA_ADAPTER Adapter);
 
 /* ---- render (AppleMcaAcxRender.c) --------------------------------------- */
 
 NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaAcxCreateHeadphoneCircuit(PNTASI_MCA_ADAPTER Adapter);
 /* Pull up to `Frames` stereo host frames out of the client's packets.  Called
  * with CaptureLock held; returns how many were actually available. */
-/*
- * `Out` must have room for `Frames` stereo frames, i.e. 2 * Frames int32.
- * Never returns more than `Frames`.
- */
-ULONG    AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
+ULONG    AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter,
+                                      BOOLEAN Headphones, int32_t *Out,
                                       ULONG Frames);
 
 NTSTATUS AppleMcaSenseStart(PNTASI_MCA_ADAPTER Adapter);
@@ -647,8 +860,9 @@ VOID     AppleMcaSenseStop(PNTASI_MCA_ADAPTER Adapter);
 /* Called from the capture timer with CaptureLock held. */
 VOID     AppleMcaSenseDrainLocked(PNTASI_MCA_ADAPTER Adapter);
 
-/* ---- AppleMcaJack.c: the CS42L84 and the headset microphone ------------ */
+/* ---- AppleMcaJack.c: the CS42L84 headphone jack and headset microphone -- */
 
+BOOLEAN  AppleMcaHeadphoneRouteSafe(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaJackStart(PNTASI_MCA_ADAPTER Adapter);
 VOID     AppleMcaJackStop(PNTASI_MCA_ADAPTER Adapter);
 /* Poll tip/ring sense and re-run headset detection on a change.  PASSIVE. */
@@ -657,18 +871,49 @@ VOID     AppleMcaJackPoll(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaJackStartCapture(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
                                   ULONG SampleWidth);
 VOID     AppleMcaJackStopCapture(PNTASI_MCA_ADAPTER Adapter);
+/* Shared cluster-2 clock & CS42L84 DAC helpers (caller holds JackLock). */
+NTSTATUS AppleMcaJackAcquireClockLocked(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate);
+VOID     AppleMcaJackReleaseClockLocked(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaJackPrepareHeadphonesLocked(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaJackUpdateHeadphoneMuteLocked(PNTASI_MCA_ADAPTER Adapter);
+VOID     AppleMcaJackStopHeadphonesLocked(PNTASI_MCA_ADAPTER Adapter);
 /* Called from the capture timer with CaptureLock held. */
 VOID     AppleMcaJackDrainLocked(PNTASI_MCA_ADAPTER Adapter);
 
-/* ---- AppleMcaAcx.c: the ACX capture endpoint --------------------------- */
+/* ---- AppleMcaAcx.c: the ACX capture endpoint & jack detection ---------- */
 
 NTSTATUS AppleMcaAcxPrepareDeviceInit(PWDFDEVICE_INIT DeviceInit);
 NTSTATUS AppleMcaAcxInitializeDevice(PNTASI_MCA_ADAPTER Adapter);
 NTSTATUS AppleMcaAcxCreateCaptureCircuit(PNTASI_MCA_ADAPTER Adapter);
+NTSTATUS AppleMcaAcxCreateJack(PNTASI_MCA_ADAPTER Adapter, PVOID Pin,
+                               BOOLEAN Headphones, PVOID *OutJack);
+VOID     AppleMcaAcxNotifyJackState(PNTASI_MCA_ADAPTER Adapter);
 /* Hand one completed microphone period to the ACX stream, if one is running.
  * Called from the capture timer with CaptureLock held. */
 VOID     AppleMcaAcxDeliverLocked(PNTASI_MCA_ADAPTER Adapter, const VOID *Frames,
                                   ULONG FrameCount);
+
+static __forceinline BOOLEAN AppleMcaGetSpeakerSdzPin(const NTASI_MCA_ADAPTER *Adapter,
+                                                      ULONG *OutPin)
+{
+    if (Adapter == NULL || OutPin == NULL || !Adapter->SocValidated ||
+        !Adapter->Soc.speaker_sdz_gpio_valid) {
+        return FALSE;
+    }
+    *OutPin = Adapter->Soc.speaker_sdz_gpio;
+    return TRUE;
+}
+
+static __forceinline NTSTATUS AppleMcaSetSpeakerSdz(PNTASI_MCA_ADAPTER Adapter,
+                                                    BOOLEAN High)
+{
+    ULONG pin = 0u;
+
+    if (!AppleMcaGetSpeakerSdzPin(Adapter, &pin)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    return AppleMcaGpioSetOutput(Adapter, pin, High);
+}
 
 /* ---- AppleMcaAudio.c: KMDF plumbing ------------------------------------ */
 

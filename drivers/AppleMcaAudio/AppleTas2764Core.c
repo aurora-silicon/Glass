@@ -10,20 +10,179 @@
  * Addresses and sense slots: t600x-j314-j316.dtsi:261-346.
  * TDM slots: derived in drivers/AppleMcaAudio/README.md section 7 from
  * macaudio_be_assign_tdm() + macaudio_parse_of().  Bus indices reflect
- * i2c1 (left) / i2c3 (right).  The list order matters: it is the codec order
- * of the "Speakers" dai-link, which is what assigns the slots.
+ * i2c1 (left) / i2c3 (right).  All board tables are ordered by TDM slot
+ * (amps[i].tdm_slot == i) so index i matches AppleSpeakerSafetyCore's speaker
+ * slot order directly; callers also map explicitly via amps[i].tdm_slot.
  */
 const struct ntasi_tas2764_amp_desc
     ntasi_tas2764_j414s_amps[NTASI_TAS2764_J414S_AMP_COUNT] = {
-        /* backend 0 (MCA cluster 0), mask 0x15 -> slots 0, 2, 4 */
         { "Left Woofer 1",  0x38, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
-        { "Left Tweeter",   0x3a, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
-        { "Left Woofer 2",  0x39, 1, 4, 16, 18, NTASI_TAS2764_WOOFER,  0u },
-        /* backend 1 (MCA cluster 1), mask 0x2a -> slots 1, 3, 5 */
         { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Tweeter",   0x3a, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
         { "Right Tweeter",  0x3d, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+        { "Left Woofer 2",  0x39, 1, 4, 16, 18, NTASI_TAS2764_WOOFER,  0u },
         { "Right Woofer 2", 0x3c, 3, 5, 20, 22, NTASI_TAS2764_WOOFER,  0u },
 };
+
+/* -- M2/M3 MacBook Air 13" (J413, J613) 4-amp inventory ------------------ *
+ * Verified from Linux DTS (t8112-j413.dts, t8122-j613.dts). Dual I2C buses
+ * (i2c1 left, i2c3 right), 4 SN012776 amps ordered by TDM slot (0..3).
+ */
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j413_amps[NTASI_TAS2764_J413_AMP_COUNT] = {
+        { "Left Woofer",    0x38, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0u },
+        { "Right Woofer",   0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0fu },
+        { "Left Tweeter",   0x39, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Tweeter",  0x3c, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+};
+
+/* -- M2/M3 MacBook Air 15" (J415, J615) 6-amp inventory ------------------ *
+ * Verified from Linux DTS (t8112-j415.dts, t8122-j615.dts). Note that MBA 15"
+ * places Tweeter at 0x39/0x3c and Woofer 2 at 0x3a/0x3d (swapped relative to
+ * 14"/16" MacBook Pro). Ordered by TDM slot (0..5).
+ */
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j415_amps[NTASI_TAS2764_J415_AMP_COUNT] = {
+        { "Left Woofer 1",  0x38, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
+        { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Tweeter",   0x39, 1, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Tweeter",  0x3c, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+        { "Left Woofer 2",  0x3a, 1, 4, 16, 18, NTASI_TAS2764_WOOFER,  0u },
+        { "Right Woofer 2", 0x3d, 3, 5, 20, 22, NTASI_TAS2764_WOOFER,  0u },
+};
+
+/* -- M2 MacBook Pro 13" (J493) 4-amp inventory --------------------------- *
+ * Verified from Linux DTS (t8112-j493.dts): front (0x39/0x3c) + rear (0x38/0x3b),
+ * ordered by TDM slot (0..3).
+ */
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j493_amps[NTASI_TAS2764_J493_AMP_COUNT] = {
+        { "Left Front",     0x39, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0u },
+        { "Right Front",    0x3c, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0fu },
+        { "Left Rear",      0x38, 1, 2,  8, 10, NTASI_TAS2764_WOOFER,  0u },
+        { "Right Rear",     0x3b, 3, 3, 12, 14, NTASI_TAS2764_WOOFER,  0u },
+};
+
+/* -- M4 family SN012776/TAS2764 amp inventories --------------------------- *
+ * Verified from live ADTs and Linux DTS (t8132-j713.dts, t8132-j715.dts,
+ * t8132-j604.dts, t8132-j773g.dts, t604x-j614-j616.dtsi).
+ * Note: M4 SoCs drive the audio I2S/TDM fabric from AOP + ADMAC rather than
+ * AP MCA clusters, while the amps live on AP i2c3 (T8132) or i2c1+i2c3 (T604x).
+ */
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j713_amps[NTASI_TAS2764_J713_AMP_COUNT] = {
+        { "Left Woofer",    0x38, 3, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
+        { "Right Woofer",   0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Tweeter",   0x39, 3, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Tweeter",  0x3c, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+};
+
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j715_amps[NTASI_TAS2764_J715_AMP_COUNT] = {
+        { "Left Woofer 1",  0x38, 3, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
+        { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Tweeter",   0x39, 3, 2,  8, 10, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Tweeter",  0x3c, 3, 3, 12, 14, NTASI_TAS2764_TWEETER, 0u },
+        { "Left Woofer 2",  0x3a, 3, 4, 16, 18, NTASI_TAS2764_WOOFER,  0u },
+        { "Right Woofer 2", 0x3d, 3, 5, 20, 22, NTASI_TAS2764_WOOFER,  0u },
+};
+
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j604_amps[NTASI_TAS2764_J604_AMP_COUNT] = {
+        { "Left Woofer 1",  0x38, 3, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
+        { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Woofer 2",  0x39, 3, 2,  8, 10, NTASI_TAS2764_WOOFER,  0u },
+        { "Right Woofer 2", 0x3c, 3, 3, 12, 14, NTASI_TAS2764_WOOFER,  0u },
+        { "Left Tweeter",   0x3a, 3, 4, 16, 18, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Tweeter",  0x3d, 3, 5, 20, 22, NTASI_TAS2764_TWEETER, 0u },
+};
+
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j614_j616_amps[NTASI_TAS2764_J614_J616_AMP_COUNT] = {
+        { "Left Woofer 1",  0x38, 1, 0,  0,  2, NTASI_TAS2764_WOOFER,  0xf0f0f0u },
+        { "Right Woofer 1", 0x3b, 3, 1,  4,  6, NTASI_TAS2764_WOOFER,  0x0f0f0fu },
+        { "Left Woofer 2",  0x39, 1, 2,  8, 10, NTASI_TAS2764_WOOFER,  0u },
+        { "Right Woofer 2", 0x3c, 3, 3, 12, 14, NTASI_TAS2764_WOOFER,  0u },
+        { "Left Tweeter",   0x3a, 1, 4, 16, 18, NTASI_TAS2764_TWEETER, 0u },
+        { "Right Tweeter",  0x3d, 3, 5, 20, 22, NTASI_TAS2764_TWEETER, 0u },
+};
+
+const struct ntasi_tas2764_amp_desc
+    ntasi_tas2764_j773_amps[NTASI_TAS2764_J773_AMP_COUNT] = {
+        { "Speaker",        0x38, 3, 0,  0,  2, NTASI_TAS2764_WOOFER,  0u },
+};
+
+static int tas2764_streq(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0') {
+        if (*a != *b)
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+const struct ntasi_tas2764_amp_desc *
+ntasi_tas2764_amps_for_board(const char *board, size_t *count_out)
+{
+    if (board == NULL)
+        return NULL;
+    if (tas2764_streq(board, "j314s") || tas2764_streq(board, "j314c") ||
+        tas2764_streq(board, "j316s") || tas2764_streq(board, "j316c") ||
+        tas2764_streq(board, "j414s") || tas2764_streq(board, "j414c") ||
+        tas2764_streq(board, "j416s") || tas2764_streq(board, "j416c") ||
+        tas2764_streq(board, "j504")  ||
+        tas2764_streq(board, "j514s") || tas2764_streq(board, "j514c") ||
+        tas2764_streq(board, "j514m") || tas2764_streq(board, "j516s") ||
+        tas2764_streq(board, "j516c") || tas2764_streq(board, "j516m")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J414S_AMP_COUNT;
+        return ntasi_tas2764_j414s_amps;
+    }
+    if (tas2764_streq(board, "j413") || tas2764_streq(board, "j613")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J413_AMP_COUNT;
+        return ntasi_tas2764_j413_amps;
+    }
+    if (tas2764_streq(board, "j415") || tas2764_streq(board, "j615")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J415_AMP_COUNT;
+        return ntasi_tas2764_j415_amps;
+    }
+    if (tas2764_streq(board, "j493")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J493_AMP_COUNT;
+        return ntasi_tas2764_j493_amps;
+    }
+    if (tas2764_streq(board, "j713")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J713_AMP_COUNT;
+        return ntasi_tas2764_j713_amps;
+    }
+    if (tas2764_streq(board, "j715")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J715_AMP_COUNT;
+        return ntasi_tas2764_j715_amps;
+    }
+    if (tas2764_streq(board, "j604")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J604_AMP_COUNT;
+        return ntasi_tas2764_j604_amps;
+    }
+    if (tas2764_streq(board, "j614s") || tas2764_streq(board, "j616s") ||
+        tas2764_streq(board, "j614c") || tas2764_streq(board, "j616c")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J614_J616_AMP_COUNT;
+        return ntasi_tas2764_j614_j616_amps;
+    }
+    if (tas2764_streq(board, "j773g") || tas2764_streq(board, "j773s")) {
+        if (count_out != NULL)
+            *count_out = NTASI_TAS2764_J773_AMP_COUNT;
+        return ntasi_tas2764_j773_amps;
+    }
+    return NULL;
+}
 
 /* tas2764.c:586-590, sn012776_bop_presets[] */
 const uint8_t ntasi_tas2764_bop_presets[NTASI_TAS2764_BOP_PRESET_COUNT] = {
@@ -72,11 +231,13 @@ const struct ntasi_tas2764_write
 
 uint8_t ntasi_tas2764_clamp_dvc(unsigned int requested)
 {
-    if (requested > NTASI_TAS2764_DVC_CHIP_MAX)
-        return NTASI_TAS2764_DVC_CHIP_MAX;
-    if (requested < NTASI_TAS2764_DVC_FLOOR)
-        return (uint8_t)NTASI_TAS2764_DVC_FLOOR;
-    return (uint8_t)requested;
+    return ntasi_tas2764_clamp_dvc_floor(requested, NTASI_TAS2764_DVC_FLOOR);
+}
+
+uint8_t ntasi_tas2764_dvc_for_ceiling(int32_t ceiling_cdb)
+{
+    return ntasi_tas2764_dvc_for_ceiling_range(ceiling_cdb, NTASI_TAS2764_DVC_FLOOR,
+                                               NTASI_TAS2764_DVC_CHIP_MAX);
 }
 
 uint8_t ntasi_tas2764_clamp_amp_gain(unsigned int requested)
@@ -96,18 +257,21 @@ uint8_t ntasi_tas2764_chnl0_value(uint8_t current, unsigned int gain_field)
     return (uint8_t)((kept | field) & 0xffu);
 }
 
-int ntasi_tas2764_audit_script(const struct ntasi_tas2764_write *writes, size_t count)
+int ntasi_tas2764_audit_script_floor(const struct ntasi_tas2764_write *writes, size_t count,
+                                     unsigned int dvc_floor)
 {
     size_t i;
 
     if (writes == NULL && count != 0)
         return NTASI_TAS2764_ERR_ARGUMENT;
+    if (dvc_floor > NTASI_TAS2764_DVC_CHIP_MAX)
+        dvc_floor = NTASI_TAS2764_DVC_CHIP_MAX;
 
     for (i = 0; i < count; i++) {
         const struct ntasi_tas2764_write *w = &writes[i];
 
         if (w->page == 0x00 && w->reg == NTASI_TAS2764_REG_DVC) {
-            if (w->value < NTASI_TAS2764_DVC_FLOOR)
+            if (w->value < dvc_floor)
                 return NTASI_TAS2764_ERR_SAFETY;
         }
 
@@ -126,6 +290,11 @@ int ntasi_tas2764_audit_script(const struct ntasi_tas2764_write *writes, size_t 
     }
 
     return NTASI_TAS2764_OK;
+}
+
+int ntasi_tas2764_audit_script(const struct ntasi_tas2764_write *writes, size_t count)
+{
+    return ntasi_tas2764_audit_script_floor(writes, count, NTASI_TAS2764_DVC_FLOOR);
 }
 
 /* -- encoders ----------------------------------------------------------- */
@@ -411,15 +580,24 @@ static uint8_t tas2764_pwr_ctrl_sense_on(uint8_t state)
                      NTASI_TAS2764_PWR_CTRL_BOP_SRC);
 }
 
-static int tas2764_build_power_script(unsigned int dvc, uint8_t state,
+static int tas2764_build_power_script(unsigned int dvc, unsigned int dvc_floor, uint8_t state,
                                       struct ntasi_tas2764_write *out,
                                       size_t capacity, size_t *out_count)
 {
     struct emit_ctx ctx;
+    unsigned int clamped;
     int rc;
 
     if (out == NULL || out_count == NULL)
         return NTASI_TAS2764_ERR_ARGUMENT;
+
+    if (dvc_floor > NTASI_TAS2764_DVC_CHIP_MAX)
+        dvc_floor = NTASI_TAS2764_DVC_CHIP_MAX;
+    clamped = dvc;
+    if (clamped > NTASI_TAS2764_DVC_CHIP_MAX)
+        clamped = NTASI_TAS2764_DVC_CHIP_MAX;
+    if (clamped < dvc_floor)
+        clamped = dvc_floor;
 
     ctx.out = out;
     ctx.capacity = capacity;
@@ -429,13 +607,13 @@ static int tas2764_build_power_script(unsigned int dvc, uint8_t state,
     emit(&ctx, 0x00, NTASI_TAS2764_REG_PAGE, 0x00);
     /* Clamp first, always.  This is the same ordering rule as the init script:
      * the attenuation is in place before the part can make a sound, not after. */
-    emit(&ctx, 0x00, NTASI_TAS2764_REG_DVC, ntasi_tas2764_clamp_dvc(dvc));
+    emit(&ctx, 0x00, NTASI_TAS2764_REG_DVC, (uint8_t)clamped);
     emit(&ctx, 0x00, NTASI_TAS2764_REG_PWR_CTRL, tas2764_pwr_ctrl_sense_on(state));
 
     if (ctx.overflow)
         return NTASI_TAS2764_ERR_CAPACITY;
 
-    rc = ntasi_tas2764_audit_script(out, ctx.count);
+    rc = ntasi_tas2764_audit_script_floor(out, ctx.count, dvc_floor);
     if (rc != NTASI_TAS2764_OK)
         return rc;
 
@@ -447,7 +625,8 @@ int ntasi_tas2764_build_sense_arm_script(unsigned int dvc,
                                          struct ntasi_tas2764_write *out,
                                          size_t capacity, size_t *out_count)
 {
-    return tas2764_build_power_script(dvc, NTASI_TAS2764_PWR_CTRL_MUTE, out,
+    return tas2764_build_power_script(dvc, NTASI_TAS2764_DVC_FLOOR,
+                                      NTASI_TAS2764_PWR_CTRL_MUTE, out,
                                       capacity, out_count);
 }
 
@@ -455,8 +634,17 @@ int ntasi_tas2764_build_output_enable_script(unsigned int dvc,
                                              struct ntasi_tas2764_write *out,
                                              size_t capacity, size_t *out_count)
 {
-    return tas2764_build_power_script(dvc, NTASI_TAS2764_PWR_CTRL_ACTIVE, out,
-                                      capacity, out_count);
+    return ntasi_tas2764_build_output_enable_script_floor(dvc, NTASI_TAS2764_DVC_FLOOR,
+                                                          out, capacity, out_count);
+}
+
+int ntasi_tas2764_build_output_enable_script_floor(unsigned int dvc,
+                                                   unsigned int dvc_floor,
+                                                   struct ntasi_tas2764_write *out,
+                                                   size_t capacity, size_t *out_count)
+{
+    return tas2764_build_power_script(dvc, dvc_floor, NTASI_TAS2764_PWR_CTRL_ACTIVE,
+                                      out, capacity, out_count);
 }
 
 int ntasi_tas2764_build_shutdown_script(struct ntasi_tas2764_write *out, size_t capacity,

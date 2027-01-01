@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleAgxWddm.h"
+#include "agxw_agx3_boot.h"
 
 /* No INF installs this value. It selects an inert diagnostic profile only;
  * trusted J813 resource/identity and firmware ownership are separate work. */
@@ -43,41 +44,48 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
             return STATUS_INVALID_PARAMETER;
         RtlCopyMemory(&id, value->Data, sizeof(id));
     }
+    /* Generic ACPI\AURAAGX0 installs AgxwDiagnosticHardwareProfile = 0xFFFFFFFF
+     * to adopt the live-ADT unified profile already admitted by preflight. */
+    if (id == 0xFFFFFFFFu)
+    {
+        if (!Adapter->J813UnifiedResourcesReady)
+            return STATUS_NOT_SUPPORTED;
+        id = AgxwUnifiedExpectedProfileId(Adapter);
+    }
     profile = agxw_profile_lookup(id);
     if (profile == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (id == AGXW_PROFILE_J813 && Adapter->StartMode != AGXW_START_MODE_CAPS_PROBE &&
-        Adapter->StartMode != AGXW_START_MODE_G17_BOOT_PROBE &&
-        Adapter->StartMode != AGXW_START_MODE_G17_RENDER &&
-        !(Adapter->StartMode == AGXW_START_MODE_FULL &&
-          Adapter->J813UnifiedResourcesReady && !Adapter->IsJ516cUnified &&
-          !Adapter->IsJ313Unified))
-        return STATUS_NOT_SUPPORTED;
-    if (id == AGXW_PROFILE_J516C &&
-        !(Adapter->StartMode == AGXW_START_MODE_FULL &&
-          Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified))
-        return STATUS_NOT_SUPPORTED;
-    if (id == AGXW_PROFILE_J313 &&
-        !(Adapter->StartMode == AGXW_START_MODE_FULL &&
-          Adapter->J813UnifiedResourcesReady && Adapter->IsJ313Unified))
-        return STATUS_NOT_SUPPORTED;
+    if (agxw_profile_is_unified(profile))
+    {
+        BOOLEAN allowProbe =
+            (agxw_profile_is_agx3_dual(profile) || agxw_profile_is_g18(profile)) &&
+            (Adapter->StartMode == AGXW_START_MODE_CAPS_PROBE ||
+             Adapter->StartMode == AGXW_START_MODE_G17_BOOT_PROBE ||
+             Adapter->StartMode == AGXW_START_MODE_G17_RENDER);
+        BOOLEAN allowUnifiedFull =
+            Adapter->StartMode == AGXW_START_MODE_FULL &&
+            Adapter->J813UnifiedResourcesReady &&
+            id == AgxwUnifiedExpectedProfileId(Adapter);
+        if (!allowProbe && !allowUnifiedFull)
+            return STATUS_NOT_SUPPORTED;
+        if (allowUnifiedFull &&
+            (Adapter->J813UnifiedResources.gpu[0].start == 0u ||
+             Adapter->J813UnifiedResources.gpu[0].length == 0u ||
+             ((Adapter->J813UnifiedResources.gpu[0].start |
+               Adapter->J813UnifiedResources.gpu[0].length) & 0x3fffu) != 0u))
+            return STATUS_NOT_SUPPORTED;
+    }
     if (id == AGXW_PROFILE_T6000_G13 &&
         Adapter->StartMode != AGXW_START_MODE_FULL)
         return STATUS_NOT_SUPPORTED;
-    /* The G17 startup is meaningless on any other profile; unified PDOs must
-     * match their exact hardware profile (AURA8171 -> J813, AURA6031 -> J516C,
-     * AURA8101 -> J313). */
-    if (id != AGXW_PROFILE_J813 &&
+    /* The G17/G18 startup probe/render modes require a dual-ASC AGX3 or G18G
+     * profile; unified PDOs must match their exact ACPI HWID profile. */
+    if (!(agxw_profile_is_agx3_dual(profile) || agxw_profile_is_g18(profile)) &&
         (Adapter->StartMode == AGXW_START_MODE_G17_BOOT_PROBE ||
-         Adapter->StartMode == AGXW_START_MODE_G17_RENDER ||
-         (Adapter->J813UnifiedResourcesReady && !Adapter->IsJ516cUnified &&
-          !Adapter->IsJ313Unified)))
+         Adapter->StartMode == AGXW_START_MODE_G17_RENDER))
         return STATUS_NOT_SUPPORTED;
-    if (id != AGXW_PROFILE_J516C &&
-        Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified)
-        return STATUS_NOT_SUPPORTED;
-    if (id != AGXW_PROFILE_J313 &&
-        Adapter->J813UnifiedResourcesReady && Adapter->IsJ313Unified)
+    if (Adapter->J813UnifiedResourcesReady &&
+        id != AgxwUnifiedExpectedProfileId(Adapter))
         return STATUS_NOT_SUPPORTED;
     if (Adapter->HardwareProfile != NULL && Adapter->HardwareProfile != profile)
         return STATUS_INVALID_DEVICE_STATE;
@@ -165,11 +173,10 @@ NTSTATUS AgxwProfileLevelDesc(PAGXW_ADAPTER Adapter, UINT Level,
     return STATUS_SUCCESS;
 }
 
-#define AGXW_GPU_VERSION_NAME_LENGTH 32u
 struct agxw_gpu_version_wire
 {
-    WCHAR BiosVersion[AGXW_GPU_VERSION_NAME_LENGTH];
-    WCHAR GpuArchitecture[AGXW_GPU_VERSION_NAME_LENGTH];
+    WCHAR BiosVersion[AGXW_ADAPTER_NAME_CCH];
+    WCHAR GpuArchitecture[AGXW_ADAPTER_NAME_CCH];
 };
 
 _Static_assert(sizeof(struct agxw_gpu_version_wire) == 128u,
@@ -179,16 +186,7 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
                              const DXGKARG_QUERYADAPTERINFO *Query)
 {
     struct agxw_gpu_version_wire *version;
-    static const WCHAR g14_bios[] = L"Aura/Mu";
-    static const WCHAR g14_arch[] = L"Apple M2 Pro G14S";
-    static const WCHAR j813_bios[] = L"Aura/Mu";
-    static const WCHAR j813_arch[] = L"Apple M5 G17G";
-    static const WCHAR j516c_bios[] = L"Aura/Mu";
-    static const WCHAR j516c_arch[] = L"Apple M3 Max G15C";
-    static const WCHAR t6000_bios[] = L"Aura/Mu";
-    static const WCHAR t6000_arch[] = L"Apple M1 Pro G13S";
-    static const WCHAR j313_bios[] = L"Aura/Mu";
-    static const WCHAR j313_arch[] = L"Apple M1 G13G";
+    static const WCHAR bios[] = L"Aura/Mu";
 
     if (Query->OutputDataSize < sizeof(*version))
     {
@@ -196,30 +194,9 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
     }
     version = (struct agxw_gpu_version_wire *)Query->pOutputData;
     RtlZeroMemory(version, Query->OutputDataSize);
-    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J313)
-    {
-        RtlCopyMemory(version->BiosVersion, j313_bios, sizeof(j313_bios));
-        RtlCopyMemory(version->GpuArchitecture, j313_arch, sizeof(j313_arch));
-    }
-    else if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
-    {
-        RtlCopyMemory(version->BiosVersion, j516c_bios, sizeof(j516c_bios));
-        RtlCopyMemory(version->GpuArchitecture, j516c_arch, sizeof(j516c_arch));
-    }
-    else if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J813)
-    {
-        RtlCopyMemory(version->BiosVersion, j813_bios, sizeof(j813_bios));
-        RtlCopyMemory(version->GpuArchitecture, j813_arch, sizeof(j813_arch));
-    }
-    else if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13)
-    {
-        RtlCopyMemory(version->BiosVersion, t6000_bios, sizeof(t6000_bios));
-        RtlCopyMemory(version->GpuArchitecture, t6000_arch, sizeof(t6000_arch));
-    }
-    else
-    {
-        RtlCopyMemory(version->BiosVersion, g14_bios, sizeof(g14_bios));
-        RtlCopyMemory(version->GpuArchitecture, g14_arch, sizeof(g14_arch));
-    }
+    RtlCopyMemory(version->BiosVersion, bios, sizeof(bios));
+    /* Windows 11 ARM64 returns only the first 16 characters to KMT clients.
+     * Report the architecture code here and keep branding in the adapter name. */
+    agxw_gpu_architecture(&Adapter->Identity, version->GpuArchitecture);
     return STATUS_SUCCESS;
 }

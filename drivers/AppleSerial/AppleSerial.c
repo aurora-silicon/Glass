@@ -293,6 +293,7 @@ AppleSerialCompletePendingRead(
     size_t copied = 0;
     NTSTATUS status;
 
+    WdfSpinLockAcquire(Context->PendingReadLock);
     WdfInterruptAcquireLock(Context->Interrupt);
     if (apple_serial_ring_count(&Context->RxRing) > 0 &&
         apple_serial_pending_read_take(&Context->PendingReadState)) {
@@ -306,17 +307,17 @@ AppleSerialCompletePendingRead(
     }
     WdfInterruptReleaseLock(Context->Interrupt);
 
-    if (request == NULL)
+    if (request == NULL) {
+        WdfSpinLockRelease(Context->PendingReadLock);
         return;
+    }
 
     status = WdfRequestUnmarkCancelable(request);
+    WdfSpinLockRelease(Context->PendingReadLock);
     if (status == STATUS_CANCELLED) {
-        /* The cancel routine is (or already did) completing this request;
-         * do not touch it again. This should not happen in practice once
-         * pending_read_take() above has already won the FSM race, but
-         * WdfRequestUnmarkCancelable's own contract is checked regardless
-         * -- the FSM arbitrates driver-side ownership, not WDF's separate
-         * cancel-routine invocation guarantee. */
+        /* Cancellation owns completion. PendingReadLock prevented its
+         * callback from completing before UnmarkCancelable; after releasing
+         * the lock, this path must never touch that request again. */
         return;
     }
     WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, copied);
@@ -562,6 +563,12 @@ AppleSerialEvtDeviceAdd(
     if (!NT_SUCCESS(status))
         return status;
 
+    WDF_OBJECT_ATTRIBUTES_INIT(&timerAttributes);
+    timerAttributes.ParentObject = device;
+    status = WdfSpinLockCreate(&timerAttributes, &context->PendingReadLock);
+    if (!NT_SUCCESS(status))
+        return status;
+
     status = AppleSerialRegisterComPort(device, context);
     if (!NT_SUCCESS(status))
         return status;
@@ -612,6 +619,45 @@ AppleSerialEvtDeviceAdd(
                                    (LONG)context->RxPollIntervalMs);
     timerConfig.AutomaticSerialization = TRUE;
     return WdfTimerCreate(&timerConfig, &timerAttributes, &context->RxPollTimer);
+}
+
+/* {6fe69556-704a-47a0-8f24-c28d936fda47} GUID_CONSOLE_DISPLAY_STATE */
+static const GUID kSerialGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS
+AppleSerialDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PAPPLE_SERIAL_CONTEXT context = (PAPPLE_SERIAL_CONTEXT)Context;
+    LONG off;
+    LONG prev;
+
+    if (context == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (!RtlEqualMemory(SettingGuid, &kSerialGuidConsoleDisplayState, sizeof(GUID)))
+        return STATUS_SUCCESS;
+
+    off = (*(const ULONG *)Value == 0u) ? 1 : 0;
+    prev = InterlockedExchange(&context->DisplayOff, off);
+    if (context->RxPollTimer == NULL)
+        return STATUS_SUCCESS;
+
+    if (off != 0) {
+        WdfTimerStop(context->RxPollTimer, FALSE);
+    } else if (prev != 0 && context->HardwareReady &&
+               context->RxPollIntervalMs != 0) {
+        (void)WdfTimerStart(context->RxPollTimer,
+                            -((LONGLONG)context->RxPollIntervalMs * 10000LL));
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -693,6 +739,16 @@ AppleSerialEvtPrepareHardware(
     }
 
 Exit:
+    if (NT_SUCCESS(status) && context->DisplayStateHandle == NULL) {
+        if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+                WdfDeviceWdmGetDeviceObject(Device),
+                &kSerialGuidConsoleDisplayState,
+                AppleSerialDisplayStateCallback,
+                context,
+                &context->DisplayStateHandle))) {
+            context->DisplayStateHandle = NULL;
+        }
+    }
     if (!NT_SUCCESS(status) && context->Mmio.Base != NULL) {
         MmUnmapIoSpace(context->Mmio.Base, context->Mmio.Length);
         context->Mmio.Base = NULL;
@@ -711,6 +767,12 @@ AppleSerialEvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     context->HardwareReady = FALSE;
+    if (context->DisplayStateHandle != NULL) {
+        PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
+        context->DisplayStateHandle = NULL;
+    }
+    if (context->RxPollTimer != NULL)
+        WdfTimerStop(context->RxPollTimer, TRUE);
     if (context->Mmio.Base != NULL) {
         MmUnmapIoSpace(context->Mmio.Base, context->Mmio.Length);
         context->Mmio.Base = NULL;
@@ -762,7 +824,8 @@ AppleSerialEvtD0Entry(
     /* Always also poll: GSIV 1198 is not proven deliverable (see the note
      * at the top of this file). RxPollIntervalMs == 0 is the explicit
      * opt-out via Parameters\RxPollIntervalMs. */
-    if (context->RxPollIntervalMs != 0) {
+    if (context->RxPollIntervalMs != 0 &&
+        InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0) {
         (void)WdfTimerStart(context->RxPollTimer,
                             -((LONGLONG)context->RxPollIntervalMs * 10000LL));
     }
@@ -858,6 +921,7 @@ AppleSerialEvtD0Exit(
      * actual completion) remains UNVERIFIED against a real PnP power
      * transition -- no WDF runtime available to exercise it on host.
      */
+    WdfSpinLockAcquire(context->PendingReadLock);
     WdfInterruptAcquireLock(context->Interrupt);
     if (apple_serial_pending_read_take(&context->PendingReadState)) {
         pendingRequest = context->PendingReadRequest;
@@ -868,8 +932,11 @@ AppleSerialEvtD0Exit(
 
     if (pendingRequest != NULL) {
         status = WdfRequestUnmarkCancelable(pendingRequest);
+        WdfSpinLockRelease(context->PendingReadLock);
         if (status != STATUS_CANCELLED)
             WdfRequestComplete(pendingRequest, STATUS_DEVICE_NOT_READY);
+    } else {
+        WdfSpinLockRelease(context->PendingReadLock);
     }
     AppleSerialCompleteWaitOnMask(context, 0, TRUE);
 
@@ -997,6 +1064,7 @@ AppleSerialEvtReadTimeout(
      * apple_serial_pending_read_take() arbitrates against a concurrent
      * DPC/poll-timer/cancel/D0Exit racing to complete the same request;
      * see test_pending_read_fsm. */
+    WdfSpinLockAcquire(context->PendingReadLock);
     WdfInterruptAcquireLock(context->Interrupt);
     if (apple_serial_pending_read_take(&context->PendingReadState)) {
         request = context->PendingReadRequest;
@@ -1007,10 +1075,13 @@ AppleSerialEvtReadTimeout(
     }
     WdfInterruptReleaseLock(context->Interrupt);
 
-    if (request == NULL)
+    if (request == NULL) {
+        WdfSpinLockRelease(context->PendingReadLock);
         return;
+    }
 
     status = WdfRequestUnmarkCancelable(request);
+    WdfSpinLockRelease(context->PendingReadLock);
     if (status == STATUS_CANCELLED)
         return;
     WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, copied);
@@ -1024,17 +1095,18 @@ AppleSerialEvtIoReadCancel(
     WDFDEVICE device = WdfIoQueueGetDevice(WdfRequestGetIoQueue(Request));
     PAPPLE_SERIAL_CONTEXT context = AppleSerialGetContext(device);
 
-    /* WDF only invokes this cancel routine for the exact request it was
-     * registered against, so PendingReadRequest == Request already holds
-     * whenever pending_read_take() can win; the FSM call is still the
-     * single source of truth for "did I actually win the race" (matches
-     * every other completion path). */
+    /* A normal completion can lose UnmarkCancelable to cancellation and
+     * release its slot before this callback executes. A newer read may
+     * already occupy that slot: only clear the matching request/timer. */
+    WdfSpinLockAcquire(context->PendingReadLock);
     WdfInterruptAcquireLock(context->Interrupt);
-    if (apple_serial_pending_read_take(&context->PendingReadState)) {
+    if (context->PendingReadRequest == Request &&
+        apple_serial_pending_read_take(&context->PendingReadState)) {
         context->PendingReadRequest = NULL;
         WdfTimerStop(context->ReadTimeoutTimer, FALSE);
     }
     WdfInterruptReleaseLock(context->Interrupt);
+    WdfSpinLockRelease(context->PendingReadLock);
 
     WdfRequestComplete(Request, STATUS_CANCELLED);
 }
@@ -1077,10 +1149,16 @@ AppleSerialEvtIoRead(
         return;
     }
 
+    /* Keep cancellation registration and publication atomic with respect
+     * to data, timeout, cancel, purge and power-down completion paths.
+     * Do not use the interrupt lock across WDF cancellation APIs: a real
+     * interrupt can raise that lock above their DISPATCH_LEVEL limit. */
+    WdfSpinLockAcquire(context->PendingReadLock);
     WdfInterruptAcquireLock(context->Interrupt);
     if (apple_serial_ring_count(&context->RxRing) > 0) {
         copied = apple_serial_ring_pop_many(&context->RxRing, buffer, Length);
         WdfInterruptReleaseLock(context->Interrupt);
+        WdfSpinLockRelease(context->PendingReadLock);
         WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, copied);
         return;
     }
@@ -1090,12 +1168,14 @@ AppleSerialEvtIoRead(
         context->Timeouts.ReadTotalTimeoutMultiplier == 0 &&
         context->Timeouts.ReadTotalTimeoutConstant == 0) {
         WdfInterruptReleaseLock(context->Interrupt);
+        WdfSpinLockRelease(context->PendingReadLock);
         WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
         return;
     }
 
     if (!apple_serial_pending_read_arm(&context->PendingReadState)) {
         WdfInterruptReleaseLock(context->Interrupt);
+        WdfSpinLockRelease(context->PendingReadLock);
         WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
         return;
     }
@@ -1115,6 +1195,7 @@ AppleSerialEvtIoRead(
         (void)apple_serial_pending_read_take(&context->PendingReadState);
         context->PendingReadRequest = NULL;
         WdfInterruptReleaseLock(context->Interrupt);
+        WdfSpinLockRelease(context->PendingReadLock);
         WdfRequestComplete(Request, status);
         return;
     }
@@ -1134,6 +1215,7 @@ AppleSerialEvtIoRead(
             WdfTimerStart(context->ReadTimeoutTimer, due.QuadPart);
         WdfInterruptReleaseLock(context->Interrupt);
     }
+    WdfSpinLockRelease(context->PendingReadLock);
 }
 
 VOID
@@ -1453,6 +1535,7 @@ AppleSerialEvtIoDeviceControl(
         if (!NT_SUCCESS(status))
             break;
 
+        WdfSpinLockAcquire(context->PendingReadLock);
         WdfInterruptAcquireLock(context->Interrupt);
         if (*in & SERIAL_PURGE_RXCLEAR)
             apple_serial_ring_reset(&context->RxRing);
@@ -1469,8 +1552,11 @@ AppleSerialEvtIoDeviceControl(
         if (abortedRead != NULL) {
             NTSTATUS cancelStatus = WdfRequestUnmarkCancelable(abortedRead);
 
+            WdfSpinLockRelease(context->PendingReadLock);
             if (cancelStatus != STATUS_CANCELLED)
                 WdfRequestComplete(abortedRead, STATUS_CANCELLED);
+        } else {
+            WdfSpinLockRelease(context->PendingReadLock);
         }
         status = STATUS_SUCCESS;
         break;

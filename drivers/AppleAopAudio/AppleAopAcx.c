@@ -32,88 +32,7 @@
 #include <initguid.h>
 
 #include "AppleAopAudio.h"
-
-/*
- * ks.h's DEFINE_GUIDSTRUCT expands through wdm.h's DEFINE_GUIDEX, which spells
- * the storage class `EXTERN_C const CDECL GUID name`.  CDECL is a windef.h
- * artefact of the x86 calling conventions and is defined nowhere in the ARM64
- * kernel headers, so every GUID declaration in ks.h fails to parse.  On ARM64
- * there is exactly one calling convention, so the correct expansion is empty.
- */
-#ifndef CDECL
-#define CDECL
-#endif
-
-/*
- * The pinned WDK ships no Include/km/ks.h, so the SDK's Include/shared copy is
- * what gets used.  That copy leans on three Win32 spellings the kernel headers
- * never define.  They are supplied here rather than by pulling in windef.h,
- * because windef.h would drag the whole user-mode type system into a kernel
- * translation unit.  All three are unambiguous:
- *   BOOL   is a 32-bit int in every Windows ABI;
- *   FLOAT  is IEEE binary32 -- it appears only in KS structures this driver
- *          never instantiates (DirectSound 3D), and never in one it does;
- *   WINAPI is __stdcall, which on ARM64 is the one and only convention.
- * Defining these does NOT make the driver touch the FPU: no FLOAT-bearing
- * structure is declared, passed or returned anywhere in AppleAopAudio.
- */
-#ifndef BOOL
-typedef int BOOL;
-#endif
-#ifndef FLOAT
-typedef float FLOAT;
-#endif
-typedef unsigned long DWORD;
-typedef unsigned short WORD;
-typedef unsigned char BYTE;
-#ifndef WINAPI
-#define WINAPI __stdcall
-#endif
-#ifndef CALLBACK
-#define CALLBACK __stdcall
-#endif
-#ifndef APIENTRY
-#define APIENTRY WINAPI
-#endif
-#ifndef MAX_PATH
-#define MAX_PATH 260
-#endif
-/*
- * ksmedia.h also declares the KS *video* structures, which reach for the GDI
- * geometry types.  This driver is audio-only and never names one of these;
- * they exist purely so the header parses.  Layouts are the documented Win32
- * ones (four LONGs for RECT, two for SIZE and POINT).
- */
-typedef struct tagRECT { LONG left; LONG top; LONG right; LONG bottom; } RECT;
-typedef struct tagSIZE { LONG cx; LONG cy; } SIZE;
-typedef struct tagPOINT { LONG x; LONG y; } POINT;
-typedef DWORD COLORREF;
-typedef unsigned int UINT;
-typedef int INT;
-/* 16-bit memory-model relics that mmreg.h still spells out.  Empty on ARM64. */
-#ifndef NEAR
-#define NEAR
-#endif
-#ifndef FAR
-#define FAR
-#endif
-/*
- * mmreg.h's video-in-a-wave-header union names this.  Documented Win32 layout,
- * 40 bytes; nothing here ever instantiates it.
- */
-typedef struct tagBITMAPINFOHEADER {
-    DWORD biSize;
-    LONG  biWidth;
-    LONG  biHeight;
-    WORD  biPlanes;
-    WORD  biBitCount;
-    DWORD biCompression;
-    DWORD biSizeImage;
-    LONG  biXPelsPerMeter;
-    LONG  biYPelsPerMeter;
-    DWORD biClrUsed;
-    DWORD biClrImportant;
-} BITMAPINFOHEADER;
+#include "../../common/audio/AppleKsCompat.h"
 
 #include <ks.h>
 /*
@@ -300,17 +219,15 @@ static NTSTATUS AppleAopEvtStreamGetHwLatency(ACXSTREAM Stream, ULONG *FifoSize,
                                               ULONG *Delay)
 {
     PNTASI_AOP_STREAM_CONTEXT ctx = AppleAopGetStreamContext(Stream);
+    ULONG pollMs = NTASI_AOP_CAPTURE_POLL_MS;
 
-    UNREFERENCED_PARAMETER(ctx);
+    if (ctx != NULL && ctx->Adapter != NULL && ctx->Adapter->AdmacIrqConnected &&
+        InterlockedCompareExchange(&ctx->Adapter->AdmacIrqCount, 0, 0) > 0) {
+        pollMs = 0u;
+    }
 
-    /*
-     * aop_pcm_open reports fifo_size = 16.  The added delay is the poll
-     * cadence: with no interrupt connected, a completed period is not visible
-     * to the host until the next timer tick, so the honest number is the tick
-     * period expressed in the units ACX wants (100 ns).
-     */
     *FifoSize = NTASI_AOP_MIC_FIFO_SIZE;
-    *Delay = NTASI_AOP_CAPTURE_POLL_MS * 10000u;
+    *Delay = pollMs * 10000u;
     return STATUS_SUCCESS;
 }
 

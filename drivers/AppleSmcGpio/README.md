@@ -22,9 +22,64 @@ driver then writes `gp19`/`gp1a`; without that property, or with any other
 value, it keeps `gP`.
 
 The miniport is mailbox-backed and operates at PASSIVE_LEVEL. It never stops
-the system SMC, connects no interrupt, and uses bounded polling. Controller
+the system SMC itself (Aura does that for a SoC sleep, see below), connects no interrupt, and uses bounded polling. Controller
 start remains non-fatal when the SMC session is unavailable so a failed reset
 path disables only the affected MTP function rather than the keyboard.
+
+## SoC sleep
+
+The driver owns the `smc` role of the SoC sleep gate
+(`include/AppleSocSleepGate.h`). Between two holds of its SMC lock no
+command runs, so it votes the role down when a hold ends and takes the vote
+back first thing in the next hold. It never votes when the session is
+down, when a command's answer is still owed, or while something from the
+last sleep is unfinished.
+
+Aura's SoC sleep stops and wakes the SMC on this driver's session, so the
+driver registers the session buffer with Aura (AURASTBY op 7, through the
+PEP). The first hold after a sleep reads Aura's word again and does what it
+owes, as Linux's resume does: it restarts the session if a command was
+answered late, or else continues from Aura's message id, then writes
+`MBSE = waka`, waits 15 ms and writes `pmVC = 0x100`. Each of these
+notices is tried at most three times per sleep; after that the role never
+votes again, and the SoC stays awake until the driver loads again.
+Stopping the controller takes the buffer back (op 7 with 0). The decisions
+are pure state in `AppleSmcGpioCore.c` (W1 to W16) and are host-tested; the
+driver wiring (D1 to D8 in `AppleSmcGpio.c`) is not.
+
+The driver key's `AppleSmcGpioWake*` DWORDs show the last op 7 word, the
+op 7 and restart counts, and the wake state. They are rewritten when one of
+them changes.
+
+The thermal watchdog polls every 2 s (1 s when hot). Aura refuses a SoC
+sleep while a timer is due in under 10 s, so in standby the poll's timer
+is a no-wake one when everything is cool: the last read worked, nothing is
+hot, the hotspot is under the fan's start line, no critical streak, the
+driver moves no fan, a standby epoch is open and the SMC role can vote.
+Windows documents the tolerance (28 s) as applying only while the
+processor is in a low-power state, so an awake system should still poll
+every 2 s; that is expected, not measured. A plain timeout at 31 s bounds
+it either way, and heat from the GPU, display or charging while the
+processors idle is covered only by that bound. Anything else, or a timer that cannot be allocated, keeps the 2 s
+cadence. The decision is `ntasi_smc_thermal_cadence` (T1 to T8 in
+`AppleSmcGpioCore.h`), host-tested; the timer wiring is not.
+
+## Replacing the driver while Windows runs
+
+The SMC says HELLO once. After that it answers a new driver's start-up message
+with nothing, so a driver installed over a running one had no session until the
+next restart. Now it goes on with the running SMC: when no HELLO comes and the
+SMC's processor was running before, its endpoints and powers are up already, and
+only `SMC_INITIALIZE` is sent, which gives a new shared-memory address. Messages
+meant for the driver before are dropped until then. A normal start of the
+machine still gets its HELLO and is unchanged. The failure modes (A1 to A11) are
+in `../AppleSmc/AppleSmcSessionCore.h`, host-tested against a simulated SMC.
+Telemetry flag 0x1000 says that a session was taken over.
+
+Every driver that keeps a handle to this one has to let go of it, or Windows
+refuses the replacement; `common/smc/AppleSmcClient.h` does that. While the
+driver is away nobody can reach the SMC. The clients try again on their next
+poll.
 
 ## Interfaces and diagnostics
 

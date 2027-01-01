@@ -1,18 +1,17 @@
 ; SPDX-License-Identifier: MIT
-; Requires Mu's exclusive J813 N1 controller handoff. No PCI-root filter install.
+; Exclusive ACPI N1 bus owner (canonical ACPI\AURA8130 across M5/M6 N1 Macs).
 [Version]
 Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider = %Provider%
-DriverVer = 12/07/2026,0.2.0.1
+DriverVer = 01/01/2027,0.2.14.0
 CatalogFile = AppleCentauriBus.cat
 PnpLockdown = 1
 [Manufacturer]
 %Provider% = Models,NT$ARCH$.10.0...26100
 [Models.NT$ARCH$.10.0...26100]
 %Description% = Install, ACPI\AURA8130
-%DescriptionJ804% = Install, ACPI\AURA8040
 [Install.NT]
 CopyFiles = DriverFiles
 [Install.NT.Services]
@@ -33,10 +32,12 @@ AddReg = DevicePolicy
 HKR,,DeviceCharacteristics,0x00010001,0x100
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 ; Provision FirmwareSha256 (32-byte REG_BINARY) from the authorized image.
-; The driver loads System32\drivers\aurora-firmware\apple\centauri\j813-ftab.bin
+; The driver loads System32\drivers\aurora-firmware\apple\centauri\<board>-ftab.bin
 ; (staged by tools\stage-aurora-vendorfw.ps1 from aurora-installer's vendorfw)
-; and falls back to System32\drivers\AppleN1-25G76.ftab.
+; and falls back to System32\drivers\AppleN1-25G76.ftab on J813.
 ; There is deliberately no default hash or redistributable firmware here.
+; Power saving on the idle link is off: DWORD AppleCentauriBusLinkPower=1 on
+; the device key turns it on at the next start (BUS.md L1-L7).
 [DriverFiles]
 AppleCentauriBus.sys
 [DestinationDirs]
@@ -47,6 +48,5 @@ DriverFiles = 13
 AppleCentauriBus.sys = 1
 [Strings]
 Provider = "Aurora Silicon"
-Description = "Apple N1 exclusive J813 bus (experimental)"
-DescriptionJ804 = "Apple N1 exclusive J804 bus (experimental)"
+Description = "Apple N1 Wireless Bus"
 Disk = "Aurora N1 driver build"

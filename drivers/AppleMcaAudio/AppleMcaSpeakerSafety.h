@@ -36,7 +36,8 @@
  * NTASI_SPKSAFE_LEASE_MS so a missed sense block is noticed inside the lease
  * rather than one whole lease late.
  */
-#define NTASI_MCA_SAFETY_TIMER_MS 50u
+#define NTASI_MCA_SAFETY_TIMER_MS      50u
+#define NTASI_MCA_SAFETY_IDLE_TIMER_MS 500u
 
 /*
  * The supervisor's timebase, in 100 ns units.  Exported because the render
@@ -53,16 +54,21 @@ NTSTATUS AppleMcaSafetyStart(PNTASI_MCA_ADAPTER Adapter);
 /* Stop the watchdog and leave every amplifier at maximum attenuation. */
 VOID AppleMcaSafetyStop(PNTASI_MCA_ADAPTER Adapter);
 
+/* Ensure the safety watchdog timer is armed at 50 ms when audio starts or display wakes. */
+VOID AppleMcaSafetyKickTimer(PNTASI_MCA_ADAPTER Adapter);
+
 /*
  * Hand the supervisor one block of interleaved I/V sense frames from MCA
- * cluster 0's receive path.  `Frames` is FrameCount * 12 int16 samples.
+ * cluster 0's receive path.  `Frames` is FrameCount * Channels int16 samples;
+ * Channels must match the supervisor's configured sense channel count or the
+ * supervisor fails closed without reading `Frames`.
  * Programs the resulting DVC values over I2C before returning, so the
  * attenuation the model asked for is in the amplifiers before the next block
  * of audio can be played.
  */
 VOID AppleMcaSafetySubmitSenseBlock(PNTASI_MCA_ADAPTER Adapter,
                                     const SHORT *Frames, ULONG FrameCount,
-                                    ULONG SampleRate);
+                                    ULONG Channels, ULONG SampleRate);
 
 /* Attempt to arm.  Returns FALSE if the sense stream has not proved itself. */
 BOOLEAN AppleMcaSafetyArm(PNTASI_MCA_ADAPTER Adapter);
@@ -71,8 +77,17 @@ BOOLEAN AppleMcaSafetyArm(PNTASI_MCA_ADAPTER Adapter);
  * while unarmed trips the supervisor. */
 VOID AppleMcaSafetySetOutputActive(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Active);
 
-/* The render gate.  Must be re-checked for every buffer. */
+/* The muted DMA transport gate (thermal + hardware + board verified, before
+ * speakerguardd sees StreamDemand and renews a lease). */
+BOOLEAN AppleMcaSafetyTransportPermitted(PNTASI_MCA_ADAPTER Adapter);
+
+/* The full render gate (includes speakerguardd v2 lease when SpeakerguardRequired).
+ * Must be re-checked for every buffer. */
 BOOLEAN AppleMcaSafetyRenderPermitted(PNTASI_MCA_ADAPTER Adapter);
+
+/* Apply current supervisor + speakerguardd v2 DVC limits to hardware.
+ * Caller holds HwLock. */
+VOID AppleMcaSafetyApplyLocked(PNTASI_MCA_ADAPTER Adapter);
 
 /*
  * Force the supervisor closed and clamp the hardware immediately.  Called from

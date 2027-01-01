@@ -12,7 +12,9 @@ build_and_run() {
     local name="$2"
     shift 2
     "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        "$@" "$driver_dir/AppleSdHostDartCore.c" \
+        -I"$driver_dir/../../common/adt" -I"$driver_dir/../../common/dart" \
+        "$@" "$driver_dir/../../common/dart/AppleDartCommon.c" \
+        "$driver_dir/AppleSdHostDartCore.c" \
         "$here/AppleSdHostDartCoreTests.c" -o "$out/$name"
     "$out/$name"
 }

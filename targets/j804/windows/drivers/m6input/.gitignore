@@ -1,9 +1,0 @@
-# SPDX-License-Identifier: MIT
-out/
-__pycache__/
-*.pyc
-*.pem
-*.key
-*.der
-*.pfx
-*.p12

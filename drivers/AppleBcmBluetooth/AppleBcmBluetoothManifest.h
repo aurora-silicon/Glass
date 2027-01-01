@@ -47,6 +47,7 @@
 #define APPLE_BCM_BT_MANIFEST_PATH_MAX 260u
 #define APPLE_BCM_BT_MANIFEST_NAME_MAX 128u
 #define APPLE_BCM_BT_MANIFEST_OTP_MAX 16u
+#define APPLE_BCM_BT_MANIFEST_BOARD_MAX 48u
 
 #define APPLE_BCM_BT_MANIFEST_EXPECTED_PCI "14e4:5f72"
 
@@ -70,6 +71,7 @@ typedef struct _APPLE_BCM_BT_MANIFEST {
     APPLE_BCM_BT_MANIFEST_ENTRY Calibration;
     char OtpStepping[APPLE_BCM_BT_MANIFEST_OTP_MAX];
     char OtpVendor[APPLE_BCM_BT_MANIFEST_OTP_MAX];
+    char BoardType[APPLE_BCM_BT_MANIFEST_BOARD_MAX];
 } APPLE_BCM_BT_MANIFEST;
 
 /*
@@ -126,6 +128,10 @@ const char *AppleBcmBtManifestRoleName(uint8_t Role);
  *
  * The Ex form additionally reports WHICH check failed. Reject may be NULL.
  */
+int AppleBcmBtParseManifestForPciEx(const char *Json, size_t Length,
+                                    const char *ExpectedPci,
+                                    APPLE_BCM_BT_MANIFEST *Manifest,
+                                    APPLE_BCM_BT_MANIFEST_REJECT *Reject);
 int AppleBcmBtParseManifestEx(const char *Json, size_t Length,
                               APPLE_BCM_BT_MANIFEST *Manifest,
                               APPLE_BCM_BT_MANIFEST_REJECT *Reject);

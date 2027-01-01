@@ -73,9 +73,10 @@ typedef int (*agxw_g14v27_grow_fn)(void *ctx, uint32_t vm_slot, uint32_t buffer_
 #define G14V27_ARENA_GPU 3u
 #define G14V27_ARENA_TIMESTAMP 4u
 
-/* Per-boot T8103 G13G 27.2 runtime state stored in boot->g14. */
+/* Per-boot G13/G14 27.2 runtime state stored in boot->g14. */
 struct agxw_g14v27_boot_state {
     struct agxw_g17_buffer self_buf;
+    const struct agxw_g14v27_chip_spec *chip;
     struct agxw_kernel_uat_page shadow_upper;
 
     /* Bump VA allocators per kernel half arena. */
@@ -101,6 +102,7 @@ struct agxw_g14v27_boot_state {
     struct agxw_g14v27_fw_obj flush_ring;
     struct agxw_g14v27_fw_obj log_payloads;
     struct agxw_g14v27_fw_obj bufmgr_ctl;
+    struct agxw_g14v27_fw_obj pb_desc; /* G14X GPU-accessible PB descriptor page (dir+0x2d0/+0x2d8) */
     struct agxw_g14v27_fw_obj gpu_anchor;
 
     /* 5 directory engine records: 0x10, 0x254(TA), 0x25c(FS), 0x264(CP), 0x26c(recov). */
@@ -125,16 +127,40 @@ struct agxw_g14v27_boot_state {
     struct agxw_g14v27_fw_obj boot_cursor;
     struct agxw_g14v27_fw_obj boot_ts;
 
-    /* Cached hardware identity (read dynamically from T8103 SGX ID regs). */
+    /* Cached hardware identity (read dynamically from SGX ID regs). */
     uint32_t gpu_rev_id;
+    uint32_t num_dies;
     uint32_t num_clusters;
     uint32_t num_cores;
     uint32_t total_active_cores;
     uint32_t core_mask_0;
     uint32_t core_mask_1;
+    uint32_t core_mask_2;
+    uint32_t id_unk18;
+    uint32_t id_clusters;
+    uint64_t sram_va;
+
+    /* Resolved OPP & PMGR configuration (populated from live ADT or T8103 built-in). */
+    struct agxw_gpu_opp_table opp;
+    uint32_t opp_max_pstate;
+    uint32_t opp_base_pstate;
+    uint32_t opp_max_freq_mhz;
+    uint32_t opp_max_power_mw;
+    uint32_t opp_pwr_sample_ms;
+    uint32_t opp_pwr_sample_aic_clks;
+    uint32_t opp_rel_a_f32[AGXW_GPU_OPP_MAX_STATES];
+    uint32_t opp_rel_b_f32[AGXW_GPU_OPP_MAX_STATES];
+    uint32_t pmgr_gfx_off;
+    uint32_t pmgr_prereq_off;
+    uint32_t pmgr_prereq2_off;
+    uint32_t pmgr_prereq_win;
+    uint32_t pmgr_prereq2_win;
 
     /* Runtime tracking & telemetry. */
-    uint32_t pstate_ceiling; /* current Globals ceiling (100..600) */
+    uint32_t pstate_ceiling;     /* current Globals ceiling (100..max*100) */
+    uint32_t thermal_pstate_cap; /* thermal ceiling (0 = uncapped, else 100..max*100) */
+    uint32_t default_max_power_mw;
+    uint32_t current_max_power_mw;
     uint32_t stage_events;
     uint32_t compute_events;
     uint32_t recovery_events;
@@ -182,6 +208,8 @@ void agxw_g14_v27_2_boot_fault(struct agxw_g17_boot *b, int status, uint64_t det
 int agxw_g14_v27_2_boot_stop_retained(struct agxw_g17_boot *b);
 int agxw_g14_v27_2_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_result *out);
 int agxw_g14_v27_2_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort);
+int agxw_g14_v27_2_boot_set_pstate_cap(struct agxw_g17_boot *b, uint32_t cap_x100,
+                                       uint32_t power_cap_mw);
 int agxw_g14_v27_2_boot_read_perf(const struct agxw_g17_boot *b,
                                   struct agxw_g17_perf_snapshot *out);
 void agxw_g14_v27_2_boot_read_stopped(struct agxw_g17_boot *b,
@@ -257,6 +285,8 @@ struct agxw_g14v27_compute_desc {
     uint32_t helper_config;
     uint64_t sampler_heap;
     uint32_t sampler_count;
+    uint32_t preempt1_size; /* 0 -> G14V27_COMPUTE_PREEMPT1_SIZE */
+    uint32_t is_g14x;       /* 0 = COMPUTE_G14G, 1 = COMPUTE_G14X */
 };
 
 int agxw_g14_v27_2_encode_compute(uint8_t *cmd, size_t cmd_len, uint8_t *stream, size_t stream_len,

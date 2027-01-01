@@ -1,15 +1,18 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleAgxWddmSubmitInternal.h"
 
-static NTSTATUS AgxwSubmitCommandVirtualInner(
-    CONST HANDLE hAdapter,
-    CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand);
+static NTSTATUS AgxwSubmitRun(
+    PAGXW_ADAPTER Adapter,
+    CONST DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    BOOLEAN OnWorker);
 static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
-    ULONG AdmissionEpoch);
+    ULONG AdmissionEpoch,
+    BOOLEAN NonBlockingShadowGate);
 static VOID AgxwSubmitFenceDependencyFree(
     PAGXW_FENCE_DEPENDENCY_SUBMIT Record);
+static NTSTATUS AgxwSubmitAdapterAdmitsLocked(PAGXW_ADAPTER adapter);
 static VOID AgxwSubmitFenceDependencyFaultAccepted(
     PAGXW_ADAPTER Adapter, UINT SubmissionFenceId);
 
@@ -137,6 +140,19 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
     }
     status = AgxwResolveSubmitContextLocked(
         Submit->hContext, Adapter, &view);
+    if (!NT_SUCCESS(status)) {
+        PAGXW_CONTEXT context = (PAGXW_CONTEXT)Submit->hContext;
+
+        if (Submit->Flags.ContextSwitch && context != NULL &&
+            context->Magic == AGXW_CONTEXT_MAGIC &&
+            context->Adapter == Adapter && context->InternalContext &&
+            context->Device != NULL &&
+            context->Device->Magic == AGXW_DEVICE_MAGIC &&
+            context->Device->Adapter == Adapter &&
+            !context->Device->SystemDevice) {
+            status = STATUS_SUCCESS;
+        }
+    }
     if (!NT_SUCCESS(status))
         goto unlock;
     (void)InterlockedIncrement(&Adapter->SubmissionPublicationInFlight);
@@ -660,6 +676,96 @@ static NTSTATUS AgxwSubmitUserPresentPacket(
     if (kind == AGXW_USER_PRESENT_NOT_OURS)
         return STATUS_SUCCESS;
     *Handled = TRUE;
+
+    /* Execute user-context Blt presents (DXGI_SWAP_EFFECT_DISCARD / SEQUENTIAL
+     * into DWM's window redirection surface) before retiring the scheduler
+     * fence. Reject RedirectedPresent packets, validate the context, verify and
+     * consume the single-use kernel auth table entry created by AgxwPresent,
+     * and wait for any older held G17 render fences before the CPU copy.
+     * Transient copy failures still retire the fence cleanly so
+     * SubmitCommandVirtual never triggers 0x119. */
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        Submit->Flags.Present &&
+        !Submit->Flags.RedirectedPresent &&
+        !Submit->Flags.Flip &&
+        !Submit->Flags.FlipWithNoWait &&
+        context != NULL &&
+        context->Magic == AGXW_CONTEXT_MAGIC &&
+        context->Adapter == Adapter &&
+        context->Device != NULL &&
+        context->Device->Magic == AGXW_DEVICE_MAGIC &&
+        context->Device->Adapter == Adapter &&
+        !context->Device->SystemDevice &&
+        Submit->pDmaBufferPrivateData != NULL &&
+        Submit->DmaBufferPrivateDataSize >= sizeof(AGXW_CDD_DMA_PRIVATE)) {
+        PAGXW_CDD_DMA_PRIVATE blt_record =
+            (PAGXW_CDD_DMA_PRIVATE)Submit->pDmaBufferPrivateData;
+        if (blt_record->Magic == AGXW_USER_BLT_DMA_MAGIC &&
+            blt_record->Version == AGXW_CDD_DMA_VERSION &&
+            blt_record->StructSize == sizeof(*blt_record) &&
+            (blt_record->Flags & AGXW_CDD_DMA_FLAG_BLT) != 0u &&
+            blt_record->Color != 0u &&
+            blt_record->RectCount != 0u &&
+            blt_record->RectCount <= AGXW_CDD_PRESENT_MAX_RECTS &&
+            blt_record->SourceAllocation != NULL &&
+            blt_record->DestinationAllocation != NULL) {
+            BOOLEAN authenticated = FALSE;
+
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+            for (ULONG idx = 0u; idx < AGXW_USER_BLT_AUTH_SLOTS; idx++) {
+                struct _AGXW_USER_BLT_AUTH_ENTRY *e =
+                    &Adapter->UserBltAuthSlots[idx];
+                if (e->InUse &&
+                    e->Token == blt_record->Color &&
+                    e->ContextHandle == (HANDLE)context &&
+                    e->SourceAllocation == blt_record->SourceAllocation &&
+                    e->DestinationAllocation == blt_record->DestinationAllocation &&
+                    e->SourceApertureOffset == blt_record->SourceApertureOffset &&
+                    e->DestinationApertureOffset ==
+                        blt_record->DestinationApertureOffset &&
+                    e->SourceVirtualAddress == blt_record->SourceVirtualAddress &&
+                    e->DestinationVirtualAddress ==
+                        blt_record->DestinationVirtualAddress &&
+                    e->Flags == blt_record->Flags) {
+                    e->InUse = FALSE;
+                    authenticated = TRUE;
+                    break;
+                }
+            }
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+
+            if (authenticated &&
+                InterlockedCompareExchange(
+                    &blt_record->State, AGXW_CDD_DMA_STATE_FAILED,
+                    AGXW_CDD_DMA_STATE_BUILT) == AGXW_CDD_DMA_STATE_BUILT) {
+                HANDLE kmd_proc = context->Device->KmdProcess;
+                uint32_t vm_id = context->Device->VmId;
+                ULONGLONG wait_deadline =
+                    KeQueryInterruptTime() + 20000000ULL; /* 2 s cap */
+                NTSTATUS blt_status;
+
+                /* Drain older held G17 GPU work before CPU-reading source /
+                 * CPU-writing destination so the Blt never races GPU writes.
+                 * Use AgxwG17RenderWaitFenceClear so replay on CompletionThread
+                 * (via PreemptHeldSubmitList) services G17 directly instead of
+                 * self-deadlocking for 2 s, and off-worker callers sleep on
+                 * WorkRetiredEvent instead of busy-spinning. */
+                AgxwG17RenderWaitFenceClear(
+                    Adapter, Submit->SubmissionFenceId, wait_deadline);
+
+                blt_status = AgxwExecuteUserBltPresent(
+                    Adapter, kmd_proc, vm_id, blt_record);
+                (VOID)InterlockedExchange(&blt_record->Status, (LONG)blt_status);
+                (VOID)InterlockedExchange(
+                    &blt_record->State,
+                    NT_SUCCESS(blt_status) ? AGXW_CDD_DMA_STATE_PATCHED
+                                           : AGXW_CDD_DMA_STATE_FAILED);
+            }
+        }
+    }
+
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
     (void)InterlockedIncrement(&Adapter->SubmissionPublicationInFlight);
@@ -731,6 +837,8 @@ ULONG AgxwSubmitPreemptAdmissionClose(PAGXW_ADAPTER Adapter)
             (void)InterlockedIncrement(
                 &Adapter->PreemptAdmissionCloseCount);
             KeMemoryBarrier();
+            (VOID)KeSetEvent(
+                &Adapter->PriorEventRetirementEvent, IO_NO_INCREMENT, FALSE);
             return agxw_preempt_admission_epoch(next);
         }
     }
@@ -876,6 +984,7 @@ VOID AgxwSubmitFenceDependencyInitialize(PAGXW_ADAPTER Adapter)
     KeInitializeSpinLock(&Adapter->FenceDependencyLock);
     InitializeListHead(&Adapter->FenceDependencyList);
     InitializeListHead(&Adapter->PreemptHeldSubmitList);
+    InitializeListHead(&Adapter->HeldWriteList);
     (void)InterlockedExchange(&Adapter->FenceDependencyPendingCount, 0);
     (void)InterlockedExchange(&Adapter->FenceDependencyPumpGeneration, 0);
     (void)InterlockedExchange(&Adapter->PreemptHeldSubmitCount, 0);
@@ -1029,6 +1138,165 @@ unlock:
     return result;
 }
 
+/* Every primary spans many times this, so sampling a range at this stride
+ * and at its last page meets each one it covers. */
+#define AGXW_HELD_WRITE_STRIDE (4u * 1024u * 1024u)
+
+static VOID AgxwSubmitHeldWriteInsert(
+    PAGXW_ADAPTER Adapter, PAGXW_HELD_WRITE Held)
+{
+    PLIST_ENTRY link;
+    KIRQL old_irql;
+
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    Held->FlipGeneration = InterlockedCompareExchange64(
+        &Adapter->DisplayFlipGeneration, 0, 0);
+    /* A packet replayed after a preemption can be queued a second time. It
+     * keeps its first position: flips handed over since then follow it. */
+    for (link = Adapter->HeldWriteList.Flink;
+         link != &Adapter->HeldWriteList; link = link->Flink) {
+        const AGXW_HELD_WRITE *older =
+            CONTAINING_RECORD(link, AGXW_HELD_WRITE, Link);
+
+        if (older->SubmissionFenceId == Held->SubmissionFenceId &&
+            older->FlipGeneration < Held->FlipGeneration)
+            Held->FlipGeneration = older->FlipGeneration;
+    }
+    Held->Adapter = Adapter;
+    InsertTailList(&Adapter->HeldWriteList, &Held->Link);
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+}
+
+/* DxgkDdiSubmitCommandVirtual answers SUCCESS for a packet it only queued, and
+ * the flip of the image that packet draws can be handed over microseconds
+ * later. Name the packet's targets first, so the flip waits for them. */
+static VOID AgxwSubmitHeldWriteLink(
+    PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    PAGXW_HELD_WRITE Held)
+{
+    const struct agxw_submit_private *private_data;
+    const struct agxw_submit_read_range *ranges;
+    AGXW_SUBMIT_FENCE_READ_CONTEXT read_context;
+    struct ntasi_agx_uat_walk_cache walk_cache;
+    AGXW_SUBMIT_CONTEXT_VIEW view;
+    uint32_t count = 0u;
+    uint32_t i;
+    ULONG t;
+
+    if (AgxwUsesAgx3Backend(Adapter) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !AgxwSubmitIsOrderedPacket(Submit))
+        return;
+    private_data = (const struct agxw_submit_private *)
+        Submit->pDmaBufferPrivateData;
+    if (agxw_submit_private_validate(
+            private_data, Submit->DmaBufferUmdPrivateDataSize) != 0)
+        return;
+    ranges = agxw_submit_private_primary_writes(private_data, &count);
+    if (ranges == NULL || count == 0u)
+        return;
+    RtlZeroMemory(&read_context, sizeof(read_context));
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+    RtlZeroMemory(&view, sizeof(view));
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    if (NT_SUCCESS(AgxwSubmitAdapterAdmitsLocked(Adapter)) &&
+        NT_SUCCESS(AgxwResolveSubmitContextLocked(
+            Submit->hContext, Adapter, &view)) &&
+        Adapter->ResourceInventory.ranges[
+            NTASI_AGX_RESOURCE_TTBS].start != 0u) {
+        read_context.Adapter = Adapter;
+        read_context.Physical.Adapter = Adapter;
+        read_context.Physical.VmId = view.VmId;
+        for (i = 0u; i < count; i++) {
+            const uint64_t mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
+            uint64_t va = ranges[i].gpu_va & ~mask;
+            uint64_t last;
+
+            if (ranges[i].length == 0u ||
+                ranges[i].gpu_va > UINT64_MAX - ranges[i].length)
+                continue;
+            last = (ranges[i].gpu_va + ranges[i].length - 1u) & ~mask;
+            for (;;) {
+                PAGXW_ALLOCATION target = NULL;
+                SIZE_T page_index = 0u;
+                uint64_t physical = 0u;
+                uint64_t leaf = 0u;
+
+                if (ntasi_agx_uat_walk_cached(
+                        &ntasi_agx_uat_params_g13g14, AgxwSubmitRead64,
+                        &read_context.Physical,
+                        Adapter->ResourceInventory.ranges[
+                            NTASI_AGX_RESOURCE_TTBS].start,
+                        view.VmId, va, &walk_cache, &physical, &leaf) ==
+                        NTASI_AGX_UAT_OK &&
+                    NT_SUCCESS(AgxwLookupAllocationShadowPhysicalCachedLocked(
+                        Adapter, physical & ~mask, NULL, NULL, NULL,
+                        &target, &page_index)) &&
+                    AgxwAllocationOwnsCanonicalBacking(target)) {
+                    for (t = 0u; t < Held->Count; t++)
+                        if (Held->Targets[t] == target)
+                            break;
+                    if (t == Held->Count && t < AGXW_HELD_WRITE_TARGETS)
+                        Held->Targets[Held->Count++] = target;
+                }
+                if (va == last)
+                    break;
+                va = last - va > AGXW_HELD_WRITE_STRIDE
+                         ? va + AGXW_HELD_WRITE_STRIDE : last;
+            }
+        }
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (Held->Count == 0u)
+        return;
+    Held->SubmissionFenceId = Submit->SubmissionFenceId;
+    AgxwSubmitHeldWriteInsert(Adapter, Held);
+}
+
+/* The packet ran, and its writes are referenced now, or it was discarded. */
+static VOID AgxwSubmitHeldWriteUnlink(PAGXW_HELD_WRITE Held)
+{
+    PAGXW_ADAPTER adapter = Held->Adapter;
+    KIRQL old_irql;
+
+    if (adapter == NULL)
+        return;
+    KeAcquireSpinLock(&adapter->FenceDependencyLock, &old_irql);
+    RemoveEntryList(&Held->Link);
+    KeReleaseSpinLock(&adapter->FenceDependencyLock, old_irql);
+    Held->Adapter = NULL;
+    AgxwQueueDisplayFlipWorker(adapter);
+}
+
+/* TRUE while a packet handed over before this flip, and still waiting on a
+ * software list, will write Allocation. A later packet never holds the flip:
+ * it draws a later frame and may itself be waiting for this one to show. */
+_Use_decl_annotations_
+BOOLEAN AgxwSubmitHeldWritePrecedesFlip(
+    PAGXW_ADAPTER Adapter, const VOID *Allocation, ULONG64 FlipGeneration)
+{
+    BOOLEAN found = FALSE;
+    PLIST_ENTRY link;
+    KIRQL old_irql;
+    ULONG t;
+
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    for (link = Adapter->HeldWriteList.Flink;
+         !found && link != &Adapter->HeldWriteList; link = link->Flink) {
+        const AGXW_HELD_WRITE *held =
+            CONTAINING_RECORD(link, AGXW_HELD_WRITE, Link);
+
+        if ((ULONG64)held->FlipGeneration >= FlipGeneration)
+            continue;
+        for (t = 0u; t < held->Count; t++)
+            if (held->Targets[t] == Allocation)
+                found = TRUE;
+    }
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+    return found;
+}
+
 static PAGXW_FENCE_DEPENDENCY_SUBMIT
 AgxwSubmitFenceDependencyAllocate(
     PAGXW_CONTEXT Context,
@@ -1058,6 +1326,8 @@ AgxwSubmitFenceDependencyAllocate(
         record->PrivateData, Submit->pDmaBufferPrivateData,
         Submit->DmaBufferPrivateDataSize);
     record->Submit.pDmaBufferPrivateData = record->PrivateData;
+    AgxwSubmitHeldWriteLink(
+        Context->Adapter, &record->Submit, &record->HeldWrite);
     return record;
 }
 
@@ -1094,6 +1364,7 @@ static PAGXW_PREEMPT_HELD_SUBMIT AgxwSubmitPreemptHeldAllocate(
     } else {
         record->Submit.pDmaBufferPrivateData = NULL;
     }
+    AgxwSubmitHeldWriteLink(Adapter, &record->Submit, &record->HeldWrite);
     return record;
 }
 
@@ -1103,6 +1374,7 @@ static VOID AgxwSubmitPreemptHeldFree(PAGXW_PREEMPT_HELD_SUBMIT Record)
 
     if (Record == NULL)
         return;
+    AgxwSubmitHeldWriteUnlink(&Record->HeldWrite);
     size = FIELD_OFFSET(AGXW_PREEMPT_HELD_SUBMIT, PrivateData) +
            (SIZE_T)Record->Submit.DmaBufferPrivateDataSize;
     RtlZeroMemory(Record, size);
@@ -1369,8 +1641,32 @@ ULONG AgxwSubmitPreemptHeldPump(PAGXW_ADAPTER Adapter)
             (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
         }
     } else {
+        LONG retire_epoch = InterlockedCompareExchange(
+            &Adapter->PriorEventRetirementEpoch, 0, 0);
+
         status = AgxwSubmitCommandVirtualAdmitted(
-            Adapter, &record->Submit, transaction_epoch);
+            Adapter, &record->Submit, transaction_epoch, TRUE);
+        if (status == STATUS_RETRY || status == STATUS_WORKING_SET_QUOTA) {
+            /* Keep admission closed and replay the head after shadow-gate
+             * release or VM backing retirement. Re-check retirement epoch
+             * after re-enqueueing so a completion that raced while
+             * PreemptHeldSubmitCount was decremented cannot lose its wake. */
+            AgxwSubmitPreemptHeldRequeueHead(Adapter, record);
+            record = NULL;
+            AgxwSubmitPreemptAdmissionReleaseNoWake(Adapter);
+            AgxwSubmitDrainGateRelease(Adapter);
+            if ((status == STATUS_RETRY &&
+                 InterlockedCompareExchange(
+                     &Adapter->AllocationShadowSubmissionOwned, 0, 0) == 0) ||
+                (status == STATUS_WORKING_SET_QUOTA &&
+                 (InterlockedCompareExchange(
+                      &Adapter->PriorEventRetirementEpoch, 0, 0) !=
+                      retire_epoch ||
+                  InterlockedCompareExchange(
+                      &Adapter->AcceptedSubmissionCount, 0, 0) == 0)))
+                (void)AgxwCompletionKickSchedulerWorker(Adapter);
+            return 0u;
+        }
         if (!NT_SUCCESS(status))
             AgxwSubmitFenceDependencyFaultAccepted(
                 Adapter, record->Submit.SubmissionFenceId);
@@ -1400,6 +1696,7 @@ static VOID AgxwSubmitFenceDependencyFree(
 
     if (Record == NULL)
         return;
+    AgxwSubmitHeldWriteUnlink(&Record->HeldWrite);
     size = FIELD_OFFSET(AGXW_FENCE_DEPENDENCY_SUBMIT, PrivateData) +
            (SIZE_T)Record->Submit.DmaBufferPrivateDataSize;
     RtlZeroMemory(Record, size);
@@ -1437,7 +1734,7 @@ static VOID AgxwSubmitFenceDependencyReleaseActive(
 
 static BOOLEAN AgxwSubmitFenceDependencyEnqueue(
     PAGXW_ADAPTER Adapter, PAGXW_FENCE_DEPENDENCY_SUBMIT Record,
-    BOOLEAN AtContextHead, BOOLEAN ReleaseActive)
+    BOOLEAN AtContextHead, BOOLEAN ReleaseActive, BOOLEAN Wake)
 {
     PAGXW_CONTEXT context;
     KIRQL old_irql;
@@ -1473,7 +1770,7 @@ static BOOLEAN AgxwSubmitFenceDependencyEnqueue(
         queued = TRUE;
     }
     KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
-    if (queued)
+    if (queued && Wake)
         (void)AgxwCompletionKickFenceDependencies(Adapter);
     return queued;
 }
@@ -1592,9 +1889,38 @@ ULONG AgxwSubmitFenceDependencyPump(PAGXW_ADAPTER Adapter)
         }
 
         if (gate == AGXW_SUBMIT_FENCE_READY) {
-            NTSTATUS status = AgxwSubmitCommandVirtualInner(
-                Adapter, &record->Submit);
+            LONG retire_epoch = InterlockedCompareExchange(
+                &Adapter->PriorEventRetirementEpoch, 0, 0);
+            NTSTATUS status = AgxwSubmitRun(Adapter, &record->Submit, TRUE);
 
+            if (status == STATUS_RETRY || status == STATUS_WORKING_SET_QUOTA) {
+                /* Do not spin-kick for heap pressure, but re-check the
+                 * retirement epoch after re-enqueueing so a mailbox-worker
+                 * completion that ran while FenceDependencyPendingCount was
+                 * decremented cannot lose its wake. */
+                if (!AgxwSubmitFenceDependencyEnqueue(
+                        Adapter, record, TRUE, TRUE, status == STATUS_RETRY)) {
+                    AgxwSubmitFenceDependencyFaultAccepted(
+                        Adapter, record->Submit.SubmissionFenceId);
+                    AgxwSubmitFenceDependencyReleaseActive(
+                        Adapter, record->Context);
+                    AgxwSubmitFenceDependencyFree(record);
+                }
+                AgxwSubmitPreemptAdmissionRelease(Adapter);
+                if (status == STATUS_WORKING_SET_QUOTA) {
+                    if (InterlockedCompareExchange(
+                            &Adapter->PriorEventRetirementEpoch, 0, 0) !=
+                            retire_epoch ||
+                        InterlockedCompareExchange(
+                            &Adapter->AcceptedSubmissionCount, 0, 0) == 0)
+                        (void)AgxwCompletionKickSchedulerWorker(Adapter);
+                    continue;
+                }
+                if (InterlockedCompareExchange(
+                        &Adapter->AllocationShadowSubmissionOwned, 0, 0) == 0)
+                    (void)AgxwCompletionKickSchedulerWorker(Adapter);
+                break;
+            }
             if (!NT_SUCCESS(status))
                 AgxwSubmitFenceDependencyFaultAccepted(
                     Adapter, record->Submit.SubmissionFenceId);
@@ -1687,7 +2013,7 @@ BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER Adapter)
                 /* Preserve ownership and ordering if dxgkrnl's terminal FIFO
                  * cannot accept the fault yet; the caller can retry stop. */
                 (void)AgxwSubmitFenceDependencyEnqueue(
-                    Adapter, record, TRUE, FALSE);
+                    Adapter, record, TRUE, FALSE, TRUE);
                 return FALSE;
             }
         }
@@ -1714,6 +2040,10 @@ BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER Adapter)
  * direct-registry validation and shadow lookup/copy fallback.
  * The run is finished on every exit before the caller can publish or kick
  * firmware; a partially staged failure is therefore never silently dropped. */
+/* G3.4c: targeted PoC cache clean + DSB SY replaces the former all-core
+ * KeIpiGenericCall(AgxwDrainInitialComputeWrites) barrier on cold compute
+ * startup, avoiding cross-CPU IPI stalls across all cores while guaranteeing
+ * initial compute pipelines, descriptors and streams reach PoC before CDM. */
 static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
@@ -1721,6 +2051,7 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     _In_ const struct agxw_submit_private *Private,
     _In_ const struct ntasi_agx_submit_plan *Plan,
     _In_ const AGXW_SUBMIT_BACKING *Backing,
+    _In_ BOOLEAN ForceDirectFlush,
     _Inout_ LONG *FailureStage,
     _Out_ uint64_t *FailureVa)
 {
@@ -1742,9 +2073,10 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (Adapter->Identity.gpu_generation == 13u &&
+    if (!ForceDirectFlush &&
+        Adapter->Identity.gpu_generation == 13u &&
         Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
-        InterlockedCompareExchange(&Adapter->TunableDirectFlushPolicy, 0, 0) != 0 &&
+        AgxwSkipDirectFlush(Adapter) &&
         InterlockedCompareExchange(&Adapter->AllocationNonPrimaryShadowPagesByVm[0], 0, 0) == 0 &&
         Source->vm_id > 0u && Source->vm_id < AGXW_VM_CONTEXT_COUNT &&
         InterlockedCompareExchange(&Adapter->AllocationNonPrimaryShadowPagesByVm[Source->vm_id], 0, 0) == 0) {
@@ -1799,6 +2131,10 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
      * uncovered or legacy range takes its local publish-before-read path. */
     source_start = AgxwPerfCounterStart(Adapter);
     flush_status = AgxwDirectFlushRunFinish(Adapter, &flush_run);
+    if (NT_SUCCESS(status) && NT_SUCCESS(flush_status) &&
+        Adapter->ShadowCopyInQueueCount != 0u) {
+        flush_status = AgxwFlushShadowCopyInQueueLocked(Adapter);
+    }
     AgxwFinalSyncPerfStop(
         Adapter, AGXW_FINAL_SYNC_PERF_DIRECT_PUBLISH, source_start);
     Adapter->SubmitDirectFlushRun = NULL;
@@ -1875,10 +2211,11 @@ static NTSTATUS AgxwSubmitAdapterAdmitsLocked(PAGXW_ADAPTER adapter)
  * The real DDI body.  Reached only through AgxwSubmitCommandVirtual below,
  * which holds the drain gate for its entire duration.
  */
-_Use_decl_annotations_
 static NTSTATUS AgxwSubmitCommandVirtualInner(
     CONST HANDLE hAdapter,
-    CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
+    CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand,
+    BOOLEAN NonBlockingShadowGate, BOOLEAN AllowTrim,
+    AGXW_VM_HEAP_RELIEF *Relief)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     BOOLEAN scratch_owned = FALSE;
@@ -1926,8 +2263,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     BOOLEAN scenes_transferred = FALSE;
     BOOLEAN fallback_gate_acquired = FALSE;
     BOOLEAN fallback_gate_fault = FALSE;
+    BOOLEAN heap_full = FALSE;
     BOOLEAN need_init_buffer = FALSE;
-    BOOLEAN tvb_grew = FALSE;
+    BOOLEAN tvb_needs_init = FALSE;
     BOOLEAN perf_measure = FALSE;
     BOOLEAN perf_lock_held = FALSE;
     struct agxw_perf_scope perf_scope = { 0 };
@@ -2214,10 +2552,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
      * process and was both the dominant DWM cost and a coherency violation. */
     if (!NT_SUCCESS(status))
         goto unlock;
-    /* DMA range shadow/cache sync just succeeded and KeMemoryBarrier ran above,
-     * so all WC and WB bytes in [DmaBufferVirtualAddress, +DmaBufferSize) are
-     * coherent in RAM for the MmCopyMemory fast path in AgxwSubmitReadPhysical. */
-    read_context.PhysicalCoherent = TRUE;
+    /* Segment-0 Aperture WC command rings must not use MmCopyMemory's
+     * MmCached alias on ARM64 without post-read cache invalidation. */
+    read_context.PhysicalCoherent = FALSE;
     diag_stage = 8;
     AgxwSubmitDiagCaptureDmaPathLocked(
         adapter, &source,
@@ -2308,6 +2645,14 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             goto unlock;
         }
     }
+    /* Shed prior-submission barriers whose source has provably already
+     * terminated BEFORE building the memory plan and copying
+     * reserve_command_count. Eliding after memory-plan construction left
+     * memory->commands[i].explicit_barrier_mask and reserve_command_count
+     * stale, causing every elided submission to fail materialization at
+     * diag_stage 24 (STATUS_DEVICE_CONFIGURATION_ERROR). */
+    AgxwQueueElideRedundantPriorBarriersLocked(
+        adapter, view.ContextId, view.QueueGeneration, &preflight->plan);
     has_render = AgxwSubmitPlanContainsRender(&preflight->plan);
     memory_options.gpu_generation = adapter->Identity.gpu_generation;
     memory_options.measured_clusters = AGXW_T6020_CLUSTER_COUNT;
@@ -2391,29 +2736,6 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     (void)InterlockedIncrement(&adapter->SubmissionPublicationInFlight);
     publication_in_flight = TRUE;
     diag_stage = 12;
-    /* Shed prior-submission barriers whose source has provably already
-     * terminated.
-     *
-     * This machinery -- the snapshot, the terminal receipts published by the
-     * completion path, the proof core in core/agxw_barrier_elision.c and its
-     * whole diagnostics surface -- was built end to end and then never called.
-     * It had zero callers in the tree, so every submission carried a firmware
-     * barrier on the previous one whether or not that one had already retired,
-     * and the driver serialized itself behind work the GPU had finished.
-     *
-     * It is safe to call unconditionally because it fails closed: a barrier is
-     * dropped only when the source pipe identity matches AND the terminal
-     * receipt matches token, scheduler fence, queue id, queue generation, pipe
-     * and target stamp exactly. Every other case returns a named reason and
-     * leaves the barrier in place, so an unproven source keeps its ordering.
-     *
-     * It runs after the plan is built and before the reservation, which is the
-     * only window where the plan is final and nothing has been published yet.
-     * The retirement wait above still bounds the racing case the .243 run
-     * found; this only removes the barriers that wait would have proven
-     * redundant anyway. */
-    AgxwQueueElideRedundantPriorBarriersLocked(
-        adapter, view.ContextId, view.QueueGeneration, &preflight->plan);
     status = AgxwQueueSubmitTransactionReserveLocked(
         adapter, &view, &preflight->plan, reserve_command_count,
         transaction);
@@ -2427,10 +2749,12 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         diag_stage = 13;
         status = AgxwQueueEnsureTvbForRenderLocked(
             adapter, view.ContextId, view.QueueGeneration,
-            required_tvb_blocks, &tvb_grew);
-        if (!NT_SUCCESS(status))
+            required_tvb_blocks, &tvb_needs_init);
+        if (!NT_SUCCESS(status)) {
+            heap_full = status == STATUS_WORKING_SET_QUOTA;
             goto unlock;
-        if (tvb_grew)
+        }
+        if (tvb_needs_init)
             actual_init_mask |= UINT64_C(1) << first_render;
         for (index = 0u;
              index < preflight->plan.hardware_command_count; index++) {
@@ -2481,8 +2805,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     status = AgxwQueueSubmitBackingPrepareLocked(
         adapter, device, &view, memory, transaction, scene_slot,
         scene_mask, rebind_mask, &backing);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        heap_full = status == STATUS_WORKING_SET_QUOTA;
         goto unlock;
+    }
     backing_prepared = TRUE;
     scenes_transferred = TRUE;
     scene_mask = 0u;
@@ -2506,7 +2832,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         goto unlock;
     status = AgxwSubmitRetainPrimaryWritesV6Locked(
         adapter, device, &source, submit_private, backing,
-        &resolution_epoch.WalkCache);
+        &resolution_epoch.WalkCache, &resolution_epoch.Cache);
     if (!NT_SUCCESS(status))
         goto unlock;
     AgxwSubmitCountAttachmentWriteSet(adapter, &preflight->plan);
@@ -2517,6 +2843,16 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             (VOID)InterlockedIncrement(
                 &adapter->AllocationShadowGateBypassCount);
         }
+    } else if (AgxwTryAcquireAllocationShadowSubmission(adapter)) {
+        /* Fast path: the shadow writeback gate is uncontended, so claim it
+         * without dropping DeviceLock or discarding the VA resolution cache. */
+        fallback_gate_acquired = TRUE;
+    } else if (NonBlockingShadowGate) {
+        /* Never sleep on the completion worker thread: only that thread drains
+         * the completion that releases AllocationShadowSubmissionOwned. */
+        diag_stage = 18;
+        status = STATUS_RETRY;
+        goto unlock;
     } else {
         LARGE_INTEGER perf_lock_hold_end;
 
@@ -2552,7 +2888,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             AGXW_SUBMIT_PERF_PHASE_BACKING_RETENTION);
         perf_lock_held = perf_scope.active != 0u ? TRUE : FALSE;
         if (!NT_SUCCESS(status)) {
-            fallback_gate_fault = TRUE;
+            if (!AgxwShadowGateAborted(adapter))
+                fallback_gate_fault = TRUE;
             goto unlock;
         }
         fallback_gate_acquired = TRUE;
@@ -2614,7 +2951,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                 if (NT_SUCCESS(status))
                     status = AgxwSubmitRetainPrimaryWritesV6Locked(
                         adapter, device, &source, submit_private, backing,
-                        &resolution_epoch.WalkCache);
+                        &resolution_epoch.WalkCache,
+                        &resolution_epoch.Cache);
             }
         }
         if (!NT_SUCCESS(status)) {
@@ -2651,9 +2989,19 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     }
     (void)AgxwSubmitPerfTransition(
         adapter, &perf_scope, AGXW_SUBMIT_PERF_PHASE_FINAL_SYNC);
-    status = AgxwSubmitSyncAllInputsForGpuLocked(
-        adapter, &source, &view, submit_private, &preflight->plan, backing,
-        &diag_stage, &diag_plan_failure_va);
+    {
+        BOOLEAN cold_compute_flush = agxw_queue_drain_cold_compute(
+            adapter->Identity.gpu_generation,
+            transaction->reservation.new_pipe_mask) ? TRUE : FALSE;
+
+        status = AgxwSubmitSyncAllInputsForGpuLocked(
+            adapter, &source, &view, submit_private, &preflight->plan, backing,
+            cold_compute_flush, &diag_stage, &diag_plan_failure_va);
+        if (NT_SUCCESS(status) && cold_compute_flush) {
+            KeFlushWriteBuffer();
+            KeMemoryBarrier();
+        }
+    }
     if (!NT_SUCCESS(status)) {
         if (fallback_gate_acquired)
             fallback_gate_fault = TRUE;
@@ -2780,6 +3128,13 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     if (!NT_SUCCESS(status))
         goto unlock;
     backing_published = TRUE;
+    /* On first use the firmware follows both global queue pointers and
+     * process-local command pointers. Cover mappings installed between
+     * queue creation and this first kick, including a late-created CDM
+     * pipe on an existing render queue. Warm pipes keep the usual path. */
+    if (adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION &&
+        transaction->reservation.new_pipe_mask != 0u)
+        AgxwUatInvalidateGlobalMappings();
     diag_stage = 26;
     status = AgxwQueueSubmitBackingAttachTokenLocked(
         adapter, backing, transaction);
@@ -2887,6 +3242,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                 if (NT_SUCCESS(publish_status)) {
                     queue_published = TRUE;
                     queue_armed = FALSE;
+                    if (actual_init_mask != 0u)
+                        AgxwQueueInitBufferSubmittedLocked(
+                            adapter, view.ContextId, view.QueueGeneration);
                     publish_status = AgxwCompletionOwnerPublishLocked(
                         adapter, owner_slot,
                         transaction->reservation.token);
@@ -3028,15 +3386,19 @@ unlock:
                 adapter, transaction, FALSE);
             if (NT_SUCCESS(cleanup))
                 queue_armed = FALSE;
-            else
+            else {
+                heap_full = FALSE;
                 AgxwSubmitNotePoison(adapter, 19);
+            }
         }
         if (!scenes_transferred &&
             (scene_mask != 0u || rebind_mask != 0u)) {
             cleanup = AgxwSubmitScenesRollbackLocked(
                 adapter, &view, scene_slot, &scene_mask, &rebind_mask);
-            if (!NT_SUCCESS(cleanup))
+            if (!NT_SUCCESS(cleanup)) {
+                heap_full = FALSE;
                 AgxwSubmitNotePoison(adapter, 20);
+            }
         }
         if (owner_registered && !owner_armed) {
             cleanup = AgxwCompletionOwnerAbortLocked(
@@ -3092,10 +3454,16 @@ unlock:
         if (AgxwCompletionPublicationRelease(adapter) < 0) {
             (void)InterlockedExchange(
                 &adapter->SubmissionPublicationInFlight, 0);
+            heap_full = FALSE;
             AgxwSubmitNotePoison(adapter, 22);
         }
         publication_in_flight = FALSE;
     }
+    /* Only the two pre-publication VM reservations above can request
+     * relief. Never retry pool failures, bad input or a failed rollback. */
+    if (heap_full && NT_SUCCESS(AgxwSubmitAdapterAdmitsLocked(adapter)))
+        *Relief = AgxwQueueVmHeapReliefLocked(
+            adapter, view.VmId, AllowTrim, !NonBlockingShadowGate);
     if (perf_lock_held) {
         perf_lock_hold_end = KeQueryPerformanceCounter(NULL);
         perf_lock_held = FALSE;
@@ -3199,10 +3567,108 @@ out:
             0u, 100, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
+    if (*Relief != AgxwVmHeapNoRelief) {
+        if (NonBlockingShadowGate && adapter != NULL &&
+            AgxwDiagnosticsCountersEnabled(adapter)) {
+            (void)InterlockedExchange(
+                &adapter->SubmitDiagDdiStatus,
+                (LONG)STATUS_WORKING_SET_QUOTA);
+            (void)InterlockedExchange(
+                &adapter->SubmitDiagDdiStage, diag_stage);
+        }
+        return STATUS_WORKING_SET_QUOTA;
+    }
+    if (NonBlockingShadowGate && status == STATUS_RETRY &&
+        !visibility_irreversible) {
+        if (adapter != NULL && AgxwDiagnosticsCountersEnabled(adapter)) {
+            (void)InterlockedExchange(
+                &adapter->SubmitDiagDdiStatus, (LONG)STATUS_RETRY);
+            (void)InterlockedExchange(
+                &adapter->SubmitDiagDdiStage, diag_stage);
+        }
+        return STATUS_RETRY;
+    }
     AgxwSubmitDiagDdiFinish(
         adapter, pSubmitCommand, diag_vm_id, diag_owner_pid,
         diag_plan_failure_va, diag_stage, status);
     return STATUS_INVALID_PARAMETER;
+}
+
+/* Keep the current admission and context order across a retry, but release
+ * DeviceLock and all provisional resources before waiting. A later fence
+ * must not report this packet complete while it is still waiting for space. */
+static NTSTATUS AgxwSubmitRun(
+    PAGXW_ADAPTER Adapter,
+    CONST DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    BOOLEAN OnWorker)
+{
+    ULONGLONG deadline = 0;
+    BOOLEAN allow_trim = TRUE;
+
+    for (;;) {
+        AGXW_VM_HEAP_RELIEF relief = AgxwVmHeapNoRelief;
+        NTSTATUS status = AgxwSubmitCommandVirtualInner(
+            Adapter, Submit, OnWorker, allow_trim, &relief);
+        ULONGLONG now;
+        LARGE_INTEGER delay;
+
+        if (relief == AgxwVmHeapNoRelief)
+            return status;
+        if (relief == AgxwVmHeapTrimmed) {
+            /* An oversized packet must not recreate and trim forever. */
+            allow_trim = FALSE;
+            continue;
+        }
+        if (OnWorker)
+            return STATUS_WORKING_SET_QUOTA;
+        if (InterlockedCompareExchange(&Adapter->SubmitStopping, 0, 0) != 0 ||
+            !AgxwTdrSubmitAdmissionOpen(Adapter) ||
+            InterlockedCompareExchange(&Adapter->CompletionPoisoned, 0, 0) != 0 ||
+            InterlockedCompareExchange(&Adapter->MailboxPoisoned, 0, 0) != 0) {
+            AgxwSubmitDiagDdiFinish(
+                Adapter, Submit, UINT32_MAX, 0u, 0u, 98,
+                STATUS_WORKING_SET_QUOTA);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (AgxwSubmitPreemptAdmissionIsClosed(Adapter)) {
+            /* Routine WDDM preemption arrived before this rolled-back packet
+             * was published. Exit cleanly with STATUS_SUCCESS (without
+             * refusing the fence) so PreemptAdmissionRundown drains right
+             * away, DMA_PREEMPTED reports LastCompletedFenceId < this fence,
+             * and dxgkrnl resubmits the packet with Flags.Resubmission = 1. */
+            AgxwSubmitDiagDdiFinish(
+                Adapter, Submit, UINT32_MAX, 0u, 0u, 99, STATUS_SUCCESS);
+            return STATUS_SUCCESS;
+        }
+        now = KeQueryInterruptTime();
+        if (deadline == 0)
+            deadline = now + AGXW_SUBMIT_HEAP_WAIT_BUDGET_100NS;
+        if (now >= deadline) {
+            AgxwSubmitDiagDdiFinish(
+                Adapter, Submit, UINT32_MAX, 0u, 0u, 98,
+                STATUS_WORKING_SET_QUOTA);
+            return STATUS_INVALID_PARAMETER;
+        }
+        /* Short timeout also covers a concurrent waiter clearing the
+         * adapter-wide notification for a different process. */
+        delay.QuadPart = -(LONGLONG)min(deadline - now, 10ull * 10000ull);
+        (void)KeWaitForSingleObject(&Adapter->PriorEventRetirementEvent,
+                                    Executive, KernelMode, FALSE, &delay);
+        if (InterlockedCompareExchange(&Adapter->SubmitStopping, 0, 0) != 0 ||
+            !AgxwTdrSubmitAdmissionOpen(Adapter) ||
+            InterlockedCompareExchange(&Adapter->CompletionPoisoned, 0, 0) != 0 ||
+            InterlockedCompareExchange(&Adapter->MailboxPoisoned, 0, 0) != 0) {
+            AgxwSubmitDiagDdiFinish(
+                Adapter, Submit, UINT32_MAX, 0u, 0u, 98,
+                STATUS_WORKING_SET_QUOTA);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (AgxwSubmitPreemptAdmissionIsClosed(Adapter)) {
+            AgxwSubmitDiagDdiFinish(
+                Adapter, Submit, UINT32_MAX, 0u, 0u, 99, STATUS_SUCCESS);
+            return STATUS_SUCCESS;
+        }
+    }
 }
 
 /*
@@ -3235,7 +3701,8 @@ _Use_decl_annotations_
 static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
     PAGXW_ADAPTER adapter,
     const DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand,
-    ULONG AdmissionEpoch)
+    ULONG AdmissionEpoch,
+    BOOLEAN NonBlockingShadowGate)
 {
     PAGXW_CONTEXT context = NULL;
     NTSTATUS status;
@@ -3251,7 +3718,7 @@ static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
                     context, pSubmitCommand, AdmissionEpoch);
 
             if (record != NULL && AgxwSubmitFenceDependencyEnqueue(
-                    adapter, record, FALSE, FALSE)) {
+                    adapter, record, FALSE, FALSE, TRUE)) {
                 status = STATUS_SUCCESS;
             } else {
                 AgxwSubmitFenceDependencyFree(record);
@@ -3263,10 +3730,10 @@ static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
         switch (AgxwSubmitFenceDependencyEvaluate(
                     adapter, pSubmitCommand)) {
         case AGXW_SUBMIT_FENCE_READY:
-            status = AgxwSubmitCommandVirtualInner(
-                adapter, pSubmitCommand);
+            status = AgxwSubmitRun(adapter, pSubmitCommand, NonBlockingShadowGate);
             AgxwSubmitFenceDependencyReleaseActive(adapter, context);
-            (void)AgxwCompletionKickFenceDependencies(adapter);
+            if (status != STATUS_RETRY && status != STATUS_WORKING_SET_QUOTA)
+                (void)AgxwCompletionKickFenceDependencies(adapter);
             break;
         case AGXW_SUBMIT_FENCE_PENDING:
         {
@@ -3275,7 +3742,7 @@ static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
                     context, pSubmitCommand, AdmissionEpoch);
 
             if (record != NULL && AgxwSubmitFenceDependencyEnqueue(
-                    adapter, record, TRUE, TRUE)) {
+                    adapter, record, TRUE, TRUE, TRUE)) {
                 status = STATUS_SUCCESS;
             } else {
                 AgxwSubmitFenceDependencyFree(record);
@@ -3292,7 +3759,7 @@ static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
             break;
         }
     } else {
-        status = AgxwSubmitCommandVirtualInner(adapter, pSubmitCommand);
+        status = AgxwSubmitRun(adapter, pSubmitCommand, NonBlockingShadowGate);
     }
     return status;
 }
@@ -3360,6 +3827,13 @@ NTSTATUS AgxwSubmitCommandVirtual(
             AgxwG17RenderJournalPresentDrainRefused(
                 adapter, (ULONG)pSubmitCommand->Flags.Value,
                 (ULONG)pSubmitCommand->SubmissionFenceId);
+        /* Paging and context-switch packets are scheduler-owned: returning
+         * STATUS_INVALID_PARAMETER while TDR/stop closes the drain gate causes
+         * an immediate 0x119 (arg1=2, 0xC000000D) bugcheck in dxgmms2. Match
+         * AgxwSubmitCommand() and return STATUS_SUCCESS. */
+        if (pSubmitCommand->Flags.Paging || pSubmitCommand->Flags.ContextSwitch) {
+            return STATUS_SUCCESS;
+        }
         if (AgxwUsesAgx3Backend(adapter))
             AgxwG17RenderJournal(adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT,
                                  STATUS_INVALID_PARAMETER, (0x22u << 24) | ((ULONG)pSubmitCommand->Flags.Value & 0xffffu),
@@ -3404,10 +3878,11 @@ NTSTATUS AgxwSubmitCommandVirtual(
     }
 
     status = AgxwSubmitCommandVirtualAdmitted(
-        adapter, submit, admission_epoch);
+        adapter, submit, admission_epoch, FALSE);
     if (status == STATUS_INVALID_PARAMETER &&
         adapter->Identity.gpu_generation == 13u &&
         !AgxwUsesAgx3Backend(adapter) &&
+        !AgxwSubmitIsOrderedPacket(submit) &&
         !submit->Flags.Paging && !submit->Flags.ContextSwitch &&
         AgxwCompletionEnqueueImmediateFence(
             adapter, submit->SubmissionFenceId, FALSE))

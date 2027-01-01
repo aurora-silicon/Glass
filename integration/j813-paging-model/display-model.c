@@ -8,6 +8,8 @@
  * AgxwDereferenceDisplayPhysicalPagesLocked. Every DART removal and every
  * release is logged in order. Part 3, step 5.
  */
+#include "agxw_video_plane.h"
+
 KIRQL model_irql = PASSIVE_LEVEL;
 int model_lock_depth;
 
@@ -21,6 +23,11 @@ static struct {
     char log[256];                      /* 'U' n: DART removal of surface n; 'R' n: its pages released */
     unsigned log_len;
     int released_while_mapped;          /* a release of pages the DART still mapped */
+    unsigned presents;
+    APPLE_DISPLAY_SCANOUT_HANDLE presented; /* by the last swap */
+    NTSTATUS present_status;
+    unsigned pushes;
+    PAGXW_DISPLAY_SCANOUT_SURFACE pushed;
 } dm;
 
 static AGXW_DISPLAY_PHYSICAL_REFERENCE dm_refs[DM_SURFACES][4];   /* each surface's references */
@@ -47,6 +54,14 @@ static NTSTATUS dm_query_retired(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Han
     *OutRetired = dm.on_screen[n] ? 0u : 1u;
     return STATUS_SUCCESS;
 }
+static NTSTATUS dm_present_scanout(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle, uint32_t *SwapId)
+{
+    (void)Context;
+    dm.presents++;
+    dm.presented = Handle;
+    *SwapId = NT_SUCCESS(dm.present_status) ? dm.presents : 0u;
+    return dm.present_status;
+}
 VOID AgxwQueueDisplayFlipWorker(PAGXW_ADAPTER Adapter) { (void)Adapter; dm.worker_queued++; }
 VOID AgxwDereferenceDisplayPhysicalPagesLocked(PAGXW_ADAPTER Adapter, PAGXW_DISPLAY_PHYSICAL_REFERENCE References,
                                                SIZE_T Count)
@@ -67,3 +82,26 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(PAGXW_ADAPTER Adapter, PAGXW_DISP
 }
 VOID AgxwDereferenceDisplayAllocation(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 { (void)Adapter; (void)Allocation; dm.alloc_derefs++; }
+static BOOLEAN AgxwDisplayPendingSurfaceInFlight(PAGXW_ADAPTER Adapter,
+                                                 const AGXW_DISPLAY_SCANOUT_SURFACE *Surface)
+{
+    return Adapter != NULL && Surface != NULL &&
+           InterlockedCompareExchange(&Adapter->DisplayPendingPresent.InUse, 0, 0) != 0 &&
+           Adapter->DisplayPendingPresent.Surface == Surface;
+}
+static LONG AgxwDisplayPendingCount(PAGXW_ADAPTER Adapter)
+{
+    return Adapter != NULL &&
+           InterlockedCompareExchange(&Adapter->DisplayPendingPresent.InUse, 0, 0) != 0 ? 1 : 0;
+}
+static BOOLEAN AgxwDisplayPendingPush(PAGXW_ADAPTER Adapter, uint32_t SwapId,
+                                      PAGXW_DISPLAY_SCANOUT_SURFACE Surface, PHYSICAL_ADDRESS PrimaryAddress,
+                                      ULONG64 Generation, ULONG SetAddressFlags, uint64_t ScanoutBasePa,
+                                      const void *MpoState)
+{
+    (void)Adapter; (void)SwapId; (void)PrimaryAddress;
+    dm.pushes++;
+    dm.pushed = Surface;
+    (void)Generation; (void)SetAddressFlags; (void)ScanoutBasePa; (void)MpoState;
+    return FALSE;
+}

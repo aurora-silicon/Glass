@@ -94,6 +94,9 @@ static NTSTATUS AppleMcaDartPoll(PVOID Dart)
     return STATUS_IO_TIMEOUT;
 }
 
+static PVOID AppleMcaT6000DartBank(PNTASI_MCA_ADAPTER Adapter, ULONG Bank);
+static NTSTATUS AppleMcaT6000DartFlush(PVOID Dart);
+
 static NTSTATUS AppleMcaDartFlush(PNTASI_MCA_ADAPTER Adapter)
 {
     PVOID dart = Adapter->Mapped[NTASI_MCA_RES_SIO_DART];
@@ -102,21 +105,41 @@ static NTSTATUS AppleMcaDartFlush(PNTASI_MCA_ADAPTER Adapter)
     if (dart == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
+    if (!Adapter->SocValidated) {
+        return STATUS_NOT_SUPPORTED;
+    }
 
-    if (Adapter->IsT8103) {
+    switch (Adapter->Soc.dart_kind) {
+    case NTASI_MCA_DART_T8020:
         AppleMcaWrite32(dart, NTASI_DART_T8020_TLB_OP_SIDMASK,
                         1u << NTASI_MCA_DART_SID_ADMAC);
         AppleMcaWrite32(dart, NTASI_DART_T8020_TLB_OP, NTASI_DART_T8020_TLB_OP_FLUSH);
         return AppleMcaDartPollT8020(dart);
+
+    case NTASI_MCA_DART_T6000_DUAL_BANK: {
+        ULONG bank;
+
+        for (bank = 0; bank < Adapter->Soc.dart_bank_count; bank++) {
+            status = AppleMcaT6000DartFlush(AppleMcaT6000DartBank(Adapter, bank));
+            if (!NT_SUCCESS(status)) {
+                return status;
+            }
+        }
+        return STATUS_SUCCESS;
     }
 
-    status = AppleMcaDartPoll(dart);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    case NTASI_MCA_DART_T8110:
+        status = AppleMcaDartPoll(dart);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        AppleMcaWrite32(dart, NTASI_MCA_DART_TLB_COMMAND_OFFSET,
+                        ntasi_mca_dart_tlb_flush_value(NTASI_MCA_DART_SID_ADMAC));
+        return AppleMcaDartPoll(dart);
+
+    default:
+        return STATUS_NOT_SUPPORTED;
     }
-    AppleMcaWrite32(dart, NTASI_MCA_DART_TLB_COMMAND_OFFSET,
-                    ntasi_mca_dart_tlb_flush_value(NTASI_MCA_DART_SID_ADMAC));
-    return AppleMcaDartPoll(dart);
 }
 
 /* --------------------------------------------------------- the arena ---- */
@@ -175,6 +198,13 @@ static ULONG64 AppleMcaArenaRenderBytes(VOID)
                              NTASI_MCA_DART_PAGE_SIZE);
 }
 
+static ULONG64 AppleMcaArenaHeadphoneBytes(VOID)
+{
+    return AppleMcaAlignUp64((ULONG64)NTASI_MCA_HEADPHONE_PERIOD_FRAMES * 8u *
+                                 NTASI_MCA_HEADPHONE_PERIODS,
+                             NTASI_MCA_DART_PAGE_SIZE);
+}
+
 static ULONG64 AppleMcaArenaMicOffset(ULONG SensePeriods)
 {
     return NTASI_MCA_ARENA_TABLE_BYTES + AppleMcaArenaSenseBytes(SensePeriods);
@@ -185,10 +215,15 @@ static ULONG64 AppleMcaArenaRenderOffset(ULONG SensePeriods)
     return AppleMcaArenaMicOffset(SensePeriods) + AppleMcaArenaMicBytes();
 }
 
+static ULONG64 AppleMcaArenaHeadphoneOffset(ULONG SensePeriods)
+{
+    return AppleMcaArenaRenderOffset(SensePeriods) + AppleMcaArenaRenderBytes();
+}
+
 static ULONG AppleMcaArenaBytes(ULONG SensePeriods)
 {
-    return (ULONG)(AppleMcaArenaRenderOffset(SensePeriods) +
-                   AppleMcaArenaRenderBytes());
+    return (ULONG)(AppleMcaArenaHeadphoneOffset(SensePeriods) +
+                   AppleMcaArenaHeadphoneBytes());
 }
 
 static VOID AppleMcaDmaFreeArena(PNTASI_MCA_ADAPTER Adapter)
@@ -196,7 +231,7 @@ static VOID AppleMcaDmaFreeArena(PNTASI_MCA_ADAPTER Adapter)
     if (Adapter->DmaArenaRaw != NULL) {
         MmFreeContiguousMemorySpecifyCache(
             Adapter->DmaArenaRaw, Adapter->DmaArenaRawLength,
-            Adapter->IsT8103 ? MmNonCached : MmCached);
+            Adapter->Soc.dma_non_cached ? MmNonCached : MmCached);
         Adapter->DmaArenaRaw = NULL;
         Adapter->DmaArenaRawLength = 0;
     }
@@ -210,41 +245,51 @@ static NTSTATUS AppleMcaDmaAllocArena(PNTASI_MCA_ADAPTER Adapter, ULONG Bytes)
     PHYSICAL_ADDRESS low;
     PHYSICAL_ADDRESS high;
     PHYSICAL_ADDRESS boundary;
-    PHYSICAL_ADDRESS raw_phys;
     PHYSICAL_ADDRESS physical;
     ULONG raw_length = Bytes + (ULONG)NTASI_MCA_DART_PAGE_SIZE;
-    ULONG64 pa_pad;
     PUCHAR aligned;
 
+    if (!Adapter->SocValidated || Adapter->Soc.dma_max_physical == 0u) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
     low.QuadPart = 0;
-    high.QuadPart = (LONGLONG)NTASI_MCA_DMA_MAX_PHYSICAL;
+    high.QuadPart = (LONGLONG)Adapter->Soc.dma_max_physical;
     boundary.QuadPart = 0;
 
     Adapter->DmaArenaRaw = MmAllocateContiguousMemorySpecifyCache(
         raw_length, low, high, boundary,
-        Adapter->IsT8103 ? MmNonCached : MmCached);
+        Adapter->Soc.dma_non_cached ? MmNonCached : MmCached);
     if (Adapter->DmaArenaRaw == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     Adapter->DmaArenaRawLength = raw_length;
     RtlZeroMemory(Adapter->DmaArenaRaw, raw_length);
 
-    /* Align by physical address: Windows allocates 4 KiB pages, so VA%16K can differ from PA%16K. */
-    raw_phys = MmGetPhysicalAddress(Adapter->DmaArenaRaw);
-    pa_pad = (NTASI_MCA_DART_PAGE_SIZE -
-              ((ULONG64)raw_phys.QuadPart & (NTASI_MCA_DART_PAGE_SIZE - 1u))) &
-             (NTASI_MCA_DART_PAGE_SIZE - 1u);
-    aligned = (PUCHAR)Adapter->DmaArenaRaw + (SIZE_T)pa_pad;
-    physical = MmGetPhysicalAddress(aligned);
-    if (((ULONG64)physical.QuadPart & (NTASI_MCA_DART_PAGE_SIZE - 1u)) != 0u) {
-        /*
-         * A virtually 16-KiB-aligned offset into a physically contiguous block
-         * is normally physically 16-KiB aligned too, because the block starts
-         * on a page boundary.  If it somehow is not, refuse: a table pointer
-         * that is off by a page points at somebody else's memory.
-         */
-        AppleMcaDmaFreeArena(Adapter);
-        return STATUS_INVALID_ADDRESS;
+    /* Windows ARM64 uses 4-KiB OS pages, so MmAllocateContiguousMemory returns
+     * a 4-KiB-aligned physical base whose virtual/physical offsets mod 16 KiB
+     * differ 75% of the time. Compute the 16-KiB alignment delta from the
+     * PHYSICAL base (delta is always in [0, 12 KiB], well inside the extra
+     * 16-KiB slack in raw_length) so the DART arena is always 16-KiB aligned
+     * physically. */
+    {
+        PHYSICAL_ADDRESS raw_physical = MmGetPhysicalAddress(Adapter->DmaArenaRaw);
+        ULONG64 aligned_physical = AppleMcaAlignUp64(
+            (ULONG64)raw_physical.QuadPart, NTASI_MCA_DART_PAGE_SIZE);
+        ULONG64 delta = aligned_physical - (ULONG64)raw_physical.QuadPart;
+
+        if (delta > NTASI_MCA_DART_PAGE_SIZE ||
+            delta + (ULONG64)Bytes > (ULONG64)raw_length) {
+            AppleMcaDmaFreeArena(Adapter);
+            return STATUS_INVALID_ADDRESS;
+        }
+        aligned = (PUCHAR)Adapter->DmaArenaRaw + (SIZE_T)delta;
+        physical = MmGetPhysicalAddress(aligned);
+        if ((ULONG64)physical.QuadPart != aligned_physical ||
+            ((ULONG64)physical.QuadPart & (NTASI_MCA_DART_PAGE_SIZE - 1u)) != 0u) {
+            AppleMcaDmaFreeArena(Adapter);
+            return STATUS_INVALID_ADDRESS;
+        }
     }
 
     Adapter->DmaArena = aligned;
@@ -256,6 +301,179 @@ static NTSTATUS AppleMcaDmaAllocArena(PNTASI_MCA_ADAPTER Adapter, ULONG Bytes)
 }
 
 /* ------------------------------------------------------ the SID-2 domain -- */
+
+/* T6000 has the same 16-KiB DART2 page-table encoding as T8110, with T8020
+ * control registers and four TTBRs per SID. At 16-KiB granule each TTBR covers
+ * 2048 * 2048 * 16 KiB = 64 GiB (bits [35:0], top = iova >> 36), so the fixed
+ * 1 GiB IOVA window (0x40000000) resolves through TTBR0 at L1 entry 32. */
+#define MCA_T6000_DART_TCR          (NTASI_MCA_T6000_DART_TCR_BASE + 4u * NTASI_MCA_DART_SID_ADMAC)
+#define MCA_T6000_DART_TTBR0        (NTASI_MCA_T6000_DART_TTBR_BASE + 16u * NTASI_MCA_DART_SID_ADMAC)
+#define MCA_T6000_DART_ERROR        NTASI_MCA_T6000_DART_ERROR
+#define MCA_T6000_DART_LOCK         NTASI_MCA_T6000_DART_LOCK
+#define MCA_T6000_DART_LOCKED       NTASI_MCA_T6000_DART_LOCKED
+#define MCA_T6000_DART_STRENON      NTASI_MCA_T6000_DART_STRENON
+#define MCA_T6000_DART_TLBCMD       0x20u
+#define MCA_T6000_DART_TLBSEL       0x34u
+#define MCA_T6000_DART_TLBBUSY      (1u << 2)
+#define MCA_T6000_DART_TLBFLUSH     (1u << 20)
+#define MCA_T6000_DART_TTBR_VALID   NTASI_MCA_T6000_DART_TTBR_VALID
+#define MCA_T6000_DART_TRANSLATE    NTASI_MCA_T6000_DART_TRANSLATE
+#define MCA_T6000_DART_SID_MASK     (1u << NTASI_MCA_DART_SID_ADMAC)
+
+C_ASSERT(NTASI_MCA_DMA_IOVA_BASE == UINT64_C(0x40000000));
+C_ASSERT((NTASI_MCA_DMA_IOVA_BASE >> 36) == 0u);
+C_ASSERT(((NTASI_MCA_DMA_IOVA_BASE >> 25) & 0x7FFu) == 32u);
+
+static PVOID AppleMcaT6000DartBank(PNTASI_MCA_ADAPTER Adapter, ULONG Bank)
+{
+    return (PUCHAR)Adapter->Mapped[NTASI_MCA_RES_SIO_DART] +
+           (SIZE_T)Bank * (SIZE_T)Adapter->Soc.dart_bank_stride;
+}
+
+static NTSTATUS AppleMcaT6000DartFlush(PVOID Dart)
+{
+    ULONG waited;
+
+    for (waited = 0; waited < 1000u; waited++) {
+        if ((AppleMcaRead32(Dart, MCA_T6000_DART_TLBCMD) &
+             MCA_T6000_DART_TLBBUSY) == 0)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+    if (waited == 1000u)
+        return STATUS_IO_TIMEOUT;
+
+    AppleMcaWrite32(Dart, MCA_T6000_DART_TLBSEL, MCA_T6000_DART_SID_MASK);
+    AppleMcaWrite32(Dart, MCA_T6000_DART_TLBCMD, MCA_T6000_DART_TLBFLUSH);
+    for (waited = 0; waited < 1000u; waited++) {
+        if ((AppleMcaRead32(Dart, MCA_T6000_DART_TLBCMD) &
+             MCA_T6000_DART_TLBBUSY) == 0)
+            return STATUS_SUCCESS;
+        KeStallExecutionProcessor(1);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS AppleMcaT6000DartValidate(PNTASI_MCA_ADAPTER Adapter)
+{
+    ULONG bank;
+    ULONG bank_count = Adapter->Soc.dart_bank_count;
+    ULONG stride = Adapter->Soc.dart_bank_stride;
+    const SIZE_T bank_tail = (SIZE_T)MCA_T6000_DART_TTBR0 +
+                             (SIZE_T)NTASI_MCA_T6000_DART_TTBR_COUNT * sizeof(ULONG);
+    SIZE_T required_len;
+
+    if (bank_count == 0u || bank_count > NTASI_MCA_SOC_MAX_T6000_DART_BANKS ||
+        stride < 0x4000u) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if ((SIZE_T)(bank_count - 1u) > (MAXSIZE_T - bank_tail) / (SIZE_T)stride) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    required_len = (SIZE_T)(bank_count - 1u) * (SIZE_T)stride + bank_tail;
+    if ((SIZE_T)Adapter->MappedLength[NTASI_MCA_RES_SIO_DART] < required_len) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    for (bank = 0; bank < bank_count; bank++) {
+        PVOID dart = AppleMcaT6000DartBank(Adapter, bank);
+        ULONG params = AppleMcaRead32(dart, NTASI_MCA_DART_PARAMS1_OFFSET);
+        ULONG lock = AppleMcaRead32(dart, MCA_T6000_DART_LOCK);
+        ULONG tcr = AppleMcaRead32(dart, MCA_T6000_DART_TCR);
+        uint32_t ttbr[NTASI_MCA_T6000_DART_TTBR_COUNT];
+        uint32_t first_ttbr = 0u;
+        ULONG j;
+        int verdict;
+
+        for (j = 0; j < NTASI_MCA_T6000_DART_TTBR_COUNT; j++) {
+            ttbr[j] = AppleMcaRead32(dart, MCA_T6000_DART_TTBR0 + j * 4u);
+        }
+
+        Adapter->Telemetry.DartParams[bank] = params;
+        Adapter->Telemetry.DartProtect = lock;
+        Adapter->Telemetry.DartTcrBefore = tcr;
+        verdict = ntasi_mca_t6000_dart_validate_bank(params, lock, tcr, ttbr,
+                                                     &first_ttbr);
+        if (first_ttbr != 0u) {
+            Adapter->Telemetry.DartTtbrBefore = first_ttbr;
+        }
+        if (verdict == NTASI_MCA_T6000_DART_ERR_PAGE_SIZE)
+            return STATUS_NOT_SUPPORTED;
+        if (verdict == NTASI_MCA_T6000_DART_ERR_LOCKED)
+            return STATUS_ACCESS_DENIED;
+        if (verdict != NTASI_MCA_T6000_DART_OK)
+            return STATUS_DEVICE_BUSY;
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID AppleMcaT6000DartUninstall(PNTASI_MCA_ADAPTER Adapter, ULONG Installed)
+{
+    ULONG bank;
+
+    for (bank = 0; bank < Installed; bank++) {
+        PVOID dart = AppleMcaT6000DartBank(Adapter, bank);
+        ULONG j;
+
+        AppleMcaModify32(dart, MCA_T6000_DART_STRENON, MCA_T6000_DART_SID_MASK, 0);
+        AppleMcaWrite32(dart, MCA_T6000_DART_TCR, 0);
+        for (j = 0; j < NTASI_MCA_T6000_DART_TTBR_COUNT; j++) {
+            AppleMcaWrite32(dart, MCA_T6000_DART_TTBR0 + j * 4u, 0);
+        }
+        KeMemoryBarrier();
+        (VOID)AppleMcaT6000DartFlush(dart);
+    }
+}
+
+static NTSTATUS AppleMcaT6000DartInstall(PNTASI_MCA_ADAPTER Adapter, ULONG Ttbr)
+{
+    ULONG bank;
+    ULONG bank_count = Adapter->Soc.dart_bank_count;
+
+    if (bank_count == 0u || bank_count > NTASI_MCA_SOC_MAX_T6000_DART_BANKS) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    for (bank = 0; bank < bank_count; bank++) {
+        PVOID dart = AppleMcaT6000DartBank(Adapter, bank);
+        ULONG err;
+        ULONG j;
+        NTSTATUS status;
+
+        AppleMcaModify32(dart, MCA_T6000_DART_STRENON, MCA_T6000_DART_SID_MASK, 0);
+        AppleMcaWrite32(dart, MCA_T6000_DART_TCR, 0);
+        err = AppleMcaRead32(dart, MCA_T6000_DART_ERROR);
+        if (err != 0u) {
+            AppleMcaWrite32(dart, MCA_T6000_DART_ERROR, err);
+        }
+        AppleMcaWrite32(dart, MCA_T6000_DART_TTBR0, Ttbr);
+        for (j = 1u; j < NTASI_MCA_T6000_DART_TTBR_COUNT; j++) {
+            AppleMcaWrite32(dart, MCA_T6000_DART_TTBR0 + j * 4u, 0);
+        }
+        KeMemoryBarrier();
+        AppleMcaWrite32(dart, MCA_T6000_DART_TCR, MCA_T6000_DART_TRANSLATE);
+        status = AppleMcaT6000DartFlush(dart);
+        if (NT_SUCCESS(status)) {
+            AppleMcaModify32(dart, MCA_T6000_DART_STRENON,
+                             MCA_T6000_DART_SID_MASK, MCA_T6000_DART_SID_MASK);
+            Adapter->Telemetry.DartTcrAfter = AppleMcaRead32(dart, MCA_T6000_DART_TCR);
+            Adapter->Telemetry.DartTtbrAfter = AppleMcaRead32(dart, MCA_T6000_DART_TTBR0);
+            if (Adapter->Telemetry.DartTcrAfter != MCA_T6000_DART_TRANSLATE ||
+                Adapter->Telemetry.DartTtbrAfter != Ttbr ||
+                (AppleMcaRead32(dart, MCA_T6000_DART_STRENON) &
+                 MCA_T6000_DART_SID_MASK) == 0)
+                status = STATUS_DEVICE_HARDWARE_ERROR;
+        }
+        if (!NT_SUCCESS(status)) {
+            AppleMcaT6000DartUninstall(Adapter, bank + 1u);
+            return status;
+        }
+    }
+
+    Adapter->DartInstalled = TRUE;
+    Adapter->Telemetry.DartInstalled = TRUE;
+    return STATUS_SUCCESS;
+}
 
 /*
  * Everything that must be true before this driver writes a single DART
@@ -272,8 +490,12 @@ static NTSTATUS AppleMcaDartValidate(PNTASI_MCA_ADAPTER Adapter)
     if (dart == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
+    if (!Adapter->SocValidated) {
+        return STATUS_NOT_SUPPORTED;
+    }
 
-    if (Adapter->IsT8103) {
+    switch (Adapter->Soc.dart_kind) {
+    case NTASI_MCA_DART_T8020:
         if (Adapter->MappedLength[NTASI_MCA_RES_SIO_DART] < 0x400u) {
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
@@ -293,6 +515,15 @@ static NTSTATUS AppleMcaDartValidate(PNTASI_MCA_ADAPTER Adapter)
             return STATUS_DEVICE_BUSY;
         }
         return STATUS_SUCCESS;
+
+    case NTASI_MCA_DART_T6000_DUAL_BANK:
+        return AppleMcaT6000DartValidate(Adapter);
+
+    case NTASI_MCA_DART_T8110:
+        break;
+
+    default:
+        return STATUS_NOT_SUPPORTED;
     }
     if (Adapter->MappedLength[NTASI_MCA_RES_SIO_DART] <
         ntasi_mca_dart_ttbr_offset(NTASI_MCA_DART_SID_ADMAC) + sizeof(ULONG)) {
@@ -354,7 +585,11 @@ static NTSTATUS AppleMcaDartInstall(PNTASI_MCA_ADAPTER Adapter)
     NTSTATUS status;
     int rc;
 
-    if (Adapter->IsT8103) {
+    if (!Adapter->SocValidated) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (Adapter->Soc.dart_kind == NTASI_MCA_DART_T8020) {
         UINT64 *l1 = (UINT64 *)arena;
         UINT64 *l2 = (UINT64 *)(arena + NTASI_MCA_DART_PAGE_SIZE);
         ULONG pages = (Adapter->DmaArenaLength - NTASI_MCA_ARENA_TABLE_BYTES) >>
@@ -400,12 +635,26 @@ static NTSTATUS AppleMcaDartInstall(PNTASI_MCA_ADAPTER Adapter)
         return STATUS_SUCCESS;
     }
 
+    if (Adapter->Soc.dart_kind != NTASI_MCA_DART_T6000_DUAL_BANK &&
+        Adapter->Soc.dart_kind != NTASI_MCA_DART_T8110) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
     rc = ntasi_dart_runtime_init(&Adapter->Dart, (UINT64 *)arena,
                                  (UINT64 *)(arena + NTASI_MCA_DART_PAGE_SIZE),
                                  l1_physical, l2_physical, NTASI_MCA_DMA_IOVA_BASE,
                                  Adapter->DartUsed);
     if (rc != NTASI_DART_RUNTIME_OK) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (Adapter->Soc.dart_kind == NTASI_MCA_DART_T6000_DUAL_BANK) {
+        if (ntasi_mca_t6000_dart_encode_ttbr(l1_physical, &ttbr) !=
+            NTASI_MCA_DMA_OK) {
+            return STATUS_INVALID_ADDRESS;
+        }
+        KeMemoryBarrier();
+        return AppleMcaT6000DartInstall(Adapter, ttbr);
     }
 
     if (ntasi_mca_dart_encode_ttbr(l1_physical, &ttbr) != NTASI_MCA_DMA_OK) {
@@ -458,28 +707,33 @@ static VOID AppleMcaDartUninstall(PNTASI_MCA_ADAPTER Adapter)
 {
     PVOID dart = Adapter->Mapped[NTASI_MCA_RES_SIO_DART];
 
-    if (!Adapter->DartInstalled || dart == NULL) {
+    if (!Adapter->DartInstalled || dart == NULL || !Adapter->SocValidated) {
         return;
     }
 
-    if (Adapter->IsT8103) {
+    switch (Adapter->Soc.dart_kind) {
+    case NTASI_MCA_DART_T8020:
         AppleMcaWrite32(dart, NTASI_DART_T8020_TCR(NTASI_MCA_DART_SID_ADMAC), 0);
         AppleMcaWrite32(dart, NTASI_DART_T8020_TTBR(NTASI_MCA_DART_SID_ADMAC), 0);
         AppleMcaModify32(dart, NTASI_DART_T8020_ENABLED_STREAMS,
                          1u << NTASI_MCA_DART_SID_ADMAC, 0);
         KeMemoryBarrier();
         (VOID)AppleMcaDartFlush(Adapter);
-        Adapter->DartInstalled = FALSE;
-        Adapter->Telemetry.DartInstalled = FALSE;
-        return;
+        break;
+    case NTASI_MCA_DART_T6000_DUAL_BANK:
+        AppleMcaT6000DartUninstall(Adapter, Adapter->Soc.dart_bank_count);
+        break;
+    case NTASI_MCA_DART_T8110:
+        AppleMcaWrite32(dart, NTASI_MCA_DART_STREAM_DISABLE_OFFSET,
+                        ntasi_mca_dart_stream_bit(NTASI_MCA_DART_SID_ADMAC));
+        AppleMcaWrite32(dart, ntasi_mca_dart_tcr_offset(NTASI_MCA_DART_SID_ADMAC), 0);
+        AppleMcaWrite32(dart, ntasi_mca_dart_ttbr_offset(NTASI_MCA_DART_SID_ADMAC), 0);
+        KeMemoryBarrier();
+        (VOID)AppleMcaDartFlush(Adapter);
+        break;
+    default:
+        break;
     }
-
-    AppleMcaWrite32(dart, NTASI_MCA_DART_STREAM_DISABLE_OFFSET,
-                    ntasi_mca_dart_stream_bit(NTASI_MCA_DART_SID_ADMAC));
-    AppleMcaWrite32(dart, ntasi_mca_dart_tcr_offset(NTASI_MCA_DART_SID_ADMAC), 0);
-    AppleMcaWrite32(dart, ntasi_mca_dart_ttbr_offset(NTASI_MCA_DART_SID_ADMAC), 0);
-    KeMemoryBarrier();
-    (VOID)AppleMcaDartFlush(Adapter);
 
     Adapter->DartInstalled = FALSE;
     Adapter->Telemetry.DartInstalled = FALSE;
@@ -503,6 +757,20 @@ NTSTATUS AppleMcaDmaStart(PNTASI_MCA_ADAPTER Adapter)
     Adapter->Telemetry.DartStatus = status;
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+
+    if (Adapter->J316s) {
+        PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+        ULONG tx = ntasi_mca_headphone_render.admac_channel;
+        ULONG rx = ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_MIC].admac_channel;
+
+        /* Only our two jack channels, after checking neither DART bank has
+         * a firmware owner. START and STOP themselves are write-only. */
+        AppleMcaWrite32(admac, ntasi_admac_reg_stop_for(tx),
+                         ntasi_admac_start_stop_bit(tx));
+        AppleMcaWrite32(admac, ntasi_admac_reg_stop_for(rx),
+                         ntasi_admac_start_stop_bit(rx));
+        KeMemoryBarrier();
     }
 
     status = STATUS_INSUFFICIENT_RESOURCES;
@@ -533,20 +801,29 @@ NTSTATUS AppleMcaDmaStart(PNTASI_MCA_ADAPTER Adapter)
 
 VOID AppleMcaDmaStop(PNTASI_MCA_ADAPTER Adapter)
 {
+    if (Adapter->DmaResourceLock != NULL) {
+        WdfWaitLockAcquire(Adapter->DmaResourceLock, NULL);
+    }
+
     AppleMcaDartUninstall(Adapter);
     AppleMcaDmaFreeArena(Adapter);
 
     /*
-     * Forget both rings.  Their BufferVa points into the arena that has just
+     * Forget all rings.  Their BufferVa points into the arena that has just
      * been freed and their IOVAs into a domain that no longer exists; a stale
      * `Configured` would let a later start reuse either.
      */
     RtlZeroMemory(&Adapter->Sense, sizeof(Adapter->Sense));
     RtlZeroMemory(&Adapter->Mic, sizeof(Adapter->Mic));
+    RtlZeroMemory(&Adapter->HeadphoneRender, sizeof(Adapter->HeadphoneRender));
     RtlZeroMemory(&Adapter->Dart, sizeof(Adapter->Dart));
     RtlZeroMemory(Adapter->DartUsed, sizeof(Adapter->DartUsed));
     Adapter->AdmacRxCarveoutBitmap = 0;
     Adapter->AdmacTxCarveoutBitmap = 0;
+
+    if (Adapter->DmaResourceLock != NULL) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
+    }
 }
 
 NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap,
@@ -560,9 +837,10 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     uint64_t iova = 0;
     uint32_t carveout = 0;
     uint32_t sram_size;
+    NTSTATUS status;
 
-    if (!Adapter->DartInstalled || Adapter->DmaArena == NULL) {
-        return STATUS_DEVICE_NOT_READY;
+    if (Adapter->DmaResourceLock == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
     }
     if (ntasi_mca_capture_validate(Desc) != NTASI_MCA_CAPTURE_OK) {
         return STATUS_INVALID_PARAMETER;
@@ -571,6 +849,12 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     frame_bytes = ntasi_mca_capture_frame_bytes(Desc);
     if (frame_bytes == 0u) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    WdfWaitLockAcquire(Adapter->DmaResourceLock, NULL);
+    if (!Adapter->DartInstalled || Adapter->DmaArena == NULL) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
+        return STATUS_DEVICE_NOT_READY;
     }
 
     /*
@@ -586,12 +870,23 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     mapped_bytes = AppleMcaAlignUp64((ULONG64)PeriodFrames * frame_bytes * Periods,
                                      NTASI_MCA_DART_PAGE_SIZE);
     if (offset + mapped_bytes > Adapter->DmaArenaLength) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_BUFFER_TOO_SMALL;
     }
 
     if (ntasi_dart_runtime_map(&Adapter->Dart, Adapter->DmaArenaPhysical + offset,
                                mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    KeMemoryBarrier();
+    status = AppleMcaDartFlush(Adapter);
+    if (!NT_SUCCESS(status)) {
+        (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        KeMemoryBarrier();
+        (VOID)AppleMcaDartFlush(Adapter);
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
+        return status;
     }
 
     RtlZeroMemory(&cfg, sizeof(cfg));
@@ -604,6 +899,9 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
 
     if (ntasi_mca_ring_init(&Cap->Ring, &cfg) != NTASI_MCA_DMA_OK) {
         (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        KeMemoryBarrier();
+        (VOID)AppleMcaDartFlush(Adapter);
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -613,6 +911,9 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     if (ntasi_admac_alloc_carveout(sram_size, &Adapter->AdmacRxCarveoutBitmap,
                                    &carveout) != NTASI_ADMAC_OK) {
         (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+        KeMemoryBarrier();
+        (VOID)AppleMcaDartFlush(Adapter);
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -631,6 +932,7 @@ NTSTATUS AppleMcaDmaSetupCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     } else {
         Adapter->Telemetry.MicIova = iova;
     }
+    WdfWaitLockRelease(Adapter->DmaResourceLock);
     return STATUS_SUCCESS;
 }
 
@@ -662,13 +964,30 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
                          plan[i].value);
     }
 
+    /*
+     * On MacBook Pro 14" (J314/J414/J514), the six amplifiers are split across
+     * MCA port 0 (left 3 amps on i2c1) and MCA port 1 (right 3 amps on i2c3),
+     * with complementary sdout_zero_mask masks so mca0 RXA ORs both ports' I/V
+     * sense streams onto a single 12-slot TDM bus (mca_fe_get_portmask).
+     */
+    if (!Adapter->J316s && !Adapter->IsT8103 && Cap == &Adapter->Sense &&
+        NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+        ULONG port_mask =
+            (1u << NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT) |
+            (1u << NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+        AppleMcaWrite32(clusters,
+                        cl_off + ntasi_mca_capture_serdes_offset(Cap->Desc) +
+                            NTASI_MCA_REG_RX_SERDES_PORT,
+                        port_mask);
+    }
+
     if (ntasi_mca_capture_dma_adapter(Cap->Desc, &adapter_offset, &adapter_value) !=
         NTASI_MCA_CAPTURE_OK) {
         return STATUS_INVALID_PARAMETER;
     }
     AppleMcaWrite32(sw, adapter_offset, adapter_value);
 
-    if (ntasi_mca_capture_build_admac_plan(Cap->Desc, NTASI_ADMAC_T6020_AUDIO_IRQ_IDX,
+    if (ntasi_mca_capture_build_admac_plan(Cap->Desc, Adapter->AdmacIrqIndex,
                                            Cap->Carveout, plan, RTL_NUMBER_OF(plan),
                                            &count) != NTASI_MCA_CAPTURE_OK) {
         return STATUS_INVALID_PARAMETER;
@@ -677,9 +996,38 @@ NTSTATUS AppleMcaDmaConfigureHardware(PNTASI_MCA_ADAPTER Adapter,
         AppleMcaWrite32(admac, plan[i].offset, plan[i].value);
     }
 
-    /* Mask every cluster interrupt as well: no AIC line is connected. */
+    /* Mask every cluster interrupt as well: ADMAC delivers DMA completion. */
     AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_INTMASK, 0xFFFFFFFFu);
     return STATUS_SUCCESS;
+}
+
+VOID AppleMcaDmaSetChannelIrq(PNTASI_MCA_ADAPTER Adapter, ULONG Channel, BOOLEAN Enable)
+{
+    PVOID admac;
+    ULONG irqIdx;
+
+    if (Adapter == NULL || Channel >= NTASI_ADMAC_T6020_CHANNELS) {
+        return;
+    }
+    admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+    if (admac == NULL) {
+        return;
+    }
+    irqIdx = Adapter->AdmacIrqIndex;
+    if (Enable) {
+        if (!Adapter->AdmacIrqConnected ||
+            InterlockedCompareExchange(&Adapter->AdmacIrqEnabled, 0, 0) == 0) {
+            return;
+        }
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(Channel, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(Channel, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    } else {
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(Channel, irqIdx), 0u);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(Channel, irqIdx),
+                        NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
+    }
 }
 
 NTSTATUS AppleMcaDmaStartCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap)
@@ -767,6 +1115,8 @@ NTSTATUS AppleMcaDmaStartCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE 
     AppleMcaModify32(clusters, cl_off + enable.offset, enable.mask, enable.value);
 
     Cap->Running = TRUE;
+    KeMemoryBarrier();
+    AppleMcaDmaSetChannelIrq(Adapter, ch, TRUE);
     return STATUS_SUCCESS;
 }
 
@@ -782,13 +1132,14 @@ VOID AppleMcaDmaStopCapture(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap)
     }
     ch = Cap->Desc->admac_channel;
 
-    if (clusters != NULL) {
+    if (clusters != NULL && (Cap != &Adapter->Mic || Adapter->JackClusterPowered)) {
         ntasi_mca_capture_serdes_disable(Cap->Desc, &disable);
         AppleMcaModify32(clusters, ntasi_mca_cluster_offset(Cap->Desc->cluster) +
                                        disable.offset,
                          disable.mask, disable.value);
     }
     if (admac != NULL) {
+        AppleMcaDmaSetChannelIrq(Adapter, ch, FALSE);
         AppleMcaWrite32(admac, ntasi_admac_reg_stop_for(ch),
                         ntasi_admac_start_stop_bit(ch));
         AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch),
@@ -899,10 +1250,11 @@ ULONG AppleMcaDmaDrain(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_CAPTURE Cap,
  */
 
 NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
+                                PNTASI_MCA_RENDER Ren,
                                 const struct ntasi_mca_render_desc *Desc,
                                 ULONG PeriodFrames, ULONG Periods, ULONG SampleRate)
 {
-    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    BOOLEAN is_headphone = (Ren == &Adapter->HeadphoneRender);
     struct ntasi_mca_ring_cfg cfg;
     ULONG frame_bytes;
     ULONG64 offset;
@@ -910,17 +1262,24 @@ NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
     uint64_t iova = 0;
     uint32_t carveout = 0;
     uint32_t sram_size;
+    PVOID buffer_va;
+    NTSTATUS status;
 
-    if (!Adapter->DartInstalled || Adapter->DmaArena == NULL) {
+    if (Ren == NULL || Adapter->DmaResourceLock == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
-    if (!Adapter->IsT8103) {
+    if (is_headphone) {
+        if (Desc != &ntasi_mca_headphone_render ||
+            ntasi_mca_render_validate(Desc) != NTASI_MCA_RENDER_OK) {
+            return STATUS_ACCESS_DENIED;
+        }
+    } else if (!Adapter->IsT8103) {
         if (ntasi_mca_render_validate(Desc) != NTASI_MCA_RENDER_OK) {
             return STATUS_INVALID_PARAMETER;
         }
-        if (ntasi_mca_render_validate_against_sense(
-                Desc, &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE]) !=
-            NTASI_MCA_RENDER_OK) {
+        if (Adapter->SenseDesc.channels == 0u ||
+            ntasi_mca_render_validate_against_sense(Desc, &Adapter->SenseDesc) !=
+                NTASI_MCA_RENDER_OK) {
             return STATUS_INVALID_DEVICE_STATE;
         }
     } else if (Desc == NULL || ntasi_admac_chan_direction(Desc->admac_channel) != NTASI_ADMAC_MEM_TO_DEV) {
@@ -932,18 +1291,38 @@ NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
         return STATUS_INVALID_PARAMETER;
     }
 
-    offset = AppleMcaArenaRenderOffset(Adapter->SensePeriods);
+    WdfWaitLockAcquire(Adapter->DmaResourceLock, NULL);
+    if (!Adapter->DartInstalled || Adapter->DmaArena == NULL) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    offset = is_headphone ? AppleMcaArenaHeadphoneOffset(Adapter->SensePeriods)
+                          : AppleMcaArenaRenderOffset(Adapter->SensePeriods);
     mapped_bytes = AppleMcaAlignUp64((ULONG64)PeriodFrames * frame_bytes * Periods,
                                      NTASI_MCA_DART_PAGE_SIZE);
     if (offset + mapped_bytes > Adapter->DmaArenaLength) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_BUFFER_TOO_SMALL;
     }
 
     if (Adapter->IsT8103) {
         iova = NTASI_MCA_DMA_IOVA_BASE + (offset - NTASI_MCA_ARENA_TABLE_BYTES);
-    } else if (ntasi_dart_runtime_map(&Adapter->Dart, Adapter->DmaArenaPhysical + offset,
-                                      mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        if (ntasi_dart_runtime_map(&Adapter->Dart, Adapter->DmaArenaPhysical + offset,
+                                   mapped_bytes, &iova) != NTASI_DART_RUNTIME_OK) {
+            WdfWaitLockRelease(Adapter->DmaResourceLock);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        KeMemoryBarrier();
+        status = AppleMcaDartFlush(Adapter);
+        if (!NT_SUCCESS(status)) {
+            (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+            KeMemoryBarrier();
+            (VOID)AppleMcaDartFlush(Adapter);
+            WdfWaitLockRelease(Adapter->DmaResourceLock);
+            return status;
+        }
     }
 
     RtlZeroMemory(&cfg, sizeof(cfg));
@@ -954,9 +1333,13 @@ NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
     cfg.periods = Periods;
     cfg.frame_bytes = frame_bytes;
 
-    if (ntasi_mca_ring_init(&ren->Ring, &cfg) != NTASI_MCA_DMA_OK) {
-        if (!Adapter->IsT8103)
+    if (ntasi_mca_ring_init(&Ren->Ring, &cfg) != NTASI_MCA_DMA_OK) {
+        if (!Adapter->IsT8103) {
             (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+            KeMemoryBarrier();
+            (VOID)AppleMcaDartFlush(Adapter);
+        }
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -965,48 +1348,47 @@ NTSTATUS AppleMcaDmaSetupRender(PNTASI_MCA_ADAPTER Adapter,
     sram_size = (uint32_t)Adapter->Telemetry.AdmacTxSramSize;
     if (ntasi_admac_alloc_carveout(sram_size, &Adapter->AdmacTxCarveoutBitmap,
                                    &carveout) != NTASI_ADMAC_OK) {
-        if (!Adapter->IsT8103)
+        if (!Adapter->IsT8103) {
             (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, mapped_bytes);
+            KeMemoryBarrier();
+            (VOID)AppleMcaDartFlush(Adapter);
+        }
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ren->Desc = Desc;
-    ren->BufferVa = (PUCHAR)Adapter->DmaArena + offset;
-    ren->BufferIova = iova;
-    ren->BufferLength = (ULONG)mapped_bytes;
-    ren->Carveout = carveout;
-    ren->SampleRate = SampleRate;
-    ren->Configured = TRUE;
-    ren->Running = FALSE;
-    ren->PeriodsQueued = 0;
+    buffer_va = (PUCHAR)Adapter->DmaArena + offset;
     /*
      * Zeroed, and it matters.  An underrun here does not glitch, it repeats
      * whatever bytes are in the ring -- so the ring's resting content is
      * silence and a late refill is inaudible rather than a buzz.
      */
-    RtlZeroMemory(ren->BufferVa, ren->BufferLength);
+    RtlZeroMemory(buffer_va, (ULONG)mapped_bytes);
 
-    Adapter->Telemetry.RenderIova = iova;
+    WdfSpinLockAcquire(Adapter->CaptureLock);
+    Ren->Desc = Desc;
+    Ren->BufferVa = buffer_va;
+    Ren->BufferIova = iova;
+    Ren->BufferLength = (ULONG)mapped_bytes;
+    Ren->Carveout = carveout;
+    Ren->SampleRate = SampleRate;
+    Ren->Configured = TRUE;
+    Ren->Running = FALSE;
+    Ren->PeriodsQueued = 0;
+    WdfSpinLockRelease(Adapter->CaptureLock);
+
+    if (!is_headphone) {
+        Adapter->Telemetry.RenderIova = iova;
+    }
+    WdfWaitLockRelease(Adapter->DmaResourceLock);
     return STATUS_SUCCESS;
 }
 
-/*
- * Configure the transmit SERDES, the duplex DMA adapter register and the
- * ADMAC channel.  Requires a token: ntasi_mca_render_build_serdes_plan() and
- * ntasi_mca_render_build_admac_plan() both refuse without one.
- *
- * The DMA adapter write is the subtle one.  There is a single
- * REG_DMA_ADAPTER_A per cluster and it carries TX_LSB_PAD and RX_MSB_PAD in
- * different fields, so once both directions run, the value has to be computed
- * from both widths at once.  Using the capture-only computation here would
- * reprogram the sense side's pad from 16 to 8 and scale every I/V sample by
- * 256 -- silently, and in the direction that makes the thermal model think the
- * speakers are cold.
- */
 NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
+                                    PNTASI_MCA_RENDER Ren,
                                     struct ntasi_mca_render_auth Auth)
 {
-    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    BOOLEAN is_headphone = (Ren == &Adapter->HeadphoneRender);
     ntasi_mca_render_write plan[NTASI_MCA_RENDER_MAX_PLAN];
     PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
     PVOID sw = Adapter->Mapped[NTASI_MCA_RES_MCA_SWITCH];
@@ -1017,51 +1399,51 @@ NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
     size_t count = 0;
     size_t i;
 
-    if (!ren->Configured || clusters == NULL || sw == NULL || admac == NULL) {
+    if (Ren == NULL || !Ren->Configured || clusters == NULL || sw == NULL || admac == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
 
-    cl_off = ntasi_mca_cluster_offset(ren->Desc->cluster);
+    cl_off = ntasi_mca_cluster_offset(Ren->Desc->cluster);
 
-    if (Adapter->IsT8103) {
+    if (Adapter->IsT8103 && !is_headphone) {
         uint32_t conf_mask = 0, conf_value = 0;
         uint32_t slotmask[4];
         uint32_t bus_width = 0, fifoctl = 0;
         ULONG tx_base = cl_off + NTASI_MCA_CLUSTER_TX_OFF;
-        ULONG ch = ren->Desc->admac_channel;
+        ULONG ch = Ren->Desc->admac_channel;
 
-        if (ntasi_mca_serdes_conf(ren->Desc->cluster, ntasi_mca_render_slots(ren->Desc),
-                                  ren->Desc->slot_width, true, &conf_mask,
+        if (ntasi_mca_serdes_conf(Ren->Desc->cluster, ntasi_mca_render_slots(Ren->Desc),
+                                  Ren->Desc->slot_width, true, &conf_mask,
                                   &conf_value) != NTASI_MCA_OK)
             return STATUS_INVALID_PARAMETER;
         AppleMcaModify32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_CONF, conf_mask,
                          conf_value);
         AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_BITSTART, 1);
-        ntasi_mca_tx_slotmask_words(ren->Desc->slot_mask, ren->Desc->channels, slotmask);
+        ntasi_mca_tx_slotmask_words(Ren->Desc->slot_mask, Ren->Desc->channels, slotmask);
         AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0x0, slotmask[0]);
         AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0x4, slotmask[1]);
         AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0x8, slotmask[2]);
         AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0xc, slotmask[3]);
 
-        if (ntasi_mca_dma_adapter_value(ren->Desc->channels, ren->Desc->sample_bits,
+        if (ntasi_mca_dma_adapter_value(Ren->Desc->channels, Ren->Desc->sample_bits,
                                         &adapter_value) != NTASI_MCA_OK)
             return STATUS_INVALID_PARAMETER;
-        AppleMcaWrite32(sw, ntasi_mca_dma_adapter_a_offset(ren->Desc->cluster), adapter_value);
+        AppleMcaWrite32(sw, ntasi_mca_dma_adapter_a_offset(Ren->Desc->cluster), adapter_value);
 
-        if (ntasi_admac_bus_width_value(4u, ren->Desc->channels, &bus_width) != NTASI_ADMAC_OK ||
+        if (ntasi_admac_bus_width_value(4u, Ren->Desc->channels, &bus_width) != NTASI_ADMAC_OK ||
             ntasi_admac_fifoctl_value(4u, &fifoctl) != NTASI_ADMAC_OK)
             return STATUS_INVALID_PARAMETER;
         AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), 0);
         AppleMcaWrite32(admac, ntasi_admac_reg_bus_width(ch), bus_width);
         AppleMcaWrite32(admac, ntasi_admac_reg_chan_fifoctl(ch), fifoctl);
-        AppleMcaWrite32(admac, ntasi_admac_reg_chan_sram_carveout(ch), ren->Carveout);
-        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, NTASI_ADMAC_T6020_AUDIO_IRQ_IDX),
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_sram_carveout(ch), Ren->Carveout);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intstatus(ch, Adapter->AdmacIrqIndex),
                         NTASI_ADMAC_STATUS_DESC_DONE | NTASI_ADMAC_STATUS_ERR);
-        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(ch, NTASI_ADMAC_T6020_AUDIO_IRQ_IDX), 0);
+        AppleMcaWrite32(admac, ntasi_admac_reg_chan_intmask(ch, Adapter->AdmacIrqIndex), 0);
         return STATUS_SUCCESS;
     }
 
-    if (ntasi_mca_render_build_serdes_plan(Auth, ren->Desc, plan,
+    if (ntasi_mca_render_build_serdes_plan(Auth, Ren->Desc, plan,
                                            RTL_NUMBER_OF(plan), &count) !=
         NTASI_MCA_RENDER_OK) {
         return STATUS_ACCESS_DENIED;
@@ -1070,17 +1452,32 @@ NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
         AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
                          plan[i].value);
     }
+    /* Match mca_fe_set_fmt(I2S | IB_IF): clear BCLK_POL and LSB_FIRST. */
+    AppleMcaModify32(clusters,
+                     cl_off + ntasi_mca_render_serdes_offset(Ren->Desc) +
+                         NTASI_MCA_REG_TX_SERDES_CONF,
+                     NTASI_MCA_SERDES_CONF_BCLK_POL |
+                         NTASI_MCA_SERDES_CONF_LSB_FIRST,
+                     0u);
 
-    if (ntasi_mca_render_dma_adapter_duplex(
-            ren->Desc, &ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_SENSE],
-            &adapter_offset, &adapter_value) != NTASI_MCA_RENDER_OK) {
+    if (is_headphone) {
+        if (Ren->Desc != &ntasi_mca_headphone_render ||
+            ntasi_mca_dma_adapter_value(Ren->Desc->channels, Ren->Desc->sample_bits,
+                                        &adapter_value) != NTASI_MCA_OK) {
+            return STATUS_ACCESS_DENIED;
+        }
+        adapter_offset = ntasi_mca_dma_adapter_a_offset(Ren->Desc->cluster);
+    } else if (Adapter->SenseDesc.channels == 0u ||
+               ntasi_mca_render_dma_adapter_duplex(
+                   Ren->Desc, &Adapter->SenseDesc,
+                   &adapter_offset, &adapter_value) != NTASI_MCA_RENDER_OK) {
         return STATUS_INVALID_DEVICE_STATE;
     }
     AppleMcaWrite32(sw, adapter_offset, adapter_value);
 
-    if (ntasi_mca_render_build_admac_plan(Auth, ren->Desc,
-                                          NTASI_ADMAC_T6020_AUDIO_IRQ_IDX,
-                                          ren->Carveout, plan,
+    if (ntasi_mca_render_build_admac_plan(Auth, Ren->Desc,
+                                          Adapter->AdmacIrqIndex,
+                                          Ren->Carveout, plan,
                                           RTL_NUMBER_OF(plan), &count) !=
         NTASI_MCA_RENDER_OK) {
         return STATUS_ACCESS_DENIED;
@@ -1092,25 +1489,11 @@ NTSTATUS AppleMcaDmaConfigureRender(PNTASI_MCA_ADAPTER Adapter,
     return STATUS_SUCCESS;
 }
 
-/*
- * Start the transmit channel.  Every gate is re-checked here even though the
- * caller has already checked them: the token, the channel's direction, and the
- * descriptor's own validity.
- *
- * The port's clocks and the SERDES enable are emitted last, in that order,
- * after the ring has been primed, so the transmit unit never runs against an
- * unprimed FIFO.  Neither of them connects the amplifier pins; that is
- * AppleMcaDmaConnectRenderPort, and it is not in the binary below bring-up
- * phase 2.
- *
- * PASSIVE_LEVEL, and NOT with CaptureLock held: it stalls for 150 us over the
- * SERDES reset dance.  It needs no lock -- the refill is inert until this
- * function sets Running at the end.
- */
 NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
+                                PNTASI_MCA_RENDER Ren,
                                 struct ntasi_mca_render_auth Auth)
 {
-    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    BOOLEAN is_headphone = (Ren == &Adapter->HeadphoneRender);
     ntasi_mca_render_write plan[NTASI_MCA_RENDER_MAX_PLAN];
     ntasi_mca_render_write enable;
     PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
@@ -1123,21 +1506,22 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
     size_t i;
     ULONG primed = 0;
 
-    if (!ren->Configured || clusters == NULL || admac == NULL) {
+    if (Ren == NULL || !Ren->Configured || clusters == NULL || admac == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
-    if (!Adapter->IsT8103 && ntasi_mca_render_validate(ren->Desc) != NTASI_MCA_RENDER_OK) {
+    if ((is_headphone || !Adapter->IsT8103) &&
+        ntasi_mca_render_validate(Ren->Desc) != NTASI_MCA_RENDER_OK) {
         return STATUS_INVALID_DEVICE_STATE;
     }
-    ch = ren->Desc->admac_channel;
+    ch = Ren->Desc->admac_channel;
     if (ntasi_admac_chan_direction(ch) != NTASI_ADMAC_MEM_TO_DEV) {
         return STATUS_INVALID_DEVICE_STATE;
     }
 
-    cl_off = ntasi_mca_cluster_offset(ren->Desc->cluster);
+    cl_off = ntasi_mca_cluster_offset(Ren->Desc->cluster);
 
-    if (Adapter->IsT8103) {
-        ULONG unit = ntasi_mca_render_serdes_offset(ren->Desc);
+    if (Adapter->IsT8103 && !is_headphone) {
+        ULONG unit = ntasi_mca_render_serdes_offset(Ren->Desc);
         ULONG conf = cl_off + unit + NTASI_MCA_REG_TX_SERDES_CONF;
 
         AppleMcaModify32(clusters, conf, NTASI_MCA_SERDES_CONF_SYNC_SEL_MASK,
@@ -1151,10 +1535,10 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
         AppleMcaModify32(clusters, conf, NTASI_MCA_SERDES_CONF_SYNC_SEL_MASK,
                          NTASI_MCA_EARLY_TRIGGER_SYNC_SEL_A << NTASI_MCA_SERDES_CONF_SYNC_SEL_SHIFT);
         AppleMcaModify32(clusters, conf, NTASI_MCA_SERDES_CONF_SYNC_SEL_MASK,
-                         (ren->Desc->cluster + 1u) << NTASI_MCA_SERDES_CONF_SYNC_SEL_SHIFT);
+                         (Ren->Desc->cluster + 1u) << NTASI_MCA_SERDES_CONF_SYNC_SEL_SHIFT);
         KeStallExecutionProcessor(NTASI_MCA_EARLY_TRIGGER_SETTLE_US);
     } else {
-        if (ntasi_mca_render_build_trigger_plan(Auth, ren->Desc, plan,
+        if (ntasi_mca_render_build_trigger_plan(Auth, Ren->Desc, plan,
                                                 RTL_NUMBER_OF(plan), &count,
                                                 &rst_after, &settle_after) !=
             NTASI_MCA_RENDER_OK) {
@@ -1176,14 +1560,18 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
                     NTASI_ADMAC_CHAN_CTL_RST_RINGS);
     AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), 0);
 
-    ntasi_mca_ring_set_started(&ren->Ring, true);
-    for (;;) {
+    ntasi_mca_ring_set_started(&Ren->Ring, true);
+    /* Prime NTASI_MCA_RENDER_MAX_INFLIGHT (2) descriptors rather than filling
+     * all 4 HW slots: cuts DMA pipeline latency in half (5 ms queueing delay
+     * on headphones, 10 ms on speakers) while keeping a full period of refill
+     * headroom. */
+    while (primed < NTASI_MCA_RENDER_MAX_INFLIGHT) {
         ULONG ring_value = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(ch));
         uint64_t addr = 0;
         uint32_t words[4];
         size_t w;
 
-        if (ntasi_mca_ring_submit(&ren->Ring, ring_value, &addr, words) !=
+        if (ntasi_mca_ring_submit(&Ren->Ring, ring_value, &addr, words) !=
             NTASI_MCA_DMA_OK) {
             break;
         }
@@ -1194,26 +1582,26 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
     }
 
     if (primed == 0u) {
-        ntasi_mca_ring_set_started(&ren->Ring, false);
+        ntasi_mca_ring_set_started(&Ren->Ring, false);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    ren->PeriodsQueued = primed;
+    Ren->PeriodsQueued = primed;
 
     KeMemoryBarrier();
     AppleMcaWrite32(admac, ntasi_admac_reg_start_for(ch),
                     ntasi_admac_start_stop_bit(ch));
 
-    if (Adapter->IsT8103) {
+    if (Adapter->IsT8103 && !is_headphone) {
         static const ULONG t8103_ports[2] = {
             NTASI_MCA_T8103_SPEAKER_PORT_LEFT,
             NTASI_MCA_T8103_SPEAKER_PORT_RIGHT,
         };
         uint32_t data_sel = 0, clock_sel = 0;
-        ULONG unit = ntasi_mca_render_serdes_offset(ren->Desc);
+        ULONG unit = ntasi_mca_render_serdes_offset(Ren->Desc);
         ULONG p;
 
-        (VOID)ntasi_mca_port_data_sel_txa(ren->Desc->cluster, &data_sel);
-        (VOID)ntasi_mca_port_clock_sel(ren->Desc->cluster, &clock_sel);
+        (VOID)ntasi_mca_port_data_sel_txa(Ren->Desc->cluster, &data_sel);
+        (VOID)ntasi_mca_port_clock_sel(Ren->Desc->cluster, &clock_sel);
         for (p = 0; p < RTL_NUMBER_OF(t8103_ports); p++) {
             ULONG port_off = ntasi_mca_cluster_offset(t8103_ports[p]);
             AppleMcaWrite32(clusters, port_off + NTASI_MCA_REG_PORT_DATA_SEL, data_sel);
@@ -1225,49 +1613,52 @@ NTSTATUS AppleMcaDmaStartRender(PNTASI_MCA_ADAPTER Adapter,
         AppleMcaModify32(clusters, cl_off + unit + NTASI_MCA_REG_SERDES_STATUS,
                          NTASI_MCA_SERDES_STATUS_EN, NTASI_MCA_SERDES_STATUS_EN);
     } else {
-        if (ntasi_mca_render_build_port_clocks_plan(Auth, ren->Desc, plan,
+        if (ntasi_mca_render_build_port_clocks_plan(Auth, Ren->Desc, plan,
                                                     RTL_NUMBER_OF(plan), &count) !=
             NTASI_MCA_RENDER_OK) {
             AppleMcaWrite32(admac, ntasi_admac_reg_stop_for(ch),
                             ntasi_admac_start_stop_bit(ch));
-            ntasi_mca_ring_set_started(&ren->Ring, false);
+            ntasi_mca_ring_set_started(&Ren->Ring, false);
             return STATUS_ACCESS_DENIED;
         }
         for (i = 0; i < count; i++) {
             AppleMcaModify32(clusters, cl_off + plan[i].offset, plan[i].mask,
                              plan[i].value);
         }
+        if (!is_headphone &&
+            AppleMcaTas2764AmpCount(Adapter) > 1u &&
+            NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+            ULONG right_off =
+                ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+            for (i = 0; i < count; i++) {
+                AppleMcaModify32(clusters, right_off + plan[i].offset, plan[i].mask,
+                                 plan[i].value);
+            }
+        }
 
-        if (ntasi_mca_render_serdes_enable(Auth, ren->Desc, &enable) !=
+        if (ntasi_mca_render_serdes_enable(Auth, Ren->Desc, &enable) !=
             NTASI_MCA_RENDER_OK) {
-            AppleMcaDmaStopRender(Adapter);
+            WdfSpinLockAcquire(Adapter->CaptureLock);
+            AppleMcaDmaStopRenderStream(Adapter, Ren);
+            WdfSpinLockRelease(Adapter->CaptureLock);
             return STATUS_ACCESS_DENIED;
         }
         AppleMcaModify32(clusters, cl_off + enable.offset, enable.mask, enable.value);
     }
 
-    /*
-     * Running last, behind a barrier, and that ordering is the whole of the
-     * synchronisation with the refill.  The refill does nothing at all while
-     * this is FALSE, so everything above is exclusive by construction; without
-     * the barrier another processor could observe the flag before the ring
-     * accounting that goes with it.
-     */
     KeMemoryBarrier();
-    ren->Running = TRUE;
-    Adapter->Telemetry.RenderRunning = TRUE;
+    Ren->Running = TRUE;
+    if (!is_headphone) {
+        Adapter->Telemetry.RenderRunning = TRUE;
+    }
+    KeMemoryBarrier();
+    AppleMcaDmaSetChannelIrq(Adapter, ch, TRUE);
     return STATUS_SUCCESS;
 }
 
 /*
- * Connect the transmit SERDES to the amplifier pins.
- *
- * The single write that separates a machine which is provably rendering from a
- * machine which is audible, and the only caller of
- * ntasi_mca_render_build_port_connect().  Compiled out entirely in bring-up
- * phase 1 -- not skipped at run time, not guarded by a flag somebody could set,
- * but absent from the binary -- so the phase-1 driver has no code path to the
- * pin path at all.
+ * The only caller of ntasi_mca_render_build_port_connect(). In phase 1
+ * this function can reach only the fixed J316s cluster-2 headphone pins.
  */
 NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter)
 {
@@ -1307,109 +1698,185 @@ NTSTATUS AppleMcaDmaConnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter)
 }
 
 /* Caller holds HwLock, shared with grant revocation and port publication. */
-VOID AppleMcaDmaDisconnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter)
+VOID AppleMcaDmaDisconnectRenderPortLocked(PNTASI_MCA_ADAPTER Adapter)
 {
-    PNTASI_MCA_RENDER ren = &Adapter->Render;
     PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
     ntasi_mca_render_write port_bit;
 
-    if (!Adapter->IsT8103 || !Adapter->Telemetry.RenderPortConnected || clusters == NULL ||
-        ren->Desc == NULL) {
+    if (!Adapter->Telemetry.RenderPortConnected || clusters == NULL) {
         Adapter->Telemetry.RenderPortConnected = FALSE;
         return;
     }
-    ntasi_mca_render_build_port_disable(ren->Desc, &port_bit);
-    AppleMcaModify32(clusters,
-                     ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_LEFT) +
-                         port_bit.offset,
-                     port_bit.mask, 0u);
-    AppleMcaModify32(clusters,
-                     ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_RIGHT) +
-                         port_bit.offset,
-                     port_bit.mask, 0u);
+    ntasi_mca_render_build_port_disable(NULL, &port_bit);
+    if (Adapter->IsT8103) {
+        AppleMcaModify32(clusters,
+                         ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_LEFT) +
+                             port_bit.offset,
+                         port_bit.mask, 0u);
+        AppleMcaModify32(clusters,
+                         ntasi_mca_cluster_offset(NTASI_MCA_T8103_SPEAKER_PORT_RIGHT) +
+                             port_bit.offset,
+                         port_bit.mask, 0u);
+    } else {
+        AppleMcaModify32(clusters,
+                         ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT) +
+                             port_bit.offset,
+                         port_bit.mask, 0u);
+        if (AppleMcaTas2764AmpCount(Adapter) > 1u &&
+            NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+            AppleMcaModify32(clusters,
+                             ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT) +
+                                 port_bit.offset,
+                             port_bit.mask, 0u);
+        }
+    }
     Adapter->Telemetry.RenderPortConnected = FALSE;
 }
 
+VOID AppleMcaDmaDisconnectRenderPortT8103(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (!Adapter->IsT8103) {
+        return;
+    }
+    AppleMcaDmaDisconnectRenderPortLocked(Adapter);
+}
+
 NTSTATUS AppleMcaDmaConnectRenderPort(PNTASI_MCA_ADAPTER Adapter,
+                                      PNTASI_MCA_RENDER Ren,
                                       struct ntasi_mca_render_auth Auth)
 {
-#if defined(NTASI_J313_ATSP_AUDIBLE)
-    if (Adapter->IsT8103) {
-        UNREFERENCED_PARAMETER(Auth);
-        return AppleMcaDmaConnectRenderPortT8103(Adapter);
-    }
-#endif
-#if NTASI_MCA_RENDER_PHASE >= NTASI_MCA_RENDER_PHASE_AUDIBLE
-    PNTASI_MCA_RENDER ren = &Adapter->Render;
-    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    BOOLEAN is_headphone = (Ren == &Adapter->HeadphoneRender);
+    PVOID clusters;
     ntasi_mca_render_write connect;
+    ULONG offset;
 
-    if (!ren->Running || clusters == NULL) {
-        return STATUS_DEVICE_NOT_READY;
+    if (Ren == NULL) {
+        return STATUS_INVALID_PARAMETER;
     }
-    if (ntasi_mca_render_build_port_connect(Auth, ren->Desc, &connect) !=
-        NTASI_MCA_RENDER_OK) {
-        return STATUS_ACCESS_DENIED;
-    }
-
-    AppleMcaModify32(clusters,
-                     ntasi_mca_cluster_offset(ren->Desc->cluster) + connect.offset,
-                     connect.mask, connect.value);
-    Adapter->Telemetry.RenderPortConnected = TRUE;
-    return STATUS_SUCCESS;
+    if (!is_headphone && Adapter->IsT8103) {
+        UNREFERENCED_PARAMETER(Auth);
+#if defined(NTASI_J313_ATSP_AUDIBLE)
+        return AppleMcaDmaConnectRenderPortT8103(Adapter);
 #else
-    UNREFERENCED_PARAMETER(Adapter);
-    UNREFERENCED_PARAMETER(Auth);
+        return STATUS_NOT_SUPPORTED;
+#endif
+    }
+    if (is_headphone) {
+        clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+        if (Ren->Desc != &ntasi_mca_headphone_render ||
+            !AppleMcaHeadphoneRouteSafe(Adapter)) {
+            return STATUS_ACCESS_DENIED;
+        }
+        if (!Ren->Running || clusters == NULL) {
+            return STATUS_DEVICE_NOT_READY;
+        }
+        if (ntasi_mca_render_build_port_connect(Auth, Ren->Desc, &connect) !=
+            NTASI_MCA_RENDER_OK) {
+            return STATUS_ACCESS_DENIED;
+        }
+
+        offset = ntasi_mca_cluster_offset(Ren->Desc->cluster) + connect.offset;
+        AppleMcaModify32(clusters, offset, connect.mask, connect.value);
+        if ((AppleMcaRead32(clusters, offset) & connect.mask) != connect.value) {
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
+        Adapter->HeadphonePortConnected = TRUE;
+        if (Adapter->J316s) {
+            Adapter->Telemetry.RenderPortConnected = TRUE;
+        }
+        return STATUS_SUCCESS;
+    }
+#if NTASI_MCA_RENDER_PHASE < NTASI_MCA_RENDER_PHASE_AUDIBLE
     return STATUS_NOT_SUPPORTED;
+#else
+    {
+        NTSTATUS status = STATUS_ACCESS_DENIED;
+        ULONG64 now;
+
+        /*
+         * Mirror AppleMcaDmaConnectRenderPortT8103: serialize PORT_ENABLES RMW
+         * and RenderPortConnected publication with AppleMcaDmaDisconnectRenderPortLocked
+         * under CaptureLock -> HwLock, and atomically re-validate all safety &
+         * speakerguardd v2 audible gates immediately before connecting the TX pins.
+         */
+        WdfSpinLockAcquire(Adapter->CaptureLock);
+        WdfSpinLockAcquire(Adapter->HwLock);
+        clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+        now = AppleMcaSafetyNow();
+        if (!Ren->Running || !Adapter->AcxRenderStreamRunning ||
+            Ren->Desc == NULL || clusters == NULL) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else if (Adapter->HardwareReady && Adapter->SpeakerBoardVerified &&
+                   Adapter->RenderPermitted && Adapter->SafetyArmed &&
+                   !Adapter->Safety.tripped && !Adapter->Sgv2.hard_fault &&
+                   Adapter->SpeakerAudibleOptIn &&
+                   ntasi_spksafe_render_permitted(&Adapter->Safety, now) &&
+                   (!Adapter->SpeakerguardRequired ||
+                    ntasi_sgv2_audible_permitted(&Adapter->Sgv2, now)) &&
+                   ntasi_mca_render_auth_valid(&Auth, now) &&
+                   ntasi_mca_render_build_port_connect(Auth, Ren->Desc, &connect) ==
+                       NTASI_MCA_RENDER_OK) {
+            offset = ntasi_mca_cluster_offset(Ren->Desc->cluster) + connect.offset;
+            AppleMcaModify32(clusters, offset, connect.mask, connect.value);
+            if (AppleMcaTas2764AmpCount(Adapter) > 1u &&
+                NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT < Adapter->ClusterCount) {
+                AppleMcaModify32(
+                    clusters,
+                    ntasi_mca_cluster_offset(NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT) +
+                        connect.offset,
+                    connect.mask, connect.value);
+            }
+            Adapter->Telemetry.RenderPortConnected = TRUE;
+            status = STATUS_SUCCESS;
+        }
+        WdfSpinLockRelease(Adapter->HwLock);
+        WdfSpinLockRelease(Adapter->CaptureLock);
+        return status;
+    }
 #endif
 }
 
-/*
- * Stop the transmit channel.  Takes no token: silencing the speakers must
- * never depend on being allowed to drive them.  Order is the reverse of start
- * -- pins, then SERDES, then the controller -- so the last thing the
- * amplifiers see is a disconnected data line rather than a truncated frame.
- *
- * CALL WITH CaptureLock HELD.  Everything it touches is also touched by the
- * refill, which runs from the capture timer at DISPATCH_LEVEL, and a stop that
- * interleaved with a refill would leave the ring's software accounting
- * describing descriptors the controller no longer has.
- */
-VOID AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter)
+VOID AppleMcaDmaStopRenderStream(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren)
 {
-    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    BOOLEAN is_headphone = (Ren == &Adapter->HeadphoneRender);
     ntasi_mca_render_write disable;
     PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
     PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
     ULONG cl_off;
     ULONG ch;
 
-    if (!ren->Configured || ren->Desc == NULL) {
+    if (Ren == NULL || !Ren->Configured || Ren->Desc == NULL) {
         return;
     }
-    ch = ren->Desc->admac_channel;
-    cl_off = ntasi_mca_cluster_offset(ren->Desc->cluster);
+    ch = Ren->Desc->admac_channel;
+    cl_off = ntasi_mca_cluster_offset(Ren->Desc->cluster);
 
-    if (clusters != NULL) {
-        /* Unconditional, in both phases.  In phase 1 the bit was never set and
-         * clearing it is a no-op; making the stop path identical either way is
-         * worth more than the write it saves. */
-        if (Adapter->IsT8103) {
+    if (clusters != NULL && (!is_headphone || Adapter->JackClusterPowered)) {
+        if (!is_headphone) {
             WdfSpinLockAcquire(Adapter->HwLock);
-            AppleMcaDmaDisconnectRenderPortT8103(Adapter);
+            AppleMcaDmaDisconnectRenderPortLocked(Adapter);
             WdfSpinLockRelease(Adapter->HwLock);
         } else {
-            ntasi_mca_render_build_port_disable(ren->Desc, &disable);
+            ntasi_mca_render_build_port_disable(Ren->Desc, &disable);
             AppleMcaModify32(clusters, cl_off + disable.offset, disable.mask,
                              disable.value);
-            Adapter->Telemetry.RenderPortConnected = FALSE;
+            Adapter->HeadphonePortConnected = FALSE;
+            if (Adapter->J316s) {
+                Adapter->Telemetry.RenderPortConnected = FALSE;
+            }
         }
 
-        ntasi_mca_render_serdes_disable(ren->Desc, &disable);
+        ntasi_mca_render_serdes_disable(Ren->Desc, &disable);
         AppleMcaModify32(clusters, cl_off + disable.offset, disable.mask,
                          disable.value);
+    } else if (is_headphone) {
+        Adapter->HeadphonePortConnected = FALSE;
+        if (Adapter->J316s) {
+            Adapter->Telemetry.RenderPortConnected = FALSE;
+        }
     }
     if (admac != NULL) {
+        AppleMcaDmaSetChannelIrq(Adapter, ch, FALSE);
         AppleMcaWrite32(admac, ntasi_admac_reg_stop_for(ch),
                         ntasi_admac_start_stop_bit(ch));
         AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch),
@@ -1417,67 +1884,67 @@ VOID AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter)
         AppleMcaWrite32(admac, ntasi_admac_reg_chan_ctl(ch), 0);
     }
 
-    ntasi_mca_ring_set_started(&ren->Ring, false);
-    ren->Running = FALSE;
-    Adapter->Telemetry.RenderRunning = FALSE;
+    ntasi_mca_ring_set_started(&Ren->Ring, false);
+    Ren->Running = FALSE;
+    if (!is_headphone) {
+        Adapter->Telemetry.RenderRunning = FALSE;
+    }
 }
 
-/*
- * Give back the IOVA window and the TX SRAM carveout.
- *
- * Separate from AppleMcaDmaStopRender because stopping and releasing are not
- * the same event: the render stream starts and stops once per application that
- * opens the speakers, and a setup that only ever allocated would hand out a
- * fresh IOVA window and a fresh carveout on every one of them until both pools
- * were exhausted.  The two capture streams never hit this because they are set
- * up once per device.
- *
- * PASSIVE_LEVEL, and it must NOT be called with CaptureLock held: it takes the
- * lock itself to claim the resources, then unmaps outside it because the DART
- * unmap walks page tables and flushes a TLB.
- *
- * Claiming under the lock is what makes concurrent stops safe.  A pause and a
- * surprise removal can both reach here, and without it both would read the
- * same non-zero length and both would unmap the same window -- the second
- * tearing down a mapping a subsequent start had already handed out.
- */
-VOID AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter)
+VOID AppleMcaDmaStopRender(PNTASI_MCA_ADAPTER Adapter)
 {
-    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    AppleMcaDmaStopRenderStream(Adapter, &Adapter->Render);
+}
+
+VOID AppleMcaDmaReleaseRender(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren)
+{
+    BOOLEAN is_headphone = (Ren == &Adapter->HeadphoneRender);
     ULONG64 iova;
     ULONG length;
     ULONG carveout;
 
-    WdfSpinLockAcquire(Adapter->CaptureLock);
-    iova = ren->BufferIova;
-    length = ren->BufferLength;
-    carveout = ren->Carveout;
+    if (Ren == NULL) {
+        return;
+    }
 
-    ren->Desc = NULL;
-    ren->BufferVa = NULL;
-    ren->BufferIova = 0;
-    ren->BufferLength = 0;
-    ren->Carveout = 0;
-    ren->Configured = FALSE;
+    if (Adapter->DmaResourceLock != NULL) {
+        WdfWaitLockAcquire(Adapter->DmaResourceLock, NULL);
+    }
+
+    WdfSpinLockAcquire(Adapter->CaptureLock);
+    iova = Ren->BufferIova;
+    length = Ren->BufferLength;
+    carveout = Ren->Carveout;
+
+    Ren->Desc = NULL;
+    Ren->BufferVa = NULL;
+    Ren->BufferIova = 0;
+    Ren->BufferLength = 0;
+    Ren->Carveout = 0;
+    Ren->Configured = FALSE;
     WdfSpinLockRelease(Adapter->CaptureLock);
 
     if (length != 0u) {
-        if (!Adapter->IsT8103)
+        if (!Adapter->IsT8103 && Adapter->DartInstalled) {
             (VOID)ntasi_dart_runtime_unmap(&Adapter->Dart, iova, length);
+            KeMemoryBarrier();
+            (VOID)AppleMcaDartFlush(Adapter);
+        }
         ntasi_admac_free_carveout(carveout, &Adapter->AdmacTxCarveoutBitmap);
     }
-    Adapter->Telemetry.RenderIova = 0;
+    if (!is_headphone) {
+        Adapter->Telemetry.RenderIova = 0;
+    }
+
+    if (Adapter->DmaResourceLock != NULL) {
+        WdfWaitLockRelease(Adapter->DmaResourceLock);
+    }
 }
 
-/*
- * Reclaim completed transmit periods and tell the caller how many buffers the
- * controller is ready to be given again.  The mirror of AppleMcaDmaDrain: same
- * report ring, same reclaim arithmetic, opposite meaning -- a report here says
- * "these bytes have been played", not "these bytes have arrived".
- */
-ULONG AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter, ULONG64 *OutFirstOffset)
+ULONG AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren,
+                               ULONG64 *OutFirstOffset)
 {
-    PNTASI_MCA_RENDER ren = &Adapter->Render;
+    BOOLEAN is_headphone = (Ren == &Adapter->HeadphoneRender);
     PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
     ULONG ch;
     ULONG reports = 0;
@@ -1486,10 +1953,10 @@ ULONG AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter, ULONG64 *OutFirstOffs
     if (OutFirstOffset != NULL) {
         *OutFirstOffset = 0;
     }
-    if (!ren->Running || admac == NULL || ren->Ring.faulted) {
+    if (Ren == NULL || !Ren->Running || admac == NULL || Ren->Ring.faulted) {
         return 0;
     }
-    ch = ren->Desc->admac_channel;
+    ch = Ren->Desc->admac_channel;
 
     while (reports < NTASI_ADMAC_RING_DEPTH) {
         ULONG report_ring = AppleMcaRead32(admac, ntasi_admac_reg_report_ring(ch));
@@ -1510,23 +1977,25 @@ ULONG AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter, ULONG64 *OutFirstOffs
 
         if ((desc_ring & NTASI_ADMAC_RING_ERR) != 0u) {
             AppleMcaWrite32(admac, ntasi_admac_reg_desc_ring(ch), NTASI_ADMAC_RING_ERR);
-            ntasi_mca_ring_fault(&ren->Ring);
+            ntasi_mca_ring_fault(&Ren->Ring);
         }
         if ((report_ring & NTASI_ADMAC_RING_ERR) != 0u) {
             AppleMcaWrite32(admac, ntasi_admac_reg_report_ring(ch),
                             NTASI_ADMAC_RING_ERR);
-            ntasi_mca_ring_fault(&ren->Ring);
+            ntasi_mca_ring_fault(&Ren->Ring);
         }
     }
 
-    if (reports == 0u || ren->Ring.faulted) {
+    if (reports == 0u || Ren->Ring.faulted) {
         return 0;
     }
-    if (ntasi_mca_ring_reclaim(&ren->Ring, reports, &first) != NTASI_MCA_DMA_OK) {
+    if (ntasi_mca_ring_reclaim(&Ren->Ring, reports, &first) != NTASI_MCA_DMA_OK) {
         return 0;
     }
 
-    Adapter->Telemetry.RenderPeriodsDone = ren->Ring.periods_done;
+    if (!is_headphone || Adapter->J316s) {
+        Adapter->Telemetry.RenderPeriodsDone = Ren->Ring.periods_done;
+    }
     if (OutFirstOffset != NULL) {
         *OutFirstOffset = first;
     }
@@ -1534,14 +2003,11 @@ ULONG AppleMcaDmaReclaimRender(PNTASI_MCA_ADAPTER Adapter, ULONG64 *OutFirstOffs
 }
 
 /*
- * Hand the controller one more period.  Called after the refill has written
- * fresh samples into the buffer at `Offset`, so the descriptor and the data it
- * describes are always submitted in that order -- the reverse would let the
- * controller read a period the mixer has not finished writing.
+ * Reserve the next TX descriptor slot, fill THAT exact slot in memory before
+ * publishing it to ADMAC, then write the 4 descriptor words.
  */
-NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter)
+NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter, PNTASI_MCA_RENDER Ren)
 {
-    PNTASI_MCA_RENDER ren = &Adapter->Render;
     PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
     ULONG ch;
     ULONG ring_value;
@@ -1549,21 +2015,25 @@ NTSTATUS AppleMcaDmaQueueRenderPeriod(PNTASI_MCA_ADAPTER Adapter)
     uint32_t words[4];
     size_t w;
 
-    if (!ren->Running || admac == NULL || ren->Ring.faulted) {
+    if (Ren == NULL || !Ren->Running || admac == NULL || Ren->Ring.faulted) {
         return STATUS_DEVICE_NOT_READY;
     }
-    ch = ren->Desc->admac_channel;
+    ch = Ren->Desc->admac_channel;
 
     ring_value = AppleMcaRead32(admac, ntasi_admac_reg_desc_ring(ch));
-    if (ntasi_mca_ring_submit(&ren->Ring, ring_value, &addr, words) !=
+    if (ntasi_mca_ring_submit(&Ren->Ring, ring_value, &addr, words) !=
         NTASI_MCA_DMA_OK) {
         return STATUS_DEVICE_BUSY;
     }
 
+    AppleMcaRenderFillPeriodLocked(Adapter, Ren, addr - Ren->Ring.cfg.iova_base);
+    if (Ren->Ring.faulted) {
+        return STATUS_DEVICE_NOT_READY;
+    }
     KeMemoryBarrier();
     for (w = 0; w < 4u; w++) {
         AppleMcaWrite32(admac, ntasi_admac_reg_desc_write(ch), words[w]);
     }
-    ren->PeriodsQueued++;
+    Ren->PeriodsQueued++;
     return STATUS_SUCCESS;
 }

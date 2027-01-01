@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 12/10/2026,0.3.1.0
+DriverVer = 01/01/2027,0.3.5.22
 CatalogFile = AppleTypeC.cat
 PnpLockdown = 1
 
@@ -22,9 +22,9 @@ AppleTypeC.sys = 1,,
 %ManufacturerName% = Models,NT$ARCH$.10.0...26100
 
 [Models.NT$ARCH$.10.0...26100]
+%AppleTypeC.DeviceDesc% = AppleTypeC_Install, ACPI\AURAUSBC
 %AppleTypeC.DeviceDesc% = AppleTypeC_Install, ACPI\AURA8158
 %AppleTypeC.DeviceDesc% = AppleTypeC_Install, ACPI\AURA6038
-%AppleTypeC.LegacyDesc% = AppleTypeC_Install, ACPI\NTAS0041
 
 [AppleTypeC_Install.NT]
 CopyFiles = DriverCopyFiles
@@ -35,6 +35,12 @@ AppleTypeC.sys
 [AppleTypeC_Install.NT.Services]
 AddService = AppleTypeC, %SPSVCINST_ASSOCSERVICE%, AppleTypeC_Service
 
+[AppleTypeC_Install.NT.Wdf]
+KmdfService = AppleTypeC, AppleTypeC_WdfSection
+
+[AppleTypeC_WdfSection]
+KmdfLibraryVersion = 1.33
+
 [AppleTypeC_Service]
 DisplayName = %AppleTypeC.ServiceDesc%
 ServiceType = 1
@@ -44,9 +50,8 @@ ServiceBinary = %13%\AppleTypeC.sys
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName = "Aurora Silicon - modified by Jackson"
+ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple Type-C Controller Driver"
 AppleTypeC.DeviceDesc = "Apple Silicon USB-C PD & ATCPHY Controller"
-AppleTypeC.LegacyDesc = "TI TPS6598x USB-PD / Type-C mux controller"
 AppleTypeC.ServiceDesc = "Apple Silicon USB-C PD & ATCPHY Controller Driver"

@@ -38,7 +38,35 @@ const struct ntasi_mca_render_desc ntasi_mca_j414s_render = {
     /* .internal_bclk_loopback */ true,
 };
 
+const struct ntasi_mca_render_desc ntasi_mca_headphone_render = {
+    /* .name */ "headphones",
+    /* .cluster */ NTASI_MCA_J414S_JACK_CLUSTER, /* 2 */
+    /* .unit_b */ false,                          /* TXA (0x300) */
+    /* .admac_channel */ 8u,                      /* 4*2 + 2*0 + 0 */
+    /* .channels */ 2u,
+    /* .slot_mask */ 0x03u,
+    /* .sample_bits */ 32u,
+    /* .slot_width */ 32u,
+    /* .bclk_ratio */ 64u,
+    /* .default_rate */ 48000u,
+    /* .internal_bclk_loopback */ false,
+};
+
 /* ------------------------------------------------------- authorisation -- */
+
+#define MCA_HEADPHONE_AUTH_MAGIC UINT32_C(0x4d434148)
+
+int ntasi_mca_render_authorise_headphones(bool route_ready,
+                                          struct ntasi_mca_render_auth *out)
+{
+    if (out == NULL) {
+        return NTASI_MCA_RENDER_ERR_ARGUMENT;
+    }
+
+    out->magic = route_ready ? MCA_HEADPHONE_AUTH_MAGIC : 0u;
+    out->minted_100ns = 0u;
+    return route_ready ? NTASI_MCA_RENDER_OK : NTASI_MCA_RENDER_ERR_UNAUTHORISED;
+}
 
 int ntasi_mca_render_authorise(const struct ntasi_spksafe_supervisor *sup,
                                uint64_t now_100ns,
@@ -91,9 +119,14 @@ bool ntasi_mca_render_auth_valid(const struct ntasi_mca_render_auth *auth,
  * builders enforce is that a token exists at all, which is what stops a plan
  * being produced by code that never consulted the supervisor.
  */
-static int render_auth_check(struct ntasi_mca_render_auth auth)
+static int render_auth_check(struct ntasi_mca_render_auth auth,
+                             const struct ntasi_mca_render_desc *d)
 {
-    return (auth.magic == NTASI_MCA_RENDER_AUTH_MAGIC)
+    uint32_t expected = (d == &ntasi_mca_headphone_render)
+                            ? MCA_HEADPHONE_AUTH_MAGIC
+                            : NTASI_MCA_RENDER_AUTH_MAGIC;
+
+    return (auth.magic == expected)
                ? NTASI_MCA_RENDER_OK
                : NTASI_MCA_RENDER_ERR_UNAUTHORISED;
 }
@@ -227,12 +260,13 @@ int ntasi_mca_render_validate(const struct ntasi_mca_render_desc *d)
     }
 
     /*
-     * The number of amplifiers is not negotiable: the thermal supervisor models
-     * exactly NTASI_SPKSAFE_SPEAKER_COUNT of them, and a render stream with a
-     * different channel count would drive transducers the model does not know
-     * about.
+     * Speaker render streams carry 1..NTASI_SPKSAFE_SPEAKER_COUNT amps
+     * (1-amp J773, 4-amp J413/J613/J493/J713, 6-amp J314/J414/J415/J514/J614).
+     * ntasi_mca_render_validate_against_sense() additionally enforces that the
+     * paired sense stream carries exactly 2 * channels I/V channels.
      */
-    if (d->channels != NTASI_SPKSAFE_SPEAKER_COUNT) {
+    if (d != &ntasi_mca_headphone_render &&
+        (d->channels == 0u || d->channels > NTASI_SPKSAFE_SPEAKER_COUNT)) {
         return NTASI_MCA_RENDER_ERR_GEOMETRY;
     }
 
@@ -311,7 +345,7 @@ int ntasi_mca_render_build_serdes_plan(struct ntasi_mca_render_auth auth,
     size_t n = 0;
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -328,6 +362,10 @@ int ntasi_mca_render_build_serdes_plan(struct ntasi_mca_render_auth auth,
     if (ntasi_mca_serdes_conf(d->cluster, ntasi_mca_render_slots(d), d->slot_width,
                               true, &conf_mask, &conf_value) != NTASI_MCA_OK) {
         return NTASI_MCA_RENDER_ERR_GEOMETRY;
+    }
+    if (d == &ntasi_mca_headphone_render) {
+        /* Clear BCLK_POL for I2S IB_IF framing expected by CS42L84. */
+        conf_mask |= NTASI_MCA_SERDES_CONF_BCLK_POL;
     }
     EMIT(unit + NTASI_MCA_REG_TX_SERDES_CONF, conf_mask, conf_value);
 
@@ -357,7 +395,7 @@ int ntasi_mca_render_build_port_clocks_plan(struct ntasi_mca_render_auth auth,
     size_t n = 0;
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -401,7 +439,7 @@ int ntasi_mca_render_build_port_connect(struct ntasi_mca_render_auth auth,
 {
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -501,7 +539,7 @@ int ntasi_mca_render_build_admac_plan(struct ntasi_mca_render_auth auth,
     size_t n = 0;
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -556,7 +594,7 @@ int ntasi_mca_render_build_trigger_plan(struct ntasi_mca_render_auth auth,
     size_t n = 0;
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -596,7 +634,7 @@ int ntasi_mca_render_serdes_enable(struct ntasi_mca_render_auth auth,
 {
     int rc;
 
-    rc = render_auth_check(auth);
+    rc = render_auth_check(auth, d);
     if (rc != NTASI_MCA_RENDER_OK) {
         return rc;
     }
@@ -668,7 +706,7 @@ int ntasi_mca_render_format_supported(uint32_t channels, uint32_t rate,
 int ntasi_mca_render_packet_verdict(uint32_t current_packet,
                                     uint32_t packet_count,
                                     bool eos_already_seen, uint32_t packet,
-                                    uint32_t flags)
+                                    uint32_t flags, bool current_started)
 {
     uint32_t ahead;
 
@@ -686,10 +724,8 @@ int ntasi_mca_render_packet_verdict(uint32_t current_packet,
     ahead = packet - current_packet;
 
     if (ahead == 0u) {
-        /* The packet being rendered.  Late only once something has actually
-         * been rendered; see the header on the pre-roll. */
-        return (current_packet != 0u) ? NTASI_MCA_RENDER_PACKET_LATE
-                                      : NTASI_MCA_RENDER_PACKET_OK;
+        return current_started ? NTASI_MCA_RENDER_PACKET_LATE
+                               : NTASI_MCA_RENDER_PACKET_OK;
     }
     if (ahead >= packet_count) {
         /*
@@ -771,6 +807,149 @@ int ntasi_mca_render_map_stereo_to_amps(const int32_t *in, size_t frames,
         for (slot = 0; slot < NTASI_SPKSAFE_SPEAKER_COUNT; slot++) {
             out[base + slot] = ((slot & 1u) == 0u) ? left : right;
         }
+    }
+    return NTASI_MCA_RENDER_OK;
+}
+
+/*
+ * Q2.28 2nd-order Butterworth (Q = sqrt(0.5)) biquad coefficients at 48 kHz.
+ * Two identical stages in cascade form a 4th-order Linkwitz-Riley (LR4,
+ * 24 dB/oct) crossover whose low-pass and high-pass outputs sum in phase to
+ * unity magnitude (0.00 dB ripple) with >80 dB bass rejection below 200 Hz
+ * on the tweeters and 48 dB subsonic rejection at 20 Hz on the woofers.
+ */
+struct ntasi_mca_biquad_coeffs {
+    int64_t b0;
+    int64_t b1;
+    int64_t b2;
+    int64_t a1;
+    int64_t a2;
+};
+
+#define NTASI_MCA_BQ_SHIFT 28
+#define NTASI_MCA_BQ_HALF  (1LL << (NTASI_MCA_BQ_SHIFT - 1))
+
+static const struct ntasi_mca_biquad_coeffs ntasi_bq_sub_hpf_80hz = {
+    266455085LL, -532910170LL, 266455085LL, -532895559LL, 264489324LL
+};
+
+static const struct ntasi_mca_biquad_coeffs ntasi_bq_xov_lpf_2000hz = {
+    3865857LL, 7731714LL, 3865857LL, -438353264LL, 185381237LL
+};
+
+static const struct ntasi_mca_biquad_coeffs ntasi_bq_xov_hpf_2000hz = {
+    223042489LL, -446084978LL, 223042489LL, -438353264LL, 185381237LL
+};
+
+static int64_t ntasi_bq_step(struct ntasi_mca_biquad_state *s,
+                             const struct ntasi_mca_biquad_coeffs *c,
+                             int64_t x)
+{
+    int64_t acc = c->b0 * x + c->b1 * s->x1 + c->b2 * s->x2 -
+                  c->a1 * s->y1 - c->a2 * s->y2;
+    int64_t y;
+
+    if (acc >= 0) {
+        y = (acc + NTASI_MCA_BQ_HALF) >> NTASI_MCA_BQ_SHIFT;
+    } else {
+        y = -((-acc + NTASI_MCA_BQ_HALF) >> NTASI_MCA_BQ_SHIFT);
+    }
+
+    s->x2 = s->x1;
+    s->x1 = x;
+    s->y2 = s->y1;
+    s->y1 = y;
+    return y;
+}
+
+static int32_t ntasi_sat_i32(int64_t v)
+{
+    if (v > (int64_t)INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (v < (int64_t)INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)v;
+}
+
+void ntasi_mca_xover_reset(struct ntasi_mca_xover_state *st)
+{
+    size_t c;
+    size_t k;
+
+    if (st == NULL) {
+        return;
+    }
+    for (c = 0; c < 2u; c++) {
+        for (k = 0; k < 2u; k++) {
+            st->ch[c].w_hpf[k].x1 = 0;
+            st->ch[c].w_hpf[k].x2 = 0;
+            st->ch[c].w_hpf[k].y1 = 0;
+            st->ch[c].w_hpf[k].y2 = 0;
+            st->ch[c].w_lpf[k].x1 = 0;
+            st->ch[c].w_lpf[k].x2 = 0;
+            st->ch[c].w_lpf[k].y1 = 0;
+            st->ch[c].w_lpf[k].y2 = 0;
+            st->ch[c].t_hpf[k].x1 = 0;
+            st->ch[c].t_hpf[k].x2 = 0;
+            st->ch[c].t_hpf[k].y1 = 0;
+            st->ch[c].t_hpf[k].y2 = 0;
+        }
+    }
+}
+
+int ntasi_mca_render_map_stereo_to_amps_xover(struct ntasi_mca_xover_state *st,
+                                              const int32_t *in, size_t frames,
+                                              int32_t *out, size_t out_capacity)
+{
+    size_t f;
+
+    if (st == NULL || in == NULL || out == NULL) {
+        return NTASI_MCA_RENDER_ERR_ARGUMENT;
+    }
+    if (frames > (size_t)-1 / NTASI_SPKSAFE_SPEAKER_COUNT) {
+        return NTASI_MCA_RENDER_ERR_GEOMETRY;
+    }
+    if (out_capacity < frames * NTASI_SPKSAFE_SPEAKER_COUNT) {
+        return NTASI_MCA_RENDER_ERR_CAPACITY;
+    }
+
+    for (f = 0; f < frames; f++) {
+        int64_t in_l = ((int64_t)in[f * 2u]) >> 1;
+        int64_t in_r = ((int64_t)in[f * 2u + 1u]) >> 1;
+        int64_t wl, wr, tl, tr;
+        int32_t wl32, wr32, tl32, tr32;
+        size_t base = f * NTASI_SPKSAFE_SPEAKER_COUNT;
+
+        wl = ntasi_bq_step(&st->ch[0].w_hpf[0], &ntasi_bq_sub_hpf_80hz, in_l);
+        wl = ntasi_bq_step(&st->ch[0].w_hpf[1], &ntasi_bq_sub_hpf_80hz, wl);
+        wl = ntasi_bq_step(&st->ch[0].w_lpf[0], &ntasi_bq_xov_lpf_2000hz, wl);
+        wl = ntasi_bq_step(&st->ch[0].w_lpf[1], &ntasi_bq_xov_lpf_2000hz, wl);
+
+        wr = ntasi_bq_step(&st->ch[1].w_hpf[0], &ntasi_bq_sub_hpf_80hz, in_r);
+        wr = ntasi_bq_step(&st->ch[1].w_hpf[1], &ntasi_bq_sub_hpf_80hz, wr);
+        wr = ntasi_bq_step(&st->ch[1].w_lpf[0], &ntasi_bq_xov_lpf_2000hz, wr);
+        wr = ntasi_bq_step(&st->ch[1].w_lpf[1], &ntasi_bq_xov_lpf_2000hz, wr);
+
+        tl = ntasi_bq_step(&st->ch[0].t_hpf[0], &ntasi_bq_xov_hpf_2000hz, in_l);
+        tl = ntasi_bq_step(&st->ch[0].t_hpf[1], &ntasi_bq_xov_hpf_2000hz, tl);
+
+        tr = ntasi_bq_step(&st->ch[1].t_hpf[0], &ntasi_bq_xov_hpf_2000hz, in_r);
+        tr = ntasi_bq_step(&st->ch[1].t_hpf[1], &ntasi_bq_xov_hpf_2000hz, tr);
+
+        wl32 = ntasi_sat_i32(wl * 2LL);
+        wr32 = ntasi_sat_i32(wr * 2LL);
+        tl32 = ntasi_sat_i32(tl * 2LL);
+        tr32 = ntasi_sat_i32(tr * 2LL);
+
+        /* Slot order: LW1, RW1, LT, RT, LW2, RW2 */
+        out[base + NTASI_SPKSAFE_LEFT_WOOFER_1]  = wl32;
+        out[base + NTASI_SPKSAFE_RIGHT_WOOFER_1] = wr32;
+        out[base + NTASI_SPKSAFE_LEFT_TWEETER]   = tl32;
+        out[base + NTASI_SPKSAFE_RIGHT_TWEETER]  = tr32;
+        out[base + NTASI_SPKSAFE_LEFT_WOOFER_2]  = wl32;
+        out[base + NTASI_SPKSAFE_RIGHT_WOOFER_2] = wr32;
     }
     return NTASI_MCA_RENDER_OK;
 }

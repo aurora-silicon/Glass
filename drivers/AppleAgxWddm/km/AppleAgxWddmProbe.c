@@ -469,19 +469,37 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
                                  L"AgxwDisplaySeedPolicy", &value);
     (VOID)InterlockedExchange(&Adapter->TunableDisplaySeedPolicy,
                               (LONG)value);
-    /* Apple Silicon AGX UAT AttrIndex-2 is hardware IO-coherent with CPU caches
-     * (measured clean across G15C/M3 Max and G17G/M5 with zero refusals/faults);
-     * default to skipping redundant per-submit direct WriteBack KeFlushIoBuffers,
-     * keeping registry override AgxwDirectFlushPolicy=0 available. */
+    /* See TunableScanoutPrimaryOnly (AppleAgxWddm.h). */
     value = 1;
+    (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                 L"AgxwScanoutPrimaryOnly", &value);
+    (VOID)InterlockedExchange(&Adapter->TunableScanoutPrimaryOnly,
+                              (LONG)value);
+    /* Apple Silicon AGX UAT AttrIndex-2 is hardware IO-coherent with CPU caches
+     * on G15C/M3 Max and G17G/M5; default to skipping redundant per-submit
+     * direct WriteBack KeFlushIoBuffers there, while keeping G13/M1 Pro
+     * conservative (flush enabled by default) to avoid stale CPU-written
+     * Direct2D/WinUI3 dynamic atlas pages. Registry override
+     * AgxwDirectFlushPolicy remains available on all generations. */
+    value = 0xffffffffu;
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwDirectFlushPolicy", &value);
     (VOID)InterlockedExchange(&Adapter->TunableDirectFlushPolicy,
-                              (LONG)value);
+                              value <= 1u ? (LONG)value : -1);
+    /* See TunableKeepTablePages (AppleAgxWddm.h). */
+    value = 1;
+    (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                 L"AgxwKeepTablePages", &value);
+    (VOID)InterlockedExchange(&Adapter->TunableKeepTablePages, (LONG)value);
     value = 0;
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwMpoAllowFlip", &value);
     (VOID)InterlockedExchange(&Adapter->TunableMpoAllowFlip, (LONG)value);
+    /* A second plane for videos (FAILURE-MODES-video-plane.md). */
+    value = 0;
+    (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                 L"AgxwVideoPlane", &value);
+    Adapter->VideoPlane.Enabled = value == 1u;
     /* v91 alias-map failure locus: -1 = "never", because page 0 is a legal
      * failing index and adapter memory zero-initializes. */
     (VOID)InterlockedExchange(&Adapter->CddAliasMapFailPage, -1);
@@ -1054,6 +1072,10 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwP8TwinZeroLevel", PagingTwinReuseZeroedLevel);
         AGXW_EVIDENCE_DWORD(L"AgxwP8CopyMarked", PagingCopyMarkedTwins);
         AGXW_EVIDENCE_DWORD(L"AgxwP8CopyRebuildInvalid", PagingCopyRebuildInvalidated);
+        AGXW_EVIDENCE_DWORD(L"AgxwKeepTablePagesInUse", TunableKeepTablePages);
+        AGXW_EVIDENCE_DWORD(L"AgxwKeptTableMoves", KeptTableMoves);
+        AGXW_EVIDENCE_DWORD(L"AgxwKeptTableSkips", KeptTableSkips);
+        AGXW_EVIDENCE_DWORD(L"AgxwKeptTableLosses", KeptTableLosses);
         AGXW_EVIDENCE_DWORD(L"AgxwP8GpuOffs", PagingGpuOffs);
         AGXW_EVIDENCE_DWORD(L"AgxwP8GpuOffFailures", PagingGpuOffFailures);
         AGXW_EVIDENCE_DWORD(L"AgxwP8OpVirtTransfer", VaDiagOpVirtualTransferCount);
@@ -1067,6 +1089,20 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwGroupsShadowWb", PagingGroupsShadowWb);
         AGXW_EVIDENCE_DWORD(L"AgxwGroupsShadowWc", PagingGroupsShadowWc);
         AGXW_EVIDENCE_DWORD(L"AgxwGroupsUnknownClass", PagingGroupsUnknownClass);
+        /* G13 stale-shadow fix (0.1.891): nonzero skips prove GPU-only
+         * shadows are kept instead of re-gathered from VidMm's pages. */
+        AgxwVaDiagWriteDword(
+            Key, L"AgxwShadowGpuAuthSkips",
+            (ULONG)InterlockedCompareExchange64(
+                &Adapter->AllocationShadowGpuAuthCopyInSkips, 0, 0));
+        AgxwVaDiagWriteDword(
+            Key, L"AgxwShadowGpuAuthPublishes",
+            (ULONG)InterlockedCompareExchange64(
+                &Adapter->AllocationShadowGpuAuthPublishes, 0, 0));
+        AgxwVaDiagWriteDword(
+            Key, L"AgxwShadowBoundPages",
+            (ULONG)InterlockedCompareExchange(
+                &Adapter->AllocationShadowBoundPages, 0, 0));
     }
 #undef AGXW_EVIDENCE_DWORD
 }

@@ -58,9 +58,9 @@ NTSTATUS AppleMcaNcoSetRate(PNTASI_MCA_ADAPTER Adapter, ULONG Channel, ULONG64 R
     if (chan_off + NTASI_NCO_CHANNEL_REGSIZE > Adapter->MappedLength[NTASI_MCA_RES_NCO])
         return STATUS_INVALID_PARAMETER;
 
-    rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables,
-                                     Adapter->IsT8103 ? NTASI_NCO_T8103_REF_HZ
-                                                      : NTASI_NCO_J414S_REF_HZ,
+    if (!Adapter->SocValidated || Adapter->Soc.nco_ref_hz == 0u)
+        return STATUS_NOT_SUPPORTED;
+    rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables, Adapter->Soc.nco_ref_hz,
                                      Rate, &regs);
     if (rc != NTASI_NCO_OK)
         return STATUS_NOT_SUPPORTED;
@@ -110,21 +110,9 @@ VOID AppleMcaNcoDisable(PNTASI_MCA_ADAPTER Adapter, ULONG Channel)
 
 static ULONG AppleMcaPsForCluster(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
 {
-    if (Adapter->IsT8103) {
-        switch (Cluster) {
-        case 0: return NTASI_MCA_T8103_PS_MCA0;
-        case 1: return NTASI_MCA_T8103_PS_MCA1;
-        case 2: return NTASI_MCA_T8103_PS_MCA2;
-        case 3: return NTASI_MCA_T8103_PS_MCA3;
-        default: return 0;
-        }
-    }
-    switch (Cluster) {
-    case 0: return NTASI_MCA_PS_MCA0;
-    case 1: return NTASI_MCA_PS_MCA1;
-    case 2: return NTASI_MCA_PS_MCA2;
-    default: return 0;
-    }
+    if (!Adapter->SocValidated)
+        return 0u;
+    return ntasi_mca_soc_ps_for_cluster(&Adapter->Soc, Cluster);
 }
 
 /*
@@ -167,6 +155,18 @@ NTSTATUS AppleMcaClusterEnableClocks(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster,
     if (ntasi_mca_syncgen_periods(BclkRatio, &hi, &lo) != NTASI_MCA_OK)
         return STATUS_NOT_SUPPORTED;
 
+    /*
+     * Writing SYNCGEN_HI_PERIOD/LO_PERIOD or MCLK_CONF while SYNCGEN_STATUS.EN
+     * or STATUS.MCLK_EN is set (or gating an externally-clocked cluster's NCO
+     * while ps_mca<Cluster> is ACTIVE) triggers a hardware fabric SError
+     * (L2C ACCESS_FAULT on SYNCGEN_HI_PERIOD) on T6030.  If this cluster is
+     * already powered, cleanly quiesce SYNCGEN/MCLK, lower ps_mca<Cluster>,
+     * and disable its NCO before reprogramming.
+     */
+    if (AppleMcaPmgrIsActive(Adapter, ps_offset)) {
+        AppleMcaClusterDisableClocks(Adapter, Cluster);
+    }
+
     /* 1 */
     status = AppleMcaNcoSetRate(Adapter, Cluster, nco_rate);
     if (!NT_SUCCESS(status))
@@ -180,6 +180,18 @@ NTSTATUS AppleMcaClusterEnableClocks(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster,
     }
 
     cl_off = ntasi_mca_cluster_offset(Cluster);
+
+    /* Ensure SYNCGEN and MCLK are disabled before updating period/divider regs. */
+    if ((AppleMcaRead32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS) &
+         NTASI_MCA_SYNCGEN_STATUS_EN) != 0u) {
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
+                         NTASI_MCA_SYNCGEN_STATUS_EN, 0);
+    }
+    if ((AppleMcaRead32(clusters, cl_off + NTASI_MCA_REG_STATUS) &
+         NTASI_MCA_STATUS_MCLK_EN) != 0u) {
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_STATUS,
+                         NTASI_MCA_STATUS_MCLK_EN, 0);
+    }
 
     /* FSYNC duty cycle and MCLK divider (mca_fe_hw_params). */
     AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_HI_PERIOD, hi);
@@ -214,14 +226,23 @@ VOID AppleMcaClusterDisableClocks(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
         return;
 
     cl_off = ntasi_mca_cluster_offset(Cluster);
-
-    AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
-                     NTASI_MCA_SYNCGEN_STATUS_EN, 0);
-    AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_STATUS, NTASI_MCA_STATUS_MCLK_EN, 0);
-
     ps_offset = AppleMcaPsForCluster(Adapter, Cluster);
-    if (ps_offset != 0)
+
+    /*
+     * Only touch cluster MMIO while its PMGR power domain is ACTIVE; touching a
+     * power-gated cluster causes a fabric SError.  Lower ps_mca<Cluster> (and
+     * wait for ACTUAL_PS to settle) BEFORE disabling the NCO channel, because
+     * ps_mca0..3 are apple,externally-clocked.
+     */
+    if (ps_offset != 0 && AppleMcaPmgrIsActive(Adapter, ps_offset)) {
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                         NTASI_MCA_PORT_ENABLES_CLOCKS, 0);
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
+                         NTASI_MCA_SYNCGEN_STATUS_EN, 0);
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_STATUS,
+                         NTASI_MCA_STATUS_MCLK_EN, 0);
         (VOID)AppleMcaPmgrLower(Adapter, ps_offset);
+    }
 
     AppleMcaNcoDisable(Adapter, Cluster);
 }
@@ -243,27 +264,66 @@ NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRa
         NTASI_MCA_J414S_TDM_MASK_LEFT,
         NTASI_MCA_J414S_TDM_MASK_RIGHT,
     };
+    static const ULONG quad_masks[2] = {
+        0x05u, /* slots 0, 2 */
+        0x0au, /* slots 1, 3 */
+    };
+    static const ULONG mono_clusters[1] = {
+        NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT,
+    };
+    static const ULONG mono_masks[1] = {
+        0x01u, /* slot 0 */
+    };
     static const ULONG t8103_clusters[1] = {
         NTASI_MCA_T8103_SPEAKER_CLUSTER,
     };
     static const ULONG t8103_masks[1] = {
         0x03u,
     };
-    const ULONG *clusters_used = Adapter->IsT8103 ? t8103_clusters : j414s_clusters;
-    const ULONG *tdm_masks = Adapter->IsT8103 ? t8103_masks : j414s_masks;
-    const ULONG cluster_count = Adapter->IsT8103 ? 1u : 2u;
+    const ULONG amp_count = AppleMcaTas2764AmpCount(Adapter);
+    const ULONG *clusters_used;
+    const ULONG *tdm_masks;
+    ULONG cluster_count;
     const ULONG bclk_ratio = Adapter->IsT8103 ? NTASI_MCA_J414S_BCLK_RATIO_PRIMARY
                                               : NTASI_MCA_J414S_BCLK_RATIO_SECONDARY;
-    const ULONG tdm_chans = Adapter->IsT8103 ? NTASI_TAS5770_J313_AMP_COUNT
-                                             : (NTASI_TAS2764_J414S_AMP_COUNT / 2u);
-    const ULONG dma_chans = Adapter->IsT8103 ? NTASI_TAS5770_J313_AMP_COUNT
-                                             : NTASI_TAS2764_J414S_AMP_COUNT;
+    ULONG tdm_chans;
+    ULONG dma_chans;
     PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
     PVOID sw = Adapter->Mapped[NTASI_MCA_RES_MCA_SWITCH];
     ULONG i;
 
     if (clusters == NULL || sw == NULL)
         return STATUS_DEVICE_NOT_READY;
+
+    if (Adapter->IsT8103) {
+        clusters_used = t8103_clusters;
+        tdm_masks = t8103_masks;
+        cluster_count = 1u;
+        tdm_chans = NTASI_TAS5770_J313_AMP_COUNT;
+        dma_chans = NTASI_TAS5770_J313_AMP_COUNT;
+    } else if (!Adapter->SpeakerBoardVerified || amp_count == 0u) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    } else if (amp_count == 1u) {
+        clusters_used = mono_clusters;
+        tdm_masks = mono_masks;
+        cluster_count = 1u;
+        tdm_chans = 1u;
+        dma_chans = 1u;
+    } else if (amp_count == 4u) {
+        clusters_used = j414s_clusters;
+        tdm_masks = quad_masks;
+        cluster_count = 2u;
+        tdm_chans = 2u;
+        dma_chans = 4u;
+    } else if (amp_count == 6u) {
+        clusters_used = j414s_clusters;
+        tdm_masks = j414s_masks;
+        cluster_count = 2u;
+        tdm_chans = 3u;
+        dma_chans = amp_count;
+    } else {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
 
     for (i = 0; i < cluster_count; i++) {
         ULONG cl = clusters_used[i];
@@ -336,9 +396,19 @@ NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRa
          * bit clock (mca0a carries internal-bclk-loopback) and needs it from
          * device start, and clocks alone carry no audio.
          */
-        if (ntasi_mca_port_data_sel_txa(cl, &data_sel) != NTASI_MCA_OK ||
-            ntasi_mca_port_clock_sel(cl, &clock_sel) != NTASI_MCA_OK)
-            return STATUS_INVALID_PARAMETER;
+        /*
+         * Port routing (mca_be_startup): on T8103 (J313), use cluster `cl`
+         * directly (`NTASI_MCA_T8103_SPEAKER_CLUSTER`). On MacBook Pro 14"
+         * (J314/J414/J514), frontend cluster 0 (mca0 TXA0/RXA0) drives BOTH
+         * backend ports (port 0 left 3 amps, port 1 right 3 amps).
+         */
+        {
+            ULONG fe_cl = Adapter->IsT8103 ? cl : NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT;
+
+            if (ntasi_mca_port_data_sel_txa(fe_cl, &data_sel) != NTASI_MCA_OK ||
+                ntasi_mca_port_clock_sel(fe_cl, &clock_sel) != NTASI_MCA_OK)
+                return STATUS_INVALID_PARAMETER;
+        }
 
         {
             ntasi_mca_render_write disconnect;

@@ -1,5 +1,0 @@
-#!/bin/sh
-# SPDX-License-Identifier: MIT
-# m6type wrapper: runs the host tool from this repo with an isolated Python.
-HERE=$(cd "$(dirname "$0")/.." && pwd)
-exec /usr/bin/env python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from m6type.cli import main; sys.exit(main(sys.argv[1:]))' "$HERE/host" "$@"

@@ -5,6 +5,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 
+#include "../../common/dart/AppleDartCommon.h"
 #include "AppleDartAcpiDiscoveryCore.h"
 #include "AppleDartCore.h"
 #include "AppleDartRuntimeCore.h"
@@ -21,11 +22,13 @@
 #include "AppleDartClientServer.h"
 
 /*
- * The T8110 register aperture is a fixed silicon location on every J414s: it
- * is legitimate to match it by exact physical address.
+ * Legacy J414s T8110 PCIe0 aperture constants, plus the minimum register
+ * aperture length accepted across DART generations (T8020/T6000/T8110 v1 use
+ * 0x4000; T8110 v2.2+/v2.4 exception apertures are >= 0x8000).
  */
 #define APPLE_DART_J414S_PCIE0_BASE 0x0000000594000000ULL
 #define APPLE_DART_J414S_PCIE0_LENGTH 0x00004000UL
+#define APPLE_DART_MIN_REGISTER_LENGTH 0x00004000UL
 
 /*
  * The 64-KiB page-table carveout is NOT a fixed silicon location: m1n1
@@ -143,10 +146,11 @@ typedef struct _APPLE_DART_DEVICE_CONTEXT {
     BOOLEAN CrsApertureSeen;
 
     /*
-     * This ACPI instance is the source-pinned T6020 port-0 T8110 DART.  Other
-     * DART and SART instances require their own hardware IDs and drivers;
-     * they must never be inferred from resource ordering here.
+     * Probed DART generation and hardware geometry from live ADT compatible +
+     * hardware PARAMS1-4 via common/dart/AppleDartCommon.
      */
+    enum apple_dart_gen AdtDartGen;
+    struct apple_dart_hw_info DartHwInfo;
     const struct ntasi_dart_params *DartParams;
     struct ntasi_dart_t8110_domain_snapshot InheritedDomain;
 
@@ -191,6 +195,7 @@ DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD AppleDartEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AppleDartEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AppleDartEvtReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY         AppleDartEvtD0Entry;
 
 /*
  * Write the REG_BINARY start-telemetry record under PLUGPLAY_REGKEY_DRIVER.

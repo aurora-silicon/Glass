@@ -42,8 +42,10 @@
 #define AURORA_GPU_BRIDGE_API
 #include "aurora_gpu_bridge.h"
 static_assert(AURORA_GPU_BRIDGE_ABI_VERSION == 4, "publisher ABI");
-static_assert(sizeof(AuroraGpuBridge) == 64, "Win64 bridge v4 size");
-static_assert(offsetof(AuroraGpuBridge, hRTAdapter) == 48, "ABI4 appends adapter");
+static_assert(sizeof(AuroraGpuBridge) == (sizeof(void *) == 8 ? 64 : 36),
+              "Win32/Win64 bridge v4 size");
+static_assert(offsetof(AuroraGpuBridge, hRTAdapter) == (sizeof(void *) == 8 ? 48 : 28),
+              "ABI4 appends adapter");
 
 namespace vend {
 #include "agxw_bridge_ddi.h"

@@ -71,6 +71,48 @@ int main(void)
                   0x10022000001ull) == NTASI_DART_RUNTIME_ERR_ALIGN,
           "reject malformed inherited carveout geometry");
 
+    /* Multi-gen inherited deny-all validation for T8020 (36-bit PA, VALID-only L1). */
+    {
+        uint64_t t8020_l1 = 0u, t8020_leaf = 0u;
+        const uint64_t t8020_carveout_pa = UINT64_C(0x822000000);
+
+        check(ntasi_dart_pte_encode(&ntasi_dart_params_t8020,
+                                    t8020_carveout_pa + NTASI_DART_PAGE_SIZE, 0,
+                                    &t8020_l1) == NTASI_DART_OK &&
+                  ntasi_dart_pte_encode(&ntasi_dart_params_t8020,
+                                        NTASI_DART_MSI_PAGE_BASE, 0,
+                                        &t8020_leaf) == NTASI_DART_OK,
+              "encode T8020 inherited deny-all entries");
+        inherited_carveout[NTASI_DART_MSI_L1_INDEX] =
+            (t8020_l1 & ntasi_dart_params_t8020.offset_mask) |
+            NTASI_DART_PTE_VALID;
+        inherited_carveout[NTASI_DART_TABLE_ENTRIES +
+                           NTASI_DART_MSI_L2_INDEX] = t8020_leaf;
+        check(ntasi_dart_runtime_validate_inherited_deny_all_for_params(
+                  &ntasi_dart_params_t8020, inherited_carveout,
+                  sizeof(inherited_carveout), t8020_carveout_pa) ==
+                  NTASI_DART_RUNTIME_OK,
+              "validate T8020 inherited deny-all carveout");
+        /* Reject T8020 L1 with leaf-only DISABLE_SP set! */
+        inherited_carveout[NTASI_DART_MSI_L1_INDEX] = t8020_l1;
+        check(ntasi_dart_runtime_validate_inherited_deny_all_for_params(
+                  &ntasi_dart_params_t8020, inherited_carveout,
+                  sizeof(inherited_carveout), t8020_carveout_pa) ==
+                  NTASI_DART_RUNTIME_ERR_LAYOUT,
+              "reject T8020 L1 carrying leaf-only DISABLE_SP");
+        /* Reject PA >= 2^36 on T8020 */
+        check(ntasi_dart_runtime_validate_inherited_deny_all_for_params(
+                  &ntasi_dart_params_t8020, inherited_carveout,
+                  sizeof(inherited_carveout), UINT64_C(0x10022000000)) ==
+                  NTASI_DART_RUNTIME_ERR_RANGE,
+              "reject 42-bit carveout PA on 36-bit T8020");
+        /* Reject NULL params */
+        check(ntasi_dart_runtime_validate_inherited_deny_all_for_params(
+                  NULL, inherited_carveout, sizeof(inherited_carveout),
+                  t8020_carveout_pa) == NTASI_DART_RUNTIME_ERR_ARGUMENT,
+              "reject NULL params");
+    }
+
     check(ntasi_dart_runtime_init(&runtime, l1, l2, 0x100000000ull,
                                   0x100004000ull, 0x20000000ull, used) == 0,
           "initialize T8110 tables");
@@ -161,6 +203,23 @@ int main(void)
                                   0x100004000ull, 0x20000000ull, used) ==
               NTASI_DART_RUNTIME_ERR_ARGUMENT,
           "root and wireless L2 physical alias rejected");
+    /* The OS and hardware page sizes differ. Adjacent tables may start
+     * on a 4 KiB virtual boundary, but overlaps must fail before clearing. */
+    {
+        uint64_t *first = inherited_carveout + 4096 / sizeof(uint64_t);
+        uint64_t *second = first + NTASI_DART_TABLE_ENTRIES;
+        first[0] = UINT64_C(0xfeedface);
+        check(ntasi_dart_runtime_init(&runtime, first, first + 512,
+                  0x100000000ull, 0x100004000ull, 0x20000000ull, used) ==
+                  NTASI_DART_RUNTIME_ERR_ARGUMENT &&
+                  first[0] == UINT64_C(0xfeedface), "reject partial overlap");
+        check(ntasi_dart_runtime_init(&runtime, first, second,
+                  0x100000000ull, 0x100004000ull, 0x20000000ull, used) ==
+                  NTASI_DART_RUNTIME_OK, "adjacent tables at 4 KiB VA");
+        check(ntasi_dart_runtime_install_msi_doorbell(
+                  &runtime, second - 512, 0x100008000ull) ==
+                  NTASI_DART_RUNTIME_ERR_ARGUMENT, "reject overlapping MSI");
+    }
     printf("apple-dart-runtime: bounded T8110 mapping passed\n");
     return 0;
 }

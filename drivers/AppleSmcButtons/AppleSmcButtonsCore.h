@@ -66,7 +66,8 @@
 /* "bHLD" u32: bit 0 == power button currently held down. */
 #define NTASI_SMCBTN_KEY_POWER  { 'b', 'H', 'L', 'D' }
 #define NTASI_SMCBTN_KEY_POWER_SIZE 4u
-/* "MSLD" u8: 1 == lid open, 0 == lid closed. */
+/* "MSLD" u8: non-zero == lid closed, 0 == lid open (macsmc-input.c reports it
+ * straight as SW_LID, where 1 means closed). */
 #define NTASI_SMCBTN_KEY_LID    { 'M', 'S', 'L', 'D' }
 #define NTASI_SMCBTN_KEY_LID_SIZE 1u
 
@@ -150,5 +151,136 @@ static inline void ntasi_smcbtn_edge_init(struct ntasi_smcbtn_edge *e)
  */
 enum ntasi_smcbtn_action ntasi_smcbtn_edge_update(struct ntasi_smcbtn_edge *e,
                                                   bool down);
+
+/* -- the press that woke the SoC ------------------------------------------ */
+
+/*
+ * A press can end a SoC sleep (../../include/AppleSocSleepGate.h, 28).  Aura takes the SMC's
+ * notice of it and says afterwards that the button woke the SoC.  What can go wrong:
+ *  1. The key is up again before the first read of bHLD: nothing here ever sees the press.  So
+ *     the display comes on from Aura's word, not from an edge.
+ *  2. The key is still down then: its release reads as a short press, and Windows goes straight
+ *     back to sleep.  The rest of that press is swallowed until bHLD reads up once.
+ *  3. The press began before the sleep and is half known: the caller forgets it as it arms this.
+ *  4. The key is up already: nothing is left to swallow, and the next press is the user's own.
+ *  5. The SMC does not answer the first read: the swallowing waits for the first one it answers.
+ */
+struct ntasi_smcbtn_wake {
+    bool swallow;
+};
+
+/* Aura said that the button woke the SoC. */
+static inline void ntasi_smcbtn_wake_arm(struct ntasi_smcbtn_wake *w)
+{
+    w->swallow = true;
+}
+
+/* One bHLD read: what the press state machine may see of it. */
+static inline bool ntasi_smcbtn_wake_filter(struct ntasi_smcbtn_wake *w, bool down)
+{
+    if (!w->swallow)
+        return down;
+    if (!down)
+        w->swallow = false;
+    return false;
+}
+
+/* -- lid switch for Windows (GUID_DEVICE_LID) ----------------------------- */
+
+/*
+ * Windows' lid protocol (poclass.h): IOCTL_GET_SYS_BUTTON_CAPS answers
+ * SYS_BUTTON_LID, every IOCTL_GET_SYS_BUTTON_EVENT completes with
+ * SYS_BUTTON_LID plus the state bits below, and IOCTL_QUERY_LID answers a
+ * BOOLEAN (TRUE = open).  The values are restated here so this file stays
+ * free of WDK headers; AppleSmcButtons.c checks them against poclass.h.
+ */
+#define NTASI_SMCBTN_SYS_BUTTON_LID         0x00000004u
+#define NTASI_SMCBTN_SYS_BUTTON_LID_OPEN    0x00010000u
+#define NTASI_SMCBTN_SYS_BUTTON_LID_CLOSED  0x00020000u
+#define NTASI_SMCBTN_SYS_BUTTON_LID_INITIAL 0x00040000u
+#define NTASI_SMCBTN_SYS_BUTTON_LID_CHANGED 0x00080000u
+
+/* Consecutive closed MSLD reads before Windows hears "closed". */
+#define NTASI_SMCBTN_LID_CLOSED_READS 2u
+
+/*
+ * What Windows has been told about the lid.  A close makes Windows sleep, so a
+ * wrong reading must fail towards "open":
+ *  - nothing is reported closed until MSLD has read open at least once in this
+ *    boot (a machine that starts with the lid shut, or a sensor whose polarity
+ *    is wrong, never sleeps on its own);
+ *  - a close needs NTASI_SMCBTN_LID_CLOSED_READS reads in a row;
+ *  - until the first report, IOCTL_QUERY_LID answers open.
+ */
+struct ntasi_smcbtn_lid {
+    bool seen_open;
+    bool reported;
+    bool reported_closed;
+    uint32_t closed_reads;
+};
+
+void ntasi_smcbtn_lid_init(struct ntasi_smcbtn_lid *l);
+
+/*
+ * Feed one MSLD read (true = closed).  Returns the event word to hand Windows,
+ * or 0 when there is nothing new to report.
+ */
+uint32_t ntasi_smcbtn_lid_update(struct ntasi_smcbtn_lid *l, bool closed);
+
+/* The answer for IOCTL_QUERY_LID: true = open. */
+bool ntasi_smcbtn_lid_reported_open(const struct ntasi_smcbtn_lid *l);
+
+/* -- SMC key presence probing & standby settle policy --------------------- */
+
+/*
+ * Presence state for an optional SMC key ("bHLD" or "MSLD"), learned via
+ * GET_KEY_INFO once per SMC link lifetime:
+ *   - UNKNOWN: not yet probed, or previous probes hit transient errors;
+ *   - PRESENT: GET_KEY_INFO succeeded with a valid width;
+ *   - ABSENT:  SMC answered GET_KEY_INFO with genuine key-not-found (e.g.
+ *              MSLD on all desktop/iMac SKUs, or bHLD on a desktop without it).
+ */
+enum ntasi_smcbtn_key_probe {
+    NTASI_SMCBTN_KEY_UNKNOWN = 0,
+    NTASI_SMCBTN_KEY_PRESENT,
+    NTASI_SMCBTN_KEY_ABSENT,
+};
+
+enum ntasi_smcbtn_probe_outcome {
+    NTASI_SMCBTN_PROBE_OK = 0,
+    NTASI_SMCBTN_PROBE_NOT_FOUND,
+    NTASI_SMCBTN_PROBE_TRANSIENT_ERR,
+    NTASI_SMCBTN_PROBE_BAD_WIDTH,
+};
+
+/*
+ * Update key presence state from one GET_KEY_INFO outcome.  Transient
+ * transport errors and invalid widths never poison UNKNOWN -> ABSENT, and an
+ * already-PRESENT key is never downgraded to ABSENT.
+ */
+void ntasi_smcbtn_key_probe_update(enum ntasi_smcbtn_key_probe *state,
+                                   enum ntasi_smcbtn_probe_outcome outcome);
+
+/*
+ * Whether a bHLD poll result should tear down and reopen the SMC link.
+ * Genuine key absence keeps the link open instead of thrashing every 60 ms.
+ */
+bool ntasi_smcbtn_link_should_close(enum ntasi_smcbtn_key_probe power_state,
+                                    bool power_call_ok);
+
+/*
+ * Whether the lid half of a poll pass is settled for standby SoC sleep.
+ * When MSLD is genuinely absent (desktops/iMacs), lid is settled so the 250 ms
+ * timer does not block Aura SoC sleep forever.
+ */
+bool ntasi_smcbtn_lid_settled(enum ntasi_smcbtn_key_probe lid_state,
+                              bool lid_read_ok);
+
+/* Whether the entire poll pass left no pending work for standby SoC sleep. */
+bool ntasi_smcbtn_poll_settled(bool lid_settled,
+                               bool press_active,
+                               bool wake_swallow,
+                               bool release_pending,
+                               bool keys_asserted);
 
 #endif /* NTASI_APPLE_SMC_BUTTONS_CORE_H */

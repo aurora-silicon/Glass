@@ -1,0 +1,4 @@
+LIBRARY AuroraCameraMft
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE

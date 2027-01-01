@@ -18,9 +18,20 @@ enum ntasi_apple_nvme_scsi_action {
     NTASI_APPLE_NVME_SCSI_COMPLETE_NOOP,
 };
 
+#define NTASI_APPLE_NVME_MAX_LBA_RANGES 8u
+
+struct ntasi_apple_nvme_lba_range {
+    uint64_t first_lba;
+    uint64_t last_lba; /* inclusive */
+};
+
 struct ntasi_apple_nvme_scsi_policy {
     bool read_only;
     bool read_only_required;
+    uint32_t write_range_count;
+    struct ntasi_apple_nvme_lba_range write_ranges[NTASI_APPLE_NVME_MAX_LBA_RANGES];
+    uint32_t read_range_count;
+    struct ntasi_apple_nvme_lba_range read_ranges[NTASI_APPLE_NVME_MAX_LBA_RANGES];
 };
 
 int ntasi_apple_nvme_scsi_policy_init(
@@ -28,9 +39,29 @@ int ntasi_apple_nvme_scsi_policy_init(
     const char *arguments,
     bool require_read_only);
 
+/* Apply one optional hiber_ranges=first-last token to a private copy of
+ * the live policy. Never call on a live adapter or on the crash path. */
+bool ntasi_apple_nvme_scsi_policy_hiber_ranges(
+    struct ntasi_apple_nvme_scsi_policy *policy,
+    const char *arguments);
+
+/* "qd=N" (1..max_depth) in DriverParameter.  Returns 0 when it is absent,
+ * malformed, out of range or repeated, so that a typo falls back to the
+ * hardware default instead of an unintended depth. */
+uint32_t ntasi_apple_nvme_queue_depth_argument(
+    const char *arguments,
+    uint32_t max_depth);
+
 enum ntasi_apple_nvme_scsi_action ntasi_apple_nvme_scsi_policy_action(
     const struct ntasi_apple_nvme_scsi_policy *policy,
     uint8_t opcode);
+
+bool ntasi_apple_nvme_scsi_policy_io_allowed(
+    const struct ntasi_apple_nvme_scsi_policy *policy,
+    bool is_write,
+    uint64_t lba,
+    uint32_t block_count,
+    uint64_t total_blocks);
 
 uint8_t ntasi_apple_nvme_scsi_device_specific(
     const struct ntasi_apple_nvme_scsi_policy *policy);

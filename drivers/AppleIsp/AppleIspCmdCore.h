@@ -87,6 +87,8 @@ uint32_t ntasi_isp_cisp_opcode_get(uint64_t encoded);
 #define NTASI_ISP_CMD_CH_OUTPUT_CONFIG_SET         0x0b01u
 #define NTASI_ISP_CMD_CH_OUTPUT_CONFIG_SCL1_SET    0x0b09u
 #define NTASI_ISP_CMD_CH_PREVIEW_STREAM_SET        0x0b0du
+#define NTASI_ISP_CMD_IPC_ENDPOINT_SET2            0x300cu
+#define NTASI_ISP_CMD_IPC_ENDPOINT_UNSET2          0x300du
 #define NTASI_ISP_CMD_SET_DSID_CLR_REG_BASE        0x3205u
 #define NTASI_ISP_CMD_APPLE_CH_AE_METERING_MODE_SET 0x8206u
 #define NTASI_ISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET 0x820eu
@@ -247,6 +249,50 @@ size_t ntasi_isp_cmd_apple_ch_motion_history_start(uint8_t *buf, size_t len,
                                                    uint32_t chan);
 size_t ntasi_isp_cmd_apple_ch_temporal_filter_enable(uint8_t *buf, size_t len,
                                                      uint32_t chan);
+#define NTASI_ISP_CMD_CH_SHARPNESS_SET             0x0a09u
+#define NTASI_ISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET 0xc11fu
+
+#define NTASI_ISP_CMD_SIZE_IPC_ENDPOINT_SET2       0x30u
+#define NTASI_ISP_CMD_SIZE_MLVNR_MODE_CONFIG_SET   0x24u
+#define NTASI_ISP_CMD_SIZE_SHARPNESS_SET           0x14u
+#define NTASI_ISP_CMD_SIZE_CAMERA_CONFIG_H17       0x120u
+
+#define NTASI_ISP_MLVNR_SHARPNESS                  0xc0u
+#define NTASI_ISP_DEFAULT_SHARPNESS                0x80u
+
+size_t ntasi_isp_cmd_ipc_endpoint_set2(uint8_t *buf, size_t len, bool set,
+                                       uint64_t read_ring, uint64_t write_ring,
+                                       uint32_t ring_size, uint64_t doorbell,
+                                       uint32_t doorbell_value);
+
+size_t ntasi_isp_cmd_ch_camera_config_get_h17(uint8_t *buf, size_t len,
+                                              uint32_t chan, uint32_t preset);
+
+struct ntasi_isp_camera_config_result;
+
+bool ntasi_isp_cmd_ch_camera_config_decode_h17(
+    const uint8_t *buf, size_t len, uint32_t expected_chan,
+    uint32_t expected_preset, struct ntasi_isp_camera_config_result *out);
+
+bool ntasi_isp_mlvnr_scale_crop(uint32_t base_w, uint32_t base_h,
+                                uint32_t mlvnr_w, uint32_t mlvnr_h,
+                                uint32_t crop_x, uint32_t crop_y,
+                                uint32_t crop_w, uint32_t crop_h,
+                                uint32_t *out_x, uint32_t *out_y,
+                                uint32_t *out_w, uint32_t *out_h);
+
+bool ntasi_isp_crop_fit_circle(uint32_t in_w, uint32_t in_h, uint32_t circle_permille,
+                               uint32_t *crop_x, uint32_t *crop_y,
+                               uint32_t *crop_w, uint32_t *crop_h);
+
+size_t ntasi_isp_cmd_apple_ch_mlvnr_mode_config_set(uint8_t *buf, size_t len,
+                                                    uint32_t chan, uint32_t mode,
+                                                    uint32_t enter_gain,
+                                                    uint32_t exit_gain,
+                                                    uint32_t fps,
+                                                    uint32_t ramp_frames);
+size_t ntasi_isp_cmd_ch_sharpness_set(uint8_t *buf, size_t len, uint32_t chan,
+                                      uint32_t strength);
 
 /* -- read-back encoders and their decoders ------------------------------- */
 
@@ -341,6 +387,13 @@ void ntasi_isp_cisp_request(struct ntasi_isp_message *req, uint64_t cmd_iova,
 
 /* Timeout the reference uses for a command round trip. */
 #define NTASI_ISP_CISP_TIMEOUT_MS 3000u
+/*
+ * CH_START is answered only after the firmware has started its whole pipeline,
+ * and while it does that it asks the host for dozens of buffers.  The time
+ * above counts from the last buffer it got; this is the limit for the whole
+ * command.
+ */
+#define NTASI_ISP_CH_START_LIMIT_MS 15000u
 /* And for a buffer submission (isp-v4l2.c:22). */
 #define NTASI_ISP_BUFFER_TIMEOUT_MS 1500u
 

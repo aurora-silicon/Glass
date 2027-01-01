@@ -144,6 +144,9 @@ TestFirmwareRamWindowFitsBar2(void)
      * which is why the measurement mattered. */
     CHECK(0x200000u < ramBase + ramSize,
           "a 2 MiB BAR2 would not have held the RAM window");
+    CHECK(0x740000u + 0x1f9000u == 0x939000u &&
+              APPLE_BCM_WIFI_PHYSICAL_BAR2_MEASURED_SIZE >= 0x939000u,
+          "the 4387 RAM window ends at 0x939000 inside the 16 MiB BAR2");
 }
 
 /*
@@ -181,6 +184,24 @@ TestChipIdDecode(void)
     CHECK(AppleBcmWifiWifiRevisionLetter(0x10034388u, &letter) == 1 &&
               letter == 'B',
           "revision 3 decodes as BCM4388 B0");
+
+    letter = 0;
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x10044387u, &letter) == 1 &&
+              letter == 'C',
+          "BCM4387 revision 4 decodes as C0");
+    letter = 0;
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x10034387u, &letter) == 1 &&
+              letter == 'B',
+          "BCM4387 revision 3 decodes as B0");
+
+    CHECK(AppleBcmWifiRamBaseForChip(0x10044387u) == 0x740000u &&
+              AppleBcmWifiRamSizePriorForChip(0x10044387u) == 0x1f9000u,
+          "BCM4387 RAM geometry prior is 0x740000/0x1f9000");
+    CHECK(AppleBcmWifiRamBaseForChip(0x10044388u) == 0x200000u &&
+              AppleBcmWifiRamSizePriorForChip(0x10044388u) == 0x2e0000u,
+          "BCM4388 RAM geometry prior is 0x200000/0x2e0000");
+    CHECK(AppleBcmWifiRamBaseForChip(0x10044300u) == 0u,
+          "an unsupported chip has no RAM geometry");
 }
 
 static void
@@ -405,6 +426,38 @@ TestPollDrainArbitration(void)
     CHECK(AppleBcmWifiPollShouldDrain(1, 1, 1) == 1,
           "a live, ready, uncontended ring is always drainable regardless of "
           "interrupt history");
+}
+
+/*
+ * FAILURE-MODES-WINDOW-LOCK W8: which words read from the
+ * device-to-host mailbox may be acted on.
+ */
+static void
+TestMailboxWordIsValid(void)
+{
+    /* The seven words recorded on J316c, all console text.
+     * Bit 28 is set in four, which the driver took for a firmware halt. The
+     * last two are made up: one unknown bit with and without the halt bit. */
+    static const uint32_t text[] = {0x61636f6cu, 0x21657361u, 0x312d2036u,
+                                    0x0d323132u, 0x72657020u, 0x70206572u,
+                                    0x30203020u, 0x10000008u, 0x80000000u};
+    uint32_t bits;
+    size_t i;
+
+    CHECK(AppleBcmWifiMailboxWordIsValid(0u) == 0, "0 is no word at all");
+    CHECK(AppleBcmWifiMailboxWordIsValid(0x10000000u) == 1,
+          "a real halt still counts");
+    for (bits = 1u; bits < 8u; bits++) {
+        CHECK(AppleBcmWifiMailboxWordIsValid(bits) == 1,
+              "every mix of the known sleep bits counts");
+        CHECK(AppleBcmWifiMailboxWordIsValid(bits | 0x10000000u) == 1,
+              "a halt together with known bits counts");
+    }
+    for (i = 0; i < sizeof(text) / sizeof(text[0]); i++)
+        CHECK(AppleBcmWifiMailboxWordIsValid(text[i]) == 0,
+              "a word with any unknown bit is not acted on");
+    CHECK(AppleBcmWifiMailboxWordIsValid(0xffffffffu) == 1,
+          "all ones means the device is gone and is passed on");
 }
 
 /*
@@ -793,6 +846,7 @@ main(void)
     TestRingLayout();
     TestFlowRingIdStart();
     TestPollDrainArbitration();
+    TestMailboxWordIsValid();
     TestSizingQuirkPrecondition();
     TestTxFramePlan();
     TestD0ExitPlan();

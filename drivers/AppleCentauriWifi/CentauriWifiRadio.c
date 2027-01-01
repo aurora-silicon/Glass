@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #define CEN_FILE_ID 2
 #include "CentauriWifi.h"
+#include <bcrypt.h>
 
-/* These locations are inside the function-owned 16-MiB DMA window. The
- * interval [8 MiB,13 MiB) belongs exclusively to firmware scratch memory. */
+/* These locations are inside the function-owned DMA window: 16 MiB, or 32 MiB
+ * with W->Large. The interval [8 MiB,13 MiB) belongs exclusively to firmware
+ * scratch memory. */
 static const USHORT ControlSlots[5] = {0, 64, 192, 96, 192};
 static const ULONG ControlBuffers[5] = {0, 0x600000, 0x640000, 0x6c0000, 0x700000};
 C_ASSERT(WIFI_TX_DATA >= 0x800000 + 0x500000);
@@ -13,7 +15,15 @@ C_ASSERT(WIFI_RX_DATA + (WIFI_RX_SLOTS - 1u) * 4096u <= 0x1000000u);
 C_ASSERT(WIFI_CR207 + WIFI_RX_SLOTS * 32u <= 0x400000u);
 C_ASSERT(WIFI_TR24 + WIFI_EAPOL_SLOTS * 32u <= WIFI_TR12);
 C_ASSERT(WIFI_TR12 + WIFI_RX_SLOTS * 16u <= WIFI_TR25);
-C_ASSERT(WIFI_TR25 + WIFI_TX_SLOTS * 32u <= 0x600000u);
+C_ASSERT(WIFI_TR25 + WIFI_TX_SLOTS * 32u <= WIFI_TR31);
+C_ASSERT(WIFI_TR31 + WIFI_TR31_SLOTS * 32u <= 0x600000u);
+C_ASSERT(WIFI_CR207 + WIFI_RX_SLOTS_LARGE * 32u <= WIFI_CR210);
+C_ASSERT(WIFI_CR210 + WIFI_RX_SLOTS_LARGE * 32u <= WIFI_CR194);
+C_ASSERT(WIFI_CR194 + WIFI_AWDL_SLOTS * 32u <= WIFI_CR195);
+C_ASSERT(WIFI_CR195 + WIFI_AWDL_SLOTS * 32u <= 0x400000u);
+C_ASSERT(WIFI_TR12 + WIFI_RX_SLOTS_LARGE * 32u <= WIFI_TR25);
+C_ASSERT(WIFI_RX_DATA_LARGE >= WIFI_RX_DATA + (WIFI_RX_SLOTS - 1u) * 4096u);
+C_ASSERT(WIFI_RX_DATA_LARGE + (WIFI_RX_SLOTS_LARGE - 1u) * 4096u <= WIFI_WINDOW_LARGE);
 
 static ULONG ControlTr(ULONG Ring) { return 0x400000 + (Ring - 1) * 0x20000; }
 static VOID WifiPostControl(WIFI_DEVICE *W, USHORT Ring, USHORT Slot) {
@@ -41,6 +51,7 @@ static NTSTATUS WifiControlPair(WIFI_DEVICE *W, USHORT Id) {
 static NTSTATUS WifiDataRing(WIFI_DEVICE *W, BOOLEAN Transfer, USHORT Id,
     USHORT Vector, ULONG Offset, USHORT Slots, USHORT Completion, USHORT Doorbell, USHORT Irq) {
     UCHAR m[0x34 + 10] = {0};
+    BOOLEAN awdl = !Transfer && (Id == 18 || Id == 78 || Id == 79);
     ULONG i1 = Transfer ? 1 : 0, i2 = Transfer ? 3 : 2;
     if (W->Bus.Window.Va && Offset + (ULONG)Slots * 32 <= W->Bus.Window.Length) {
         RtlZeroMemory(W->Bus.Window.Va + Offset, Slots * 32);
@@ -60,10 +71,14 @@ static NTSTATUS WifiDataRing(WIFI_DEVICE *W, BOOLEAN Transfer, USHORT Id,
         CenPut16(m + 0x1a, Completion); CenPut16(m + 0x1c, Doorbell);
         CenPut16(m + 0x1e, Id == 12 ? 0x220 : 0);
         CenPut32(m + 0x20, 16); CenPut16(m + 0x24, Irq);
+        if (Id == 31) { /* clientdata: version 0, interface, priority, kind; any peer */
+            m[0x34 + 1] = WIFI_IF_AWDL; m[0x34 + 2] = 6; m[0x34 + 3] = 3; RtlFillMemory(m + 0x34 + 4, 6, 0xff);
+        }
     } else {
         CenPut16(m + 0x10, Slots); CenPut16(m + 0x12, Completion);
-        CenPut16(m + 0x14, Doorbell); CenPut32(m + 0x18, 1);
+        CenPut16(m + 0x14, Doorbell); CenPut32(m + 0x18, awdl ? 0 : 1);
         CenPut16(m + 0x1c, Irq);
+        if (awdl) m[0x2c + 1] = WIFI_IF_AWDL; /* clientdata: version 0, then the interface */
     }
     /* Ten-byte WLAN clientdata extension is mandatory even when all zero.
      * Normal TR25 uses this neutral configuration, not the broadcast probe. */
@@ -72,7 +87,7 @@ static NTSTATUS WifiDataRing(WIFI_DEVICE *W, BOOLEAN Transfer, USHORT Id,
 VOID WifiDataPostRxSlot(WIFI_DEVICE *W, USHORT Slot, USHORT Cookie) {
     UCHAR *d = W->Bus.Window.Va + WIFI_TR12 + Slot * 16;
     RtlZeroMemory(d, 16); CenPut32(d, 1u | (4096u << 8));
-    CenPut64(d + 4, W->Bus.Window.DeviceAddress + WIFI_RX_DATA + (ULONG)(Cookie - 1u) * 4096u);
+    CenPut64(d + 4, W->Bus.Window.DeviceAddress + WifiRxData(W) + (ULONG)(Cookie - 1u) * 4096u);
     CenPut16(d + 12, Cookie);
 }
 /* Settle newly opened ring while servicing pollers to avoid starvation. */
@@ -85,20 +100,44 @@ static NTSTATUS WifiRingSettle(WIFI_DEVICE *W) {
     }
     return CenHealthy(&W->Bus) ? STATUS_SUCCESS : W->Bus.LastError;
 }
+static NTSTATUS WifiAwdlAsk(WIFI_DEVICE *W);
 static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
-    USHORT i; NTSTATUS s;
+    USHORT i, slots; NTSTATUS s;
+    /* The layout is fixed for this start. Without the larger window there is no
+     * room for the second interface, and the station starts as it always did. */
+    W->Large = (W->Tune.Awdl || W->Tune.RxLarge) && W->Bus.Window.Length >= WIFI_WINDOW_LARGE;
+    W->RxFillMost = W->RxFillHalf = W->RxFillFull = 0;
+    W->AwdlRings = FALSE; W->AwdlAnswer = WifiAwdlNotAsked; W->AwdlPeers = 0;
+    W->AwdlState = WifiAwdlOff; W->AwdlTr31Open = FALSE;
+    slots = (USHORT)WifiRxSlots(W);
     W->StartStep = 41; s = WifiDataRing(W, FALSE, 76, 192, WIFI_CR192, 2048, 0xffff, 18, 3);
     if (NT_SUCCESS(s)) s = WifiRingSettle(W);
     if (NT_SUCCESS(s)) { W->StartStep = 42; s = WifiDataRing(W, TRUE, 24, 24, WIFI_TR24, WIFI_EAPOL_SLOTS, 76, 18, 3); }
     if (NT_SUCCESS(s)) s = WifiRingSettle(W);
-    if (NT_SUCCESS(s)) { W->StartStep = 43; s = WifiDataRing(W, FALSE, 15, 207, WIFI_CR207, WIFI_RX_SLOTS, 12, 11, 8); }
+    if (NT_SUCCESS(s)) { W->StartStep = 43; s = WifiDataRing(W, FALSE, 15, 207, WIFI_CR207, slots, 12, 11, 8); }
     if (NT_SUCCESS(s)) s = WifiRingSettle(W);
-    if (NT_SUCCESS(s)) { W->StartStep = 44; s = WifiDataRing(W, TRUE, 12, 12, WIFI_TR12, WIFI_RX_SLOTS, 12, 11, 8); }
+    if (NT_SUCCESS(s)) { W->StartStep = 44; s = WifiDataRing(W, TRUE, 12, 12, WIFI_TR12, slots, 12, 11, 8); }
     if (NT_SUCCESS(s)) s = WifiRingSettle(W);
     if (!NT_SUCCESS(s)) return s;
-    for (i = 0; i < WIFI_RX_SLOTS - 1u; ++i) WifiDataPostRxSlot(W, i, (USHORT)(i + 1u));
-    CenPublish(&W->Bus, 3, 12, (USHORT)(WIFI_RX_SLOTS - 1u)); CenDoorbell(&W->Bus, 0x1050, 1);
+    for (i = 0; i < slots - 1u; ++i) WifiDataPostRxSlot(W, i, (USHORT)(i + 1u));
+    CenPublish(&W->Bus, 3, 12, (USHORT)(slots - 1u)); CenDoorbell(&W->Bus, 0x1050, 1);
     CenDelay(100);
+    if (W->Large && W->Tune.Awdl) {
+        W->StartStep = 48; s = WifiAwdlAsk(W);
+        if (!NT_SUCCESS(s)) return s;
+    }
+    if (W->AwdlPeers) {
+        /* 18: frames of the second interface, in buffers of TR12. 78: its
+         * transmit completions. 79: other events. */
+        W->StartStep = 45; s = WifiDataRing(W, FALSE, 18, 210, WIFI_CR210, slots, 12, 11, 8);
+        if (NT_SUCCESS(s)) s = WifiRingSettle(W);
+        if (NT_SUCCESS(s)) { W->StartStep = 46; s = WifiDataRing(W, FALSE, 78, 194, WIFI_CR194, WIFI_AWDL_SLOTS, 0xffff, 18, 4); }
+        if (NT_SUCCESS(s)) s = WifiRingSettle(W);
+        if (NT_SUCCESS(s)) { W->StartStep = 47; s = WifiDataRing(W, FALSE, 79, 195, WIFI_CR195, WIFI_AWDL_SLOTS, 0xffff, 18, 7); }
+        if (NT_SUCCESS(s)) s = WifiRingSettle(W);
+        if (!NT_SUCCESS(s)) return s;
+        W->AwdlRings = TRUE;
+    }
     /* One read-only AciGetPrivacyConfig, so the first hardware boot reports
      * whether this firmware answers 0x31 or 0x70031. It changes no state. A
      * refused or unanswered probe does not fail the start; only a session
@@ -109,11 +148,60 @@ static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
     W->DataReady = TRUE; return STATUS_SUCCESS;
 }
 
+/* WIFI_TUNE.FirmwareHandshake: WiFiCx 1.0 has no way to say "the driver does
+ * WPA3", so a CCMP network that Windows could not join as WPA2-Personal, but the
+ * firmware can, is shown to Windows as WPA2-Personal. Rewrites the RSN element
+ * of a validated beacon in place; the new body is never longer than the old one
+ * and everything behind it moves up. Returns the new frame size. The driver's
+ * own CEN_WIFI_BSS keeps what the network really offers. */
+static ULONG WifiPresentPsk(UCHAR *Frame, ULONG Size) {
+    static const UCHAR body[20] = {1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+    ULONG pos, old, size;
+    for (pos = 36; pos + 2 <= Size; pos += Frame[pos + 1] + 2u) {
+        old = Frame[pos + 1];
+        if (old > Size - pos - 2u) break;
+        if (Frame[pos] != 48 || old < 18u) continue;
+        size = old < sizeof(body) ? 18u : (ULONG)sizeof(body);
+        RtlCopyMemory(Frame + pos + 2, body, size);
+        RtlMoveMemory(Frame + pos + 2 + size, Frame + pos + 2 + old, Size - pos - 2u - old);
+        Frame[pos + 1] = (UCHAR)size;
+        Size -= old - size;
+    }
+    return Size;
+}
+
+static BOOLEAN WifiNameIn(const CEN_SCAN_SSID *Names, ULONG Count, const UCHAR *Ssid, UCHAR Length) {
+    ULONG i;
+    for (i = 0; i < Count; ++i)
+        if (Names[i].Length == Length && RtlCompareMemory(Names[i].Ssid, Ssid, Length) == Length) return TRUE;
+    return FALSE;
+}
+static VOID WifiNameSet(CEN_SCAN_SSID *Name, const CEN_WIFI_BSS *B) {
+    Name->Length = B->SsidLength; RtlCopyMemory(Name->Ssid, B->Ssid, B->SsidLength);
+}
+BOOLEAN WifiSaeOnlyBss(const CEN_WIFI_BSS *B) {
+    return !B->Wpa2Ccmp && (B->Flags & (CEN_BSS_AKM_SAE | CEN_BSS_AKM_PSK256)) == CEN_BSS_AKM_SAE;
+}
+BOOLEAN WifiSaeOnlyName(const WIFI_DEVICE *W, const UCHAR *Ssid, UCHAR Length) {
+    ULONG i;
+    if (WifiNameIn(W->SaeJoined, min(W->SaeJoinedCount, CEN_SAE_JOINED_LIMIT), Ssid, Length) ||
+        WifiNameIn(W->SaeOnly, W->SaeOnlyCount, Ssid, Length)) return TRUE;
+    /* With SaeOnly full, at least as long as the last beacons are remembered. */
+    for (i = 0; i < W->KnownCount; ++i)
+        if (WifiSaeOnlyBss(&W->Known[i]) && W->Known[i].SsidLength == Length &&
+            RtlCompareMemory(W->Known[i].Ssid, Ssid, Length) == Length) return TRUE;
+    return FALSE;
+}
+VOID WifiSaeOnlyJoined(WIFI_DEVICE *W, const CEN_WIFI_BSS *B) {
+    if (WifiNameIn(W->SaeJoined, min(W->SaeJoinedCount, CEN_SAE_JOINED_LIMIT), B->Ssid, B->SsidLength)) return;
+    WifiNameSet(&W->SaeJoined[W->SaeJoinedCount++ % CEN_SAE_JOINED_LIMIT], B);
+}
+
 /* Parse only bounded beacon IEs, never the vendor frame-length field that
  * includes a stripped FCS on the measured firmware. */
 static VOID WifiBeacon(WIFI_DEVICE *W, const UCHAR *Payload, ULONG Size) {
     CEN_WIFI_BSS bss; const UCHAR *frame, *ie; ULONG frameSize, pos, i;
-    BOOLEAN psk = FALSE, ccmp = FALSE;
+    BOOLEAN psk = FALSE, ccmp = FALSE, rsn = FALSE, wpa = FALSE, named = FALSE;
     UCHAR akm = 0, phy = 0;
     CEN_SCAN_BSS *record; LARGE_INTEGER now;
     if (!WifiScanActive(W)) return;
@@ -126,8 +214,11 @@ static VOID WifiBeacon(WIFI_DEVICE *W, const UCHAR *Payload, ULONG Size) {
     for (pos = 36; pos + 2 <= frameSize;) {
         ULONG size = frame[pos + 1]; ie = frame + pos + 2;
         if (size > frameSize - pos - 2) goto invalid;
+        if (frame[pos] == 48) rsn = TRUE;
+        if (frame[pos] == 221 && size >= 4 && CenGet32(ie) == 0x01f25000u) wpa = TRUE;
         if (frame[pos] == 0 && size <= 32) {
             bss.SsidLength = (UCHAR)size; RtlCopyMemory(bss.Ssid, ie, size);
+            for (i = 0; i < size; ++i) if (ie[i]) named = TRUE;
         } else if ((frame[pos] == 3 || frame[pos] == 61) && size) bss.Channel = ie[0];
         else if (frame[pos] == 45) phy |= CEN_BSS_PHY_HT;
         else if (frame[pos] == 191) phy |= CEN_BSS_PHY_VHT;
@@ -163,8 +254,19 @@ next:
     /* VHT elements in a 2.4 GHz beacon are vendor extensions, not 11ac. */
     if (!bss.Band) phy &= (UCHAR)~CEN_BSS_PHY_VHT;
     bss.Flags = (UCHAR)((ccmp ? akm : 0u) | phy);
+    /* Open only when nothing in the frame asks for protection: a WEP network
+     * has the Privacy bit and neither element. */
+    if (!(CenGet16(frame + 34) & 0x10u) && !rsn && !wpa) bss.Flags |= CEN_BSS_OPEN;
+    /* Before the scan table, which may be full. */
+    if (W->Tune.FirmwareHandshake && named && WifiSaeOnlyBss(&bss) && W->SaeOnlyCount < CEN_SAE_ONLY_LIMIT &&
+        !WifiNameIn(W->SaeOnly, W->SaeOnlyCount, bss.Ssid, bss.SsidLength))
+        WifiNameSet(&W->SaeOnly[W->SaeOnlyCount++], &bss);
     for (i = 0; i < W->Scan.Count; ++i)
         if (RtlCompareMemory(W->Scan.Entries[i].Bssid, bss.Bssid, 6) == 6) break;
+    /* A hidden network names itself only in the probe response. Its next
+     * beacon must not take that name away again within the same scan. */
+    if (i < W->Scan.Count && !named && W->ScanState.Entries[i].ProbeResponse &&
+        W->Scan.Entries[i].SsidLength && W->Scan.Entries[i].Ssid[0]) return;
     if (i == CEN_BSS_LIMIT) { ++W->ScanState.DroppedEntries; return; }
     W->Scan.Entries[i] = bss; if (i == W->Scan.Count) ++W->Scan.Count;
     record = &W->ScanState.Entries[i]; record->Bss = bss;
@@ -174,10 +276,16 @@ next:
     record->FrameLength = frameSize;
     record->ProbeResponse = (CenGet16(frame) & 0xff) == 0x50;
     RtlCopyMemory(record->Frame, frame, frameSize);
+    if (W->Tune.FirmwareHandshake &&
+        (bss.Wpa2Ccmp ? (bss.RsnCapabilities & 0x40u) != 0
+                      : (bss.Flags & (CEN_BSS_AKM_SAE | CEN_BSS_AKM_PSK256)) != 0))
+        record->FrameLength = WifiPresentPsk(record->Frame, frameSize);
     for (i = 0; i < W->KnownCount; ++i)
         if (RtlCompareMemory(W->Known[i].Bssid, bss.Bssid, 6) == 6) break;
     if (i == CEN_BSS_LIMIT) i = W->ScanState.Revision % CEN_BSS_LIMIT;
     else if (i == W->KnownCount) ++W->KnownCount;
+    if (i < W->KnownCount && !named && W->Known[i].SsidLength && W->Known[i].Ssid[0] &&
+        RtlCompareMemory(W->Known[i].Bssid, bss.Bssid, 6) == 6) return;
     W->Known[i] = bss;
     return;
 invalid:
@@ -201,6 +309,38 @@ static VOID WifiPortAssociated(WIFI_DEVICE *W) {
     InterlockedExchange(&W->RxHold, 1);
     InterlockedExchange(&W->Port, CenPortEapolOnly);
 }
+/* The action frame of this protocol At bytes into Payload, or NULL. */
+static const UCHAR *WifiAwdlAction(const UCHAR *Payload, ULONG Size, ULONG At) {
+    static const UCHAR marks[5] = {0x7f, 0x00, 0x17, 0xf2, 0x08};
+    static const UCHAR none[6] = {0};
+    const UCHAR *f;
+    if (At > Size || Size - At < WIFI_AWDL_ACTION) return NULL;
+    f = Payload + At;
+    if ((f[0] & 0xfcu) != 0xd0u || !RtlEqualMemory(f + 24, marks, sizeof(marks))) return NULL;
+    return (f[10] & 1u) || RtlEqualMemory(f + 10, none, 6) ? NULL : f;
+}
+/* A management frame of the second interface, only counted: this Mac's own come
+ * back too, and whoever reads them must drop those first. Payload starts with a
+ * header that names its length in bytes 2 and 3; 96 bytes when that leads nowhere.
+ * Noted without the address: size, kind << 16, and << 24: 1 readable, 2 from the
+ * interface's address, 4 from the station's, 8 not where the header says. The kind
+ * of an unreadable one is the first byte behind the header, 0xff without one. */
+static VOID WifiAwdlFrame(WIFI_DEVICE *W, const UCHAR *Payload, ULONG Size) {
+    ULONG at = Size >= 4 ? CenGet16(Payload + 2) : Size, flags = 0, kind, foreign = 0;
+    const UCHAR *f = WifiAwdlAction(Payload, Size, at);
+    kind = at < Size ? Payload[at] : 0xffu;
+    if (!f && (f = WifiAwdlAction(Payload, Size, WIFI_AWDL_HEADER)) != NULL) flags = 8;
+    ++W->AwdlFrames;
+    if (f) {
+        kind = f[30]; flags |= 1;
+        if (RtlEqualMemory(f + 10, W->Awdl.Address, 6)) flags |= 2;
+        if (RtlEqualMemory(f + 10, W->Address, 6)) flags |= 4;
+        if (flags & 6) ++W->AwdlOwn;
+        else { ++W->AwdlForeign; foreign = 1; }
+    }
+    if (W->AwdlNoted[foreign] < WIFI_AWDL_NOTES)
+        W->AwdlNotes[foreign][W->AwdlNoted[foreign]++] = Size | (kind << 16) | (flags << 24);
+}
 static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
     USHORT ring, vector; BOOLEAN posted = FALSE;
     for (ring = 2; ring <= 4; ++ring) {
@@ -215,6 +355,16 @@ static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
             /* Linux refills a malformed control reply and continues. */
             if (length < 24 || length > 2048) { InterlockedIncrement((volatile LONG *)&W->RxDropped); goto refill; }
             command = CenGet32(p + 0x14) & ~(1u << 30); status = CenGet16(p + 0xe);
+            /* Same numbers, another interface: not the station's link, scan or
+             * join. Replies are matched by command and sequence instead. */
+            if (p[0xd] == WIFI_IF_AWDL && (ring == 4 || (command & 0x80000000u))) {
+                if (ring == 4) WifiAwdlFrame(W, p + 24, length - 24);
+                else if (command == 0x8000001cu) { ++W->AwdlSyncs; if (length > 28) W->AwdlSync = p[28]; }
+                else if (command == 0x8000001du) ++W->AwdlElections;
+                else if (command == 0x8000002cu) ++W->AwdlPeerEvents;
+                else ++W->AwdlOtherEvents;
+                goto refill;
+            }
             if (ring != 4) {
                 ULONG e = W->EventNext++ % RTL_NUMBER_OF(W->Events);
                 W->Events[e].Command = command; W->Events[e].Status = status;
@@ -244,10 +394,16 @@ static NTSTATUS WifiControlDrain(WIFI_DEVICE *W) {
                         W->Join.AssocStatus[W->AssociationEvents - W->Join.AssocBase] = status;
                     W->AssociationStatus = status; ++W->AssociationEvents;
                     W->AssociationTime = CenNow();
-                    /* A nonzero status is interim; the join keeps waiting. */
-                    if (!status && W->JoinPending && W->Port == CenPortClosed) WifiPortAssociated(W);
+                    /* A nonzero status is interim; the join keeps waiting. So
+                     * does a firmware-run handshake, which only starts here and
+                     * ends with a status-0 connect-complete. */
+                    if (!status && W->JoinPending && !W->JoinKeyed && W->Port == CenPortClosed) WifiPortAssociated(W);
                     break;
                 case 0x80000003: case 0x80000004:
+                    /* Linux disconnect_reason_decode(): the first payload byte of
+                     * a full-size event is the peer's reason, 0 = local. */
+                    W->DisconnectReason = command == 0x80000003u && length >= 31 ? p[24] : 0;
+                    W->DisconnectLocal = command == 0x80000003u && length >= 31 && !p[24];
                     ++W->DisconnectEvents;
                     W->DisconnectDone = TRUE; W->UsedSession = FALSE; WifiLink(W, FALSE);
                     WifiPortClose(W); break;
@@ -294,8 +450,8 @@ refill:
     if (posted) CenDoorbell(&W->Bus, 0x1004, 1);
     return STATUS_SUCCESS;
 }
-static NTSTATUS WifiCommandStart(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size,
-                                USHORT *Sequence) {
+static NTSTATUS WifiCommandStartOn(WIFI_DEVICE *W, UCHAR Interface, ULONG Id, const VOID *Payload, USHORT Size,
+                                   USHORT *Sequence) {
     USHORT slot = W->CommandHead, next = (USHORT)((slot + 1) % 64), sequence;
     UCHAR *p, *d;
     if (Size > 2024 || (Size && !Payload)) return STATUS_INVALID_PARAMETER;
@@ -305,6 +461,7 @@ static NTSTATUS WifiCommandStart(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, 
     p = W->Bus.Window.Va + ControlBuffers[1] + slot * 2048;
     d = W->Bus.Window.Va + ControlTr(1) + slot * 16;
     RtlZeroMemory(p, 2048); RtlZeroMemory(d, 16);
+    p[0xd] = Interface;
     CenPut16(p + 0x10, (USHORT)(Size + 24)); CenPut16(p + 0x12, sequence); CenPut32(p + 0x14, Id);
     if (Size) RtlCopyMemory(p + 24, Payload, Size);
     CenPut32(d, 1u | ((Size + 24u) << 8));
@@ -315,16 +472,22 @@ static NTSTATUS WifiCommandStart(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, 
     *Sequence = sequence;
     return STATUS_SUCCESS;
 }
+static NTSTATUS WifiCommandStart(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size, USHORT *Sequence) {
+    return WifiCommandStartOn(W, 0, Id, Payload, Size, Sequence);
+}
+VOID WifiCommandScrub(WIFI_DEVICE *W) {
+    if (W->Bus.Window.Va) RtlSecureZeroMemory(W->Bus.Window.Va + ControlBuffers[1], ControlSlots[1] * 2048u);
+}
 /* Probe is set only for a read-only command that carries no payload the
  * session depends on (WifiPrivacyProbe): if the firmware fetched the command
  * and never answered, that is STATUS_IO_TIMEOUT without a session fault, so an
  * opcode this firmware ignores cannot take the session down. A late reply is
  * harmless: replies are matched by command and sequence. */
-static NTSTATUS WifiCommandRun(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size, BOOLEAN Probe,
-                               BOOLEAN Capture) {
+static NTSTATUS WifiCommandRunOn(WIFI_DEVICE *W, UCHAR Interface, ULONG Id, const VOID *Payload, USHORT Size,
+                                 BOOLEAN Probe, BOOLEAN Capture) {
     USHORT sequence; NTSTATUS status; UINT64 deadline;
     W->CaptureArmed = FALSE; W->CaptureLength = 0;
-    status = WifiCommandStart(W, Id, Payload, Size, &sequence);
+    status = WifiCommandStartOn(W, Interface, Id, Payload, Size, &sequence);
     if (!NT_SUCCESS(status)) return status;
     /* Replies are drained only by WifiPoll below, under this same lock, so
      * arming after the doorbell cannot miss the reply. */
@@ -344,6 +507,10 @@ static NTSTATUS WifiCommandRun(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, US
     /* An ambiguous timeout poisons this session; no slot or credential buffer
      * may be reused until the platform owner has stopped DMA. */
     return CenFault(&W->Bus, STATUS_IO_TIMEOUT);
+}
+static NTSTATUS WifiCommandRun(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size, BOOLEAN Probe,
+                               BOOLEAN Capture) {
+    return WifiCommandRunOn(W, 0, Id, Payload, Size, Probe, Capture);
 }
 static NTSTATUS WifiCommandWait(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHORT Size, BOOLEAN Probe) {
     return WifiCommandRun(W, Id, Payload, Size, Probe, FALSE);
@@ -389,6 +556,19 @@ BOOLEAN WifiDataHasTxDone(WIFI_DEVICE *W) {
     return (W->NormalTxOpened || W->EapolTxOutstanding) && !W->Bus.Faulted && W->Bus.Context.Va &&
         CenRawIndex(&W->Bus, 0, 192) != CenRawIndex(&W->Bus, 2, 192);
 }
+/* When the controlled port is Open with RxActive and RxHold clear,
+ * WifiAdvanceRx drains CR207 directly into NetRxQueue (single copy, no 64-slot
+ * FIFO bottleneck). Otherwise (pre-key EAPOL, RxHold, closed port, or stopped
+ * RX queue), WifiDataDrain takes it into W->Rx / gate counters. */
+BOOLEAN WifiDataPollOwnsRx(WIFI_DEVICE *W) { return W->Port != CenPortOpen || W->RxHold || !W->RxActive; }
+/* What WifiControlDrain would take: the done flag of the next slot. */
+BOOLEAN WifiControlPending(WIFI_DEVICE *W) {
+    USHORT ring;
+    if (W->Bus.Faulted || !W->Bus.Window.Va) return FALSE;
+    for (ring = 2; ring <= 4; ++ring)
+        if (*(volatile UCHAR *)(W->Bus.Window.Va + ControlTr(ring) + W->RxNext[ring] * 16 + 15) & 4) return TRUE;
+    return FALSE;
+}
 /* Must be called with W->DataLock held (DISPATCH_LEVEL-safe). */
 NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell) {
     USHORT head, tail;
@@ -407,13 +587,16 @@ NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell) {
             ULONG slots = eapol ? WIFI_EAPOL_SLOTS : WIFI_TX_SLOTS;
             USHORT cookie = CenGet16(d + 4), count = CenGet16(d + 9);
             ULONG first, i;
+            /* Linux data_tx_bad: a malformed completion is counted and stepped
+             * over. Stopping here would leave it at the tail and block every
+             * completion behind it until the rings fill up. */
             if (!cookie || cookie > slots || !count || count >= slots || !(d[1] & 1)) {
                 if (eapol) ++W->Gate.EapolTxBad; else ++W->TxFailed;
-                break;
+                goto bad;
             }
             first = (cookie + slots - count) % slots;
             for (i = 0; i < count; ++i) if (!busy[(first + i) % slots]) break;
-            if (i != count) { if (eapol) ++W->Gate.EapolTxBad; else ++W->TxFailed; break; } /* Linux data_tx_bad */
+            if (i != count) { if (eapol) ++W->Gate.EapolTxBad; else ++W->TxFailed; goto bad; }
             if (eapol) {
                 if (!W->Gate.FirstEapolTxDoneTime) W->Gate.FirstEapolTxDoneTime = CenNow();
                 W->Gate.EapolTxStatus = d[12];
@@ -429,9 +612,16 @@ NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell) {
                 }
             }
         } /* Linux advances past completions for other rings. */
+        goto next;
+bad:
+        ++W->TxBadSkipped;
+next:
         tail = (USHORT)((tail + 1) % 2048); completed = TRUE;
     }
-    if (completed) { CenPublish(&W->Bus, 2, 192, tail); *Doorbell = TRUE; }
+    if (completed) {
+        CenPublish(&W->Bus, 2, 192, tail); *Doorbell = TRUE;
+        (void)InterlockedCompareExchange(&W->TxBlocked, WIFI_TX_ROOM, WIFI_TX_FULL);
+    }
     return STATUS_SUCCESS;
 }
 BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W) {
@@ -446,8 +636,52 @@ BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W) {
     WifiDataLockRelease(W, irql);
     return doorbell;
 }
+/* Head and tail of ring 18 (210), 78 (194) or 79 (195). FALSE: one of them is
+ * outside the ring. Nothing the station does depends on these rings, so that is
+ * no fault: the ring is left alone for as long as it lasts. */
+static BOOLEAN WifiAwdlIndices(WIFI_DEVICE *W, USHORT Vector, USHORT *Head, USHORT *Tail) {
+    USHORT slots = Vector == 210 ? (USHORT)WifiRxSlots(W) : (USHORT)WIFI_AWDL_SLOTS;
+    *Head = CenRawIndex(&W->Bus, 0, Vector); *Tail = CenRawIndex(&W->Bus, 2, Vector);
+    return *Head < slots && *Tail < slots;
+}
+BOOLEAN WifiDataHasAwdl(WIFI_DEVICE *W) {
+    USHORT h, t;
+    if (!W->DataReady || !W->AwdlRings || W->Bus.Faulted || !W->Bus.Context.Va) return FALSE;
+    return (WifiAwdlIndices(W, 210, &h, &t) && h != t) ||
+           (WifiAwdlIndices(W, 194, &h, &t) && h != t) ||
+           (WifiAwdlIndices(W, 195, &h, &t) && h != t);
+}
+/* DataLock held. Nothing uses the second interface yet, so its rings are only
+ * emptied: the buffers of ring 18 go back to TR12, which the station shares. */
+static NTSTATUS WifiAwdlDrain(WIFI_DEVICE *W) {
+    USHORT ring, head, tail, slots = (USHORT)WifiRxSlots(W), post = CenIndex(&W->Bus, 3, 12);
+    BOOLEAN posted = FALSE, taken = FALSE;
+    if (post >= slots) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR); /* the station's own ring */
+    if (!WifiAwdlIndices(W, 210, &head, &tail)) { ++W->AwdlBadIndex; head = tail; }
+    while (tail != head) {
+        const UCHAR *d = W->Bus.Window.Va + WIFI_CR210 + tail * 32;
+        USHORT cookie = CenGet16(d + 4), next = (USHORT)((post + 1u) % slots);
+        BOOLEAN known = (CenGet32(d) >> 16) == 12 && cookie && cookie < slots;
+        if (known) {
+            if (next == CenIndex(&W->Bus, 1, 12)) break; /* the firmware still owns that place */
+            WifiDataPostRxSlot(W, post, cookie); post = next; posted = TRUE;
+        }
+        if (!known || CenGet16(d + 6) > 4096 || CenGet32(d + 8)) ++W->AwdlRxBad; else ++W->AwdlRx;
+        tail = (USHORT)((tail + 1u) % slots); taken = TRUE;
+    }
+    if (taken) CenPublish(&W->Bus, 2, 210, tail);
+    if (posted) CenPublish(&W->Bus, 3, 12, post);
+    if (taken) WifiDataDoorbell(W, 1, TRUE);
+    for (ring = 194; ring <= 195; ++ring) {
+        if (!WifiAwdlIndices(W, ring, &head, &tail)) { ++W->AwdlBadIndex; continue; }
+        if (head == tail) continue;
+        *(ring == 194 ? &W->AwdlTxDone : &W->AwdlEvents) += (head + WIFI_AWDL_SLOTS - tail) % WIFI_AWDL_SLOTS;
+        CenPublish(&W->Bus, 2, ring, head);
+    }
+    return STATUS_SUCCESS;
+}
 static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
-    USHORT head, tail, post, post25; ULONG budget, processed = 0;
+    USHORT head, tail, post, post25, slots; ULONG budget, processed = 0;
     BOOLEAN txDoorbell = FALSE, txPosted = FALSE, eapolPosted = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
     KIRQL irql;
@@ -458,38 +692,41 @@ static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
         goto out;
     }
     WifiDataDoorbellFlush(W);
-    /* When the controlled port is Open with RxActive and RxHold clear,
-     * WifiAdvanceRx drains CR207 directly into NetRxQueue (single copy, no
-     * 64-slot FIFO bottleneck). Otherwise (pre-key EAPOL, RxHold, closed port,
-     * or stopped RX queue), drain CR207 here into W->Rx / gate counters. */
-    if (W->Port != CenPortOpen || W->RxHold || !W->RxActive) {
+    slots = (USHORT)WifiRxSlots(W);
+    if (W->AwdlRings) {
+        status = WifiAwdlDrain(W);
+        if (!NT_SUCCESS(status)) goto out;
+    }
+    if (WifiDataPollOwnsRx(W)) {
         head = CenIndex(&W->Bus, 0, 207); tail = CenIndex(&W->Bus, 2, 207); post = CenIndex(&W->Bus, 3, 12);
-        if (head >= WIFI_RX_SLOTS || tail >= WIFI_RX_SLOTS || post >= WIFI_RX_SLOTS) {
+        if (head >= slots || tail >= slots || post >= slots) {
             status = CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
             goto out;
         }
-        budget = WIFI_RX_SLOTS - 1u;
+        WifiRxFill(W, head, tail);
+        budget = slots - 1u;
         while (tail != head && budget--) {
             UCHAR *d = W->Bus.Window.Va + WIFI_CR207 + tail * 32;
             USHORT cookie = CenGet16(d + 4), length = CenGet16(d + 6);
-            USHORT next = (USHORT)((post + 1u) % WIFI_RX_SLOTS);
+            USHORT next = (USHORT)((post + 1u) % slots);
             ULONG footer = CenGet32(d + 12), padding = (footer >> 12) & 15, offset = 0, size = 0;
             UCHAR *packet;
-            if ((CenGet32(d) >> 16) != 12 || !cookie || cookie >= WIFI_RX_SLOTS || length > 4096 || CenGet32(d + 8)) {
+            if ((CenGet32(d) >> 16) != 12 || !cookie || cookie >= slots || length > 4096 || CenGet32(d + 8)) {
                 InterlockedIncrement((volatile LONG *)&W->RxDropped); ++W->RxBad; /* Linux data_rx_bad */
                 if (!W->Tune.RxBadSkip) break;
                 /* Linux: return a known buffer to TR12 and move past the entry. */
-                if ((CenGet32(d) >> 16) == 12 && cookie && cookie < WIFI_RX_SLOTS) {
+                if ((CenGet32(d) >> 16) == 12 && cookie && cookie < slots) {
                     if (next == CenIndex(&W->Bus, 1, 12)) break;
                     WifiDataPostRxSlot(W, post, cookie); post = next;
                 }
-                ++W->RxBadSkipped; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++processed;
+                ++W->RxBadSkipped; tail = (USHORT)((tail + 1u) % slots); ++processed;
                 continue;
             }
             if (next == CenIndex(&W->Bus, 1, 12)) break;
+            if (WIFI_RX_INTERFACE(footer) == WIFI_IF_AWDL) goto repost; /* only the buffer is shared */
             if (!W->RxCompletions++) W->FirstRxTime = CenNow();
             W->LastRxTime = CenNow();
-            packet = W->Bus.Window.Va + WIFI_RX_DATA + (ULONG)(cookie - 1u) * 4096u;
+            packet = W->Bus.Window.Va + WifiRxData(W) + (ULONG)(cookie - 1u) * 4096u;
             if (WifiRxLocate(W, packet, length, footer, &offset, &size)) {
                 LONG port = W->Port;
                 BOOLEAN eapol = WifiIsEapol(packet + offset, size), queued = FALSE;
@@ -512,7 +749,8 @@ static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
                 }
                 InterlockedIncrement((volatile LONG *)&W->RxDropped);
             }
-            WifiDataPostRxSlot(W, post, cookie); post = next; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++processed;
+repost:
+            WifiDataPostRxSlot(W, post, cookie); post = next; tail = (USHORT)((tail + 1u) % slots); ++processed;
         }
         /* Linux drain_data_rx writes the indices and rings 0x1050 only when it
          * consumed completions; never on idle polls. */
@@ -590,6 +828,13 @@ NTSTATUS WifiPoll(WIFI_DEVICE *W) {
     return NT_SUCCESS(status) ? WifiDataDrain(W) : status;
 }
 
+/* On the second interface 1, 2 and 3 set its address, start and stop it; 8 (its
+ * start values) and 12 (parameters of its running) exist only there. */
+#define CEN_CMD_AWDL_ADDRESS 1u
+#define CEN_CMD_AWDL_START 2u
+#define CEN_CMD_AWDL_STOP 3u
+#define CEN_CMD_AWDL_DEFAULTS 8u
+#define CEN_CMD_AWDL_SET 12u
 #define CEN_CMD_SET_COUNTRY 9u
 #define CEN_CMD_GET_COUNTRY 10u
 #define CEN_CMD_GET_CHANNEL_LIST 19u
@@ -655,11 +900,42 @@ NTSTATUS WifiCountryApply(WIFI_DEVICE *W, const char Alpha2[2],
     return status;
 }
 
-static const UCHAR PowerSaveOff = 3; /* setPowerSaveMode: 0 enabled, 3 disabled */
-static const UCHAR PowerSaveOn = 0;
+#define CEN_CMD_POWER_SAVE 7u /* setPowerSaveMode, one byte: CEN_PS_MODE_* */
+static const UCHAR PowerSaveOn = CEN_PS_MODE_SAVE;
 static const UCHAR HostAwake[3] = {0, 0, 0}; /* hostWakeup host power state 0 */
 /* configureTxDataCtrlPacketProfile: command 52, TLV 340 (0x154) length 10. */
 static const UCHAR TxControlProfile[14] = {0x54, 1, 10, 0, 0, 8, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 1};
+/* Linux fw_version_read(): the command 0 reply is an 8-byte header and a
+ * printable version string. Informational only. */
+static VOID WifiFirmwareVersion(WIFI_DEVICE *W) {
+    ULONG i, n = 0;
+    RtlZeroMemory(W->FirmwareVersion, sizeof(W->FirmwareVersion));
+    for (i = 8; i < W->CaptureLength && W->Capture[i] && n < sizeof(W->FirmwareVersion) - 1u; ++i) {
+        UCHAR c = W->Capture[i];
+        if (c < 0x20 || c > 0x7e || (!n && c == ' ')) continue;
+        W->FirmwareVersion[n++] = (CHAR)c;
+    }
+    while (n && W->FirmwareVersion[n - 1] == ' ') W->FirmwareVersion[--n] = 0;
+}
+/* Probe mode: a firmware that does not answer cannot fault the session. One
+ * that does not, or that refuses three times in a row, is left alone until the
+ * next link. */
+VOID WifiPowerSaveRun(WIFI_DEVICE *W) {
+    while (W->PsFailed < WIFI_PS_FAILED_LIMIT && CenHealthy(&W->Bus)) {
+        uint32_t next; /* not needed: the poll asks again */
+        UCHAR mode; KIRQL irql;
+        WifiDataLockAcquire(W, &irql);
+        mode = CenPsAsk(&W->Ps, CenNow(), &next);
+        WifiDataLockRelease(W, irql);
+        if (mode == CEN_PS_MODE_NONE) break;
+        W->PowerStatus = WifiCommandWait(W, CEN_CMD_POWER_SAVE, &mode, 1, TRUE);
+        WifiDataLockAcquire(W, &irql);
+        CenPsDone(&W->Ps, CenNow(), NT_SUCCESS(W->PowerStatus));
+        WifiDataLockRelease(W, irql);
+        if (NT_SUCCESS(W->PowerStatus)) W->PsFailed = 0;
+        else W->PsFailed = W->PowerStatus == STATUS_IO_TIMEOUT ? WIFI_PS_FAILED_LIMIT : W->PsFailed + 1u;
+    }
+}
 NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
     UCHAR start[27] = {0, 0x0b, 0, 0, 0};
     USHORT ring, slot; NTSTATUS s;
@@ -673,9 +949,13 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
         }
     }
     CenDoorbell(&W->Bus, 0x1004, 1); CenDelay(400);
-    W->StartStep = 30; s = WifiCommand(W, 0, NULL, 0);
+    W->StartStep = 30; s = WifiCommandRun(W, 0, NULL, 0, FALSE, TRUE);
+    if (NT_SUCCESS(s)) WifiFirmwareVersion(W);
     if (NT_SUCCESS(s)) { W->StartStep = 31; s = WifiCommand(W, 1, W->Address, 6); }
-    if (NT_SUCCESS(s)) {
+    /* With WIFI_TUNE.FirmwareHandshake the rule stays: the firmware needs the
+     * EAPOL-Key frames itself. There is no known way to set it again later, so
+     * the choice is made here, once per device start. */
+    if (NT_SUCCESS(s) && !W->Tune.FirmwareHandshake) {
         /* Disable the firmware's built-in STA RXC L2 rule 0 (EtherType 0x888E
          * -> UMAC) before AciStartInterface starts netif 0, so incoming
          * EAPOL-Key frames reach host CR 207 for the Windows supplicant.
@@ -703,7 +983,7 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
      * only after them. Recorded, fatal only if the session faulted. */
     if (NT_SUCCESS(s)) {
         CenDelay(1000);
-        W->StartStep = 39; W->PowerOnStatus = WifiCommand(W, 7, &PowerSaveOn, 1);
+        W->StartStep = 39; W->PowerOnStatus = WifiCommand(W, CEN_CMD_POWER_SAVE, &PowerSaveOn, 1);
         if (W->Bus.Faulted) s = W->PowerOnStatus;
     }
     if (NT_SUCCESS(s)) { W->StartStep = 40; s = WifiDataStart(W); }
@@ -712,12 +992,17 @@ NTSTATUS WifiRadioStart(WIFI_DEVICE *W) {
      * here and again after the connect result, see WifiConnect). */
     /* Linux qualified setup ran `iw dev wlan0 set power_save off`
      * (setPowerSaveMode (7) mode 3) after the four data probes; cfg80211 had
-     * sent mode 0 at ifup by default, which is intentionally not reproduced.
+     * sent mode 0 at ifup by default. Here WIFI_TUNE.PowerSave decides.
      * Those runs also sent hostWakeup (6) and the TX defaults (43 lifetimes
      * 2000000 us per AC, 52 control profile) before connecting. Results are
      * recorded, fatal only if the session faulted. */
     if (NT_SUCCESS(s)) {
-        W->StartStep = 49; W->PowerStatus = WifiCommand(W, 7, &PowerSaveOff, 1);
+        KIRQL irql;
+        W->StartStep = 49; W->PsFailed = 0; W->PsStart = CenNow();
+        WifiDataLockAcquire(W, &irql);
+        CenPsInit(&W->Ps); (void)CenPsAllow(&W->Ps, W->PsStart, W->Tune.PowerSave != 0);
+        WifiDataLockRelease(W, irql);
+        WifiPowerSaveRun(W);
         if (W->Bus.Faulted) s = W->PowerStatus;
     }
     if (NT_SUCCESS(s)) {
@@ -770,6 +1055,7 @@ static NTSTATUS WifiScanFinish(WIFI_DEVICE *W, NTSTATUS Status, BOOLEAN Ambiguou
     if (Ambiguous) Status = CenFault(&W->Bus, Status);
     if (NT_SUCCESS(Status) && W->ScanState.DroppedEntries) Status = STATUS_BUFFER_OVERFLOW;
     W->ScanState.Status = Status; W->ScanState.Phase = CenScanDone;
+    W->DirectedCount = 0; W->ScanPassive = FALSE;
     return Status;
 }
 static BOOLEAN WifiTlv(UCHAR *Buffer, USHORT *Used, USHORT Tag, const VOID *Value, USHORT Length) {
@@ -778,22 +1064,44 @@ static BOOLEAN WifiTlv(UCHAR *Buffer, USHORT *Used, USHORT Tag, const VOID *Valu
     RtlCopyMemory(Buffer + *Used + 4, Value, Length); *Used = (USHORT)(*Used + 4 + Length);
     return TRUE;
 }
+/* The join's RSN element, MLD TLV, and profile-27 TLV-0x104 scan layout follow
+ * the firmware build, not the chip: Rev 92 and later (the macOS 27 N1 images,
+ * e.g. J815's Rev 92.4.10) use the 14-byte TLV 376 join and profile-27 channel
+ * list scan (Linux t6050/centauri_wifi.c scan_profile27()); earlier images
+ * (25G76, J813 bring-up) use the legacy 18-byte RSN join and 3-chunk scan.
+ * T8152 only ever ran the later ones. */
+#define WIFI_JOIN_V2_MIN_REVISION (92u << 16)
+static BOOLEAN WifiJoinV2(const WIFI_DEVICE *W) {
+    return W->Bus.Platform.ChipId == 0x8152u ||
+           CEN_PLATFORM_FIRMWARE_REVISION(&W->Bus.Platform) >= WIFI_JOIN_V2_MIN_REVISION;
+}
+NTSTATUS WifiScanConfigure(WIFI_DEVICE *W, const CEN_SCAN_SSID *Ssids, ULONG Count, BOOLEAN Passive) {
+    ULONG i;
+    if (WifiScanActive(W)) return STATUS_DEVICE_BUSY;
+    if (Count > CEN_SCAN_SSID_MAX || (Count && !Ssids)) return STATUS_NOT_SUPPORTED;
+    for (i = 0; i < Count; ++i) if (!Ssids[i].Length || Ssids[i].Length > 32) return STATUS_INVALID_PARAMETER;
+    if (!W->ScanChannelCount) WifiScanRefreshChannels(W);
+    if ((Count || Passive) && !(WifiJoinV2(W) && W->ScanChannelCount)) return STATUS_NOT_SUPPORTED;
+    for (i = 0; i < Count; ++i) W->Directed[i] = Ssids[i];
+    W->DirectedCount = (UCHAR)Count; W->ScanPassive = Passive;
+    return STATUS_SUCCESS;
+}
 static NTSTATUS WifiScanChunk(WIFI_DEVICE *W) {
-    /* Keep passive dwell non-zero (T8152 N1 firmware rejects zero passive dwell
-     * in scan command 65551) while keeping a full scan under ~2.2 s so
-     * Windows' 4000 ms WDI_TASK_SCAN MaximumScanTime does not abort before
-     * CONNECT. */
-    UCHAR scan[128] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 35, 0, 55, 0, 35, 0};
+    /* Match Linux t6050/centauri_wifi.c scan_profile27(): 40 ms active dwell,
+     * 40 ms active-probe dwell, and 110 ms passive dwell so 102.4 ms beacons on
+     * DFS/UNII-2e channels (e.g. ch 52-144) are reliably heard within Windows'
+     * 4000 ms WDI_TASK_SCAN budget. */
+    UCHAR scan[320] = {1, 0, 0, 0x80, 0, 2, 0, 0x10, 40, 0, 40, 0, 110, 0};
     CEN_SCAN_STATE *s = &W->ScanState; NTSTATUS status; ULONGLONG now = CenNow();
     USHORT used = 14;
     scan[0] = (UCHAR)(s->Chunk + 1);
     s->ChunkChannels = 8u;
-    if (W->Bus.Platform.ChipId == 0x8152u) {
-        /* T8152 (0x8152) N1 firmware requires non-zero passive dwell plus
-         * TLV 0x104 (channel list, up to 13 entries/chunk) and TLV 0x165
-         * (OCE flags). Byte 2 of each TLV 0x104 entry carries band bits 0-1
-         * plus firmware CHANNEL_PASSIVE (bit 4) / CHANNEL_RADAR (bit 6),
-         * matching Linux t6050/centauri_wifi.c scan_profile27(). */
+    if (WifiJoinV2(W) && W->ScanChannelCount > 0u) {
+        /* Profile-27 N1 firmware (T8152 and T8142 Rev 92+) takes TLV 0x104
+         * (channel list, up to 13 entries/chunk) and TLV 0x165 (OCE flags).
+         * Byte 2 of each TLV 0x104 entry carries band bits 0-1 plus firmware
+         * CHANNEL_PASSIVE (bit 4) / CHANNEL_RADAR (bit 6), matching Linux
+         * t6050/centauri_wifi.c scan_profile27(). */
         static const UCHAR oce[5] = {0, 0, 1, 0, 0};
         UCHAR list[1 + 4 * 13] = {0};
         ULONG total = W->ScanChannelCount;
@@ -807,12 +1115,23 @@ static NTSTATUS WifiScanChunk(WIFI_DEVICE *W) {
             const struct apple_wifi_reg_channel *ch = &W->ScanChannels[first + i];
             list[1 + 4 * i] = ch->channel;
             list[2 + 4 * i] = (UCHAR)((ch->band & 3u) |
-                (ch->flags & (APPLE_WIFI_CHAN_PASSIVE | APPLE_WIFI_CHAN_RADAR)));
+                (ch->flags & (APPLE_WIFI_CHAN_PASSIVE | APPLE_WIFI_CHAN_RADAR)) |
+                (W->ScanPassive ? APPLE_WIFI_CHAN_PASSIVE : 0u));
         }
         s->ChunkChannels = n;
         if (!WifiTlv(scan, &used, 0x104u, list, (USHORT)(1 + 4 * n)) ||
             !WifiTlv(scan, &used, 0x165u, oce, sizeof(oce)))
             return WifiScanFinish(W, STATUS_BUFFER_OVERFLOW, FALSE);
+        /* Directed probes, as Linux: byte 2 set and one TLV 258 {5, len, ssid}
+         * per name. Hidden networks answer only these. */
+        for (i = 0; i < W->DirectedCount && i < CEN_SCAN_SSID_MAX; ++i) {
+            UCHAR name[34];
+            name[0] = 5; name[1] = W->Directed[i].Length;
+            RtlCopyMemory(name + 2, W->Directed[i].Ssid, W->Directed[i].Length);
+            if (!WifiTlv(scan, &used, 258u, name, (USHORT)(2u + name[1])))
+                return WifiScanFinish(W, STATUS_BUFFER_OVERFLOW, FALSE);
+            scan[2] = 1;
+        }
     }
     s->ChannelsBase = W->ChannelsSeen; s->DoneBase = W->ScansDone;
     s->AckValid = FALSE; s->AckStatus = s->TerminalStatus = 0;
@@ -821,24 +1140,34 @@ static NTSTATUS WifiScanChunk(WIFI_DEVICE *W) {
     s->CommandDeadline = now + 1500; s->ChunkDeadline = now + 8000;
     s->Phase = CenScanStartAck; return STATUS_PENDING;
 }
-NTSTATUS WifiScanBegin(WIFI_DEVICE *W, ULONG BudgetMs) {
-    if (WifiScanActive(W)) return STATUS_DEVICE_BUSY;
+static NTSTATUS WifiScanStart(WIFI_DEVICE *W, ULONG BudgetMs) {
     if (!W->Ready || W->Stopping || (W->UsedSession && !W->Connected))
         return STATUS_INVALID_DEVICE_STATE;
+    if (!BudgetMs || BudgetMs > CEN_SCAN_BUDGET_MS) return STATUS_INVALID_PARAMETER;
+    /* While the second interface runs a scan does not complete, and misses
+     * channels 1 and 11. WifiAwdlRun starts it again when the scan has ended. */
+    WifiAwdlStop(W);
     if (!CenHealthy(&W->Bus))
         return NT_SUCCESS(W->Bus.LastError) ? STATUS_DEVICE_NOT_READY : W->Bus.LastError;
-    if (!BudgetMs || BudgetMs > CEN_SCAN_BUDGET_MS) return STATUS_INVALID_PARAMETER;
     if (!W->ScanChannelCount) WifiScanRefreshChannels(W);
     AppleWifiCountryVotesReset(&W->CountryVotes);
     RtlZeroMemory(&W->ScanState, sizeof(W->ScanState));
     W->Scan.Version = CEN_WIFI_ABI; W->Scan.Count = 0;
-    W->ScanState.ChunkCount = W->Bus.Platform.ChipId == 0x8152u
+    W->ScanState.ChunkCount = (WifiJoinV2(W) && W->ScanChannelCount > 0u)
         ? ((W->ScanChannelCount + 12u) / 13u)
         : 3u;
     if (!W->ScanState.ChunkCount) W->ScanState.ChunkCount = 1u;
     W->ScanState.OverallDeadline = CenNow() + BudgetMs;
     W->ScanState.Status = STATUS_PENDING;
     return WifiScanChunk(W);
+}
+NTSTATUS WifiScanBegin(WIFI_DEVICE *W, ULONG BudgetMs) {
+    NTSTATUS status;
+    if (WifiScanActive(W)) return STATUS_DEVICE_BUSY;
+    status = WifiScanStart(W, BudgetMs);
+    /* A refused start must not leave its names for an unrelated later scan. */
+    if (status != STATUS_PENDING) { W->DirectedCount = 0; W->ScanPassive = FALSE; }
+    return status;
 }
 VOID WifiScanCancel(WIFI_DEVICE *W) {
     if (WifiScanActive(W) && !W->ScanState.Cancelled) {
@@ -857,6 +1186,7 @@ static NTSTATUS WifiScanChunkDone(WIFI_DEVICE *W) {
 }
 NTSTATUS WifiScanStep(WIFI_DEVICE *W) {
     CEN_SCAN_STATE *s = &W->ScanState; ULONGLONG now = CenNow(); NTSTATUS status;
+    UCHAR id;
     if (!WifiScanActive(W)) return s->Status;
     if (!CenHealthy(&W->Bus)) return WifiScanFinish(W,
         NT_SUCCESS(W->Bus.LastError) ? STATUS_DEVICE_NOT_READY : W->Bus.LastError, FALSE);
@@ -886,9 +1216,11 @@ NTSTATUS WifiScanStep(WIFI_DEVICE *W) {
     }
     if (s->Cancelled ||
         W->ChannelsSeen - s->ChannelsBase >=
-            (s->ChunkChannels ? s->ChunkChannels : (W->Bus.Platform.ChipId == 0x8152u ? 13u : 8u))) {
+            (s->ChunkChannels ? s->ChunkChannels : (WifiJoinV2(W) ? 13u : 8u))) {
         s->AckValid = FALSE; s->AckStatus = 0;
-        status = WifiCommandStart(W, 65537, NULL, 0, &s->Sequence);
+        /* Profile-27 firmware stops the scan whose id it is given (Linux). */
+        id = (UCHAR)(s->Chunk + 1);
+        status = WifiCommandStart(W, 65537, WifiJoinV2(W) ? &id : NULL, WifiJoinV2(W) ? 1 : 0, &s->Sequence);
         if (!NT_SUCCESS(status)) return WifiScanFinish(W, status, TRUE);
         s->CommandDeadline = now + 1500; s->Phase = CenScanStopAck;
     }
@@ -901,7 +1233,8 @@ NTSTATUS WifiScanStep(WIFI_DEVICE *W) {
  * must not scan an already-connected adapter. */
 NTSTATUS WifiScan(WIFI_DEVICE *W, WDFREQUEST Request) {
     if (W->Connected) return STATUS_INVALID_DEVICE_STATE;
-    NTSTATUS status = WifiScanBegin(W, CEN_SCAN_BUDGET_MS);
+    NTSTATUS status = WifiScanConfigure(W, NULL, 0, FALSE);
+    if (NT_SUCCESS(status)) status = WifiScanBegin(W, CEN_SCAN_BUDGET_MS);
     while (status == STATUS_PENDING) {
         if (Request && WdfRequestIsCanceled(Request)) WifiScanCancel(W);
         status = WifiPoll(W);
@@ -912,6 +1245,24 @@ NTSTATUS WifiScan(WIFI_DEVICE *W, WDFREQUEST Request) {
     return status;
 }
 C_ASSERT(CEN_WIFI_RSN_MAX >= 20); /* WifiConnect's 20-byte RSN body fits W->JoinRsn */
+/* Firmware-run join (R->Credential, WIFI_TUNE.FirmwareHandshake): the same
+ * request with the key management and secret filled in, as Linux
+ * centauri_wifi.c sends it. The firmware runs SAE or the 4-way handshake and
+ * installs and renews the keys itself, so the association event only marks the
+ * start of it and a status-0 connect-complete is the one success. */
+#define CEN_FW_AUTH_SAE 3u
+#define CEN_FW_AKM_PSK 4u
+#define CEN_FW_AKM_PSK256 6u
+#define CEN_FW_AKM_SAE 8u
+/* The strongest key management that the BSS offers and the secret can serve
+ * (Linux connect_akm order); SAE needs management frame protection. 0: none. */
+static UCHAR WifiKeyedAkm(const CEN_WIFI_BSS *Bss, const CEN_WIFI_CREDENTIAL *C) {
+    if ((Bss->Flags & CEN_BSS_AKM_SAE) && (Bss->RsnCapabilities & 0x80u) && C->PasswordLength &&
+        C->PasswordLength <= CEN_WIFI_PASSWORD_MAX)
+        return CEN_FW_AKM_SAE;
+    if (!C->HavePmk) return 0;
+    return (Bss->Flags & CEN_BSS_AKM_PSK256) ? CEN_FW_AKM_PSK256 : Bss->Wpa2Ccmp ? CEN_FW_AKM_PSK : 0;
+}
 /* Keyless join (spec 3.2). The request is the measured keyed layout with the
  * key fields left empty: u16 0x4a = 0, 0x4c..0x6b zero, and no TLV 313. The
  * firmware therefore runs no handshake; Windows' supplicant does, over the
@@ -922,16 +1273,7 @@ C_ASSERT(CEN_WIFI_RSN_MAX >= 20); /* WifiConnect's 20-byte RSN body fits W->Join
  * is failure without fault; stop or a WiFiCx abort is cancellation, and an
  * abort also withdraws the join with WifiDisconnect; the 15 s deadline
  * withdraws it the same way and returns STATUS_IO_TIMEOUT. */
-/* The join's RSN element and MLD TLV follow the firmware build, not the chip:
- * Rev 92 and later (the macOS 27 N1 images, e.g. J815's Rev 92.4.10) rebuild the
- * RSN element on air with a capabilities field and a PMKID count and take the
- * 14-byte TLV 376; the earlier images (25G76, J813 bring-up) take the 18-byte
- * RSN element and the 12-byte TLV 376. T8152 only ever ran the later ones. */
-#define WIFI_JOIN_V2_MIN_REVISION (92u << 16)
-static BOOLEAN WifiJoinV2(const WIFI_DEVICE *W) {
-    return W->Bus.Platform.ChipId == 0x8152u ||
-           CEN_PLATFORM_FIRMWARE_REVISION(&W->Bus.Platform) >= WIFI_JOIN_V2_MIN_REVISION;
-}
+/* WifiJoinV2() defined above before WifiScanChunk(). */
 NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     UCHAR payload[1024] = {0}, rsn[22] = {1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0,0,0};
     USHORT rsnLen = 18;
@@ -939,7 +1281,8 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     static const ULONG durations[] = {260, 6000, 2000, 15000, 300};
     CEN_WIFI_BSS *bss = NULL;
     USHORT used = 130, slot; ULONG i; UINT64 deadline; NTSTATUS status;
-    BOOLEAN timedOut = FALSE, withdrawn = FALSE;
+    UCHAR password[2 + CEN_WIFI_PASSWORD_MAX], akm = 0;
+    BOOLEAN timedOut = FALSE, withdrawn = FALSE, open, built;
     if (!R || !R->SsidLength || R->SsidLength > 32) return STATUS_INVALID_PARAMETER;
     if (!W->Ready || !W->DataReady || W->Connected || W->UsedSession || WifiScanActive(W))
         return STATUS_INVALID_DEVICE_STATE;
@@ -956,8 +1299,21 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
         }
     }
     if (!bss || bss->Band > 1) return STATUS_NOT_SUPPORTED;
-    if (R->Akm == CEN_JOIN_AKM_8021X ? (!W->Tune.Enterprise || !(bss->Flags & CEN_BSS_AKM_8021X))
-                                     : (R->Akm != CEN_JOIN_AKM_PSK || !bss->Wpa2Ccmp))
+    /* An open join is only ever made when asked for by name and only to a
+     * network that advertises no protection at all: a protected network can
+     * never be joined, or its controlled port opened, without a key. */
+    open = R->Akm == CEN_JOIN_AKM_OPEN;
+    if (R->Credential) {
+        /* Never without the mode: the firmware would not see the handshake. */
+        if (!W->Tune.FirmwareHandshake || R->Akm != CEN_JOIN_AKM_PSK) return STATUS_INVALID_PARAMETER;
+        akm = WifiKeyedAkm(bss, R->Credential);
+        W->Credential.FirmwareAkm = akm;
+        if (!akm) return STATUS_NOT_SUPPORTED;
+    } else if (W->Tune.FirmwareHandshake && !open) {
+        return STATUS_INVALID_PARAMETER; /* and Windows would not see it either */
+    } else if (open ? !(bss->Flags & CEN_BSS_OPEN)
+             : R->Akm == CEN_JOIN_AKM_8021X ? (!W->Tune.Enterprise || !(bss->Flags & CEN_BSS_AKM_8021X))
+                                            : (R->Akm != CEN_JOIN_AKM_PSK || !bss->Wpa2Ccmp))
         return STATUS_NOT_SUPPORTED;
     payload[0] = 1; RtlCopyMemory(payload + 1, R->Bssid, 6);
     payload[7] = bss->Channel; payload[8] = bss->Band;
@@ -965,15 +1321,19 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
      * code is not in any reference; it is a registry value so it can be
      * bisected on hardware. The firmware never sees EAPOL either way (RXC rule
      * 0 is off): Windows runs EAP and the 4-way handshake. */
-    payload[0x47] = R->Akm == CEN_JOIN_AKM_8021X ? (UCHAR)W->Tune.EnterpriseFwAkm : 4u;
-    CenPut16(payload + 0x48, 4);
+    payload[0x47] = open ? 0u : R->Akm == CEN_JOIN_AKM_8021X ? (UCHAR)W->Tune.EnterpriseFwAkm : 4u;
+    if (akm) payload[0x47] = akm;
+    if (akm == CEN_FW_AKM_SAE) payload[0x46] = CEN_FW_AUTH_SAE;
+    CenPut16(payload + 0x48, open ? 0 : 4);
     /* RSN element AKM suite (00-0f-ac:2 PSK or 00-0f-ac:1 802.1X). */
     rsn[17] = R->Akm == CEN_JOIN_AKM_8021X ? 1u : 2u;
     /* Firmware pre-connect checks key_len != 0 before skipping PBKDF2 (0x4a=0
      * without TLV 313 fails with 0x137 and wedges pending_cmd at 0x20000).
      * Pass length 32 with 32 zero placeholder bytes; RXC L2 rule 0 is disabled
-     * so UMAC never receives EAPOL and Windows runs the 4-way handshake. */
-    CenPut16(payload + 0x4a, 32);
+     * so UMAC never receives EAPOL and Windows runs the 4-way handshake. An
+     * open join has AKM 0, so there is no PBKDF2 to skip and no key field. */
+    CenPut16(payload + 0x4a, open || akm == CEN_FW_AKM_SAE ? 0 : 32);
+    if (akm && akm != CEN_FW_AKM_SAE) RtlCopyMemory(payload + 0x4c, R->Credential->Pmk, 32);
     for (i = 0; i < RTL_NUMBER_OF(durations); ++i) CenPut32(timeouts + i * 4, durations[i]);
     ssid[0] = 1; ssid[1] = 4; ssid[2] = R->SsidLength;
     RtlCopyMemory(ssid + 3, R->Ssid, R->SsidLength);
@@ -983,7 +1343,13 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
      * (0x0000). Match those exact bytes in TLV 48 and W->JoinRsn so the RSNE
      * Windows echoes in EAPOL-Key M2 matches the Association Request byte for
      * byte. On 0x8142 and older silicon, keep the 18-byte RSNE. */
-    if (WifiJoinV2(W)) {
+    if (akm) {
+        /* This station's own element: the one key management it uses and its
+         * management frame protection, required when the AP requires it. */
+        rsn[17] = akm == CEN_FW_AKM_SAE ? 8u : akm == CEN_FW_AKM_PSK256 ? 6u : 2u;
+        rsn[18] = (UCHAR)(bss->RsnCapabilities & 0xc0u);
+        rsnLen = 20;
+    } else if (WifiJoinV2(W)) {
         rsn[18] = (UCHAR)(0x0cu | (bss->RsnCapabilities & 0x80u));
         rsn[19] = 0;
         rsn[20] = 0;
@@ -996,16 +1362,33 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     }
     RtlFillMemory(mld, sizeof(mld), 0xff); mld[0] = 1; mld[1] = 0; mld[2] = 1; mld[11] = 3;
     mld[12] = 0; mld[13] = 0;
-    if (!WifiTlv(payload, &used, 304, &zero, 1) ||
-        !WifiTlv(payload, &used, 0xf913, timeouts, sizeof(timeouts)) ||
-        !WifiTlv(payload, &used, 342, ssid, (USHORT)(3 + R->SsidLength)) ||
-        !WifiTlv(payload, &used, 48, rsn, rsnLen) ||
-        !WifiTlv(payload, &used, 316, &pmf, 1) ||
-        !WifiTlv(payload, &used, 376, mld, WifiJoinV2(W) ? 14u : 12u))
+    built = WifiTlv(payload, &used, 304, &zero, 1) &&
+        WifiTlv(payload, &used, 0xf913, timeouts, sizeof(timeouts)) &&
+        WifiTlv(payload, &used, 342, ssid, (USHORT)(3 + R->SsidLength)) &&
+        (open || WifiTlv(payload, &used, 48, rsn, rsnLen));
+    if (built && akm == CEN_FW_AKM_SAE) {
+        CenPut16(password, R->Credential->PasswordLength);
+        RtlCopyMemory(password + 2, R->Credential->Password, R->Credential->PasswordLength);
+        built = WifiTlv(payload, &used, 313, password, (USHORT)(2 + R->Credential->PasswordLength));
+        RtlSecureZeroMemory(password, sizeof(password));
+    }
+    built = built && (open || WifiTlv(payload, &used, 316, &pmf, 1)) &&
+        WifiTlv(payload, &used, 376, mld, WifiJoinV2(W) ? 14u : 12u);
+    if (!built) {
+        RtlSecureZeroMemory(payload, sizeof(payload));
         return STATUS_BUFFER_OVERFLOW;
+    }
     /* The association request indicated to Windows carries these exact bytes
-     * as its RSN element body (CentauriWifiCx.cpp). */
+     * as its RSN element body (CentauriWifiCx.cpp). A firmware-run join gets
+     * the WPA2-Personal body of the network Windows believes it joined. */
+    if (open) rsnLen = 0;
+    if (akm) { rsn[17] = 2; rsnLen = 18; }
     RtlCopyMemory(W->JoinRsn, rsn, rsnLen); W->JoinRsnLength = rsnLen; W->JoinAkm = R->Akm;
+    /* While the second interface runs the firmware refuses a join on a 2.4 GHz
+     * channel outside its sequence. It starts again with the station's channel. */
+    if (!bss->Band) WifiAwdlStop(W);
+    W->DisconnectReason = 0; W->DisconnectLocal = FALSE;
+    W->LinkTxMode = 0; W->LinkTxPowerDbm = 0;
     /* Every connect starts with the gate Closed and both queues empty, so no
      * frame from an earlier association leaks into this one. */
     WifiPortClose(W);
@@ -1019,8 +1402,11 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
      * arriving on CR207 before the Association control event) until WiFiCx
      * indicates the association result. */
     InterlockedExchange(&W->RxHold, 1);
+    W->JoinKeyed = akm != 0; /* after WifiPortClose above, which clears it */
+    if (akm) W->KeyEverInstalled = TRUE; /* before the secret is on the bus */
     W->JoinPending = TRUE; W->Join.CommandTime = CenNow();
     status = WifiCommand(W, 131072, payload, used);
+    RtlSecureZeroMemory(payload, sizeof(payload));
     if (W->ReplyValid && W->ReplyCommand == 131072) W->Join.ReplyStatus = W->ReplyStatus;
     deadline = CenNow() + 15000;
     while (NT_SUCCESS(status)) {
@@ -1028,7 +1414,7 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
          * connect-complete in the same pass is a failure (the drain already
          * closed the gate). */
         if ((W->ConnectDone && W->ConnectStatus) || W->DisconnectDone) { status = STATUS_NETWORK_UNREACHABLE; break; }
-        if (W->Port != CenPortClosed) break; /* associated: gate is EapolOnly */
+        if (W->Port != CenPortClosed) break; /* associated (or keyed): gate is EapolOnly */
         if (W->Stopping || InterlockedCompareExchange(&W->JoinCancel, 0, 0)) { status = STATUS_CANCELLED; break; }
         if (CenNow() >= deadline) { timedOut = TRUE; break; }
         status = WifiPoll(W); CenDelay(1);
@@ -1061,7 +1447,6 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     W->SettleDropped = W->RxDropped; W->SettleExec = CenRaw(&W->Bus, W->Bus.ExecRegister);
     if (NT_SUCCESS(status)) { W->LinkUpTime = CenNow(); WifiLink(W, TRUE); }
     W->Join.Status = status;
-    RtlSecureZeroMemory(payload, sizeof(payload));
     return status;
 }
 VOID WifiPortClose(WIFI_DEVICE *W) {
@@ -1070,20 +1455,23 @@ VOID WifiPortClose(WIFI_DEVICE *W) {
     WifiDataLockAcquire(W, &irql);
     was = InterlockedExchange(&W->Port, CenPortClosed);
     InterlockedExchange(&W->RxHold, 0);
+    W->JoinKeyed = FALSE;
     RtlZeroMemory(W->JoinBssid, sizeof(W->JoinBssid));
+    (void)CenPsLink(&W->Ps, CenNow(), FALSE);
     /* Discard any unread RX completions in CR207 and return their cookies to
      * TR12 so frames from a closed session cannot leak into a new association. */
     if (W->DataReady && !W->Bus.Faulted && W->Bus.Window.Va && W->Bus.Context.Va) {
         USHORT head = CenIndex(&W->Bus, 0, 207), tail = CenIndex(&W->Bus, 2, 207), post = CenIndex(&W->Bus, 3, 12);
-        ULONG budget = WIFI_RX_SLOTS - 1u, flushed = 0;
-        if (head < WIFI_RX_SLOTS && tail < WIFI_RX_SLOTS && post < WIFI_RX_SLOTS) {
+        USHORT slots = (USHORT)WifiRxSlots(W);
+        ULONG budget = slots - 1u, flushed = 0;
+        if (head < slots && tail < slots && post < slots) {
             while (tail != head && budget--) {
                 UCHAR *d = W->Bus.Window.Va + WIFI_CR207 + tail * 32;
-                USHORT cookie = CenGet16(d + 4), next = (USHORT)((post + 1u) % WIFI_RX_SLOTS);
-                if ((CenGet32(d) >> 16) != 12 || !cookie || cookie >= WIFI_RX_SLOTS) break;
+                USHORT cookie = CenGet16(d + 4), next = (USHORT)((post + 1u) % slots);
+                if ((CenGet32(d) >> 16) != 12 || !cookie || cookie >= slots) break;
                 if (next == CenIndex(&W->Bus, 1, 12)) break;
                 WifiDataPostRxSlot(W, post, cookie);
-                post = next; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++flushed;
+                post = next; tail = (USHORT)((tail + 1u) % slots); ++flushed;
             }
             if (flushed) {
                 CenPublish(&W->Bus, 2, 207, tail); CenPublish(&W->Bus, 3, 12, post);
@@ -1112,11 +1500,16 @@ VOID WifiPortClose(WIFI_DEVICE *W) {
  * key installed in firmware: AciSetMasterKey (op 5) programs hardware CCMP
  * tables and enables TR25 hardware encryption on the peer. Order is pairwise
  * key installed (WifiKeyInstall), TR25 opened and settled, then Open. A group
- * key alone never opens the controlled port. */
+ * key alone never opens the controlled port. A firmware-run join (JoinKeyed)
+ * gets here only after the firmware reported its own handshake complete, keys
+ * installed. The one join without a key is the explicit open-system one, which
+ * WifiConnect accepts only for a network that advertises no protection. */
 NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
     NTSTATUS status = STATUS_SUCCESS;
     KIRQL irql;
-    if (W->Port != CenPortEapolOnly || !W->Gate.PairwiseInstalled) return STATUS_INVALID_DEVICE_STATE;
+    if (W->Port != CenPortEapolOnly ||
+        (!W->Gate.PairwiseInstalled && !W->JoinKeyed && W->JoinAkm != CEN_JOIN_AKM_OPEN))
+        return STATUS_INVALID_DEVICE_STATE;
     if (!W->NormalTxOpened) {
         W->Tr25Tried = TRUE;
         status = W->Tr25Status = WifiDataRing(W, TRUE, 25, 25, WIFI_TR25, WIFI_TX_SLOTS, 76, 18, 3);
@@ -1125,13 +1518,18 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
         }
     }
     if (!NT_SUCCESS(status)) return status;
+    /* The settle time above polls the firmware: a link that ended meanwhile
+     * closed the port, and that must stay so. */
+    if (W->Port != CenPortEapolOnly) return STATUS_NETWORK_UNREACHABLE;
+    if (W->JoinKeyed) ++W->Credential.PortOpens;
     W->HostAuthorized = TRUE;
     W->Gate.HostAuthStatus = STATUS_SUCCESS;
     WifiDataLockAcquire(W, &irql);
     InterlockedExchange(&W->Port, CenPortOpen);
+    (void)CenPsLink(&W->Ps, CenNow(), TRUE);
     WifiDataLockRelease(W, irql);
-    W->PortDirty = TRUE;
-    /* Re-apply regulatory country and power-save-off once the controlled port
+    W->PortDirty = TRUE; W->PsFailed = 0;
+    /* Re-apply regulatory country and the power-save mode once the controlled port
      * is open (post 4-way handshake), matching Linux wifi_regulatory without
      * disturbing EAPOL-Key exchange. Non-fatal unless the bus faulted. */
     if (CenHealthy(&W->Bus)) {
@@ -1140,8 +1538,7 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
             W->Join.CountryStatus = W->CountryStatus2 =
                 WifiCommand(W, CEN_CMD_SET_COUNTRY, W->Country, sizeof(W->Country));
         }
-        if (CenHealthy(&W->Bus))
-            W->PowerStatus = WifiCommand(W, 7, &PowerSaveOff, 1);
+        WifiPowerSaveRun(W);
     }
     /* Linux connect_worker sends 0x20016 after every successful join unless
      * roam_scan=1: without it the firmware runs its own roam/background scans
@@ -1163,6 +1560,141 @@ static const UCHAR *WifiFindTlv(const UCHAR *Payload, ULONG Size, USHORT Tag, UL
         pos += 4u + length;
     }
     return NULL;
+}
+/* Does this firmware have the second interface? Its start values name the number
+ * of peers it can have. A firmware without it refuses the question, leaves that
+ * number out or does not answer, and must not be shown the interface's rings.
+ * Only a fault of the session fails the start. */
+static NTSTATUS WifiAwdlAsk(WIFI_DEVICE *W) {
+    NTSTATUS s = WifiCommandRunOn(W, WIFI_IF_AWDL, CEN_CMD_AWDL_DEFAULTS, NULL, 0, TRUE, TRUE);
+    if (!CenHealthy(&W->Bus)) return W->Bus.LastError;
+    W->AwdlAnswer = NT_SUCCESS(s) ? WifiAwdlAnswered : s == STATUS_IO_TIMEOUT ? WifiAwdlSilent : WifiAwdlRefused;
+    if (!NT_SUCCESS(s)) return STATUS_SUCCESS;
+    CenAwdlDefaults(&W->Awdl, W->Capture, W->CaptureLength);
+    W->AwdlPeers = W->Awdl.Peers;
+    return STATUS_SUCCESS;
+}
+/* Commands of the second interface. None of them may cost the station its
+ * session: a refusal is counted, and after silence (STATUS_IO_TIMEOUT) the
+ * interface is given up. With a fault nothing here matters any more. */
+static NTSTATUS WifiAwdlCommand(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, ULONG Size) {
+    NTSTATUS s = WifiCommandRunOn(W, WIFI_IF_AWDL, Id, Payload, (USHORT)Size, TRUE, FALSE);
+    if (!NT_SUCCESS(s)) W->AwdlStatus = s;
+    if (s == STATUS_DEVICE_PROTOCOL_ERROR) ++W->AwdlRefused;
+    return s;
+}
+static NTSTATUS WifiAwdlSet(WIFI_DEVICE *W, const CEN_AWDL *Awdl, unsigned What) {
+    UCHAR payload[CEN_AWDL_ROOM];
+    ULONG size = CenAwdlBuild(Awdl, What, payload);
+    return WifiAwdlCommand(W, CEN_CMD_AWDL_SET, payload, size);
+}
+/* State: WifiAwdlOff, or WifiAwdlGivenUp until the next start of the device. */
+static VOID WifiAwdlEnd(WIFI_DEVICE *W, UCHAR State) {
+    static const UCHAR close[4] = {3, 0, 31, 0}, stop[5] = {0};
+    W->AwdlState = State;
+    if (!CenHealthy(&W->Bus)) return;
+    if (W->AwdlTr31Open && !NT_SUCCESS(CenMessage(&W->Bus, close, sizeof(close)))) return;
+    W->AwdlTr31Open = FALSE;
+    if (WifiAwdlCommand(W, CEN_CMD_AWDL_STOP, stop, sizeof(stop)) == STATUS_IO_TIMEOUT) W->AwdlState = WifiAwdlGivenUp;
+}
+VOID WifiAwdlStop(WIFI_DEVICE *W) {
+    if (W->AwdlState == WifiAwdlRuns) WifiAwdlEnd(W, WifiAwdlOff);
+}
+/* A random local address, kept until the next start of the device. */
+static BOOLEAN WifiAwdlAddress(WIFI_DEVICE *W) {
+    UCHAR *a = W->Awdl.Address; NTSTATUS s;
+    if (a[0]) return TRUE;
+    s = BCryptGenRandom(NULL, a, sizeof(W->Awdl.Address), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (!NT_SUCCESS(s)) { W->AwdlStatus = s; a[0] = 0; return FALSE; }
+    a[0] = (UCHAR)((a[0] & ~1u) | 2u);
+    if (RtlEqualMemory(a, W->Address, 6)) a[5] ^= 1;
+    return TRUE;
+}
+/* The rest of a start goes on after a refusal: the refresh sends it all again. */
+static NTSTATUS WifiAwdlStart(WIFI_DEVICE *W) {
+    static const unsigned sets[] = {CenAwdlSequence, CenAwdlConstant, CenAwdlFrames};
+    UCHAR payload[CEN_AWDL_ROOM];
+    NTSTATUS s; ULONG i;
+    W->AwdlState = WifiAwdlGivenUp;
+    if (!WifiAwdlAddress(W)) return STATUS_SUCCESS;
+    W->AwdlTouched = TRUE;
+    s = WifiAwdlCommand(W, CEN_CMD_AWDL_ADDRESS, W->Awdl.Address, sizeof(W->Awdl.Address));
+    if (!NT_SUCCESS(s)) return STATUS_SUCCESS;
+    i = CenAwdlBuild(&W->Awdl, CenAwdlStart, payload);
+    s = WifiAwdlCommand(W, CEN_CMD_AWDL_START, payload, i);
+    if (!NT_SUCCESS(s)) return s; /* silence: it may run all the same */
+    s = WifiDataRing(W, TRUE, 31, 31, WIFI_TR31, WIFI_TR31_SLOTS, 78, 18, 4);
+    if (!NT_SUCCESS(s)) return s;
+    W->AwdlTr31Open = TRUE; W->AwdlState = WifiAwdlRuns; ++W->AwdlStarts;
+    s = WifiRingSettle(W);
+    for (i = 0; i < RTL_NUMBER_OF(sets) && CenHealthy(&W->Bus) && s != STATUS_IO_TIMEOUT; ++i)
+        s = WifiAwdlSet(W, &W->Awdl, sets[i]);
+    W->AwdlNext = CenNow() + CEN_AWDL_REFRESH_MS;
+    return s;
+}
+static NTSTATUS WifiAwdlRefresh(WIFI_DEVICE *W) {
+    static const unsigned sets[] = {CenAwdlElection, CenAwdlPeriods, CenAwdlFrames, CenAwdlConstant};
+    NTSTATUS s = STATUS_SUCCESS; ULONG i;
+    W->AwdlNext = CenNow() + CEN_AWDL_REFRESH_MS;
+    ++W->AwdlRounds;
+    for (i = 0; i < RTL_NUMBER_OF(sets) && CenHealthy(&W->Bus) && s != STATUS_IO_TIMEOUT; ++i)
+        s = WifiAwdlSet(W, &W->Awdl, sets[i]);
+    return s;
+}
+VOID WifiAwdlRun(WIFI_DEVICE *W) {
+    /* The access point's own channel switch is not seen here. */
+    UCHAR station = W->Connected ? W->Cx.Channel : 0;
+    NTSTATUS s = STATUS_SUCCESS;
+    if (W->Tune.Awdl != 2 || !W->AwdlRings || W->AwdlState == WifiAwdlGivenUp || !CenHealthy(&W->Bus)) return;
+    RtlCopyMemory(W->Awdl.Country, W->CountryValid ? (const VOID *)W->Country : (const VOID *)"US", 2);
+    if (W->AwdlState == WifiAwdlOff) {
+        W->AwdlStation = station; (void)CenAwdlFollow(&W->Awdl, station);
+        s = WifiAwdlStart(W);
+    } else if (station != W->AwdlStation) {
+        CEN_AWDL next = W->Awdl;
+        W->AwdlStation = station; /* a refused change is not tried again */
+        if (CenAwdlFollow(&next, station)) {
+            s = WifiAwdlSet(W, &next, CenAwdlSequence);
+            if (NT_SUCCESS(s)) W->Awdl = next;
+        }
+    }
+    if (s != STATUS_IO_TIMEOUT && W->AwdlState == WifiAwdlRuns && CenNow() >= W->AwdlNext) s = WifiAwdlRefresh(W);
+    if (s == STATUS_IO_TIMEOUT) WifiAwdlEnd(W, WifiAwdlGivenUp);
+}
+/* Statistics bit 29, TLV 363 scope 1 (Linux query_tx_info/tx_power_rate_read):
+ * ten 28- or 32-byte records {power qdBm, preamble, mcs, nss-1, bw, gi, flags}
+ * of which the first five are this link's; the highest preamble class wins. */
+static NTSTATUS WifiTxRateQuery(WIFI_DEVICE *W) {
+    static const UCHAR mode[13] = {0, 1, 2, 3, 4, 5, 5, 5, 5, 4, 4, 6, 6};
+    UCHAR stats[22] = {0}, slice = W->LinkBand ? 2 : 1;
+    NTSTATUS status;
+    CenPut32(stats, 1u << 29); stats[8] = 1; CenPut16(stats + 9, 363); CenPut16(stats + 11, 9); stats[21] = 1;
+    for (;;) {
+        const UCHAR *v; ULONG length = 0, i, k;
+        stats[13] = slice;
+        status = WifiCommandRun(W, CEN_CMD_STATISTICS, stats, sizeof(stats), TRUE, TRUE);
+        if (status == STATUS_IO_TIMEOUT || !CenHealthy(&W->Bus)) return status;
+        if (NT_SUCCESS(status) && (v = WifiFindTlv(W->Capture, W->CaptureLength, 0xf920u, &length)) != NULL &&
+            (length == 280 || length == 320)) {
+            UCHAR best = 0, mcs = 0, nss = 0; CHAR power = 0;
+            for (i = 0; i < 5; ++i) {
+                const UCHAR *r = v + i * (length / 10);
+                UCHAR any = 0, m, streams = (UCHAR)(r[3] + 1), rate = r[2];
+                for (k = 0; k < 8; ++k) any |= r[k];
+                if (!any) continue;
+                if (r[0] && r[0] < 128 && !power) power = (CHAR)(r[0] / 4);
+                if (r[1] >= RTL_NUMBER_OF(mode) || (m = mode[r[1]]) < 3 || m <= best || r[4] > 3) continue;
+                if (m == 3 && rate > 7 && rate <= 31) { streams = (UCHAR)(rate / 8 + 1); rate &= 7; }
+                if (!streams || streams > 4 || rate > (m == 3 ? 7 : m == 6 ? 13 : 11)) continue;
+                best = m; mcs = rate; nss = streams;
+            }
+            if (power) W->LinkTxPowerDbm = power;
+            if (best) { W->LinkTxMode = best; W->LinkTxMcs = mcs; W->LinkTxNss = nss; }
+            if (best || power) return STATUS_SUCCESS;
+        }
+        if (slice == 1) return status;
+        slice = 1;
+    }
 }
 NTSTATUS WifiLinkStatsQuery(WIFI_DEVICE *W) {
     /* Width/primary code (TLV 268 byte 18) -> primary offset from the center
@@ -1199,6 +1731,8 @@ NTSTATUS WifiLinkStatsQuery(WIFI_DEVICE *W) {
     }
     if (status == STATUS_IO_TIMEOUT || !CenHealthy(&W->Bus)) goto fail;
     if (!NT_SUCCESS(W->LinkStatusStatus) && !NT_SUCCESS(status) && ++W->LinkStatsFailures >= 3) W->LinkStatsOff = TRUE;
+    /* The rate is a refinement: losing it must not cost the link status. */
+    if (!W->LinkTxRateOff && WifiTxRateQuery(W) == STATUS_IO_TIMEOUT) W->LinkTxRateOff = TRUE;
     return status;
 fail:
     /* A firmware that fetched a query and never answered: stop asking for the

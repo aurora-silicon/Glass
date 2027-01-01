@@ -38,6 +38,10 @@ EXEMPT = {
     # deliberate.  It still calls WdfDriverCreate, so if it is ever deployed
     # this exemption must be re-examined rather than trusted.
     "AppleIsp": "AVStream/KS minidriver; omission documented in its own .inx",
+    # AppleDisplayExtIdd is a UMDF 2.33 + IddCx 1.8 indirect display driver:
+    # its .inx binds through UmdfService/UmdfLibraryVersion, not the KMDF
+    # KmdfService triple this test checks for.
+    "AppleDisplayExtIdd": "UMDF/IddCx indirect display; binds via UmdfService",
 }
 
 #: Drivers that have the AppleDart defect and are NOT yet fixed.
@@ -49,12 +53,7 @@ EXEMPT = {
 #: this test, and so does fixing one without deleting it from here.  Every
 #: entry needs the same three lines AppleDart got, with the version taken from
 #: that driver's own build script.
-KNOWN_UNREGISTERED = {
-    "AppleClk", "AppleCpuFreq", "AppleDapf", "AppleEfuse",
-    "AppleGpio", "AppleI2c", "ApplePcie", "ApplePmgr", "AppleSio",
-    "AppleSpi3Diag", "AppleSpmi", "AppleTypeC", "AppleUart", "AppleUsbDwc3",
-    "AppleWdt",
-}
+KNOWN_UNREGISTERED: set[str] = set()
 
 
 def _kmdf_drivers() -> list[tuple[str, Path]]:
@@ -151,10 +150,17 @@ class KmdfInfBindingTests(unittest.TestCase):
                 "build-" + re.sub(r"(?<!^)(?=[A-Z0-9])", "-", name).lower()
                 + "-macos.sh")
             if not script.exists():
+                script = DRIVERS / name / "build-macos.sh"
+            if not script.exists():
                 continue
             build = script.read_text(encoding="utf-8")
             major = re.search(r"KMDF_VERSION_MAJOR=(\d+)", build)
             minor = re.search(r"KMDF_VERSION_MINOR=(\d+)", build)
+            if not (major and minor) and "kmdf-build-common.sh" in build:
+                if not re.search(r"KMDF_MODEL=wdm\b", build):
+                    common = (REPO / "tools" / "internal" / "driver" / "kmdf-build-common.sh").read_text(encoding="utf-8")
+                    major = re.search(r"KMDF_VERSION_MAJOR=(\d+)", common)
+                    minor = re.search(r"KMDF_VERSION_MINOR=(\d+)", common)
             if not (major and minor):
                 continue
             compiled = f"{major.group(1)}.{minor.group(1)}"
@@ -184,6 +190,90 @@ class KmdfInfBindingTests(unittest.TestCase):
         self.assertIn("KmdfService = AppleDart, AppleDart_WdfSection", text)
         self.assertIn("[AppleDart_WdfSection]", text)
         self.assertIn("KmdfLibraryVersion = 1.33", text)
+
+    def test_apple_avd_and_ave_bind_kmdf_and_preserve_caller_context(self) -> None:
+        """AppleAvd and AppleAve must bind KMDF 1.33 ACPI/ROOT PnP cleanly.
+
+        Both map user-mode DMA views (MmMapLockedPagesSpecifyCache UserMode),
+        so they must register EvtIoInCallerContext, use KMDF WDFFILEOBJECT
+        contexts instead of touching WDM FileObject->FsContext/FsContext2,
+        rely on KMDF D0Entry/D0Exit instead of \\Callback\\PowerState, and
+        preserve the LPAC DACL.
+        """
+        specs = (
+            ("AppleAvd", "ACPI\\AURAAVD0", "ROOT\\AURAAVD0",
+             "[AppleAvd_Install.NT.Wdf]", "KmdfService = AppleAvd, AppleAvd_Wdf",
+             "[AppleAvd_Wdf]"),
+            ("AppleAve", "ACPI\\AURAAVE0", "ROOT\\AURAAVE0",
+             "[AppleAve_Install.NT.Wdf]", "KmdfService = AppleAve, AppleAve_Wdf",
+             "[AppleAve_Wdf]"),
+        )
+        for name, acpi_hid, root_hid, wdf_sec, kmdf_svc, wdf_ver_sec in specs:
+            with self.subTest(driver=name):
+                inx_path = DRIVERS / name / f"{name}.inx"
+                self.assertTrue(inx_path.is_file(), f"missing {inx_path}")
+                inx = inx_path.read_text(encoding="utf-8")
+                self.assertIn(acpi_hid, inx)
+                self.assertIn(root_hid, inx)
+                self.assertIn(wdf_sec, inx)
+                self.assertIn(kmdf_svc, inx)
+                self.assertIn(wdf_ver_sec, inx)
+                self.assertIn("KmdfLibraryVersion = 1.33", inx)
+
+                src = (DRIVERS / name / f"{name}.c").read_text(encoding="utf-8")
+                self.assertIn("WdfDriverCreate", src)
+                self.assertIn("WdfDeviceInitSetIoInCallerContextCallback", src)
+                self.assertIn("WdfFileObjectWdfCanUseFsContext2", src)
+                self.assertIn("ExInitializeDriverRuntime(DrvRtPoolNxOptIn)", src)
+                self.assertNotIn("->FsContext2", src)
+                self.assertNotIn("->FsContext", src)
+                self.assertNotIn("PowerCallbackObj", src)
+                self.assertNotIn("Callback\\\\PowerState", src)
+
+    def test_apple_codec_drivers_bind_kmdf_and_preserve_caller_context(self) -> None:
+        """AppleJpeg, AppleProRes, and AppleScaler must bind KMDF 1.33 PnP cleanly.
+
+        All three probe/copy caller user-mode buffers via CodecFromProgram /
+        CodecToProgram, so they must register EvtIoInCallerContext, use KMDF
+        WDFFILEOBJECT contexts instead of touching WDM FileObject->FsContext2,
+        rely on KMDF D0Entry/D0Exit instead of \\Callback\\PowerState, apply
+        the LPAC DACL, and bind ACPI/ROOT HWIDs matching Mu AuraMediaPublisher.
+        """
+        specs = (
+            ("AppleJpeg", "ACPI\\AURAJPG0", "ROOT\\AURAJPG0",
+             "[AppleJpeg_Install.NT.Wdf]", "KmdfService = AppleJpeg, AppleJpeg_Wdf",
+             "[AppleJpeg_Wdf]"),
+            ("AppleProRes", "ACPI\\AURAPRS0", "ROOT\\AURAPRS0",
+             "[AppleProRes_Install.NT.Wdf]", "KmdfService = AppleProRes, AppleProRes_Wdf",
+             "[AppleProRes_Wdf]"),
+            ("AppleScaler", "ACPI\\AURASCL0", "ROOT\\AURASCL0",
+             "[AppleScaler_Install.NT.Wdf]", "KmdfService = AppleScaler, AppleScaler_Wdf",
+             "[AppleScaler_Wdf]"),
+        )
+        for name, acpi_hid, root_hid, wdf_sec, kmdf_svc, wdf_ver_sec in specs:
+            with self.subTest(driver=name):
+                inx_path = DRIVERS / name / f"{name}.inx"
+                self.assertTrue(inx_path.is_file(), f"missing {inx_path}")
+                inx = inx_path.read_text(encoding="utf-8")
+                self.assertIn(acpi_hid, inx)
+                self.assertIn(root_hid, inx)
+                self.assertIn(wdf_sec, inx)
+                self.assertIn(kmdf_svc, inx)
+                self.assertIn(wdf_ver_sec, inx)
+                self.assertIn("KmdfLibraryVersion = 1.33", inx)
+                self.assertIn("PnpLockdown = 1", inx)
+                self.assertIn("DefaultDestDir = 13", inx)
+
+                src = (DRIVERS / name / f"{name}.c").read_text(encoding="utf-8")
+                self.assertIn("WdfDriverCreate", src)
+                self.assertIn("WdfDeviceInitSetIoInCallerContextCallback", src)
+                self.assertIn("WdfFileObjectWdfCanUseFsContext2", src)
+                self.assertIn("ExInitializeDriverRuntime(DrvRtPoolNxOptIn)", src)
+                self.assertIn("CodecApplyLpacDeviceDacl", src)
+                self.assertNotIn("->FsContext2", src)
+                self.assertNotIn("->FsContext", src)
+                self.assertNotIn("Callback\\\\PowerState", src)
+                self.assertNotIn("AppleDartCore.h", src)
 
 
 class WifiCxInfPlumbingTests(unittest.TestCase):
@@ -261,6 +351,144 @@ class WifiCxInfPlumbingTests(unittest.TestCase):
         self.assertGreaterEqual(
             records, returns,
             "an EvtDeviceAdd failure path returns without a breadcrumb")
+
+
+class AppleNvmeBootSafeInfTests(unittest.TestCase):
+    """AppleNvme SART AddService directives must set SPSVCINST_NOCLOBBER_STARTTYPE.
+
+    Failure modes guarded:
+      FM-NVME-1: Installing a default StartType=3 AppleNvme package over an
+                 internal-boot machine (Start=0) overwrites Start=0 with
+                 Start=3, bugchecking 0x7B INACCESSIBLE_BOOT_DEVICE on reboot.
+      FM-NVME-2: Using 0x00000004 (SPSVCINST_DELETEEVENTLOGENTRY) instead of
+                 Windows SDK SetupAPI.h SPSVCINST_NOCLOBBER_STARTTYPE
+                 (0x00000010) fails to preserve Start=0. Combined with
+                 SPSVCINST_ASSOCSERVICE (0x00000002), flags MUST be 0x00000012.
+      FM-NVME-3: Every modern SART service (Sart2, Sart3, Sart4) must set
+                 0x00000012 so M1 through M6 internal-boot systems are safe.
+      FM-NVME-4: Fresh internal-boot stamping (StartType=0) and default
+                 stamping (StartType=3) must still seal cleanly without
+                 unresolved $VAR$ tokens.
+      FM-NVME-5: DriverVer must advance strictly past 0.27.14.2 so DISM and
+                 PnPUtil upgrade installed packages cleanly.
+    """
+
+    INX = DRIVERS / "AppleNvme/AppleNvme.inx"
+    SPSVCINST_ASSOCSERVICE = 0x00000002
+    SPSVCINST_DELETEEVENTLOGENTRY = 0x00000004
+    SPSVCINST_NOCLOBBER_STARTTYPE = 0x00000010
+    EXPECTED_FLAGS = SPSVCINST_ASSOCSERVICE | SPSVCINST_NOCLOBBER_STARTTYPE  # 0x00000012
+
+    @staticmethod
+    def _parse_strings(text: str) -> dict[str, str]:
+        match = re.search(r"^\[Strings\]\s*$([\s\S]*?)(?=^\[|\Z)", text, re.MULTILINE)
+        if not match:
+            return {}
+        strings: dict[str, str] = {}
+        for raw in match.group(1).splitlines():
+            line = raw.split(";", 1)[0].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            strings[k.strip().lower()] = v.strip().strip('"')
+        return strings
+
+    @staticmethod
+    def _resolve_flags(token: str, strings: dict[str, str]) -> int:
+        tok = token.strip()
+        if tok.startswith("%") and tok.endswith("%"):
+            key = tok[1:-1].strip().lower()
+            if key not in strings:
+                raise AssertionError(f"unresolved [Strings] token in AddService flags: {token!r}")
+            tok = strings[key]
+        return int(tok, 0)
+
+    def test_fm_nvme_1_2_3_sart_services_use_assocservice_and_noclobber_starttype(self) -> None:
+        text = self.INX.read_text(encoding="utf-8")
+        strings = self._parse_strings(text)
+        for sec_name, svc_name, install_sec in (
+            ("AppleNvme_Sart2.NT.Services", "AppleNvmeSart2", "AppleNvme_Sart2_Service"),
+            ("AppleNvme_Sart3.NT.Services", "AppleNvmeSart3", "AppleNvme_Sart3_Service"),
+            ("AppleNvme_Sart4.NT.Services", "AppleNvmeSart4", "AppleNvme_Sart4_Service"),
+        ):
+            with self.subTest(section=sec_name):
+                sec = re.search(
+                    rf"^\[{re.escape(sec_name)}\]\s*$([\s\S]*?)(?=^\[|\Z)",
+                    text,
+                    re.MULTILINE,
+                )
+                self.assertIsNotNone(sec, f"missing [{sec_name}]")
+                assert sec is not None
+                add_match = re.search(
+                    rf"^\s*AddService\s*=\s*{re.escape(svc_name)}\s*,\s*([^,\s]+)\s*,\s*{re.escape(install_sec)}\s*$",
+                    sec.group(1),
+                    re.MULTILINE,
+                )
+                self.assertIsNotNone(add_match, f"[{sec_name}] missing AddService for {svc_name}")
+                assert add_match is not None
+                flags = self._resolve_flags(add_match.group(1), strings)
+                self.assertEqual(
+                    flags,
+                    self.EXPECTED_FLAGS,
+                    f"{svc_name}: AddService flags must be 0x{self.EXPECTED_FLAGS:08x} "
+                    f"(SPSVCINST_ASSOCSERVICE | SPSVCINST_NOCLOBBER_STARTTYPE), got 0x{flags:08x}",
+                )
+                self.assertEqual(
+                    flags & self.SPSVCINST_DELETEEVENTLOGENTRY,
+                    0,
+                    f"{svc_name}: must not set SPSVCINST_DELETEEVENTLOGENTRY (0x04)",
+                )
+
+    def test_fm_nvme_4_5_stamping_preserves_starttype_modes_and_monotonic_driverver(self) -> None:
+        text = self.INX.read_text(encoding="utf-8")
+        ver_match = re.search(
+            r"^\s*DriverVer\s*=\s*\d{2}/\d{2}/\d{4}\s*,\s*(\d+)\.(\d+)\.(\d+)\.(\d+)\s*$",
+            text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(ver_match, "AppleNvme.inx missing valid DriverVer")
+        assert ver_match is not None
+        ver_tuple = tuple(int(g) for g in ver_match.groups())
+        self.assertGreater(
+            ver_tuple,
+            (0, 27, 14, 2),
+            f"AppleNvme.inx DriverVer {ver_tuple} must advance strictly past (0, 27, 14, 2)",
+        )
+
+        # Verify stamping both default (StartType=3) and internal-boot (StartType=0 for SART3)
+        # yields zero unresolved variables and preserves StartType placeholders cleanly.
+        for label, s2, s3, s4 in (
+            ("default", "3", "3", "3"),
+            ("internal-boot-sart2", "0", "3", "3"),
+            ("internal-boot-sart3", "3", "0", "3"),
+            ("internal-boot-sart4", "3", "3", "0"),
+        ):
+            with self.subTest(mode=label):
+                stamped = (
+                    text.replace("$ARCH$", "arm64")
+                    .replace("$READONLY_PARAMETER$", "")
+                    .replace("$DRIVER_PARAMETER_FLAGS$", "0x00000002")
+                    .replace("$SART2_START_TYPE$", s2)
+                    .replace("$SART3_START_TYPE$", s3)
+                    .replace("$SART4_START_TYPE$", s4)
+                )
+                self.assertIsNone(
+                    re.search(r"\$[A-Za-z][A-Za-z0-9_]*\$", stamped),
+                    f"{label}: unstamped variable remained in AppleNvme.inf",
+                )
+                for svc_sec, expected in (
+                    ("AppleNvme_Sart2_Service", s2),
+                    ("AppleNvme_Sart3_Service", s3),
+                    ("AppleNvme_Sart4_Service", s4),
+                ):
+                    sec = re.search(
+                        rf"^\[{svc_sec}\]\s*$([\s\S]*?)(?=^\[|\Z)",
+                        stamped,
+                        re.MULTILINE,
+                    )
+                    self.assertIsNotNone(sec)
+                    assert sec is not None
+                    self.assertRegex(sec.group(1), rf"(?m)^\s*StartType\s*=\s*{expected}\s*$")
 
 
 if __name__ == "__main__":

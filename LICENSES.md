@@ -17,6 +17,11 @@ specific file header.
 | Asahi `macvdmtool` | `b22ae518be4a8024fa82fd4309ce1510c2025aec` | Apache-2.0 | `auroradbg/native/vdm/apple_hpm_lib.h` is adapted from `AppleHPMLib.h`; `hpm_recover_reboot.cpp` derives the fixed HPM operation from `main.cpp`. Retain `auroradbg/native/vdm/NOTICE` and `LICENSES/Apache-2.0.txt`. |
 | Asahi `avd-fw` | open-source MIT AVD CM3 firmware (`avd-fw-v5-t2.bin`, `avd-fw-v4-t0.bin`) | MIT | `drivers/AppleAvd/avd_fw_v5_t2.h` (T8142 / M5) and `drivers/AppleAvd/avd_fw_v4_t0.h` (T6031 / M3 Max) embed the open-source MIT Cortex-M3 queue firmware (Copyright The Asahi Linux Contributors). Retain MIT notice and `LICENSES/MIT.txt`. |
 | Asahi Linux DCP (`apple-dcp`) | MIT / dual-licensed protocol headers | MIT | `drivers/AppleDcp/AppleDcpIomfb*Core.{c,h}` and DCP test references retain `Copyright 2021 Alyssa Rosenzweig` and `Copyright The Asahi Linux Contributors` under MIT (`LICENSES/MIT.txt`). |
+| Asahi `asahi-audio` | `f5b118a8a2fb150b145cb667b4738cdab0304eb0` (`v4.2`) | MIT | `drivers/AppleMcaAudio/AppleMcaSpeakerDspCore.{c,h}` fits fixed-point biquad voicing cascades and woofer dynamics parameters from the MIT-licensed `v4.2` UMIK-1 speaker calibrations (`firs/{j314,j316,j415}`, `Copyright The Asahi Linux Contributors`, MIT). Post-`v4.2` GPL-2.0 revisions are not used. |
+| Asahi `speakersafetyd` | `813c6c24439bbe32c7fa9025b133d3bd9cf84c38` | MIT | `drivers/AppleMcaAudio/AppleSpeakerSafetyCore.{c,h}` ports the thermal model and carries the speaker constants of `conf/apple/{j314,j316}.conf` (`Copyright The Asahi Linux Contributors`, MIT). Later GPL-2.0 revisions are not used. |
+| `chadmed/bankstown` | `8e6f96f06d0e51c2a1dc513cf2fdf57ab32a2a64` | MIT | `drivers/AppleMcaAudio/AppleMcaSpeakerDspCore.{c,h}` ports the psychoacoustic bass harmonic enhancement algorithm (`src/lib.rs`, `Copyright 2023 James Calligeros`, MIT) into pure integer fixed-point C11. |
+| Aurora Silicon `camera-denoise` | `f783f6916b753726221c7dc55e79c1adc1ac574d` | MIT | `drivers/AppleIsp/effects/noise-filter.*` is adapted from `src/cpu/denoise_cpu.c` and `framing.*` from `src/framing/framing.*`. |
+| YuNet face detection model (OpenCV Zoo) | `face_detection_yunet_2023mar.onnx`, SHA-256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` | MIT | `drivers/AppleIsp/effects/face-model.h` holds its weights (`Copyright (c) 2020 Shiqi Yu`). Retain `drivers/AppleIsp/effects/LICENSE.yunet`. |
 | Turing Software `virtio-win-mesa` (`triton`) | `7432d34c2bc10c602d72b1ad4058cde98549f98c` (`neptune`) | MIT | `umd/vendor/triton/` vendors the portable Triton D3D10/D3D11 UMD frontend (`Copyright 2026 Turing Software LLC`, MIT). Retain `umd/vendor/triton/PROVENANCE.txt` and `LICENSES/MIT.txt`. |
 | Microsoft `ArduinoHidForWindows` | `deb7e5e20d96bab5571ee2629d634375002f5513` | MIT | `drivers/AppleKbdBacklight/AppleKbdBacklightLampArray.c` copies the 292-byte HID LampArray report descriptor from `src/LampArrayReportDescriptor.h` byte for byte (`Copyright (c) Microsoft Corporation`, MIT). The parser and state machine around it are our own. Retain the notice and `LICENSES/MIT.txt`. |
 | External GPU port build recipes (`gpu/`) | Mesa (`honeykrisp-port`), DXVK (`dxvk-port`), vkd3d-proton (`vkd3d-port`), Khronos Vulkan-Loader (`vulkan-loader-port`) | MIT / zlib / LGPL-2.1 / Apache-2.0 | `gpu/` contains Aurora's MIT-licensed Windows build harnesses, overlays, and patches applied to external upstream checkouts at build time. Observe each upstream project's license when distributing compiled binaries. |
@@ -80,21 +85,3 @@ driver, or combined bundle:
 
 No current document claims that a combined distributable firmware image has
 passed this gate.
-
-## Imports into `targets/j804`
-
-All rows are original J804 work, copied from the project's own private
-sources into this repository by file (no history carried), with every file
-given an `SPDX-License-Identifier: MIT` line. None of them contains code
-from Asahi Linux, m1n1, NT-for-ASi, Project Mu, the WDK or another Apple
-Silicon Windows project, and none contains Apple code, firmware or data
-copied from Apple files; values that only the user's own macOS holds (the
-trackpad firmware container) are named at run time and never committed.
-
-| Destination | Source and revision | Original header | Method | License | Notices | Review |
-| --- | --- | --- | --- | --- | --- | --- |
-| `targets/j804/windows/drivers/m6input/` | project-private `m6input` repository (no public remote), `main` `32d2d44` | none (MIT intent stated in its README) | copied and adapted: host paths and device names made configurable, internal references replaced by `docs/DEVICE.md`/`docs/PROTOCOL.md`, a socket publish race in `m6type serve` fixed; `m6input.sys` builds byte-identical to the source revision | MIT | none | written from the HID 1.11 specification, the HID Usage Tables, the UEFI/ACPI specifications and Microsoft's public driver documentation; `driver/include/m6_km.h` and `m6_hid.h` are hand-written declarations of documented WDM/HID interfaces with no WDK text |
-| `targets/j804/windows/tools/` (session scripts, `dayrule.py`, `gpu-desktop/`, `qemu-desktop/`, `qemu-display/`) | project-private Windows-on-J804 tool directory (unversioned), snapshot 2026-11-21 | none | copied and adapted: every host path, artifact hash and machine value moved to environment variables; internal references removed | MIT | none | own code; guest `.cmd` scripts use only inbox Windows tools; the ETW provider GUID in `qemu-desktop/guest/g6dprep.cmd` is Microsoft's public DxgKrnl provider ID |
-| `targets/j804/windows/tools/lib/m6winlib.py` | the same tool directory's QEMU/WinRE harness | none | extracted (the helpers the carried tools use) and reorganized | MIT | none | own code |
-| `targets/j804/windows/tools/fbdump.py`, `serial-reader.py`, `scandump.py` | the project's private helper scripts | none | rewritten / copied with the proxyclient path as an argument | MIT | none | own code; reads aura's proxy interface only |
-| `targets/j804/windows/tools/qemu-display/` | the same tool directory | none | copied | MIT | none | own code from the UEFI specification (GOP, ACPI table protocol, simple file system); QEMU-only |

@@ -122,6 +122,9 @@ NTSTATUS AppleMcaAmpProbeAll(PNTASI_MCA_ADAPTER Adapter)
     unsigned int i;
     NTSTATUS status;
 
+    if (!Adapter->SpeakerBoardVerified)
+        return STATUS_ACCESS_DENIED;
+
     if (Adapter->IsT8103) {
         status = AppleMcaGpioSetOutput(Adapter, NTASI_MCA_T8103_GPIO_SPEAKER_RESET, TRUE);
         if (!NT_SUCCESS(status))
@@ -153,7 +156,7 @@ NTSTATUS AppleMcaAmpProbeAll(PNTASI_MCA_ADAPTER Adapter)
                                                       : STATUS_SUCCESS;
     }
 
-    status = AppleMcaGpioSetOutput(Adapter, NTASI_MCA_GPIO_SPEAKER_SDZ, TRUE);
+    status = AppleMcaSetSpeakerSdz(Adapter, TRUE);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -162,30 +165,45 @@ NTSTATUS AppleMcaAmpProbeAll(PNTASI_MCA_ADAPTER Adapter)
 
     Adapter->Telemetry.AmpProbeMask = 0;
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
-        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
-        UCHAR value = 0;
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
 
-        if (bus == NULL)
-            continue;
+        if (amps == NULL || ampCount == 0u)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-        if (!NT_SUCCESS(AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0)))
-            continue;
+        for (i = 0; i < ampCount; i++) {
+            const struct ntasi_tas2764_amp_desc *amp = &amps[i];
+            PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+            UCHAR value = 0;
+            ULONG attempt;
 
-        /*
-         * TEMP (page 0, 0x56) is a good liveness probe: it is volatile, so a
-         * plausible value cannot come from a stale cache, and reading it has no
-         * side effects.  A raw 0 means "no reading yet", which still proves the
-         * part acknowledged.
-         */
-        if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS2764_REG_TEMP,
-                                         &value))) {
-            Adapter->Telemetry.AmpProbeMask |= (1u << i);
-            Adapter->Telemetry.AmpTemp[i] = value;
+            if (bus == NULL)
+                continue;
 
-            (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS2764_REG_INT_LTCH0,
-                                     &Adapter->Telemetry.AmpLatchedFault[i]);
+            for (attempt = 0; attempt < 2u; attempt++) {
+                if (!NT_SUCCESS(AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0))) {
+                    KeStallExecutionProcessor(2000);
+                    continue;
+                }
+                /*
+                 * TEMP (page 0, 0x56) is a good liveness probe: it is volatile, so a
+                 * plausible value cannot come from a stale cache, and reading it has no
+                 * side effects.  A raw 0 means "no reading yet", which still proves the
+                 * part acknowledged.
+                 */
+                if (NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                                  NTASI_TAS2764_REG_TEMP, &value))) {
+                    Adapter->Telemetry.AmpProbeMask |= (1u << i);
+                    Adapter->Telemetry.AmpTemp[i] = value;
+
+                    (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                             NTASI_TAS2764_REG_INT_LTCH0,
+                                             &Adapter->Telemetry.AmpLatchedFault[i]);
+                    break;
+                }
+                KeStallExecutionProcessor(2000);
+            }
         }
     }
 
@@ -201,6 +219,9 @@ NTSTATUS AppleMcaAmpInitAll(PNTASI_MCA_ADAPTER Adapter)
     struct ntasi_tas2764_init_params params;
     unsigned int i;
     NTSTATUS first_error = STATUS_SUCCESS;
+
+    if (!Adapter->SpeakerBoardVerified)
+        return STATUS_ACCESS_DENIED;
 
     if (Adapter->IsT8103) {
         struct ntasi_tas5770_write s5770[NTASI_TAS5770_MAX_INIT_WRITES];
@@ -257,8 +278,15 @@ NTSTATUS AppleMcaAmpInitAll(PNTASI_MCA_ADAPTER Adapter)
         return first_error;
     }
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+        if (amps == NULL || ampCount == 0u)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    for (i = 0; i < ampCount; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
         PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
         size_t count = 0;
         NTSTATUS status;
@@ -324,10 +352,11 @@ NTSTATUS AppleMcaAmpInitAll(PNTASI_MCA_ADAPTER Adapter)
              * The clamp did not stick.  Do not proceed: drop SDZ, which removes
              * the amplifiers' supply entirely.
              */
-            (VOID)AppleMcaGpioSetOutput(Adapter, NTASI_MCA_GPIO_SPEAKER_SDZ, FALSE);
+            (VOID)AppleMcaSetSpeakerSdz(Adapter, FALSE);
             Adapter->Telemetry.LastError = STATUS_DEVICE_HARDWARE_ERROR;
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
+    }
     }
 
     if (NT_SUCCESS(first_error))
@@ -395,17 +424,32 @@ NTSTATUS AppleMcaAmpSenseArmAll(PNTASI_MCA_ADAPTER Adapter)
         return first_error;
     }
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+        if (!Adapter->SpeakerBoardVerified || amps == NULL || ampCount == 0u)
+            return STATUS_INVALID_DEVICE_STATE;
+
+    for (i = 0; i < ampCount; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
         PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+        unsigned int slot = amp->tdm_slot;
+        UCHAR dvc;
         size_t count = 0;
         NTSTATUS status;
 
         if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
             continue;
 
+        dvc = (slot < Adapter->Safety.speaker_count)
+                  ? ntasi_spksafe_supervisor_dvc(&Adapter->Safety, slot)
+                  : (UCHAR)NTASI_TAS2764_DVC_CHIP_MAX;
+        if (dvc < NTASI_TAS2764_DVC_LOCKED)
+            dvc = (UCHAR)NTASI_TAS2764_DVC_LOCKED;
+
         if (ntasi_tas2764_build_sense_arm_script(
-                ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i), script,
+                dvc, script,
                 RTL_NUMBER_OF(script), &count) != NTASI_TAS2764_OK) {
             first_error = STATUS_INVALID_DEVICE_STATE;
             continue;
@@ -418,6 +462,7 @@ NTSTATUS AppleMcaAmpSenseArmAll(PNTASI_MCA_ADAPTER Adapter)
             continue;
         }
         any = TRUE;
+    }
     }
 
     if (any) {
@@ -454,43 +499,120 @@ NTSTATUS AppleMcaAmpOutputEnableAll(PNTASI_MCA_ADAPTER Adapter,
     NTSTATUS first_error = STATUS_SUCCESS;
     BOOLEAN any = FALSE;
 
-    if (!ntasi_mca_render_auth_valid(&Auth, AppleMcaSafetyNow()))
-        return STATUS_ACCESS_DENIED;
-    if (!Adapter->Telemetry.AmpsSenseArmed)
-        return STATUS_INVALID_DEVICE_STATE;
-
     if (Adapter->IsT8103)
         return STATUS_ACCESS_DENIED;
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
-        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
-        size_t count = 0;
-        NTSTATUS status;
+    WdfSpinLockAcquire(Adapter->HwLock);
+    if (!Adapter->HardwareReady || !Adapter->SpeakerBoardVerified ||
+        !Adapter->Telemetry.AmpsSenseArmed) {
+        WdfSpinLockRelease(Adapter->HwLock);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (!Adapter->AcxRenderStreamRunning ||
+        !Adapter->Telemetry.RenderPortConnected) {
+        WdfSpinLockRelease(Adapter->HwLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    {
+        ULONG64 now = AppleMcaSafetyNow();
 
-        if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
-            continue;
+        if (!Adapter->RenderPermitted || !Adapter->SafetyArmed ||
+            Adapter->AmpGroupOff || Adapter->Safety.tripped ||
+            Adapter->Sgv2.hard_fault || !Adapter->SpeakerAudibleOptIn ||
+            !ntasi_spksafe_render_permitted(&Adapter->Safety, now) ||
+            (Adapter->SpeakerguardRequired &&
+             !ntasi_sgv2_audible_permitted(&Adapter->Sgv2, now)) ||
+            !ntasi_mca_render_auth_valid(&Auth, now)) {
+            WdfSpinLockRelease(Adapter->HwLock);
+            return STATUS_ACCESS_DENIED;
+        }
+    }
 
-        if (ntasi_tas2764_build_output_enable_script(
-                ntasi_spksafe_supervisor_dvc(&Adapter->Safety, i), script,
-                RTL_NUMBER_OF(script), &count) != NTASI_TAS2764_OK) {
-            first_error = STATUS_INVALID_DEVICE_STATE;
-            continue;
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
+
+        if (amps == NULL || ampCount == 0u) {
+            WdfSpinLockRelease(Adapter->HwLock);
+            return STATUS_INVALID_DEVICE_STATE;
         }
 
-        status = AppleMcaAmpRunScript(bus, amp->i2c_addr, script, count);
-        if (!NT_SUCCESS(status)) {
-            if (NT_SUCCESS(first_error))
+        for (i = 0; i < ampCount; i++) {
+            const struct ntasi_tas2764_amp_desc *amp = &amps[i];
+            PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+            unsigned int slot = amp->tdm_slot;
+            size_t count = 0;
+            NTSTATUS status;
+            UCHAR sup_dvc;
+            UCHAR ceil_dvc;
+            UCHAR dvc;
+
+            if ((Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+                continue;
+            if (bus == NULL) {
+                first_error = STATUS_DEVICE_NOT_READY;
+                break;
+            }
+            if (slot >= Adapter->Safety.speaker_count ||
+                slot >= NTASI_SPKSAFE_SPEAKER_COUNT) {
+                first_error = STATUS_INVALID_DEVICE_STATE;
+                break;
+            }
+
+            sup_dvc = ntasi_spksafe_supervisor_dvc(&Adapter->Safety, slot);
+            ceil_dvc = Adapter->SpeakerguardRequired
+                           ? ntasi_tas2764_dvc_for_ceiling(
+                                 Adapter->Sgv2.granted_ceiling_cdb)
+                           : (UCHAR)NTASI_TAS2764_DVC_FLOOR;
+            dvc = (sup_dvc > ceil_dvc) ? sup_dvc : ceil_dvc;
+            if (ntasi_tas2764_build_output_enable_script(
+                    dvc, script, RTL_NUMBER_OF(script), &count) !=
+                NTASI_TAS2764_OK) {
+                first_error = STATUS_INVALID_DEVICE_STATE;
+                break;
+            }
+
+            status = AppleMcaAmpRunScript(bus, amp->i2c_addr, script, count);
+            if (!NT_SUCCESS(status)) {
+                Adapter->SafetyProgrammedDvc[i] = 0xFF;
                 first_error = status;
-            continue;
+                any = TRUE;
+                break;
+            }
+            {
+                UCHAR readback = 0;
+                NTSTATUS rbStatus = AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0);
+
+                if (NT_SUCCESS(rbStatus)) {
+                    rbStatus = AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                                  NTASI_TAS2764_REG_DVC,
+                                                  &readback);
+                }
+                if (!NT_SUCCESS(rbStatus) || readback < dvc) {
+                    Adapter->SafetyProgrammedDvc[i] = 0xFF;
+                    if (NT_SUCCESS(rbStatus)) {
+                        Adapter->Telemetry.AmpDvcReadback[i] = readback;
+                    }
+                    AppleMcaSafetyPanicLocked(Adapter, NTASI_SPKSAFE_TRIP_INTERNAL);
+                    first_error = NT_SUCCESS(rbStatus)
+                                      ? STATUS_DEVICE_HARDWARE_ERROR
+                                      : rbStatus;
+                    any = FALSE;
+                    break;
+                }
+                Adapter->Telemetry.AmpDvcReadback[i] = readback;
+            }
+            Adapter->SafetyProgrammedDvc[i] = dvc;
+            any = TRUE;
         }
-        any = TRUE;
     }
 
-    if (any) {
-        KeStallExecutionProcessor(7000); /* 6-7 ms output ramp */
+    if (any)
         Adapter->Telemetry.AmpsOutputActive = TRUE;
-    }
+    WdfSpinLockRelease(Adapter->HwLock);
+
+    if (any && NT_SUCCESS(first_error))
+        KeStallExecutionProcessor(7000); /* 6-7 ms output ramp */
 
     return first_error;
 }
@@ -653,50 +775,96 @@ NTSTATUS AppleMcaAmpMuteT8103Locked(PNTASI_MCA_ADAPTER Adapter)
     return first_error;
 }
 
-/* ACTIVE -> MUTE. Allow the ramp to settle before ordinary stream teardown. */
-NTSTATUS AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter)
+/* Caller holds HwLock. Unified immediate mute (DVC_LOCKED + MUTE) for both
+ * T8103 TAS5770L and SN012776 Macs. */
+NTSTATUS AppleMcaAmpMuteLocked(PNTASI_MCA_ADAPTER Adapter)
 {
     struct ntasi_tas2764_write script[8];
+    const struct ntasi_tas2764_amp_desc *amps;
+    ULONG ampCount;
+    NTSTATUS first_error = STATUS_SUCCESS;
     unsigned int i;
 
-    if (Adapter->IsT8103) {
-        BOOLEAN active;
-        NTSTATUS status;
-
-        WdfSpinLockAcquire(Adapter->HwLock);
-        active = Adapter->Telemetry.AmpsOutputActive;
-        status = AppleMcaAmpMuteT8103Locked(Adapter);
-        WdfSpinLockRelease(Adapter->HwLock);
-        if (active)
-            KeStallExecutionProcessor(7000);
-        return status;
-    }
+    if (Adapter->IsT8103)
+        return AppleMcaAmpMuteT8103Locked(Adapter);
 
     if (!Adapter->Telemetry.AmpsOutputActive)
         return STATUS_SUCCESS;
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
-        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
-        size_t count = 0;
-
-        if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
-            continue;
-
-        /* Back to MUTE at the locked attenuation, not at whatever the model
-         * last allowed: the stream is over, so the quietest setting is the
-         * correct one. */
-        if (ntasi_tas2764_build_sense_arm_script(NTASI_TAS2764_DVC_LOCKED, script,
-                                                 RTL_NUMBER_OF(script),
-                                                 &count) != NTASI_TAS2764_OK)
-            continue;
-
-        (VOID)AppleMcaAmpRunScript(bus, amp->i2c_addr, script, count);
+    amps = AppleMcaTas2764Amps(Adapter);
+    ampCount = AppleMcaTas2764AmpCount(Adapter);
+    if (amps == NULL || ampCount == 0u) {
+        Adapter->Telemetry.AmpsOutputActive = FALSE;
+        return STATUS_SUCCESS;
     }
 
-    KeStallExecutionProcessor(7000);
-    Adapter->Telemetry.AmpsOutputActive = FALSE;
-    return STATUS_SUCCESS;
+    for (i = 0; i < ampCount; i++) {
+        const struct ntasi_tas2764_amp_desc *amp = &amps[i];
+        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+        size_t count = 0;
+        NTSTATUS status;
+
+        if ((Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+            continue;
+        if (bus == NULL) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else if (ntasi_tas2764_build_sense_arm_script(
+                       NTASI_TAS2764_DVC_LOCKED, script,
+                       RTL_NUMBER_OF(script), &count) != NTASI_TAS2764_OK) {
+            status = STATUS_INVALID_DEVICE_STATE;
+        } else {
+            status = AppleMcaAmpRunScript(bus, amp->i2c_addr, script, count);
+        }
+
+        if (NT_SUCCESS(status)) {
+            UCHAR readback = 0;
+
+            Adapter->SafetyProgrammedDvc[i] = NTASI_TAS2764_DVC_LOCKED;
+            if (NT_SUCCESS(AppleMcaAmpSelectPage(bus, amp->i2c_addr, 0)) &&
+                NT_SUCCESS(AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                              NTASI_TAS2764_REG_DVC,
+                                              &readback))) {
+                Adapter->Telemetry.AmpDvcReadback[i] = readback;
+            }
+        } else {
+            Adapter->SafetyProgrammedDvc[i] = 0xFF;
+            if (NT_SUCCESS(first_error))
+                first_error = status;
+        }
+    }
+
+    if (NT_SUCCESS(first_error)) {
+        Adapter->Telemetry.AmpsOutputActive = FALSE;
+    } else {
+        ntasi_spksafe_supervisor_trip(&Adapter->Safety,
+                                      NTASI_SPKSAFE_TRIP_INTERNAL, ~0u);
+        ntasi_sgv2_on_hard_fault(&Adapter->Sgv2);
+        AppleMcaDmaDisconnectRenderPortLocked(Adapter);
+        Adapter->AmpGroupOff = NT_SUCCESS(
+            AppleMcaSetSpeakerSdz(Adapter, FALSE));
+        if (Adapter->AmpGroupOff)
+            Adapter->Telemetry.AmpsOutputActive = FALSE;
+        Adapter->RenderPermitted = FALSE;
+        Adapter->Telemetry.RenderPermitted = FALSE;
+        Adapter->Telemetry.LastError = first_error;
+    }
+    return first_error;
+}
+
+/* ACTIVE -> MUTE. Allow the ramp to settle before ordinary stream teardown. */
+NTSTATUS AppleMcaAmpOutputDisableAll(PNTASI_MCA_ADAPTER Adapter)
+{
+    BOOLEAN active;
+    NTSTATUS status;
+
+    WdfSpinLockAcquire(Adapter->HwLock);
+    active = Adapter->Telemetry.AmpsOutputActive;
+    status = AppleMcaAmpMuteLocked(Adapter);
+    WdfSpinLockRelease(Adapter->HwLock);
+
+    if (active)
+        KeStallExecutionProcessor(7000);
+    return status;
 }
 
 VOID AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter)
@@ -733,28 +901,35 @@ VOID AppleMcaAmpShutdownAll(PNTASI_MCA_ADAPTER Adapter)
         NTASI_TAS2764_OK)
         return;
 
-    for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        const struct ntasi_tas2764_amp_desc *amp = &ntasi_tas2764_j414s_amps[i];
-        PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
+    {
+        const struct ntasi_tas2764_amp_desc *amps = AppleMcaTas2764Amps(Adapter);
+        ULONG ampCount = AppleMcaTas2764AmpCount(Adapter);
 
-        if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
-            continue;
+        if (amps != NULL) {
+            for (i = 0; i < ampCount; i++) {
+                const struct ntasi_tas2764_amp_desc *amp = &amps[i];
+                PVOID bus = AppleMcaBusFor(Adapter, amp->bus_index);
 
-        /*
-         * The script is ACTIVE -> MUTE -> SHUTDOWN with mandated delays between
-         * the steps (tas2764 output ramp).  Run the first two writes, stall, run
-         * the rest, stall.
-         */
-        (VOID)AppleMcaAmpRunScript(bus, amp->i2c_addr, script, 3);
-        KeStallExecutionProcessor(7000); /* 6-7 ms ramp-down */
-        (VOID)AppleMcaAmpRunScript(bus, amp->i2c_addr, script + 3, count - 3);
-        KeStallExecutionProcessor(3000); /* 2-3 ms settle */
+                if (bus == NULL || (Adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+                    continue;
+
+                /*
+                 * The script is ACTIVE -> MUTE -> SHUTDOWN with mandated delays between
+                 * the steps (tas2764 output ramp).  Run the first two writes, stall, run
+                 * the rest, stall.
+                 */
+                (VOID)AppleMcaAmpRunScript(bus, amp->i2c_addr, script, 3);
+                KeStallExecutionProcessor(7000); /* 6-7 ms ramp-down */
+                (VOID)AppleMcaAmpRunScript(bus, amp->i2c_addr, script + 3, count - 3);
+                KeStallExecutionProcessor(3000); /* 2-3 ms settle */
+            }
+        }
     }
 
     /* Finally remove the shared supply.  Everything the parts knew -- clamps
      * included -- is gone with it, which is why the resume path re-runs the
      * whole init rather than replaying a cache. */
-    (VOID)AppleMcaGpioSetOutput(Adapter, NTASI_MCA_GPIO_SPEAKER_SDZ, FALSE);
+    (VOID)AppleMcaSetSpeakerSdz(Adapter, FALSE);
     Adapter->Telemetry.AmpsInitialised = FALSE;
     Adapter->Telemetry.AmpsSenseArmed = FALSE;
     Adapter->Telemetry.AmpsOutputActive = FALSE;

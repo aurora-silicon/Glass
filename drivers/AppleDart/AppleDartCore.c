@@ -12,7 +12,7 @@
 #define NTASI_DART_SP_END_MAX (0xfffull << 40)
 
 const struct ntasi_dart_params ntasi_dart_params_t8020 = {
-    .offset_mask = NTASI_DART_GENMASK(39, 14),
+    .offset_mask = NTASI_DART_GENMASK(35, 14),
     .pte_flags = NTASI_DART_SP_END_MAX | NTASI_DART_PTE_DISABLE_SP | NTASI_DART_PTE_VALID,
 };
 
@@ -23,6 +23,12 @@ const struct ntasi_dart_params ntasi_dart_params_t6000 = {
 
 const struct ntasi_dart_params ntasi_dart_params_t8110 = {
     .offset_mask = NTASI_DART_GENMASK(39, 10),
+    .pte_flags = NTASI_DART_SP_END_MAX | NTASI_DART_PTE_VALID,
+};
+
+/* T8152 (M6) Gen3 DART: 42-bit PA in bits [37:10], SP_END=0xfff, cacheable VALID. */
+const struct ntasi_dart_params ntasi_dart_params_gen3 = {
+    .offset_mask = NTASI_DART_GENMASK(37, 10),
     .pte_flags = NTASI_DART_SP_END_MAX | NTASI_DART_PTE_VALID,
 };
 

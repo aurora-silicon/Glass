@@ -122,10 +122,55 @@ static void test_t8142_layout(void)
     assert(layout.nr_irq - (2 * 24) == 2352);
 }
 
+static void test_t6032_dual_die_ultra_layout(void)
+{
+    struct ntasi_aic3_csrt_v1 csrt = ntasi_aic3_t6032_fixture();
+    struct ntasi_aic3_layout layout;
+    uint64_t die0_addr, die1_addr;
+    uint32_t die0_bit, die1_bit;
+    uint32_t die, irq;
+
+    assert(ntasi_aic3_is_t6032_msi_profile(
+        csrt.aic_version, csrt.chip_id, csrt.nr_irq));
+    assert(ntasi_aic3_layout_from_csrt(&csrt, &layout) == NTASI_AIC3_OK);
+    assert(layout.nr_die == 2 && layout.max_die == 2);
+    assert(layout.nr_irq == 2528 && layout.max_irq == 4096);
+    assert(csrt.reserved[0] == 32);
+
+    /* Die-1 flat IRQ decoding and gap enforcement. */
+    assert(ntasi_aic3_decode_irq(&layout, 4096u + 702u, &die, &irq) ==
+           NTASI_AIC3_OK);
+    assert(die == 1 && irq == 702u);
+    assert(ntasi_aic3_decode_irq(&layout, 2528u, &die, &irq) ==
+           NTASI_AIC3_ERR_RANGE);
+    assert(ntasi_aic3_decode_irq(&layout, 4096u + 2528u, &die, &irq) ==
+           NTASI_AIC3_ERR_RANGE);
+
+    /* Die-1 bank and config addresses advance by the exact die stride. */
+    assert(ntasi_aic3_bank_address(&layout, NTASI_AIC3_MASK_SET, 702u,
+                                   &die0_addr, &die0_bit) == NTASI_AIC3_OK);
+    assert(ntasi_aic3_bank_address(&layout, NTASI_AIC3_MASK_SET, 4096u + 702u,
+                                   &die1_addr, &die1_bit) == NTASI_AIC3_OK);
+    assert(die1_addr == die0_addr + layout.intmaskset_stride);
+    assert(die1_bit == die0_bit);
+
+    assert(ntasi_aic3_config_address(&layout, 702u, &die0_addr) ==
+           NTASI_AIC3_OK);
+    assert(ntasi_aic3_config_address(&layout, 4096u + 702u, &die1_addr) ==
+           NTASI_AIC3_OK);
+    assert(die1_addr == die0_addr + layout.extintrcfg_stride);
+
+    /* Fail closed if controller_size only covers Die 0 on a dual-die CSRT. */
+    csrt.controller_size = UINT64_C(0x15000);
+    assert(ntasi_aic3_layout_from_csrt(&csrt, &layout) ==
+           NTASI_AIC3_ERR_LAYOUT);
+}
+
 int main(void)
 {
     test_t6050_layout();
     test_t8142_layout();
+    test_t6032_dual_die_ultra_layout();
     test_irq_702_mask_clear();
     test_ranges_and_event();
     test_rejects_bad_contracts();

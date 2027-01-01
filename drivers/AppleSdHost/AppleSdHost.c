@@ -80,6 +80,16 @@
  */
 
 #include "AppleSdHost.h"
+#include "AppleAdtWin.h"
+
+#include <initguid.h>
+#include <wdmguid.h>
+
+NTKERNELAPI
+PDEVICE_OBJECT
+IoGetDeviceAttachmentBaseRef(
+    _In_ PDEVICE_OBJECT DeviceObject
+    );
 
 #define SDHOST_LOG(level, ...) \
     KdPrintEx((DPFLTR_IHVDRIVER_ID, (level), "AppleSdHost: " __VA_ARGS__))
@@ -148,18 +158,70 @@ static int AppleSdHostDartBarrier(void *Context)
     return 0;
 }
 
+static NTSTATUS AppleSdHostReadPciConfigUshort(PAPPLE_SDHOST_SLOT Slot,
+                                               PSD_MINIPORT Miniport,
+                                               ULONG Offset,
+                                               PUSHORT Value)
+{
+    ULONG bytes;
+
+    if (Value == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Slot != NULL && Slot->PciBusInterfaceValid) {
+        bytes = Slot->PciBusInterface.GetBusData(
+            Slot->PciBusInterface.Context, PCI_WHICHSPACE_CONFIG, Value,
+            Offset, sizeof(*Value));
+        return bytes == sizeof(*Value) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+    }
+    /* SdPortGetPciConfigSpace is annotated _IRQL_requires_max_(PASSIVE_LEVEL)
+     * in sdport.h; never invoke it above PASSIVE_LEVEL. */
+    if (Miniport != NULL && Offset <= 0xFEu &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        return SdPortGetPciConfigSpace(Miniport, (UCHAR)Offset,
+                                       (PUCHAR)Value, sizeof(*Value));
+    }
+    return STATUS_INVALID_DEVICE_STATE;
+}
+
+static NTSTATUS AppleSdHostWritePciConfigUshort(PAPPLE_SDHOST_SLOT Slot,
+                                                PSD_MINIPORT Miniport,
+                                                ULONG Offset,
+                                                USHORT Value)
+{
+    ULONG bytes;
+
+    if (Slot != NULL && Slot->PciBusInterfaceValid) {
+        bytes = Slot->PciBusInterface.SetBusData(
+            Slot->PciBusInterface.Context, PCI_WHICHSPACE_CONFIG, &Value,
+            Offset, sizeof(Value));
+        return bytes == sizeof(Value) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+    }
+    /* SdPortSetPciConfigSpace is annotated _IRQL_requires_max_(PASSIVE_LEVEL)
+     * in sdport.h; never invoke it above PASSIVE_LEVEL. */
+    if (Miniport != NULL && Offset <= 0xFEu &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        return SdPortSetPciConfigSpace(Miniport, (UCHAR)Offset,
+                                       (PUCHAR)&Value, sizeof(Value));
+    }
+    return STATUS_INVALID_DEVICE_STATE;
+}
+
 /* Clear or restore PCI Bus Master.  The DART stream underneath this device
  * must not be transitioned while the endpoint can still issue DMA, and the
- * core refuses to write anything unless the caller proves it is clear. */
-static NTSTATUS AppleSdHostSetBusMaster(PSD_MINIPORT Miniport, BOOLEAN Enable,
+ * core refuses to write anything unless the caller proves it is clear.
+ * Prefers Slot->PciBusInterface (safe at <= DISPATCH_LEVEL) and falls back
+ * to SdPort{Get,Set}PciConfigSpace only at PASSIVE_LEVEL. */
+static NTSTATUS AppleSdHostSetBusMaster(PAPPLE_SDHOST_SLOT Slot,
+                                        PSD_MINIPORT Miniport, BOOLEAN Enable,
                                         PUSHORT Previous)
 {
     USHORT command = 0;
     USHORT updated;
     NTSTATUS status;
 
-    status = SdPortGetPciConfigSpace(Miniport, APPLE_SDHOST_PCI_COMMAND,
-                                     (PUCHAR)&command, sizeof(command));
+    status = AppleSdHostReadPciConfigUshort(
+        Slot, Miniport, APPLE_SDHOST_PCI_COMMAND, &command);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -174,8 +236,8 @@ static NTSTATUS AppleSdHostSetBusMaster(PSD_MINIPORT Miniport, BOOLEAN Enable,
         return STATUS_SUCCESS;
     }
 
-    status = SdPortSetPciConfigSpace(Miniport, APPLE_SDHOST_PCI_COMMAND,
-                                     (PUCHAR)&updated, sizeof(updated));
+    status = AppleSdHostWritePciConfigUshort(
+        Slot, Miniport, APPLE_SDHOST_PCI_COMMAND, updated);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -183,8 +245,8 @@ static NTSTATUS AppleSdHostSetBusMaster(PSD_MINIPORT Miniport, BOOLEAN Enable,
     /* Prove it, rather than assuming the write landed.  A bus master that is
      * still enabled here would let the endpoint DMA through a stream that is
      * about to be reprogrammed. */
-    status = SdPortGetPciConfigSpace(Miniport, APPLE_SDHOST_PCI_COMMAND,
-                                     (PUCHAR)&command, sizeof(command));
+    status = AppleSdHostReadPciConfigUshort(
+        Slot, Miniport, APPLE_SDHOST_PCI_COMMAND, &command);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -194,13 +256,20 @@ static NTSTATUS AppleSdHostSetBusMaster(PSD_MINIPORT Miniport, BOOLEAN Enable,
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN AppleSdHostDartGenSupported(enum apple_dart_gen Gen)
+{
+    return (Gen == APPLE_DART_GEN_T6000 || Gen == APPLE_DART_GEN_T8020 ||
+            Gen == APPLE_DART_GEN_T8110)
+               ? TRUE
+               : FALSE;
+}
+
 /*
- * Put this device's dart-apcie1 stream into full bypass so the controller's
- * ADMA2 addresses reach memory untranslated, which is what makes SDPORT's
- * scatter/gather physical addresses usable without any IOVA mapping of our
- * own.  Fail-closed at every step: the core leaves the stream disabled with
- * TCR and TTBR cleared if it cannot prove the transition, and DMA stays
- * unadvertised unless this returns success.
+ * Put this device's discovered dart-apcie stream into full bypass so the
+ * controller's ADMA2 addresses reach memory untranslated, which is what makes
+ * SDPORT's scatter/gather physical addresses usable without any IOVA mapping
+ * of our own. Supports both dart,t6000 (M1 Pro/Max/Ultra) and dart,t8110
+ * (M2-M5), failing closed to PIO on unsupported/Gen3 DARTs.
  */
 static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
                                         PSD_MINIPORT Miniport)
@@ -209,6 +278,7 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     struct ntasi_sd_dart_io io;
     PHYSICAL_ADDRESS physical;
     USHORT previousCommand = 0;
+    ULONG mapLen;
     NTSTATUS status;
 
     Slot->DartBypassStatus = NTASI_SD_DART_ERR_IO;
@@ -236,8 +306,12 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     /* The read-only probe has to have succeeded and reported a stream this
      * driver is allowed to take over.  An inherited live translation is not
      * ours to overwrite. */
-    if (Slot->DartProbeStatus != NTASI_SD_DART_OK) {
-        Slot->DartBypassStatus = Slot->DartProbeStatus;
+    if (Slot->DartProbeStatus != NTASI_SD_DART_OK ||
+        Slot->DartPhysicalBase == 0ULL ||
+        !AppleSdHostDartGenSupported(Slot->DartGen)) {
+        Slot->DartBypassStatus = Slot->DartProbeStatus != NTASI_SD_DART_OK
+                                     ? Slot->DartProbeStatus
+                                     : NTASI_SD_DART_ERR_UNSUPPORTED;
         return;
     }
     if ((Slot->DartSnapshot.params4 & NTASI_SD_DART_PARAMS4_FULL_BYPASS) == 0u) {
@@ -245,21 +319,22 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
         return;
     }
 
-    status = AppleSdHostSetBusMaster(Miniport, FALSE, &previousCommand);
+    status = AppleSdHostSetBusMaster(Slot, Miniport, FALSE, &previousCommand);
     if (!NT_SUCCESS(status)) {
         Slot->DartBypassStatus = NTASI_SD_DART_ERR_BUS_MASTER_ACTIVE;
         return;
     }
 
-    physical.QuadPart = (LONGLONG)APPLE_SDHOST_DART_PHYSICAL_BASE;
+    mapLen = Slot->DartRegisterLength >= APPLE_SDHOST_DART_REGISTER_LENGTH
+                 ? Slot->DartRegisterLength
+                 : APPLE_SDHOST_DART_REGISTER_LENGTH;
+    physical.QuadPart = (LONGLONG)Slot->DartPhysicalBase;
     context.Base = (PUCHAR)MmMapIoSpaceEx(
-        physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
+        physical, mapLen,
         PAGE_READWRITE | PAGE_NOCACHE);
-    context.Length = context.Base != NULL
-                         ? APPLE_SDHOST_DART_REGISTER_LENGTH
-                         : 0u;
+    context.Length = context.Base != NULL ? mapLen : 0u;
     if (context.Base == NULL) {
-        (VOID)AppleSdHostSetBusMaster(Miniport, TRUE, NULL);
+        (VOID)AppleSdHostSetBusMaster(Slot, Miniport, TRUE, NULL);
         Slot->DartBypassStatus = NTASI_SD_DART_ERR_IO;
         return;
     }
@@ -270,9 +345,9 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     io.write32 = AppleSdHostDartWrite32;
     io.barrier = AppleSdHostDartBarrier;
 
-    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_enable_bypass(
-        &Slot->DartDomain, &io, 1, APPLE_SDHOST_DART_SID,
-        APPLE_SDHOST_DART_POLL_ATTEMPTS);
+    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_enable_bypass_gen(
+        &Slot->DartDomain, &io, Slot->DartGen, context.Length, 1,
+        Slot->DartSid, APPLE_SDHOST_DART_POLL_ATTEMPTS);
 
     MmUnmapIoSpace(context.Base, context.Length);
     context.Base = NULL;
@@ -287,7 +362,7 @@ static VOID AppleSdHostEnableDartBypass(PAPPLE_SDHOST_SLOT Slot,
      * comes back on even when the transition failed, because leaving the
      * endpoint half-configured is worse than leaving it as we found it. */
     if ((previousCommand & APPLE_SDHOST_PCI_COMMAND_BUS_MASTER) != 0u) {
-        (VOID)AppleSdHostSetBusMaster(Miniport, TRUE, NULL);
+        (VOID)AppleSdHostSetBusMaster(Slot, Miniport, TRUE, NULL);
     }
 }
 
@@ -301,6 +376,7 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     struct ntasi_sd_dart_io io;
     PHYSICAL_ADDRESS physical;
     USHORT previousCommand = 0;
+    ULONG mapLen;
 
     if (!Slot->DartBypassEnabled || Slot->CrashdumpMode || Miniport == NULL) {
         return;
@@ -310,17 +386,25 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
         Slot->DmaEnabled = FALSE;
         return;
     }
-    if (!NT_SUCCESS(AppleSdHostSetBusMaster(Miniport, FALSE, &previousCommand))) {
+    if (Slot->DartPhysicalBase == 0ULL ||
+        !AppleSdHostDartGenSupported(Slot->DartGen)) {
+        Slot->DartBypassEnabled = FALSE;
+        Slot->DmaEnabled = FALSE;
+        return;
+    }
+    if (!NT_SUCCESS(AppleSdHostSetBusMaster(Slot, Miniport, FALSE,
+                                            &previousCommand))) {
         return;
     }
 
-    physical.QuadPart = (LONGLONG)APPLE_SDHOST_DART_PHYSICAL_BASE;
+    mapLen = Slot->DartRegisterLength >= APPLE_SDHOST_DART_REGISTER_LENGTH
+                 ? Slot->DartRegisterLength
+                 : APPLE_SDHOST_DART_REGISTER_LENGTH;
+    physical.QuadPart = (LONGLONG)Slot->DartPhysicalBase;
     context.Base = (PUCHAR)MmMapIoSpaceEx(
-        physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
+        physical, mapLen,
         PAGE_READWRITE | PAGE_NOCACHE);
-    context.Length = context.Base != NULL
-                         ? APPLE_SDHOST_DART_REGISTER_LENGTH
-                         : 0u;
+    context.Length = context.Base != NULL ? mapLen : 0u;
     if (context.Base == NULL) {
         return;
     }
@@ -331,9 +415,9 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
     io.write32 = AppleSdHostDartWrite32;
     io.barrier = AppleSdHostDartBarrier;
 
-    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_disable(
-        &Slot->DartDomain, &io, 1, APPLE_SDHOST_DART_SID,
-        APPLE_SDHOST_DART_POLL_ATTEMPTS);
+    Slot->DartBypassStatus = (LONG)ntasi_sd_dart_disable_gen(
+        &Slot->DartDomain, &io, Slot->DartGen, context.Length, 1,
+        Slot->DartSid, APPLE_SDHOST_DART_POLL_ATTEMPTS);
     Slot->DartBypassEnabled = FALSE;
     Slot->DmaEnabled = FALSE;
 
@@ -343,29 +427,306 @@ static VOID AppleSdHostDisableDartBypass(PAPPLE_SDHOST_SLOT Slot,
      * stop/start cycle takes, and a device restarted with bus mastering still
      * disabled would never DMA again. */
     if ((previousCommand & APPLE_SDHOST_PCI_COMMAND_BUS_MASTER) != 0u) {
-        (VOID)AppleSdHostSetBusMaster(Miniport, TRUE, NULL);
+        (VOID)AppleSdHostSetBusMaster(Slot, Miniport, TRUE, NULL);
     }
 }
 
-static NTSTATUS AppleSdHostGliReadDword(PSD_MINIPORT Miniport, UCHAR Offset,
-                                        uint32_t *Value)
+static NTSTATUS AppleSdHostReadDword(PCWSTR KeyPath, PCWSTR ValueName,
+                                     PULONG Value);
+
+static NTSTATUS AppleSdHostQueryInterfaceCompletion(
+    PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
-    return SdPortGetPciConfigSpace(Miniport, Offset, (PUCHAR)Value,
-                                   sizeof(*Value));
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
+
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-static NTSTATUS AppleSdHostGliWriteDword(PSD_MINIPORT Miniport, UCHAR Offset,
+static VOID AppleSdHostAcquirePciBusInterface(PAPPLE_SDHOST_SLOT Slot)
+{
+    PDEVICE_OBJECT fdo;
+    PDEVICE_OBJECT pdo;
+    KEVENT event;
+    PIRP irp;
+    PIO_STACK_LOCATION stack;
+    NTSTATUS status;
+
+    Slot->PciBusInterfaceValid = FALSE;
+    RtlZeroMemory(&Slot->PciBusInterface, sizeof(Slot->PciBusInterface));
+
+    if (Slot->CrashdumpMode || Slot->Miniport == NULL ||
+        Slot->Miniport->ConfigurationInfo.DeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    fdo = (PDEVICE_OBJECT)Slot->Miniport->ConfigurationInfo.DeviceObject;
+    pdo = IoGetDeviceAttachmentBaseRef(fdo);
+    if (pdo == NULL) {
+        return;
+    }
+
+    irp = IoAllocateIrp(pdo->StackSize, FALSE);
+    if (irp == NULL) {
+        ObDereferenceObject(pdo);
+        return;
+    }
+
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    irp->IoStatus.Information = 0;
+    stack = IoGetNextIrpStackLocation(irp);
+    stack->MajorFunction = IRP_MJ_PNP;
+    stack->MinorFunction = IRP_MN_QUERY_INTERFACE;
+    stack->Parameters.QueryInterface.InterfaceType =
+        &GUID_BUS_INTERFACE_STANDARD;
+    stack->Parameters.QueryInterface.Size = sizeof(BUS_INTERFACE_STANDARD);
+    stack->Parameters.QueryInterface.Version = 1;
+    stack->Parameters.QueryInterface.Interface =
+        (PINTERFACE)&Slot->PciBusInterface;
+    stack->Parameters.QueryInterface.InterfaceSpecificData = NULL;
+
+    IoSetCompletionRoutine(irp, AppleSdHostQueryInterfaceCompletion, &event,
+                           TRUE, TRUE, TRUE);
+    status = IoCallDriver(pdo, irp);
+    if (status == STATUS_PENDING) {
+        (VOID)KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+    }
+    status = irp->IoStatus.Status;
+
+    IoFreeIrp(irp);
+    ObDereferenceObject(pdo);
+
+    if (NT_SUCCESS(status) && Slot->PciBusInterface.GetBusData != NULL &&
+        Slot->PciBusInterface.SetBusData != NULL) {
+        Slot->PciBusInterfaceValid = TRUE;
+    } else {
+        RtlZeroMemory(&Slot->PciBusInterface, sizeof(Slot->PciBusInterface));
+    }
+}
+
+static VOID AppleSdHostReleasePciBusInterface(PAPPLE_SDHOST_SLOT Slot)
+{
+    if (Slot->PciBusInterfaceValid) {
+        if (Slot->PciBusInterface.InterfaceDereference != NULL) {
+            Slot->PciBusInterface.InterfaceDereference(
+                Slot->PciBusInterface.Context);
+        }
+        RtlZeroMemory(&Slot->PciBusInterface, sizeof(Slot->PciBusInterface));
+        Slot->PciBusInterfaceValid = FALSE;
+    }
+}
+
+static NTSTATUS AppleSdHostGliReadDword(PAPPLE_SDHOST_SLOT Slot, ULONG Offset,
+                                        uint32_t *Value)
+{
+    ULONG bytes;
+
+    if (Slot == NULL || Value == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Slot->PciBusInterfaceValid) {
+        bytes = Slot->PciBusInterface.GetBusData(
+            Slot->PciBusInterface.Context, PCI_WHICHSPACE_CONFIG, Value,
+            Offset, sizeof(*Value));
+        return bytes == sizeof(*Value) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+    }
+    if (Offset <= 0xFCu && Slot->Miniport != NULL &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        return SdPortGetPciConfigSpace(Slot->Miniport, (UCHAR)Offset,
+                                       (PUCHAR)Value, sizeof(*Value));
+    }
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS AppleSdHostGliWriteDword(PAPPLE_SDHOST_SLOT Slot, ULONG Offset,
                                          uint32_t Value)
 {
-    return SdPortSetPciConfigSpace(Miniport, Offset, (PUCHAR)&Value,
-                                   sizeof(Value));
+    ULONG bytes;
+
+    if (Slot == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Slot->PciBusInterfaceValid) {
+        bytes = Slot->PciBusInterface.SetBusData(
+            Slot->PciBusInterface.Context, PCI_WHICHSPACE_CONFIG, &Value,
+            Offset, sizeof(Value));
+        return bytes == sizeof(Value) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+    }
+    if (Offset <= 0xFCu && Slot->Miniport != NULL &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        return SdPortSetPciConfigSpace(Slot->Miniport, (UCHAR)Offset,
+                                       (PUCHAR)&Value, sizeof(Value));
+    }
+    return STATUS_NOT_SUPPORTED;
+}
+
+/*
+ * Program the GL9755 vendor configuration registers behind the extended-config
+ * write-protect unlock at offset 0x800: Apple Silicon MacBooks wire inverted
+ * card-detect and write-protect pins (PECONF 0x44 bits 30..31), and Linux's
+ * gl9755_hw_setting clears LFCLK/DMACLK in PECONF and SCP_DIS in SerDes (0x70).
+ *
+ * Fail-closed: WT (0x800) is always re-locked on every exit path.
+ */
+static VOID AppleSdHostInitGliVendor(PAPPLE_SDHOST_SLOT Slot)
+{
+    struct ntasi_gli9755_vendor_snapshot snapshot;
+    struct ntasi_gli9755_vendor_plan plan;
+    uint32_t peconfReadback = 0;
+    uint32_t serdesReadback = 0;
+    ULONG invertCd = 1u;
+    ULONG invertWp = 1u;
+    int planned;
+
+    Slot->GliVendorStatus = NTASI_GLI9755_PLL_ERR_ARGUMENT;
+    Slot->GliWtValue = 0u;
+    Slot->GliPeconfBefore = 0u;
+    Slot->GliPeconfAfter = 0u;
+    Slot->GliSerdesAfter = 0u;
+
+    if (Slot->CrashdumpMode || !Slot->PciBusInterfaceValid) {
+        return;
+    }
+
+    if (!Slot->GliInvertCached && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        (VOID)AppleSdHostReadDword(APPLE_SDHOST_PARAMETERS_KEY,
+                                   L"NtasiSdHostInvertCd", &invertCd);
+        (VOID)AppleSdHostReadDword(APPLE_SDHOST_PARAMETERS_KEY,
+                                   L"NtasiSdHostInvertWp", &invertWp);
+        Slot->GliInvertCd = invertCd;
+        Slot->GliInvertWp = invertWp;
+        Slot->GliInvertCached = TRUE;
+    } else if (Slot->GliInvertCached) {
+        invertCd = Slot->GliInvertCd;
+        invertWp = Slot->GliInvertWp;
+    }
+
+    RtlZeroMemory(&snapshot, sizeof(snapshot));
+    if (!NT_SUCCESS(AppleSdHostGliReadDword(Slot,
+                                            APPLE_SDHOST_GLI_WRITE_PROTECT,
+                                            &snapshot.write_protect)) ||
+        !NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_PECONF,
+                                            &snapshot.peconf)) ||
+        !NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_SERDES,
+                                            &snapshot.serdes))) {
+        return;
+    }
+
+    Slot->GliWtValue = snapshot.write_protect;
+    Slot->GliPeconfBefore = snapshot.peconf;
+
+    planned = ntasi_gli9755_plan_vendor_init(&plan, &snapshot,
+                                             invertCd != 0u ? 1u : 0u,
+                                             invertWp != 0u ? 1u : 0u);
+    if (planned != NTASI_GLI9755_PLL_OK) {
+        Slot->GliVendorStatus = planned;
+        return;
+    }
+
+    if (!NT_SUCCESS(AppleSdHostGliWriteDword(Slot,
+                                             APPLE_SDHOST_GLI_WRITE_PROTECT,
+                                             plan.write_protect_unlocked))) {
+        return;
+    }
+
+    /* From here every exit re-locks the write protect at 0x800. */
+    if (NT_SUCCESS(AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_PECONF,
+                                            plan.peconf_final)) &&
+        NT_SUCCESS(AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_SERDES,
+                                            plan.serdes_final)) &&
+        NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_PECONF,
+                                           &peconfReadback)) &&
+        NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_SERDES,
+                                           &serdesReadback))) {
+        Slot->GliPeconfAfter = peconfReadback;
+        Slot->GliSerdesAfter = serdesReadback;
+        if (peconfReadback == plan.peconf_final &&
+            serdesReadback == plan.serdes_final) {
+            Slot->GliVendorStatus = NTASI_GLI9755_PLL_OK;
+        } else {
+            Slot->GliVendorStatus = NTASI_GLI9755_PLL_ERR_FREQUENCY;
+        }
+    }
+
+    (VOID)AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_WRITE_PROTECT,
+                                   plan.write_protect_locked);
+}
+
+static NTSTATUS AppleSdHostSetVendorPll(PAPPLE_SDHOST_SLOT Slot,
+                                        ULONG FrequencyKhz)
+{
+    struct ntasi_gli9755_pll_snapshot snapshot;
+    struct ntasi_gli9755_pll_plan plan;
+    uint32_t readback = 0;
+    NTSTATUS status = STATUS_IO_DEVICE_ERROR;
+    int planned;
+
+    if (Slot == NULL || Slot->CrashdumpMode || !Slot->PciBusInterfaceValid) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    RtlZeroMemory(&snapshot, sizeof(snapshot));
+    if (!NT_SUCCESS(AppleSdHostGliReadDword(Slot,
+                                            APPLE_SDHOST_GLI_WRITE_PROTECT,
+                                            &snapshot.write_protect)) ||
+        !NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_PLL,
+                                            &snapshot.pll)) ||
+        !NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_PLLSSC,
+                                            &snapshot.pllssc)) ||
+        !NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_MISC,
+                                            &snapshot.misc))) {
+        return STATUS_IO_DEVICE_ERROR;
+    }
+
+    planned = ntasi_gli9755_plan_clock(&plan, &snapshot, FrequencyKhz);
+    if (planned != NTASI_GLI9755_PLL_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (!NT_SUCCESS(AppleSdHostGliWriteDword(Slot,
+                                             APPLE_SDHOST_GLI_WRITE_PROTECT,
+                                             plan.write_protect_unlocked))) {
+        return STATUS_IO_DEVICE_ERROR;
+    }
+
+    if (plan.program_frequency == 0u) {
+        if (NT_SUCCESS(AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_PLL,
+                                                plan.pll_disabled)) &&
+            NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_PLL,
+                                               &readback)) &&
+            readback == plan.pll_final) {
+            status = STATUS_SUCCESS;
+        }
+    } else if (NT_SUCCESS(AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_PLL,
+                                                   plan.pll_disabled)) &&
+               NT_SUCCESS(AppleSdHostGliWriteDword(Slot,
+                                                   APPLE_SDHOST_GLI_PLLSSC,
+                                                   plan.pllssc_programmed)) &&
+               NT_SUCCESS(AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_PLL,
+                                                   plan.pll_ssc_programmed)) &&
+               NT_SUCCESS(AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_PLL,
+                                                   plan.pll_final))) {
+        SdPortWait(APPLE_SDHOST_GLI_PLL_SETTLE_US);
+        if (NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_PLL,
+                                               &readback)) &&
+            readback == plan.pll_final) {
+            status = STATUS_SUCCESS;
+        }
+    }
+
+    (VOID)AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_WRITE_PROTECT,
+                                   plan.write_protect_locked);
+    return status;
 }
 
 /*
  * The GL9755's 50 MHz High Speed mode is not the SDHCI clock divider: it is a
- * vendor PLL behind a write-protect bit in PCI config space.  The exact
- * LDIV/PDIV/SSC transition is derived by the portable core from the same
- * constants Linux's sdhci-pci-gli uses; this performs it and proves it.
+ * vendor PLL behind a write-protect bit in PCIe extended config space (0x800).
+ * The exact LDIV/PDIV/SSC transition is derived by the portable core from the
+ * same constants Linux's sdhci-pci-gli uses; this performs it and proves it.
  *
  * Fail-closed: the write protect is re-locked on every path, and High Speed is
  * not advertised unless the final PLL word reads back as programmed.
@@ -382,19 +743,19 @@ static VOID AppleSdHostProgramHighSpeedPll(PAPPLE_SDHOST_SLOT Slot,
     Slot->HighSpeedPllActualKhz = 0u;
     Slot->HighSpeedEnabled = FALSE;
 
-    if (Slot->CrashdumpMode || Miniport == NULL) {
+    if (Slot->CrashdumpMode || Miniport == NULL || !Slot->PciBusInterfaceValid) {
         return;
     }
 
     RtlZeroMemory(&snapshot, sizeof(snapshot));
-    if (!NT_SUCCESS(AppleSdHostGliReadDword(Miniport,
+    if (!NT_SUCCESS(AppleSdHostGliReadDword(Slot,
                                             APPLE_SDHOST_GLI_WRITE_PROTECT,
                                             &snapshot.write_protect)) ||
-        !NT_SUCCESS(AppleSdHostGliReadDword(Miniport, APPLE_SDHOST_GLI_PLL,
+        !NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_PLL,
                                             &snapshot.pll)) ||
-        !NT_SUCCESS(AppleSdHostGliReadDword(Miniport, APPLE_SDHOST_GLI_PLLSSC,
+        !NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_PLLSSC,
                                             &snapshot.pllssc)) ||
-        !NT_SUCCESS(AppleSdHostGliReadDword(Miniport, APPLE_SDHOST_GLI_MISC,
+        !NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_MISC,
                                             &snapshot.misc))) {
         Slot->HighSpeedPllStatus = NTASI_GLI9755_PLL_ERR_ARGUMENT;
         return;
@@ -409,7 +770,7 @@ static VOID AppleSdHostProgramHighSpeedPll(PAPPLE_SDHOST_SLOT Slot,
         return;
     }
 
-    if (!NT_SUCCESS(AppleSdHostGliWriteDword(Miniport,
+    if (!NT_SUCCESS(AppleSdHostGliWriteDword(Slot,
                                              APPLE_SDHOST_GLI_WRITE_PROTECT,
                                              plan.write_protect_unlocked))) {
         Slot->HighSpeedPllStatus = NTASI_GLI9755_PLL_ERR_ARGUMENT;
@@ -417,17 +778,17 @@ static VOID AppleSdHostProgramHighSpeedPll(PAPPLE_SDHOST_SLOT Slot,
     }
 
     /* From here every exit re-locks the write protect. */
-    if (NT_SUCCESS(AppleSdHostGliWriteDword(Miniport, APPLE_SDHOST_GLI_PLL,
+    if (NT_SUCCESS(AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_PLL,
                                             plan.pll_disabled)) &&
-        NT_SUCCESS(AppleSdHostGliWriteDword(Miniport, APPLE_SDHOST_GLI_PLLSSC,
+        NT_SUCCESS(AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_PLLSSC,
                                             plan.pllssc_programmed)) &&
-        NT_SUCCESS(AppleSdHostGliWriteDword(Miniport, APPLE_SDHOST_GLI_PLL,
+        NT_SUCCESS(AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_PLL,
                                             plan.pll_ssc_programmed)) &&
-        NT_SUCCESS(AppleSdHostGliWriteDword(Miniport, APPLE_SDHOST_GLI_PLL,
+        NT_SUCCESS(AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_PLL,
                                             plan.pll_final))) {
         /* The PLL needs its settle interval before anything reads it back. */
         SdPortWait(APPLE_SDHOST_GLI_PLL_SETTLE_US);
-        if (NT_SUCCESS(AppleSdHostGliReadDword(Miniport, APPLE_SDHOST_GLI_PLL,
+        if (NT_SUCCESS(AppleSdHostGliReadDword(Slot, APPLE_SDHOST_GLI_PLL,
                                                &readback)) &&
             readback == plan.pll_final) {
             Slot->HighSpeedPllStatus = NTASI_GLI9755_PLL_OK;
@@ -438,27 +799,69 @@ static VOID AppleSdHostProgramHighSpeedPll(PAPPLE_SDHOST_SLOT Slot,
         }
     }
 
-    (VOID)AppleSdHostGliWriteDword(Miniport, APPLE_SDHOST_GLI_WRITE_PROTECT,
+    (VOID)AppleSdHostGliWriteDword(Slot, APPLE_SDHOST_GLI_WRITE_PROTECT,
                                    plan.write_protect_locked);
+
+    if (Slot->HighSpeedEnabled) {
+        /* Leave the vendor 50 MHz PLL disabled until SdSetClock requests
+         * High Speed, so 400 kHz discovery and 25 MHz Default Speed use the
+         * ordinary SDHCI clock divider. */
+        (VOID)AppleSdHostSetVendorPll(Slot, 0u);
+    }
 }
 
-static BOOLEAN AppleSdHostQueryCarrierSdxcIdentityDart(VOID)
+static VOID AppleSdHostDiscoverDartFromAdt(PAPPLE_SDHOST_SLOT Slot)
 {
-#if defined(_M_ARM64) && defined(__clang__)
-    /* Query Aura EL2 J8MEDCAP ("J8MEDCAP" -> "J8MEDOK\0", bit 3 = SDXC). */
-    register ULONGLONG x0 __asm__("x0") = 0x4A384D4544434150ULL;
-    register ULONGLONG x1 __asm__("x1") = 0ULL;
-    __asm__ __volatile__("hvc #0" : "+r"(x0), "+r"(x1) : : "x2", "x3", "memory");
-    return (x0 == 0x4A384D45444F4BULL && ((x1 & (1ULL << 3)) != 0ULL))
-               ? TRUE
-               : FALSE;
-#else
-    return FALSE;
-#endif
-}
+    APPLE_ADT_WIN_MAP fullAdt;
+    APPLE_ADT_SDXC_DART_INFO legacyInfo;
+    struct ntasi_sd_dart_adt_info dartInfo;
 
-static NTSTATUS AppleSdHostReadDword(PCWSTR KeyPath, PCWSTR ValueName,
-                                     PULONG Value);
+    Slot->DartPhysicalBase = 0ULL;
+    Slot->DartRegisterLength = 0u;
+    Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_NONE;
+    Slot->DartGen = APPLE_DART_GEN_UNKNOWN;
+    Slot->DartSid = 0u;
+    Slot->DartSidSource = NTASI_SD_DART_SID_SOURCE_NONE;
+    Slot->DartIsT8110 = FALSE;
+
+    if (!AppleAdtWinMapLive(&fullAdt)) {
+        return;
+    }
+
+    RtlZeroMemory(&dartInfo, sizeof(dartInfo));
+    if (ntasi_sd_dart_discover_from_adt(fullAdt.Bytes, fullAdt.Size, &dartInfo) &&
+        dartInfo.found != 0u &&
+        dartInfo.dart_pa != 0ULL &&
+        dartInfo.dart_size >= APPLE_SDHOST_DART_REGISTER_LENGTH) {
+        ULONGLONG mapLen = dartInfo.dart_size;
+        if (mapLen > APPLE_SDHOST_DART_MAX_LENGTH)
+            mapLen = APPLE_SDHOST_DART_MAX_LENGTH;
+        Slot->DartPhysicalBase = dartInfo.dart_pa;
+        Slot->DartRegisterLength = (ULONG)mapLen;
+        Slot->DartGen = dartInfo.gen;
+        Slot->DartSid = dartInfo.sid;
+        Slot->DartSidSource = dartInfo.sid_source;
+        Slot->DartIsT8110 = (dartInfo.gen == APPLE_DART_GEN_T8110) ? TRUE : FALSE;
+        Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_LIVE_ADT;
+    } else {
+        /* Fallback to shared AppleAdtQuerySdxcDart() for minimal ADTs. */
+        RtlZeroMemory(&legacyInfo, sizeof(legacyInfo));
+        if (AppleAdtQuerySdxcDart(fullAdt.Bytes, fullAdt.Size, &legacyInfo) &&
+            legacyInfo.Found != 0u &&
+            legacyInfo.IsT8110 != 0u &&
+            legacyInfo.DartPa != 0ULL) {
+            Slot->DartPhysicalBase = legacyInfo.DartPa;
+            Slot->DartRegisterLength = APPLE_SDHOST_DART_REGISTER_LENGTH;
+            Slot->DartGen = APPLE_DART_GEN_T8110;
+            Slot->DartSid = APPLE_SDHOST_DART_LEGACY_SID;
+            Slot->DartSidSource = NTASI_SD_DART_SID_SOURCE_PCIE_DEFAULT;
+            Slot->DartIsT8110 = TRUE;
+            Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_LIVE_ADT;
+        }
+    }
+
+    AppleAdtWinUnmap(&fullAdt);
+}
 
 static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
 {
@@ -466,11 +869,19 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
     struct ntasi_sd_dart_io io;
     PHYSICAL_ADDRESS physical;
     ULONG dartMode = 0u;
+    ULONG mapLen;
 
     RtlZeroMemory(&Slot->DartSnapshot, sizeof(Slot->DartSnapshot));
     Slot->DartProbeStatus = NTASI_SD_DART_ERR_IO;
     Slot->DartCarrierManaged = FALSE;
     Slot->DartForcePio = FALSE;
+    Slot->DartPhysicalBase = 0ULL;
+    Slot->DartRegisterLength = 0u;
+    Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_NONE;
+    Slot->DartGen = APPLE_DART_GEN_UNKNOWN;
+    Slot->DartSid = 0u;
+    Slot->DartSidSource = NTASI_SD_DART_SID_SOURCE_NONE;
+    Slot->DartIsT8110 = FALSE;
     if (Slot->CrashdumpMode) {
         return;
     }
@@ -479,6 +890,7 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
                                         L"NtasiSdHostDartMode", &dartMode))) {
         if (dartMode == 1u) {
             Slot->DartCarrierManaged = TRUE;
+            Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_CARRIER;
             Slot->DartProbeStatus = NTASI_SD_DART_OK;
             return;
         }
@@ -487,19 +899,36 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
             Slot->DartProbeStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
             return;
         }
-    } else if (AppleSdHostQueryCarrierSdxcIdentityDart()) {
-        Slot->DartCarrierManaged = TRUE;
-        Slot->DartProbeStatus = NTASI_SD_DART_OK;
+        if (dartMode == 3u) {
+            Slot->DartPhysicalBase = APPLE_SDHOST_DART_LEGACY_J414S_BASE;
+            Slot->DartRegisterLength = APPLE_SDHOST_DART_REGISTER_LENGTH;
+            Slot->DartGen = APPLE_DART_GEN_T8110;
+            Slot->DartSid = APPLE_SDHOST_DART_LEGACY_SID;
+            Slot->DartSidSource = NTASI_SD_DART_SID_SOURCE_PCIE_DEFAULT;
+            Slot->DartIsT8110 = TRUE;
+            Slot->DartDiscoverySource = APPLE_SDHOST_DART_SOURCE_LEGACY_J414S;
+        }
+    }
+
+    if (Slot->DartPhysicalBase == 0ULL) {
+        AppleSdHostDiscoverDartFromAdt(Slot);
+    }
+    if (Slot->DartPhysicalBase == 0ULL ||
+        !AppleSdHostDartGenSupported(Slot->DartGen)) {
+        /* Fail closed to PIO rather than mapping an unverified physical
+         * address or poking v2 registers on unsupported/Gen3 DARTs (Glass#272 / P1-3). */
+        Slot->DartProbeStatus = NTASI_SD_DART_ERR_UNSUPPORTED;
         return;
     }
 
-    physical.QuadPart = (LONGLONG)APPLE_SDHOST_DART_PHYSICAL_BASE;
+    mapLen = Slot->DartRegisterLength >= APPLE_SDHOST_DART_REGISTER_LENGTH
+                 ? Slot->DartRegisterLength
+                 : APPLE_SDHOST_DART_REGISTER_LENGTH;
+    physical.QuadPart = (LONGLONG)Slot->DartPhysicalBase;
     context.Base = (PUCHAR)MmMapIoSpaceEx(
-        physical, APPLE_SDHOST_DART_REGISTER_LENGTH,
+        physical, mapLen,
         PAGE_READONLY | PAGE_NOCACHE);
-    context.Length = context.Base != NULL
-                         ? APPLE_SDHOST_DART_REGISTER_LENGTH
-                         : 0u;
+    context.Length = context.Base != NULL ? mapLen : 0u;
     if (context.Base == NULL) {
         return;
     }
@@ -507,8 +936,8 @@ static VOID AppleSdHostProbeDart(PAPPLE_SDHOST_SLOT Slot)
     RtlZeroMemory(&io, sizeof(io));
     io.context = &context;
     io.read32 = AppleSdHostDartRead32;
-    Slot->DartProbeStatus = (LONG)ntasi_sd_dart_probe(
-        &Slot->DartSnapshot, &io, APPLE_SDHOST_DART_SID);
+    Slot->DartProbeStatus = (LONG)ntasi_sd_dart_probe_gen(
+        &Slot->DartSnapshot, &io, Slot->DartGen, context.Length, Slot->DartSid);
 
     MmUnmapIoSpace(context.Base, context.Length);
     context.Base = NULL;
@@ -610,48 +1039,72 @@ static NTSTATUS AppleSdHostResetPciFunction(PSD_MINIPORT Miniport)
 static uint32_t AppleSdHostRead32(void *Context, uint32_t Offset)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)Context;
+    PVOID registerBase;
 
-    if (slot->RegisterBase == NULL || Offset + 4u > slot->RegisterLength) {
+    if (slot == NULL || slot->RegisterLength < 4u ||
+        Offset > slot->RegisterLength - 4u) {
+        return 0xFFFFFFFFu;
+    }
+    registerBase = ReadPointerAcquire(&slot->RegisterBase);
+    if (registerBase == NULL) {
         return 0xFFFFFFFFu;
     }
 
-    return SdPortReadRegisterUlong(slot->RegisterBase, Offset);
+    return SdPortReadRegisterUlong(registerBase, Offset);
 }
 
 static void AppleSdHostWrite32(void *Context, uint32_t Offset, uint32_t Value)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)Context;
+    PVOID registerBase;
 
-    if (slot->RegisterBase == NULL || Offset + 4u > slot->RegisterLength) {
+    if (slot == NULL || slot->RegisterLength < 4u ||
+        Offset > slot->RegisterLength - 4u) {
+        return;
+    }
+    registerBase = ReadPointerAcquire(&slot->RegisterBase);
+    if (registerBase == NULL) {
         return;
     }
 
-    SdPortWriteRegisterUlong(slot->RegisterBase, Offset, Value);
+    SdPortWriteRegisterUlong(registerBase, Offset, Value);
 }
 
 static void AppleSdHostWrite16(void *Context, uint32_t Offset, uint16_t Value)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)Context;
+    PVOID registerBase;
 
-    if (slot->RegisterBase == NULL || Offset + 2u > slot->RegisterLength) {
+    if (slot == NULL || slot->RegisterLength < 2u ||
+        Offset > slot->RegisterLength - 2u) {
+        return;
+    }
+    registerBase = ReadPointerAcquire(&slot->RegisterBase);
+    if (registerBase == NULL) {
         return;
     }
 
     /* Sub-word WRITES are unaffected by the defect that breaks sub-word reads.
      * The measurement is in the README: an 8-bit write to 0x2E landed on the
      * right byte and disturbed neither neighbour. */
-    SdPortWriteRegisterUshort(slot->RegisterBase, Offset, Value);
+    SdPortWriteRegisterUshort(registerBase, Offset, Value);
 }
 
 static void AppleSdHostWrite8(void *Context, uint32_t Offset, uint8_t Value)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)Context;
+    PVOID registerBase;
 
-    if (slot->RegisterBase == NULL || Offset + 1u > slot->RegisterLength) {
+    if (slot == NULL || slot->RegisterLength < 1u ||
+        Offset > slot->RegisterLength - 1u) {
+        return;
+    }
+    registerBase = ReadPointerAcquire(&slot->RegisterBase);
+    if (registerBase == NULL) {
         return;
     }
 
-    SdPortWriteRegisterUchar(slot->RegisterBase, Offset, Value);
+    SdPortWriteRegisterUchar(registerBase, Offset, Value);
 }
 
 static void AppleSdHostStall(void *Context, uint32_t Microseconds)
@@ -756,10 +1209,10 @@ static VOID AppleSdHostPublishTelemetry(PAPPLE_SDHOST_SLOT Slot)
     HANDLE key = NULL;
     NTSTATUS status;
 
-    if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
-        /* ZwSetValueKey is a passive-level API.  A DPC that wants telemetry
-         * published has to leave it to the next passive-level caller rather
-         * than publish from the wrong IRQL. */
+    if (Slot == NULL || KeGetCurrentIrql() > PASSIVE_LEVEL ||
+        InterlockedCompareExchange(&Slot->TelemetryStopping, 0, 0) != 0) {
+        /* ZwSetValueKey is a passive-level API, and once Cleanup begins BAR0
+         * is already unmapped by sdport.sys. */
         return;
     }
 
@@ -854,10 +1307,12 @@ static VOID AppleSdHostPublishTelemetry(PAPPLE_SDHOST_SLOT Slot)
                                    AppleSdHostPciPmResult.Status);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartProbeStatus",
                                    (ULONG)Slot->DartProbeStatus);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartDiscoverySource",
+                                   Slot->DartDiscoverySource);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartBaseLow",
-                                   (ULONG)APPLE_SDHOST_DART_PHYSICAL_BASE);
+                                   (ULONG)Slot->DartPhysicalBase);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartBaseHigh",
-                                   (ULONG)(APPLE_SDHOST_DART_PHYSICAL_BASE >> 32));
+                                   (ULONG)(Slot->DartPhysicalBase >> 32));
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartParams0",
                                    Slot->DartSnapshot.params0);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostDartParams4",
@@ -888,9 +1343,50 @@ static VOID AppleSdHostPublishTelemetry(PAPPLE_SDHOST_SLOT Slot)
                                    Slot->LastAdmaBuildStatus);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostAdmaDescriptorCount",
                                    Slot->LastAdmaDescriptorCount);
-    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostAdmaError",
-                                   ntasi_sdhost_read32(&Slot->Bus,
-                                                       NTASI_SDHOST_REG_ADMA_ERROR));
+    {
+        ULONG admaError = 0xFFFFFFFFu;
+        if (InterlockedCompareExchange(&Slot->TelemetryStopping, 0, 0) == 0 &&
+            !Slot->Stopping &&
+            ReadPointerAcquire(&Slot->RegisterBase) != NULL) {
+            admaError = ntasi_sdhost_read32(&Slot->Bus,
+                                            NTASI_SDHOST_REG_ADMA_ERROR);
+        }
+        AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostAdmaError", admaError);
+    }
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostPciBusInterfaceValid",
+                                   Slot->PciBusInterfaceValid ? 1u : 0u);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostGliVendorStatus",
+                                   (ULONG)Slot->GliVendorStatus);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostGliWtValue",
+                                   Slot->GliWtValue);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostGliPeconfBefore",
+                                   Slot->GliPeconfBefore);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostGliPeconfAfter",
+                                   Slot->GliPeconfAfter);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostGliSerdesAfter",
+                                   Slot->GliSerdesAfter);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostPreInvertPresentState",
+                                   Slot->PreInvertPresentState);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostCdSettleMs",
+                                   Slot->CdSettleMs);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostInitClockControl",
+                                   Slot->InitClockControl);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostToggleEventsSequence",
+                                   (ULONG)Slot->ToggleEventsSequence);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostLastToggleEventMask",
+                                   Slot->LastToggleEventMask);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostLastToggleEnable",
+                                   Slot->LastToggleEnable);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostCardChangeIsrSequence",
+                                   (ULONG)Slot->CardChangeIsrSequence);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostLastCardChangeBits",
+                                   Slot->LastCardChangeBits);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostLastCardChangePresentState",
+                                   Slot->LastCardChangePresentState);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostCardDetectQuerySequence",
+                                   (ULONG)Slot->CardDetectQuerySequence);
+    AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostLastCardDetectPresentState",
+                                   Slot->LastCardDetectPresentState);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostHighSpeedPllStatus",
                                    (ULONG)Slot->HighSpeedPllStatus);
     AppleSdHostWriteTelemetryDword(key, L"NtasiSdHostHighSpeedActualKhz",
@@ -1015,18 +1511,28 @@ static VOID AppleSdHostTelemetryWorker(PDEVICE_OBJECT DeviceObject, PVOID Contex
     if (slot != NULL &&
         InterlockedCompareExchange(&slot->TelemetryStopping, 0, 0) == 0) {
         /* Card discovery can report several expected probe failures before the
-         * decisive failure. Debounce briefly, but bound the worker so cleanup
-         * can never wait indefinitely on a continuously failing device. */
+         * decisive failure. Debounce briefly, but bound the worker and re-check
+         * TelemetryStopping after every sleep so Cleanup never races unmapped
+         * BAR0 inside AppleSdHostPublishTelemetry(). */
         quietInterval.QuadPart = -250LL * 10LL * 1000LL;
         for (attempts = 0u; attempts < 8u; ++attempts) {
+            if (InterlockedCompareExchange(&slot->TelemetryStopping, 0, 0) != 0) {
+                break;
+            }
             sequence = InterlockedCompareExchange(&slot->TelemetrySequence, 0, 0);
             (VOID)KeDelayExecutionThread(KernelMode, FALSE, &quietInterval);
+            if (InterlockedCompareExchange(&slot->TelemetryStopping, 0, 0) != 0) {
+                break;
+            }
             if (sequence ==
                 InterlockedCompareExchange(&slot->TelemetrySequence, 0, 0)) {
                 break;
             }
         }
-        AppleSdHostPublishTelemetry(slot);
+        if (InterlockedCompareExchange(&slot->TelemetryStopping, 0, 0) == 0 &&
+            ReadPointerAcquire(&slot->RegisterBase) != NULL) {
+            AppleSdHostPublishTelemetry(slot);
+        }
     }
     if (slot != NULL) {
         InterlockedExchange(&slot->TelemetryWorkScheduled, 0);
@@ -1071,18 +1577,20 @@ static VOID AppleSdHostQueueTelemetry(PAPPLE_SDHOST_SLOT Slot)
  * discipline is unconditional whatever this says. */
 static VOID AppleSdHostProbeWidth(PAPPLE_SDHOST_SLOT Slot)
 {
+    PVOID registerBase;
     ULONG dword;
     ULONG half;
     ULONG byte;
     enum ntasi_sdhost_width verdict;
 
-    if (Slot->RegisterBase == NULL) {
+    registerBase = ReadPointerAcquire(&Slot->RegisterBase);
+    if (registerBase == NULL) {
         return;
     }
 
-    dword = SdPortReadRegisterUlong(Slot->RegisterBase, NTASI_SDHOST_REG_CAPABILITIES);
-    half = SdPortReadRegisterUshort(Slot->RegisterBase, NTASI_SDHOST_REG_CAPABILITIES);
-    byte = SdPortReadRegisterUchar(Slot->RegisterBase, NTASI_SDHOST_REG_CAPABILITIES);
+    dword = SdPortReadRegisterUlong(registerBase, NTASI_SDHOST_REG_CAPABILITIES);
+    half = SdPortReadRegisterUshort(registerBase, NTASI_SDHOST_REG_CAPABILITIES);
+    byte = SdPortReadRegisterUchar(registerBase, NTASI_SDHOST_REG_CAPABILITIES);
 
     verdict = ntasi_sdhost_classify_width(dword, half, byte);
 
@@ -1319,11 +1827,17 @@ static NTSTATUS AppleSdHostProgramAdma(PAPPLE_SDHOST_SLOT Slot,
 static NTSTATUS AppleSdHostPioBlock(PAPPLE_SDHOST_SLOT Slot,
                                     PSDPORT_REQUEST Request)
 {
+    PVOID registerBase;
     ULONG blockSize = Request->Command.BlockSize;
     ULONG index;
     ULONG words;
     PUCHAR buffer;
     BOOLEAN read;
+
+    registerBase = ReadPointerAcquire(&Slot->RegisterBase);
+    if (registerBase == NULL) {
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
 
     if (blockSize == 0u || blockSize > APPLE_SDHOST_PIO_MAX_BLOCK ||
         Request->Command.BlockCount == 0u ||
@@ -1348,11 +1862,11 @@ static NTSTATUS AppleSdHostPioBlock(PAPPLE_SDHOST_SLOT Slot,
         for (index = 0u; index < words; ++index) {
             if (read) {
                 SdPortReadRegisterBufferUlong(
-                    Slot->RegisterBase, NTASI_SDHOST_REG_BUFFER_DATA_PORT,
+                    registerBase, NTASI_SDHOST_REG_BUFFER_DATA_PORT,
                     &wordBuffer[index], 1u);
             } else {
                 SdPortWriteRegisterBufferUlong(
-                    Slot->RegisterBase, NTASI_SDHOST_REG_BUFFER_DATA_PORT,
+                    registerBase, NTASI_SDHOST_REG_BUFFER_DATA_PORT,
                     &wordBuffer[index], 1u);
             }
         }
@@ -1367,12 +1881,12 @@ static NTSTATUS AppleSdHostPioBlock(PAPPLE_SDHOST_SLOT Slot,
         ULONG scratch = 0;
 
         if (read) {
-            scratch = SdPortReadRegisterUlong(Slot->RegisterBase,
+            scratch = SdPortReadRegisterUlong(registerBase,
                                               NTASI_SDHOST_REG_BUFFER_DATA_PORT);
             RtlCopyMemory(buffer + words * sizeof(ULONG), &scratch, tail);
         } else {
             RtlCopyMemory(&scratch, buffer + words * sizeof(ULONG), tail);
-            SdPortWriteRegisterUlong(Slot->RegisterBase,
+            SdPortWriteRegisterUlong(registerBase,
                                      NTASI_SDHOST_REG_BUFFER_DATA_PORT, scratch);
         }
     }
@@ -1586,15 +2100,15 @@ static VOID AppleSdHostDrain(PAPPLE_SDHOST_SLOT Slot,
     ntasi_sdhost_decode_interrupt(raw, &events, &errors, &cardChange,
                                   &notifications);
 
-    if (events != 0u || errors != 0u || cardChange || notifications != 0u) {
+    if (events != 0u || errors != 0u || notifications != 0u) {
         ntasi_sdhost_write32(&Slot->Bus, NTASI_SDHOST_REG_INT_STATUS,
                              ntasi_sdhost_acknowledge(events | notifications,
-                                                      errors, cardChange));
+                                                      errors, false));
     }
 
     *Events = events;
     *Errors = errors;
-    *CardChange = cardChange ? TRUE : FALSE;
+    *CardChange = FALSE;
     if (Notifications != NULL) {
         *Notifications = notifications;
     }
@@ -1602,11 +2116,6 @@ static VOID AppleSdHostDrain(PAPPLE_SDHOST_SLOT Slot,
 
 /* SDHCI exposes errors in register 0x32, the upper half of the combined
  * status dword. SDPORT uses the same bit order starting at bit zero. */
-static ULONG AppleSdHostErrorsToSdport(ULONG Errors)
-{
-    return (Errors & NTASI_SDHOST_ERR_MASK) >> 16;
-}
-
 static ULONG AppleSdHostErrorsFromSdport(ULONG Errors)
 {
     ULONG hardware = (Errors & 0x3FFu) << 16;
@@ -1651,6 +2160,13 @@ static VOID AppleSdHostPollRoutine(_In_ PKDPC Dpc,
     }
 
     KeAcquireSpinLockAtDpcLevel(&slot->Lock);
+    if (slot->Stopping || slot->Suspended ||
+        ReadPointerAcquire(&slot->RegisterBase) == NULL ||
+        ntasi_sdhost_s4_restore_is_in_progress(&slot->S4Restore)) {
+        KeReleaseSpinLockFromDpcLevel(&slot->Lock);
+        ExReleaseRundownProtection(&slot->DpcRundown);
+        return;
+    }
     for (attempt = 0u; attempt < APPLE_SDHOST_FAST_POLL_COUNT; ++attempt) {
         AppleSdHostDrain(slot, &events, &errors, &cardChange, &notifications);
         if (events != 0u || errors != 0u || cardChange ||
@@ -1694,6 +2210,125 @@ static VOID AppleSdHostPollRoutine(_In_ PKDPC Dpc,
         }
         KeReleaseSpinLockFromDpcLevel(&slot->Lock);
     }
+    ExReleaseRundownProtection(&slot->DpcRundown);
+}
+
+static VOID AppleSdHostTelemetryKickRoutine(_In_ PKDPC Dpc,
+                                            _In_opt_ PVOID DeferredContext,
+                                            _In_opt_ PVOID SystemArgument1,
+                                            _In_opt_ PVOID SystemArgument2)
+{
+    PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)DeferredContext;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (slot == NULL || !ExAcquireRundownProtection(&slot->DpcRundown)) {
+        return;
+    }
+
+    AppleSdHostQueueTelemetry(slot);
+    ExReleaseRundownProtection(&slot->DpcRundown);
+}
+
+static VOID AppleSdHostBootstrapRoutine(_In_ PKDPC Dpc,
+                                        _In_opt_ PVOID DeferredContext,
+                                        _In_opt_ PVOID SystemArgument1,
+                                        _In_opt_ PVOID SystemArgument2)
+{
+    PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)DeferredContext;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (slot == NULL || !ExAcquireRundownProtection(&slot->DpcRundown)) {
+        return;
+    }
+
+    KeAcquireSpinLockAtDpcLevel(&slot->Lock);
+    if (!slot->Stopping && !slot->Suspended &&
+        ReadPointerAcquire(&slot->RegisterBase) != NULL &&
+        !ntasi_sdhost_s4_restore_is_in_progress(&slot->S4Restore) &&
+        InterlockedCompareExchange(&slot->EmptyBootBootstrapState, 0, 3) == 3) {
+        uint32_t state = ntasi_sdhost_read32(&slot->Bus,
+                                             NTASI_SDHOST_REG_PRESENT_STATE);
+        if (state != 0xFFFFFFFFu &&
+            (state & NTASI_SDHOST_STATE_CARD_INSERTED) == 0u) {
+            uint8_t base =
+                ntasi_sdhost_read8(&slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL) &
+                (uint8_t)~(NTASI_SDHOST_CTRL_CD_TEST_ENABLE |
+                           NTASI_SDHOST_CTRL_CD_TEST_LEVEL);
+
+            /* Pulse SDHCI Card Detect Test Level 0 -> 1 -> 0 so GL9755 raises a
+             * CARD_REMOVE edge after StartDevice has populated
+             * Slot->EnabledEvents = 0x80FB, letting SdhostInitializeSlotWorker
+             * re-sample physical PRESENT_STATE and clear Slot->CardPresent back
+             * to FALSE. */
+            ntasi_sdhost_write8(&slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL,
+                                (uint8_t)(base |
+                                          NTASI_SDHOST_CTRL_CD_TEST_ENABLE |
+                                          NTASI_SDHOST_CTRL_CD_TEST_LEVEL));
+            SdPortWait(50u);
+            ntasi_sdhost_write8(&slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL,
+                                (uint8_t)(base |
+                                          NTASI_SDHOST_CTRL_CD_TEST_ENABLE));
+            SdPortWait(50u);
+            ntasi_sdhost_write8(&slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL, base);
+        }
+    }
+    KeReleaseSpinLockFromDpcLevel(&slot->Lock);
+
+    AppleSdHostQueueTelemetry(slot);
+    ExReleaseRundownProtection(&slot->DpcRundown);
+}
+
+static VOID AppleSdHostCardReinsertRoutine(_In_ PKDPC Dpc,
+                                           _In_opt_ PVOID DeferredContext,
+                                           _In_opt_ PVOID SystemArgument1,
+                                           _In_opt_ PVOID SystemArgument2)
+{
+    PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)DeferredContext;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (slot == NULL || !ExAcquireRundownProtection(&slot->DpcRundown)) {
+        return;
+    }
+
+    KeAcquireSpinLockAtDpcLevel(&slot->Lock);
+    if (!slot->Stopping && !slot->Suspended &&
+        ReadPointerAcquire(&slot->RegisterBase) != NULL &&
+        !ntasi_sdhost_s4_restore_is_in_progress(&slot->S4Restore) &&
+        !slot->CardPresent) {
+        uint32_t state = ntasi_sdhost_read32(&slot->Bus,
+                                             NTASI_SDHOST_REG_PRESENT_STATE);
+        if (state != 0xFFFFFFFFu &&
+            (state & NTASI_SDHOST_STATE_CARD_INSERTED) != 0u) {
+            uint8_t base =
+                ntasi_sdhost_read8(&slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL) &
+                (uint8_t)~(NTASI_SDHOST_CTRL_CD_TEST_ENABLE |
+                           NTASI_SDHOST_CTRL_CD_TEST_LEVEL);
+
+            /* Card is physically seated after a fast unplug/replug teardown.
+             * Pulse SDHCI CD_TEST 0 -> 1 -> physical so GL9755 raises a fresh
+             * CARD_INSERT MSI and sdport enumerates the newly inserted card. */
+            ntasi_sdhost_write8(&slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL,
+                                (uint8_t)(base | NTASI_SDHOST_CTRL_CD_TEST_ENABLE));
+            SdPortWait(50u);
+            ntasi_sdhost_write8(&slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL,
+                                (uint8_t)(base | NTASI_SDHOST_CTRL_CD_TEST_ENABLE |
+                                          NTASI_SDHOST_CTRL_CD_TEST_LEVEL));
+            SdPortWait(50u);
+            ntasi_sdhost_write8(&slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL, base);
+            (VOID)InterlockedExchange(&slot->CardRemovalSeen, 0);
+        }
+    }
+    KeReleaseSpinLockFromDpcLevel(&slot->Lock);
+
     ExReleaseRundownProtection(&slot->DpcRundown);
 }
 
@@ -1747,6 +2382,390 @@ static NTSTATUS AppleSdHostGetSlotCount(PSD_MINIPORT Miniport, PUCHAR SlotCount)
     return STATUS_SUCCESS;
 }
 
+/* Keep the SDHCI internal clock running (with SD bus clock and PLL off) so
+ * GL9755's card-detect debouncer and CARD_INSERT/CARD_REMOVE MSI remain active
+ * even after RESET_ALL or while the slot is idle. */
+static VOID AppleSdHostEnsureInternalClock(PAPPLE_SDHOST_SLOT Slot)
+{
+    uint16_t control;
+
+    if (Slot == NULL) {
+        return;
+    }
+
+    control = ntasi_sdhost_read16(&Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL);
+    if (control == 0xFFFFu) {
+        return;
+    }
+
+    if ((control & NTASI_SDHOST_CLOCK_INTERNAL_ENABLE) == 0u) {
+        ntasi_sdhost_write16(
+            &Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL,
+            (uint16_t)(control | NTASI_SDHOST_CLOCK_INTERNAL_ENABLE));
+    }
+    (VOID)ntasi_sdhost_wait_clock(&Slot->Bus, NULL);
+}
+
+static BOOLEAN AppleSdHostRunS4Restore(PAPPLE_SDHOST_SLOT Slot);
+
+static VOID AppleSdHostPulseCardDetectTest(PAPPLE_SDHOST_SLOT Slot,
+                                           BOOLEAN NowPresent)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Slot->Lock, &irql);
+    if (!Slot->Stopping && !Slot->Suspended &&
+        ReadPointerAcquire(&Slot->RegisterBase) != NULL &&
+        !ntasi_sdhost_s4_restore_is_in_progress(&Slot->S4Restore)) {
+        uint8_t base =
+            ntasi_sdhost_read8(&Slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL) &
+            (uint8_t)~(NTASI_SDHOST_CTRL_CD_TEST_ENABLE |
+                       NTASI_SDHOST_CTRL_CD_TEST_LEVEL);
+
+        if (NowPresent) {
+            ntasi_sdhost_write8(&Slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL,
+                                (uint8_t)(base | NTASI_SDHOST_CTRL_CD_TEST_ENABLE));
+            SdPortWait(50u);
+            ntasi_sdhost_write8(&Slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL,
+                                (uint8_t)(base | NTASI_SDHOST_CTRL_CD_TEST_ENABLE |
+                                          NTASI_SDHOST_CTRL_CD_TEST_LEVEL));
+            SdPortWait(50u);
+            ntasi_sdhost_write8(&Slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL, base);
+        } else {
+            ntasi_sdhost_write8(&Slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL,
+                                (uint8_t)(base | NTASI_SDHOST_CTRL_CD_TEST_ENABLE |
+                                          NTASI_SDHOST_CTRL_CD_TEST_LEVEL));
+            SdPortWait(50u);
+            ntasi_sdhost_write8(&Slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL,
+                                (uint8_t)(base | NTASI_SDHOST_CTRL_CD_TEST_ENABLE));
+            SdPortWait(50u);
+            ntasi_sdhost_write8(&Slot->Bus, NTASI_SDHOST_REG_HOST_CONTROL, base);
+        }
+    }
+    KeReleaseSpinLock(&Slot->Lock, irql);
+}
+
+/* Wait for any in-flight S4 cold-reset restore (IN_PROGRESS) to finish without
+ * starting a new restore from NEEDED. Used by bus operations that can also run
+ * during S4 entry (e.g. SdSetPower(Off), SdSetClock(0)) so they serialize with
+ * an active restore without prematurely consuming a newly armed NEEDED flag. */
+static BOOLEAN AppleSdHostWaitForS4Restore(PAPPLE_SDHOST_SLOT Slot)
+{
+    KIRQL irql;
+    BOOLEAN inProgress;
+    LARGE_INTEGER timeout;
+    NTSTATUS waitStatus;
+
+    if (Slot == NULL) {
+        return FALSE;
+    }
+    if (Slot->CrashdumpMode) {
+        return ReadPointerAcquire(&Slot->RegisterBase) != NULL ? TRUE : FALSE;
+    }
+    if (!ExAcquireRundownProtection(&Slot->DpcRundown)) {
+        return FALSE;
+    }
+
+    KeAcquireSpinLock(&Slot->Lock, &irql);
+    if (Slot->Stopping || ReadPointerAcquire(&Slot->RegisterBase) == NULL) {
+        KeReleaseSpinLock(&Slot->Lock, irql);
+        ExReleaseRundownProtection(&Slot->DpcRundown);
+        return FALSE;
+    }
+    inProgress = ntasi_sdhost_s4_restore_is_in_progress(&Slot->S4Restore)
+                     ? TRUE
+                     : FALSE;
+    KeReleaseSpinLock(&Slot->Lock, irql);
+
+    if (!inProgress) {
+        ExReleaseRundownProtection(&Slot->DpcRundown);
+        return TRUE;
+    }
+    if (KeGetCurrentIrql() > APC_LEVEL) {
+        ExReleaseRundownProtection(&Slot->DpcRundown);
+        return FALSE;
+    }
+
+    timeout.QuadPart = -2000LL * 10LL * 1000LL; /* bounded 2000 ms */
+    waitStatus = KeWaitForSingleObject(&Slot->S4RestoreDoneEvent, Executive,
+                                       KernelMode, FALSE, &timeout);
+    if (waitStatus != STATUS_SUCCESS) {
+        ExReleaseRundownProtection(&Slot->DpcRundown);
+        return FALSE;
+    }
+
+    KeAcquireSpinLock(&Slot->Lock, &irql);
+    inProgress = (Slot->Stopping ||
+                  ReadPointerAcquire(&Slot->RegisterBase) == NULL ||
+                  ntasi_sdhost_s4_restore_is_in_progress(&Slot->S4Restore))
+                     ? TRUE
+                     : FALSE;
+    KeReleaseSpinLock(&Slot->Lock, irql);
+    ExReleaseRundownProtection(&Slot->DpcRundown);
+    return !inProgress ? TRUE : FALSE;
+}
+
+/* Serialized S4 cold-reset restore gate (caller holds Slot->DpcRundown).
+ * Transitions NEEDED -> IN_PROGRESS -> IDLE atomically under Slot->Lock so at
+ * most one thread touches hardware during restore, keeping Slot->Suspended set
+ * until hardware restoration finishes, and making concurrent PASSIVE/APC
+ * callers wait on S4RestoreDoneEvent rather than racing mid-restore hardware. */
+static BOOLEAN AppleSdHostEnsureS4RestoredRundownHeld(PAPPLE_SDHOST_SLOT Slot,
+                                                      BOOLEAN ForceRun,
+                                                      PBOOLEAN RanRestore)
+{
+    ULONG attempt;
+
+    if (RanRestore != NULL) {
+        *RanRestore = FALSE;
+    }
+    if (Slot == NULL || Slot->CrashdumpMode ||
+        KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return FALSE;
+    }
+
+    for (attempt = 0u; attempt < 2u; ++attempt) {
+        enum ntasi_sdhost_s4_restore_action action;
+        BOOLEAN allowRun;
+        KIRQL irql;
+
+        KeAcquireSpinLock(&Slot->Lock, &irql);
+        if (ForceRun &&
+            !Slot->Stopping &&
+            ReadPointerAcquire(&Slot->RegisterBase) != NULL &&
+            Slot->S4Restore.state == NtasiSdhostS4RestoreIdle) {
+            (VOID)ntasi_sdhost_s4_restore_arm(&Slot->S4Restore, false);
+        }
+        /* Above PASSIVE_LEVEL, only execute restore when direct PCI
+         * BUS_INTERFACE_STANDARD is valid so SdPort{Get,Set}PciConfigSpace
+         * (PASSIVE_LEVEL-only) is never called at elevated IRQL. */
+        allowRun = (KeGetCurrentIrql() == PASSIVE_LEVEL ||
+                    Slot->PciBusInterfaceValid)
+                       ? TRUE
+                       : FALSE;
+        action = ntasi_sdhost_s4_restore_try_begin(
+            &Slot->S4Restore, Slot->Stopping != FALSE,
+            ReadPointerAcquire(&Slot->RegisterBase) != NULL,
+            allowRun != FALSE);
+        if (action == NtasiSdhostS4ActionRun) {
+            Slot->Suspended = TRUE;
+            (VOID)KeCancelTimer(&Slot->BootstrapTimer);
+            (VOID)KeCancelTimer(&Slot->CardReinsertTimer);
+            AppleSdHostDisarmPollLocked(Slot);
+            KeClearEvent(&Slot->S4RestoreDoneEvent);
+        }
+        KeReleaseSpinLock(&Slot->Lock, irql);
+
+        switch (action) {
+        case NtasiSdhostS4ActionReady:
+            return TRUE;
+
+        case NtasiSdhostS4ActionDefer:
+            return FALSE;
+
+        case NtasiSdhostS4ActionWait:
+            if (KeGetCurrentIrql() > APC_LEVEL) {
+                return FALSE;
+            }
+            {
+                LARGE_INTEGER timeout;
+                NTSTATUS waitStatus;
+
+                timeout.QuadPart = -2000LL * 10LL * 1000LL; /* bounded 2000 ms */
+                waitStatus = KeWaitForSingleObject(&Slot->S4RestoreDoneEvent,
+                                                   Executive, KernelMode, FALSE,
+                                                   &timeout);
+                if (waitStatus != STATUS_SUCCESS) {
+                    return FALSE;
+                }
+            }
+            ForceRun = FALSE;
+            break;
+
+        case NtasiSdhostS4ActionRun:
+            {
+                BOOLEAN restored = AppleSdHostRunS4Restore(Slot);
+                BOOLEAN ready;
+
+                KeAcquireSpinLock(&Slot->Lock, &irql);
+                ready = ntasi_sdhost_s4_restore_finish(
+                            &Slot->S4Restore, Slot->Stopping != FALSE,
+                            restored != FALSE)
+                            ? TRUE
+                            : FALSE;
+                if (ready) {
+                    Slot->Suspended = FALSE;
+                    Slot->CurrentPowerControl = 0u;
+                    Slot->CurrentClockKhz = 0u;
+                    InterlockedIncrement(&Slot->S4RestoreSequence);
+                }
+                KeSetEvent(&Slot->S4RestoreDoneEvent, IO_NO_INCREMENT, FALSE);
+                KeReleaseSpinLock(&Slot->Lock, irql);
+
+                if (ready && RanRestore != NULL) {
+                    *RanRestore = TRUE;
+                }
+                return ready;
+            }
+        }
+    }
+
+    return FALSE;
+}
+
+static BOOLEAN AppleSdHostEnsureS4Restored(PAPPLE_SDHOST_SLOT Slot)
+{
+    BOOLEAN ready;
+
+    if (Slot == NULL) {
+        return FALSE;
+    }
+    if (Slot->CrashdumpMode) {
+        return ReadPointerAcquire(&Slot->RegisterBase) != NULL ? TRUE : FALSE;
+    }
+    if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return FALSE;
+    }
+    if (!ExAcquireRundownProtection(&Slot->DpcRundown)) {
+        return FALSE;
+    }
+
+    ready = AppleSdHostEnsureS4RestoredRundownHeld(Slot, FALSE, NULL);
+    ExReleaseRundownProtection(&Slot->DpcRundown);
+    return ready;
+}
+
+static VOID AppleSdHostPowerStateCallback(_In_opt_ PVOID CallbackContext,
+                                          _In_opt_ PVOID Argument1,
+                                          _In_opt_ PVOID Argument2)
+{
+    PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)CallbackContext;
+
+    if (slot == NULL || slot->CrashdumpMode ||
+        (ULONG_PTR)Argument1 != PO_CB_SYSTEM_STATE_LOCK) {
+        return;
+    }
+
+    if (Argument2 == NULL) {
+        KIRQL irql;
+
+        /* Entering Sx (S4 hibernate / sleep): mark the controller for full
+         * cold-reset hardware restoration on return to S0 because inbox
+         * sdport.sys never invokes SaveContext/RestoreContext on FDO D3->D0. */
+        KeAcquireSpinLock(&slot->Lock, &irql);
+        (VOID)ntasi_sdhost_s4_restore_arm(&slot->S4Restore,
+                                          slot->Stopping != FALSE);
+        KeReleaseSpinLock(&slot->Lock, irql);
+        return;
+    }
+
+    if (!ExAcquireRundownProtection(&slot->DpcRundown)) {
+        return;
+    }
+
+    {
+        BOOLEAN wasPresent = slot->CardPresent;
+        BOOLEAN ranRestore = FALSE;
+
+        if (AppleSdHostEnsureS4RestoredRundownHeld(slot, FALSE, &ranRestore) &&
+            ranRestore && !slot->Stopping &&
+            ReadPointerAcquire(&slot->RegisterBase) != NULL) {
+            uint32_t state =
+                ntasi_sdhost_read32(&slot->Bus, NTASI_SDHOST_REG_PRESENT_STATE);
+            if (state != 0xFFFFFFFFu) {
+                BOOLEAN nowPresent =
+                    (state & NTASI_SDHOST_STATE_CARD_INSERTED) != 0u
+                        ? TRUE
+                        : FALSE;
+                slot->CardPresent = nowPresent;
+                if (nowPresent != wasPresent) {
+                    AppleSdHostPulseCardDetectTest(slot, nowPresent);
+                }
+            }
+            AppleSdHostQueueTelemetry(slot);
+        }
+    }
+
+    ExReleaseRundownProtection(&slot->DpcRundown);
+}
+
+static VOID AppleSdHostRegisterPowerStateCallback(PAPPLE_SDHOST_SLOT Slot)
+{
+    UNICODE_STRING callbackName;
+    OBJECT_ATTRIBUTES attributes;
+    PCALLBACK_OBJECT callbackObject = NULL;
+    NTSTATUS status;
+
+    if (Slot == NULL || Slot->CrashdumpMode ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    RtlInitUnicodeString(&callbackName, L"\\Callback\\PowerState");
+    InitializeObjectAttributes(&attributes, &callbackName,
+                               OBJ_CASE_INSENSITIVE, NULL, NULL);
+    status = ExCreateCallback(&callbackObject, &attributes, FALSE, TRUE);
+    if (!NT_SUCCESS(status) || callbackObject == NULL) {
+        return;
+    }
+
+    Slot->PowerStateCallbackHandle =
+        ExRegisterCallback(callbackObject, AppleSdHostPowerStateCallback, Slot);
+    if (Slot->PowerStateCallbackHandle == NULL) {
+        ObDereferenceObject(callbackObject);
+        return;
+    }
+
+    Slot->PowerStateCallbackObject = callbackObject;
+}
+
+/* Wait for GL9755's card-detect debouncer to flip PRESENT_STATE after
+ * INVERT_CD changes polarity in PECONF, with the internal clock running.
+ * PASSIVE/APC callers sleep up to 250 ms; DISPATCH_LEVEL callers are capped
+ * to a short <= 5 ms busy-wait budget so DPC watchdogs never trip. */
+static VOID AppleSdHostSettleCardDetect(PAPPLE_SDHOST_SLOT Slot)
+{
+    BOOLEAN atDispatch;
+    ULONG budgetMs;
+    ULONG elapsedUs = 0u;
+
+    if (Slot == NULL || Slot->GliVendorStatus != NTASI_GLI9755_PLL_OK ||
+        ((Slot->GliPeconfBefore ^ Slot->GliPeconfAfter) &
+         NTASI_GLI9755_PECONF_INVERT_CD) == 0u ||
+        Slot->PreInvertPresentState == 0xFFFFFFFFu) {
+        return;
+    }
+
+    atDispatch = KeGetCurrentIrql() >= DISPATCH_LEVEL ? TRUE : FALSE;
+    budgetMs = ntasi_sdhost_cd_settle_budget_ms(atDispatch != FALSE);
+
+    while (elapsedUs < budgetMs * 1000u) {
+        uint32_t state;
+
+        if (Slot->Stopping || ReadPointerAcquire(&Slot->RegisterBase) == NULL) {
+            break;
+        }
+        state = ntasi_sdhost_read32(&Slot->Bus, NTASI_SDHOST_REG_PRESENT_STATE);
+        if (state != 0xFFFFFFFFu &&
+            ((state ^ Slot->PreInvertPresentState) &
+             NTASI_SDHOST_STATE_CARD_INSERTED) != 0u &&
+            (state & NTASI_SDHOST_STATE_CARD_STABLE) != 0u) {
+            break;
+        }
+        if (!atDispatch) {
+            LARGE_INTEGER step;
+            step.QuadPart = -(LONGLONG)NTASI_SDHOST_CD_SETTLE_PASSIVE_STEP_MS *
+                            10LL * 1000LL;
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &step);
+            elapsedUs += NTASI_SDHOST_CD_SETTLE_PASSIVE_STEP_MS * 1000u;
+        } else {
+            SdPortWait(NTASI_SDHOST_CD_SETTLE_DISPATCH_STEP_US);
+            elapsedUs += NTASI_SDHOST_CD_SETTLE_DISPATCH_STEP_US;
+        }
+    }
+    Slot->CdSettleMs = elapsedUs / 1000u;
+}
+
 _Use_decl_annotations_
 static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
                                           PHYSICAL_ADDRESS PhysicalBase,
@@ -1767,20 +2786,28 @@ static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
     }
 
     RtlZeroMemory(slot, sizeof(*slot));
-    slot->RegisterBase = VirtualBase;
+    WritePointerRelease(&slot->RegisterBase, VirtualBase);
     slot->PhysicalBase = PhysicalBase;
     slot->RegisterLength = Length;
     slot->CrashdumpMode = CrashdumpMode;
     slot->PollIntervalMs = AppleSdHostPollInterval();
 
     KeInitializeSpinLock(&slot->Lock);
+    ntasi_sdhost_s4_restore_init(&slot->S4Restore);
+    KeInitializeEvent(&slot->S4RestoreDoneEvent, NotificationEvent, TRUE);
     KeInitializeTimerEx(&slot->PollTimer, SynchronizationTimer);
     KeInitializeDpc(&slot->PollDpc, AppleSdHostPollRoutine, slot);
     KeInitializeDpc(&slot->PollKickDpc, AppleSdHostPollRoutine, slot);
+    KeInitializeTimerEx(&slot->BootstrapTimer, NotificationTimer);
+    KeInitializeDpc(&slot->BootstrapDpc, AppleSdHostBootstrapRoutine, slot);
+    KeInitializeTimerEx(&slot->CardReinsertTimer, NotificationTimer);
+    KeInitializeDpc(&slot->CardReinsertDpc, AppleSdHostCardReinsertRoutine, slot);
+    KeInitializeDpc(&slot->TelemetryKickDpc, AppleSdHostTelemetryKickRoutine, slot);
     ExInitializeRundownProtection(&slot->DpcRundown);
 
     AppleSdHostBindBus(slot);
     ntasi_sdhost_telemetry_init(&slot->Telemetry, APPLE_SDHOST_DRIVER_REVISION);
+    slot->Telemetry.slot_count = 1u;
     ntasi_sdhost_telemetry_set_u32(&slot->Telemetry, NTASI_SDHOST_SAMPLED_POLL_INTERVAL,
                                    &slot->Telemetry.poll_interval_us,
                                    slot->PollIntervalMs * 1000u);
@@ -1790,6 +2817,14 @@ static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
             PrivateExtension, SDPORT_SLOT_EXTENSION, PrivateExtension);
         slot->Miniport = extension->Miniport;
     }
+
+    /* Acquire direct PCI BUS_INTERFACE_STANDARD from the lower PCI PDO so we
+     * can unlock GL9755 extended config offset 0x800 and program CD/WP
+     * polarity + vendor PLL cleanly before PRESENT_STATE is sampled. */
+    slot->PreInvertPresentState = ntasi_sdhost_read32(
+        &slot->Bus, NTASI_SDHOST_REG_PRESENT_STATE);
+    AppleSdHostAcquirePciBusInterface(slot);
+    AppleSdHostInitGliVendor(slot);
 
     /* Inventory dart-apcie1 before SDPORT can request any transfer.  This map
      * is read-only and transient, and it is the gate on everything below: no
@@ -1819,6 +2854,8 @@ static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
                    "BAR reads all-ones at %08x`%08x; aperture is not decoding\n",
                    PhysicalBase.HighPart, PhysicalBase.LowPart);
         AppleSdHostPublishTelemetry(slot);
+        AppleSdHostDisableDartBypass(slot, slot->Miniport);
+        AppleSdHostReleasePciBusInterface(slot);
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
@@ -1826,8 +2863,18 @@ static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
         SDHOST_LOG(DPFLTR_ERROR_LEVEL, "RESET_ALL did not clear in %u polls\n",
                    iterations);
         AppleSdHostPublishTelemetry(slot);
+        AppleSdHostDisableDartBypass(slot, slot->Miniport);
+        AppleSdHostReleasePciBusInterface(slot);
         return STATUS_DEVICE_NOT_READY;
     }
+
+    /* RESET_ALL clears CLOCK_CONTROL. Re-enable the internal clock (leaving
+     * SD bus clock and PLL stopped) so GL9755's card-detect debouncer can
+     * settle after PECONF polarity inversion and detect future hotplug. */
+    AppleSdHostEnsureInternalClock(slot);
+    AppleSdHostSettleCardDetect(slot);
+    slot->InitClockControl = ntasi_sdhost_read16(&slot->Bus,
+                                                 NTASI_SDHOST_REG_CLOCK_CONTROL);
 
     capabilities = ntasi_sdhost_read32(&slot->Bus, NTASI_SDHOST_REG_CAPABILITIES);
     capabilities2 = ntasi_sdhost_read32(&slot->Bus, NTASI_SDHOST_REG_CAPABILITIES2);
@@ -1847,6 +2894,8 @@ static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
                                   (uint8_t)(hostVersion & 0xFFu), &slot->Caps)) {
         SDHOST_LOG(DPFLTR_ERROR_LEVEL, "capability word is all-ones; refusing\n");
         AppleSdHostPublishTelemetry(slot);
+        AppleSdHostDisableDartBypass(slot, slot->Miniport);
+        AppleSdHostReleasePciBusInterface(slot);
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
@@ -1873,15 +2922,25 @@ static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
      * once here; the SDHCI-side enable bit follows SDPORT's SdSetBusSpeed. */
     AppleSdHostProgramHighSpeedPll(slot, slot->Miniport);
 
-    /* Mask every interrupt at the signal level.  MSI never delivers here, so
-     * nothing should be signalled; the STATUS enables stay on because the poll
-     * timer reads the status register. */
-    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_SIGNAL_ENABLE, 0u);
+    /* Keep request completions on the bounded poll DPC (safe whether or not
+     * MSI delivers), while signalling only CARD_INSERT/CARD_REMOVE so platforms
+     * with working PCIe MSI get native SDPORT hotplug without racing the poll
+     * path on request status bits. */
     ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS_ENABLE, 0xFFFFFFFFu);
     ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS, 0xFFFFFFFFu);
+    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_SIGNAL_ENABLE,
+                         CrashdumpMode ? 0u : APPLE_SDHOST_CARD_CHANGE_SIGNAL_MASK);
 
     slot->CardPresent =
         (presentState & NTASI_SDHOST_STATE_CARD_INSERTED) != 0u ? TRUE : FALSE;
+    /* Inbox sdport.sys only enables Slot->EnabledEvents (0x80FB, including
+     * CARD_INSERT/CARD_REMOVE) inside SdhostInitializeSlot -> SdhostResetHost.
+     * On an empty-slot boot SdhostFdoStartDeviceWorker skips
+     * SdhostInitializeSlot, leaving Slot->EnabledEvents == 0 permanently so
+     * SdhostInterrupt silently drops all subsequent hotplug edges. Arm a
+     * one-shot bootstrap sequence to let SdhostResetHost run once and then
+     * re-sync Slot->CardPresent back to FALSE via a CARD_REMOVE pulse. */
+    slot->EmptyBootBootstrapState = (!CrashdumpMode && !slot->CardPresent) ? 1 : 0;
 
     AppleSdHostPublishTelemetry(slot);
 
@@ -1894,6 +2953,8 @@ static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
             slot->TelemetryWorkItem = IoAllocateWorkItem(
                 (PDEVICE_OBJECT)extension->Miniport->ConfigurationInfo.DeviceObject);
         }
+
+        AppleSdHostRegisterPowerStateCallback(slot);
     }
 
     SDHOST_LOG(DPFLTR_INFO_LEVEL,
@@ -1992,7 +3053,7 @@ static VOID AppleSdHostGetSlotCapabilities(PVOID PrivateExtension,
 
     Capabilities->Supported.AutoCmd12 = 1;
     Capabilities->Supported.AutoCmd23 = 0;
-    Capabilities->Supported.SaveContext = 0;
+    Capabilities->Supported.SaveContext = 1;
 }
 
 static NTSTATUS AppleSdHostSetClock(PAPPLE_SDHOST_SLOT Slot, ULONG FrequencyKhz)
@@ -2002,13 +3063,23 @@ static NTSTATUS AppleSdHostSetClock(PAPPLE_SDHOST_SLOT Slot, ULONG FrequencyKhz)
     uint32_t iterations = 0;
     enum ntasi_sdhost_poll settled;
 
-    /* Stop the clock before reprogramming the divider. */
-    ntasi_sdhost_write16(&Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL, 0u);
+    /* Disable GL9755 vendor SSC/PLL before stopping or changing the SDHCI
+     * clock, matching Linux sdhci_gl9755_set_clock. */
+    if (Slot->PciBusInterfaceValid) {
+        (VOID)AppleSdHostSetVendorPll(Slot, 0u);
+    }
 
     if (FrequencyKhz == 0u) {
+        /* Stop SD bus clock and PLL, but keep the internal clock running so
+         * GL9755 card-detect debouncing and hotplug MSI stay live while idle. */
+        ntasi_sdhost_write16(&Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL,
+                             NTASI_SDHOST_CLOCK_INTERNAL_ENABLE);
+        (VOID)ntasi_sdhost_wait_clock(&Slot->Bus, NULL);
         Slot->CurrentClockKhz = 0;
         return STATUS_SUCCESS;
     }
+
+    ntasi_sdhost_write16(&Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL, 0u);
 
     if (!Slot->Caps.base_clock_sampled) {
         /* We never measured a base clock, so we cannot compute a divider.
@@ -2020,6 +3091,14 @@ static NTSTATUS AppleSdHostSetClock(PAPPLE_SDHOST_SLOT Slot, ULONG FrequencyKhz)
                                          Slot->Caps.spec_version, &actual);
     if (control == 0u) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    if (FrequencyKhz >= APPLE_SDHOST_HIGH_SPEED_KHZ && Slot->HighSpeedEnabled) {
+        NTSTATUS pllStatus = AppleSdHostSetVendorPll(
+            Slot, APPLE_SDHOST_HIGH_SPEED_KHZ);
+        if (!NT_SUCCESS(pllStatus)) {
+            return pllStatus;
+        }
     }
 
     settled = ntasi_sdhost_start_clock(
@@ -2235,12 +3314,21 @@ static NTSTATUS AppleSdHostResetBus(PAPPLE_SDHOST_SLOT Slot,
     }
 
     if (Type == SdResetTypeAll) {
-        ntasi_sdhost_write32(&Slot->Bus,
-                             NTASI_SDHOST_REG_INT_SIGNAL_ENABLE, 0u);
+        Slot->CurrentPowerControl = 0u;
+        Slot->CurrentClockKhz = 0u;
+        if (Slot->DmaEnabled) {
+            ntasi_sdhost_set_adma2_select(&Slot->Bus, true);
+        }
+        AppleSdHostEnsureInternalClock(Slot);
         ntasi_sdhost_write32(&Slot->Bus,
                              NTASI_SDHOST_REG_INT_STATUS_ENABLE, 0xFFFFFFFFu);
         ntasi_sdhost_write32(&Slot->Bus,
                              NTASI_SDHOST_REG_INT_STATUS, 0xFFFFFFFFu);
+        ntasi_sdhost_write32(&Slot->Bus,
+                             NTASI_SDHOST_REG_INT_SIGNAL_ENABLE,
+                             Slot->CrashdumpMode
+                                 ? 0u
+                                 : APPLE_SDHOST_CARD_CHANGE_SIGNAL_MASK);
     }
     return STATUS_SUCCESS;
 }
@@ -2292,35 +3380,91 @@ static NTSTATUS AppleSdHostIssueBusOperation(PVOID PrivateExtension,
     case SdResetHw:
         /* SDPORT supplies only Type for this advisory operation and ignores
          * the callback result. There is no separate GL9755 reset line to
-         * assert; RESET_ALL here destroys the live clock/power setup. */
+         * assert; RESET_ALL here destroys the live clock/power setup.
+         * However, SdhostFdoSetPower(D0) calls SdhostInitializeSlot ->
+         * SdResetHw before CMD7 when a card was inserted across S4 hibernate
+         * (without calling RestoreContext), so restore cold-reset GL9755
+         * vendor polarity, dart-apcie1 bypass, and PLL here if needed. */
+        (VOID)AppleSdHostEnsureS4Restored(slot);
         status = STATUS_SUCCESS;
         break;
 
     case SdResetHost:
+        if (BusOperation->Parameters.ResetType == SdResetTypeAll) {
+            if (!AppleSdHostEnsureS4Restored(slot)) {
+                status = STATUS_DEVICE_NOT_READY;
+                break;
+            }
+        } else if (!AppleSdHostWaitForS4Restore(slot)) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
         status = AppleSdHostResetBus(slot,
                                      BusOperation->Parameters.ResetType);
         break;
 
     case SdSetClock:
+        if (!AppleSdHostWaitForS4Restore(slot)) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
         status = AppleSdHostSetClock(slot,
                                      BusOperation->Parameters.FrequencyKhz);
         break;
 
     case SdSetPower:
+        if (!AppleSdHostWaitForS4Restore(slot)) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
         status = AppleSdHostSetPower(slot,
                                      BusOperation->Parameters.PowerEnabled);
         break;
 
     case SdSetVoltage:
+        if (!AppleSdHostWaitForS4Restore(slot)) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
+        if (InterlockedCompareExchange(&slot->EmptyBootBootstrapState, 3, 2) == 2) {
+            uint32_t state = ntasi_sdhost_read32(&slot->Bus,
+                                                 NTASI_SDHOST_REG_PRESENT_STATE);
+            if (state == 0xFFFFFFFFu ||
+                (state & NTASI_SDHOST_STATE_CARD_INSERTED) == 0u) {
+                KIRQL irql;
+                LARGE_INTEGER due;
+
+                KeAcquireSpinLock(&slot->Lock, &irql);
+                if (!slot->Stopping && !slot->Suspended) {
+                    due.QuadPart = -500000LL; /* 50 ms after StartDevice */
+                    (VOID)KeSetTimer(&slot->BootstrapTimer, due,
+                                     &slot->BootstrapDpc);
+                } else {
+                    (VOID)InterlockedExchange(&slot->EmptyBootBootstrapState, 0);
+                }
+                KeReleaseSpinLock(&slot->Lock, irql);
+                AppleSdHostQueueTelemetry(slot);
+                return STATUS_DEVICE_NOT_CONNECTED;
+            }
+            (VOID)InterlockedExchange(&slot->EmptyBootBootstrapState, 0);
+        }
         status = AppleSdHostSetVoltage(slot, BusOperation->Parameters.Voltage);
         break;
 
     case SdSetBusWidth:
+        if (!AppleSdHostWaitForS4Restore(slot)) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
         status = AppleSdHostSetBusWidth(slot,
                                         BusOperation->Parameters.BusWidth);
         break;
 
     case SdSetBusSpeed:
+        if (!AppleSdHostWaitForS4Restore(slot)) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
         status = AppleSdHostSetBusSpeed(slot,
                                         BusOperation->Parameters.BusSpeed);
         break;
@@ -2348,12 +3492,20 @@ static NTSTATUS AppleSdHostIssueBusOperation(PVOID PrivateExtension,
         break;
 
     case SdSetPresetValue:
+        if (!AppleSdHostWaitForS4Restore(slot)) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
         ntasi_sdhost_set_preset_value(
             &slot->Bus, BusOperation->Parameters.PresetValueEnabled != FALSE);
         status = STATUS_SUCCESS;
         break;
 
     case SdSetBlockGapInterrupt:
+        if (!AppleSdHostWaitForS4Restore(slot)) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
         ntasi_sdhost_set_block_gap_interrupt(
             &slot->Bus, BusOperation->Parameters.BlockGapIntEnabled != FALSE);
         status = STATUS_SUCCESS;
@@ -2377,8 +3529,50 @@ static BOOLEAN AppleSdHostGetCardDetectState(PVOID PrivateExtension)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)PrivateExtension;
     uint32_t state;
+    LONG removalSeen;
+    BOOLEAN nowPresent;
 
-    if (slot == NULL) {
+    if (slot == NULL || ReadPointerAcquire(&slot->RegisterBase) == NULL) {
+        return FALSE;
+    }
+
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        if (!AppleSdHostEnsureS4Restored(slot)) {
+            return FALSE;
+        }
+    } else if (!AppleSdHostWaitForS4Restore(slot)) {
+        return FALSE;
+    }
+
+    /* If a physical CARD_REMOVE interrupt arrived while sdport still considered
+     * the slot occupied (fast unplug/replug), we MUST report FALSE once so
+     * sdport tears down the reset/unpowered card instead of comparing
+     * TRUE == TRUE and ignoring the swap. If the card is already back in the
+     * slot, schedule a 200 ms settled CARD_INSERT pulse after teardown. */
+    removalSeen = InterlockedExchange(&slot->CardRemovalSeen, 0);
+    if (removalSeen != 0 && slot->CardPresent) {
+        slot->CardPresent = FALSE;
+        state = ntasi_sdhost_read32(&slot->Bus, NTASI_SDHOST_REG_PRESENT_STATE);
+        slot->LastCardDetectPresentState = state;
+        InterlockedIncrement(&slot->CardDetectQuerySequence);
+        if (state != 0xFFFFFFFFu &&
+            (state & NTASI_SDHOST_STATE_CARD_INSERTED) != 0u) {
+            KIRQL irql;
+            LARGE_INTEGER due;
+
+            KeAcquireSpinLock(&slot->Lock, &irql);
+            if (!slot->Stopping && !slot->Suspended) {
+                due.QuadPart = -2000000LL; /* 200 ms teardown + contact settle */
+                (VOID)KeSetTimer(&slot->CardReinsertTimer, due,
+                                 &slot->CardReinsertDpc);
+            }
+            KeReleaseSpinLock(&slot->Lock, irql);
+        }
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            AppleSdHostPublishTelemetry(slot);
+        } else {
+            AppleSdHostQueueTelemetry(slot);
+        }
         return FALSE;
     }
 
@@ -2389,8 +3583,76 @@ static BOOLEAN AppleSdHostGetCardDetectState(PVOID PrivateExtension)
         return FALSE;
     }
 
-    slot->CardPresent =
+    nowPresent =
         (state & NTASI_SDHOST_STATE_CARD_INSERTED) != 0u ? TRUE : FALSE;
+
+    /* Debounce mechanical hotplug insertion for 200 ms (matching Linux's
+     * mmc_detect_change settle window) when transitioning empty -> inserted at
+     * PASSIVE_LEVEL so all 9 pins seat before sdport powers the rail and
+     * issues CMD0/CMD8. Already-seated boot cards skip this delay. */
+    if (!slot->CardPresent && nowPresent && !slot->CrashdumpMode &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        ULONG step;
+
+        for (step = 0u; step < 10u; ++step) {
+            LARGE_INTEGER delay;
+
+            if (slot->Stopping || slot->Suspended ||
+                ReadPointerAcquire(&slot->RegisterBase) == NULL ||
+                InterlockedCompareExchange(&slot->CardRemovalSeen, 0, 0) != 0) {
+                break;
+            }
+            delay.QuadPart = -200000LL; /* 20 ms */
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+        if (slot->Stopping || slot->Suspended ||
+            ReadPointerAcquire(&slot->RegisterBase) == NULL) {
+            return FALSE;
+        }
+        state = ntasi_sdhost_read32(&slot->Bus, NTASI_SDHOST_REG_PRESENT_STATE);
+        if (state == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        nowPresent =
+            (state & NTASI_SDHOST_STATE_CARD_INSERTED) != 0u ? TRUE : FALSE;
+        if (InterlockedExchange(&slot->CardRemovalSeen, 0) != 0) {
+            if (nowPresent) {
+                KIRQL irql;
+                LARGE_INTEGER due;
+
+                KeAcquireSpinLock(&slot->Lock, &irql);
+                if (!slot->Stopping && !slot->Suspended) {
+                    due.QuadPart = -2000000LL;
+                    (VOID)KeSetTimer(&slot->CardReinsertTimer, due,
+                                     &slot->CardReinsertDpc);
+                }
+                KeReleaseSpinLock(&slot->Lock, irql);
+            }
+            slot->CardPresent = FALSE;
+            slot->LastCardDetectPresentState = state;
+            InterlockedIncrement(&slot->CardDetectQuerySequence);
+            AppleSdHostPublishTelemetry(slot);
+            return FALSE;
+        }
+    }
+
+    slot->CardPresent = nowPresent;
+    slot->LastCardDetectPresentState = state;
+    InterlockedIncrement(&slot->CardDetectQuerySequence);
+    if (!slot->CardPresent &&
+        InterlockedCompareExchange(&slot->EmptyBootBootstrapState, 2, 1) == 1) {
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            AppleSdHostPublishTelemetry(slot);
+        } else {
+            AppleSdHostQueueTelemetry(slot);
+        }
+        return TRUE;
+    }
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        AppleSdHostPublishTelemetry(slot);
+    } else {
+        AppleSdHostQueueTelemetry(slot);
+    }
     return slot->CardPresent;
 }
 
@@ -2401,7 +3663,15 @@ static BOOLEAN AppleSdHostGetWriteProtectState(PVOID PrivateExtension)
     uint32_t state;
     BOOLEAN writeProtected;
 
-    if (slot == NULL) {
+    if (slot == NULL || ReadPointerAcquire(&slot->RegisterBase) == NULL) {
+        return FALSE;
+    }
+
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        if (!AppleSdHostEnsureS4Restored(slot)) {
+            return FALSE;
+        }
+    } else if (!AppleSdHostWaitForS4Restore(slot)) {
         return FALSE;
     }
 
@@ -2436,42 +3706,53 @@ static BOOLEAN AppleSdHostInterrupt(PVOID PrivateExtension,
                                     PBOOLEAN NotifyTuning)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)PrivateExtension;
-    ULONG events = 0;
-    ULONG errors = 0;
-    ULONG notifications = 0;
-    BOOLEAN cardChange = FALSE;
+    uint32_t raw;
+    uint32_t cardBits;
 
-    /* This should never run.  MSI does not deliver on this platform, and the
-     * signal enables are held at zero on purpose.  It is implemented correctly
-     * anyway, because a driver whose ISR is a stub is a driver that cannot be
-     * moved to a working interrupt later without being rewritten. */
+    /* Only CARD_INSERT and CARD_REMOVE are enabled in INT_SIGNAL_ENABLE.
+     * Handle and W1C-acknowledge ONLY those two bits at DIRQL so we never
+     * race with the bounded poll DPC that owns command/transfer bits. */
     if (slot == NULL) {
         return FALSE;
     }
 
-    AppleSdHostDrain(slot, &events, &errors, &cardChange, &notifications);
+    raw = ntasi_sdhost_read32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS);
+    if (raw == 0xFFFFFFFFu) {
+        return FALSE;
+    }
+
+    cardBits = raw & APPLE_SDHOST_CARD_CHANGE_SIGNAL_MASK;
+    if (cardBits == 0u) {
+        return FALSE;
+    }
+
+    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS, cardBits);
+    if ((cardBits & NTASI_SDHOST_INT_CARD_REMOVE) != 0u) {
+        (VOID)InterlockedExchange(&slot->CardRemovalSeen, 1);
+    }
+    slot->LastCardChangeBits = cardBits;
+    slot->LastCardChangePresentState = ntasi_sdhost_read32(
+        &slot->Bus, NTASI_SDHOST_REG_PRESENT_STATE);
+    InterlockedIncrement(&slot->CardChangeIsrSequence);
+    (VOID)KeInsertQueueDpc(&slot->TelemetryKickDpc, NULL, NULL);
 
     if (Events != NULL) {
-        *Events = events | (errors != 0u ? SDPORT_EVENT_ERROR : 0u);
+        *Events = 0u;
     }
     if (Errors != NULL) {
-        *Errors = AppleSdHostErrorsToSdport(errors);
+        *Errors = 0u;
     }
     if (NotifyCardChange != NULL) {
-        *NotifyCardChange = cardChange;
+        *NotifyCardChange = TRUE;
     }
     if (NotifySdioInterrupt != NULL) {
-        *NotifySdioInterrupt =
-            (notifications & NTASI_SDHOST_INT_CARD_INTERRUPT) != 0u ? TRUE : FALSE;
+        *NotifySdioInterrupt = FALSE;
     }
     if (NotifyTuning != NULL) {
-        *NotifyTuning =
-            (notifications & NTASI_SDHOST_INT_RETUNE) != 0u ? TRUE : FALSE;
+        *NotifyTuning = FALSE;
     }
 
-    return (events != 0u || errors != 0u || cardChange || notifications != 0u)
-               ? TRUE
-               : FALSE;
+    return TRUE;
 }
 
 /* Absolute deadline for a request this driver is about to take ownership of,
@@ -2527,6 +3808,21 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
         return STATUS_INVALID_PARAMETER;
     }
 
+    /* Do not access BAR0 or start transfers while the PCIe function is in
+     * D3hot/S4 or mid-S4-restore (P1-3). Checked both before any BAR0 poll and
+     * again under slot->Lock below to close any race with SaveContext / S4. */
+    KeAcquireSpinLock(&slot->Lock, &irql);
+    if (slot->Stopping || ReadPointerAcquire(&slot->RegisterBase) == NULL) {
+        KeReleaseSpinLock(&slot->Lock, irql);
+        return STATUS_DELETE_PENDING;
+    }
+    if (slot->Suspended ||
+        ntasi_sdhost_s4_restore_is_in_progress(&slot->S4Restore)) {
+        KeReleaseSpinLock(&slot->Lock, irql);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    KeReleaseSpinLock(&slot->Lock, irql);
+
     switch (Request->Type) {
     case SdRequestTypeCommandNoTransfer:
     case SdRequestTypeCommandWithTransfer:
@@ -2551,6 +3847,15 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
         break;
 
     case SdRequestTypeStartTransfer:
+        if (Request->Command.TransferMethod == SdTransferMethodSgDma &&
+            slot->DmaEnabled) {
+            /* ADMA2 moved the entire payload and waited for TRANSFER_COMPLETE
+             * during SdRequestTypeCommandWithTransfer. SDPORT still issues a
+             * StartTransfer phase for every data command; complete it
+             * immediately just like Microsoft's inbox SDHC miniport. */
+            SdPortCompleteRequest(Request, STATUS_SUCCESS);
+            return STATUS_SUCCESS;
+        }
         if (Request->Command.TransferMethod != SdTransferMethodPio)
             return AppleSdHostFinishIssuedRequest(
                 slot, Request, STATUS_NOT_SUPPORTED);
@@ -2563,9 +3868,14 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
 
     KeAcquireSpinLock(&slot->Lock, &irql);
 
-    if (slot->Stopping) {
+    if (slot->Stopping || ReadPointerAcquire(&slot->RegisterBase) == NULL) {
         KeReleaseSpinLock(&slot->Lock, irql);
         return STATUS_DELETE_PENDING;
+    }
+    if (slot->Suspended ||
+        ntasi_sdhost_s4_restore_is_in_progress(&slot->S4Restore)) {
+        KeReleaseSpinLock(&slot->Lock, irql);
+        return STATUS_DEVICE_NOT_READY;
     }
 
     if (slot->CurrentRequest != NULL) {
@@ -2626,10 +3936,11 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
     } else {
         slot->PendingStatus = STATUS_SUCCESS;
 
-        /* A command starts with a clean status register. StartTransfer must
-         * preserve the buffer-ready event that caused SDPORT to submit it. */
+        /* A command starts with a clean status register while preserving any
+         * pending hotplug card-change bits owned by the ISR. StartTransfer
+         * must preserve the buffer-ready event that caused SDPORT to submit it. */
         ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS,
-                             0xFFFFFFFFu);
+                             0xFFFFFFFFu & ~APPLE_SDHOST_CARD_CHANGE_SIGNAL_MASK);
 
         if (command.has_data) {
             ntasi_sdhost_write32(
@@ -2756,14 +4067,18 @@ static VOID AppleSdHostToggleEvents(PVOID PrivateExtension, ULONG EventMask, BOO
         return;
     }
 
-    UNREFERENCED_PARAMETER(EventMask);
-    UNREFERENCED_PARAMETER(Enable);
+    slot->LastToggleEventMask = EventMask;
+    slot->LastToggleEnable = Enable ? 1u : 0u;
+    InterlockedIncrement(&slot->ToggleEventsSequence);
 
     /* Polling needs every status bit to latch even while SDPORT is not waiting
-     * for that event. Signal delivery stays off because MSI does not arrive. */
+     * for that event. Only CARD_INSERT/CARD_REMOVE stay signalled for hotplug. */
     ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS_ENABLE,
                          0xFFFFFFFFu);
-    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_SIGNAL_ENABLE, 0u);
+    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_SIGNAL_ENABLE,
+                         slot->CrashdumpMode
+                             ? 0u
+                             : APPLE_SDHOST_CARD_CHANGE_SIGNAL_MASK);
 }
 
 _Use_decl_annotations_
@@ -2789,15 +4104,84 @@ static VOID AppleSdHostClearEvents(PVOID PrivateExtension, ULONG EventMask)
 _Use_decl_annotations_
 static VOID AppleSdHostSaveContext(PVOID PrivateExtension)
 {
-    UNREFERENCED_PARAMETER(PrivateExtension);
-    /* GetSlotCapabilities reports Supported.SaveContext = 0, so sdport does
-     * not rely on this preserving anything. */
+    PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)PrivateExtension;
+    KIRQL irql;
+
+    if (slot == NULL || slot->CrashdumpMode) {
+        return;
+    }
+
+    /* Disarm the poll timer and gate BAR0 reads before PCIe enters D3hot/S4. */
+    KeAcquireSpinLock(&slot->Lock, &irql);
+    slot->Suspended = TRUE;
+    (VOID)KeCancelTimer(&slot->BootstrapTimer);
+    (VOID)KeCancelTimer(&slot->CardReinsertTimer);
+    (VOID)InterlockedExchange(&slot->EmptyBootBootstrapState, 0);
+    (VOID)InterlockedExchange(&slot->CardRemovalSeen, 0);
+    AppleSdHostDisarmPollLocked(slot);
+    KeReleaseSpinLock(&slot->Lock, irql);
+}
+
+static BOOLEAN AppleSdHostRunS4Restore(PAPPLE_SDHOST_SLOT Slot)
+{
+    uint32_t preInvert;
+
+    if (Slot == NULL || Slot->CrashdumpMode || Slot->Stopping ||
+        ReadPointerAcquire(&Slot->RegisterBase) == NULL ||
+        KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return FALSE;
+    }
+
+    preInvert = ntasi_sdhost_read32(&Slot->Bus, NTASI_SDHOST_REG_PRESENT_STATE);
+    if (preInvert == 0xFFFFFFFFu) {
+        /* Aperture is not yet decoding; keep S4Restore NEEDED until BAR0 is live. */
+        return FALSE;
+    }
+    Slot->PreInvertPresentState = preInvert;
+
+    /* Restore GL9755 vendor config (inverted CD/WP + SERDES), DART bypass,
+     * internal clock, card-detect settle, ADMA2 select, High Speed PLL, and
+     * interrupt masks after a cold S4 boot. Recompute DmaEnabled from the
+     * post-resume DartBypassEnabled before configuring ADMA2 so ADMA2 never
+     * issues DMA into a locked/blocked DART if bypass restoration fails after
+     * S4 cold boot (P1-3). All helpers below use PciBusInterface / MMIO /
+     * IRQL-bounded waits and never call PASSIVE_LEVEL-only APIs at DISPATCH. */
+    AppleSdHostInitGliVendor(Slot);
+    AppleSdHostEnableDartBypass(Slot, Slot->Miniport);
+    AppleSdHostEnsureInternalClock(Slot);
+    AppleSdHostSettleCardDetect(Slot);
+    Slot->DmaEnabled = (Slot->DartBypassEnabled && Slot->Caps.adma2 &&
+                        Slot->Caps.address_64bit)
+                           ? TRUE
+                           : FALSE;
+    ntasi_sdhost_set_adma2_select(&Slot->Bus, Slot->DmaEnabled ? true : false);
+    AppleSdHostProgramHighSpeedPll(Slot, Slot->Miniport);
+    ntasi_sdhost_write32(&Slot->Bus, NTASI_SDHOST_REG_INT_STATUS_ENABLE, 0xFFFFFFFFu);
+    ntasi_sdhost_write32(&Slot->Bus, NTASI_SDHOST_REG_INT_STATUS, 0xFFFFFFFFu);
+    ntasi_sdhost_write32(&Slot->Bus, NTASI_SDHOST_REG_INT_SIGNAL_ENABLE,
+                         APPLE_SDHOST_CARD_CHANGE_SIGNAL_MASK);
+
+    return (!Slot->Stopping &&
+            ReadPointerAcquire(&Slot->RegisterBase) != NULL)
+               ? TRUE
+               : FALSE;
 }
 
 _Use_decl_annotations_
 static VOID AppleSdHostRestoreContext(PVOID PrivateExtension)
 {
-    UNREFERENCED_PARAMETER(PrivateExtension);
+    PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)PrivateExtension;
+
+    if (slot == NULL || slot->CrashdumpMode ||
+        KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return;
+    }
+    if (!ExAcquireRundownProtection(&slot->DpcRundown)) {
+        return;
+    }
+
+    (VOID)AppleSdHostEnsureS4RestoredRundownHeld(slot, TRUE, NULL);
+    ExReleaseRundownProtection(&slot->DpcRundown);
 }
 
 _Use_decl_annotations_
@@ -2845,14 +4229,29 @@ static VOID AppleSdHostCleanup(PSD_MINIPORT Miniport)
         if (slot == NULL) {
             continue;
         }
+        if (InterlockedExchange(&slot->CleanedUp, 1) != 0) {
+            continue;
+        }
 
-        /* Stop new passive work before draining the slot. Stop its timer and
-         * wait only for this slot's DPC/work item. A global
-         * KeFlushQueuedDpcs can block behind unrelated high-rate devices and
-         * turn an SD-only PnP restart into a system-wide hang. */
+        /* Immediately cut off BAR0 access and new passive work BEFORE
+         * unregistering callbacks or draining rundown: sdport!SdhostFdoStopDevice
+         * has already unmapped BAR0 (MmUnmapIoSpace) before invoking
+         * Miniport->Cleanup(), so any in-flight DPC or sleeping telemetry
+         * worker must immediately see TelemetryStopping == 1 and
+         * RegisterBase == NULL and never touch unmapped MMIO. Keep
+         * slot->Bus.context intact so late bus callbacks observe
+         * RegisterBase == NULL instead of a NULL context. */
         InterlockedExchange(&slot->TelemetryStopping, 1);
         KeAcquireSpinLock(&slot->Lock, &irql);
         slot->Stopping = TRUE;
+        slot->Suspended = TRUE;
+        WritePointerRelease(&slot->RegisterBase, NULL);
+        ntasi_sdhost_s4_restore_cancel(&slot->S4Restore);
+        KeSetEvent(&slot->S4RestoreDoneEvent, IO_NO_INCREMENT, FALSE);
+        (VOID)KeCancelTimer(&slot->BootstrapTimer);
+        (VOID)KeCancelTimer(&slot->CardReinsertTimer);
+        (VOID)InterlockedExchange(&slot->EmptyBootBootstrapState, 0);
+        (VOID)InterlockedExchange(&slot->CardRemovalSeen, 0);
         AppleSdHostDisarmPollLocked(slot);
         /* Cleanup is entered by SDPORT after it has begun owning teardown of
          * its intrusive request queues.  The miniport may make its private
@@ -2862,8 +4261,20 @@ static VOID AppleSdHostCleanup(PSD_MINIPORT Miniport)
         slot->CurrentRequest = NULL;
         KeReleaseSpinLock(&slot->Lock, irql);
 
+        if (slot->PowerStateCallbackHandle != NULL) {
+            ExUnregisterCallback(slot->PowerStateCallbackHandle);
+            slot->PowerStateCallbackHandle = NULL;
+        }
+        if (slot->PowerStateCallbackObject != NULL) {
+            ObDereferenceObject(slot->PowerStateCallbackObject);
+            slot->PowerStateCallbackObject = NULL;
+        }
+
         (VOID)KeRemoveQueueDpc(&slot->PollDpc);
         (VOID)KeRemoveQueueDpc(&slot->PollKickDpc);
+        (VOID)KeRemoveQueueDpc(&slot->BootstrapDpc);
+        (VOID)KeRemoveQueueDpc(&slot->CardReinsertDpc);
+        (VOID)KeRemoveQueueDpc(&slot->TelemetryKickDpc);
         NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
         ExWaitForRundownProtectionRelease(&slot->DpcRundown);
         if (slot->TelemetryWorkItem != NULL) {
@@ -2875,6 +4286,7 @@ static VOID AppleSdHostCleanup(PSD_MINIPORT Miniport)
          * longer issue anything.  A stream left in bypass after unload would
          * let whatever owns this device next DMA anywhere in memory. */
         AppleSdHostDisableDartBypass(slot, Miniport);
+        AppleSdHostReleasePciBusInterface(slot);
     }
 }
 

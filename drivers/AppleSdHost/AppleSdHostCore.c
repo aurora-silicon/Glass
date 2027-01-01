@@ -127,11 +127,17 @@ void ntasi_sdhost_set_adma2_select(const struct ntasi_sdhost_bus *bus,
                                    bool enabled)
 {
     uint8_t control = ntasi_sdhost_read8(bus, NTASI_SDHOST_REG_HOST_CONTROL);
+    uint16_t control2 = ntasi_sdhost_read16(bus, NTASI_SDHOST_REG_HOST_CONTROL2);
 
     control &= (uint8_t)~NTASI_SDHOST_CTRL_DMA_MASK;
     if (enabled) {
         control |= NTASI_SDHOST_CTRL_DMA_ADMA2;
+        control2 |= (uint16_t)(NTASI_SDHOST_CTRL2_V4_MODE |
+                               NTASI_SDHOST_CTRL2_64BIT_ADDR);
+    } else {
+        control2 &= (uint16_t)~NTASI_SDHOST_CTRL2_64BIT_ADDR;
     }
+    ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_HOST_CONTROL2, control2);
     ntasi_sdhost_write8(bus, NTASI_SDHOST_REG_HOST_CONTROL, control);
 }
 
@@ -887,4 +893,102 @@ uint64_t ntasi_sdhost_request_deadline(uint64_t now,
     }
 
     return now + margin * NTASI_SDHOST_MS_TO_100NS;
+}
+
+/* ------------------------------------------------------------------------ */
+/* S4 cold-reset restore serialization and IRQL-bounded settle budgets      */
+/* ------------------------------------------------------------------------ */
+
+void ntasi_sdhost_s4_restore_init(struct ntasi_sdhost_s4_restore *s4)
+{
+    if (s4 == NULL) {
+        return;
+    }
+    s4->state = NtasiSdhostS4RestoreIdle;
+    s4->rearm_pending = false;
+}
+
+bool ntasi_sdhost_s4_restore_arm(struct ntasi_sdhost_s4_restore *s4,
+                                 bool stopping)
+{
+    if (s4 == NULL || stopping) {
+        return false;
+    }
+    if (s4->state == NtasiSdhostS4RestoreInProgress) {
+        s4->rearm_pending = true;
+        return true;
+    }
+    s4->state = NtasiSdhostS4RestoreNeeded;
+    s4->rearm_pending = false;
+    return true;
+}
+
+enum ntasi_sdhost_s4_restore_action
+ntasi_sdhost_s4_restore_try_begin(struct ntasi_sdhost_s4_restore *s4,
+                                  bool stopping,
+                                  bool register_mapped,
+                                  bool allow_run)
+{
+    if (s4 == NULL || stopping || !register_mapped) {
+        return NtasiSdhostS4ActionDefer;
+    }
+    if (s4->state == NtasiSdhostS4RestoreIdle) {
+        return NtasiSdhostS4ActionReady;
+    }
+    if (s4->state == NtasiSdhostS4RestoreInProgress) {
+        return NtasiSdhostS4ActionWait;
+    }
+    if (!allow_run) {
+        return NtasiSdhostS4ActionDefer;
+    }
+
+    s4->state = NtasiSdhostS4RestoreInProgress;
+    return NtasiSdhostS4ActionRun;
+}
+
+bool ntasi_sdhost_s4_restore_finish(struct ntasi_sdhost_s4_restore *s4,
+                                    bool stopping,
+                                    bool succeeded)
+{
+    if (s4 == NULL) {
+        return false;
+    }
+    if (stopping) {
+        s4->state = NtasiSdhostS4RestoreIdle;
+        s4->rearm_pending = false;
+        return false;
+    }
+    if (s4->rearm_pending) {
+        s4->state = NtasiSdhostS4RestoreNeeded;
+        s4->rearm_pending = false;
+        return false;
+    }
+    if (!succeeded) {
+        s4->state = NtasiSdhostS4RestoreNeeded;
+        return false;
+    }
+
+    s4->state = NtasiSdhostS4RestoreIdle;
+    return true;
+}
+
+void ntasi_sdhost_s4_restore_cancel(struct ntasi_sdhost_s4_restore *s4)
+{
+    if (s4 == NULL) {
+        return;
+    }
+    s4->state = NtasiSdhostS4RestoreIdle;
+    s4->rearm_pending = false;
+}
+
+bool ntasi_sdhost_s4_restore_is_in_progress(
+    const struct ntasi_sdhost_s4_restore *s4)
+{
+    return s4 != NULL && s4->state == NtasiSdhostS4RestoreInProgress;
+}
+
+uint32_t ntasi_sdhost_cd_settle_budget_ms(bool at_dispatch_level)
+{
+    return at_dispatch_level ? NTASI_SDHOST_CD_SETTLE_DISPATCH_MAX_MS
+                             : NTASI_SDHOST_CD_SETTLE_PASSIVE_MAX_MS;
 }

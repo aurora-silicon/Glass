@@ -74,6 +74,7 @@
 
 /* CSTS fields (nvme.c:25-30). */
 #define NTASI_ANS_CSTS_RDY         (1u << 0)
+#define NTASI_ANS_CSTS_CFS         (1u << 1) /* controller fatal status */
 #define NTASI_ANS_CSTS_SHST_SHIFT  2u
 #define NTASI_ANS_CSTS_SHST_MASK   (0x3u << NTASI_ANS_CSTS_SHST_SHIFT) /* GENMASK(3,2) */
 #define NTASI_ANS_CSTS_SHST_NORMAL 0u
@@ -254,7 +255,22 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST_SYS  UINT64_C(0x2e8)
 #define NTASI_ANS_PMGR_T600X_OFFSET_APCIE_ST1_SYS UINT64_C(0x2f0)
 
-#define NTASI_ANS_T8103_ASC_BASE            UINT64_C(0x27BC00000)
+/*
+ * T8103 (M1) and T8112 (M2) share /arm-io/ans reg[0] ASC base 0x277400000 and
+ * PMGR block 0x23b700000 (verified against Linux t8103/t8112-pmgr.dtsi,
+ * t8103/t8112.dtsi, and live J274/J313/J413/J473 ADTs), with distinct offsets
+ * for ANS/ANS2 and APCIE_ST; APCIE_ST_SYS and APCIE_ST1_SYS are absent.
+ */
+#define NTASI_ANS_T8103_ASC_BASE                 UINT64_C(0x277400000)
+#define NTASI_ANS_PMGR_T8103_BASE                UINT64_C(0x23b700000)
+#define NTASI_ANS_PMGR_T8103_OFFSET_ANS2         UINT64_C(0x3f0)
+#define NTASI_ANS_PMGR_T8103_OFFSET_APCIE_ST     UINT64_C(0x418)
+
+#define NTASI_ANS_T8112_ASC_BASE                 UINT64_C(0x277400000)
+#define NTASI_ANS_PMGR_T8112_BASE                UINT64_C(0x23b700000)
+#define NTASI_ANS_PMGR_T8112_OFFSET_ANS          UINT64_C(0x428)
+#define NTASI_ANS_PMGR_T8112_OFFSET_APCIE_ST     UINT64_C(0x450)
+
 #define NTASI_ANS_T602X_ASC_BASE            UINT64_C(0x347400000)
 
 #define NTASI_ANS_PMGR_T602X_EAST_BASE      UINT64_C(0x290280000)
@@ -272,6 +288,14 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T6030_OFFSET_ANS          UINT64_C(0x510)
 #define NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST     UINT64_C(0x568)
 #define NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST_SYS UINT64_C(0x5b0)
+
+/* Verified from the live macOS 27.3 J613 ADT (MacBook Air 13-inch, M3, Mac15,12,
+ * T8122).  ANS and APCIE_ST are in pmgr@2d0700000.  There is no system-storage
+ * domain: APCIE_ST's parents are ANS and APCIE.  sart-version is 3. */
+#define NTASI_ANS_T8122_ASC_BASE                 UINT64_C(0x309400000)
+#define NTASI_ANS_PMGR_T8122_BASE                UINT64_C(0x2d0700000)
+#define NTASI_ANS_PMGR_T8122_OFFSET_ANS          UINT64_C(0x3f8)
+#define NTASI_ANS_PMGR_T8122_OFFSET_APCIE_ST     UINT64_C(0x448)
 
 /* Verified from aurora/linux t6031-nvme.dtsi, t6031-pmgr.dtsi, t6031-dieX.dtsi
  * and live 27.2 J516c ADT (M3 Max). */
@@ -291,12 +315,39 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST_SYS UINT64_C(0x380)
 #define NTASI_ANS_PMGR_T604X_OFFSET_APCIE_ST1_SYS UINT64_C(0x388)
 
+/* Live-measured T6050/J714s layout from /arm-io/pmgr (ps-group[1] base 0x280900000). */
+#define NTASI_ANS_T6050_ASC_BASE                  UINT64_C(0x419600000)
+#define NTASI_ANS_PMGR_T6050_BASE                 UINT64_C(0x280900000)
+#define NTASI_ANS_PMGR_T6050_OFFSET_APCIE_ST0     UINT64_C(0x128)
+#define NTASI_ANS_PMGR_T6050_OFFSET_ANS           UINT64_C(0x140)
+#define NTASI_ANS_PMGR_T6050_OFFSET_APCIE_SYS_ST0 UINT64_C(0x150)
+
 /* Live-measured T8142/J813 layout carried by M5-Dev. */
 #define NTASI_ANS_T8142_ASC_BASE                 UINT64_C(0x481600000)
 #define NTASI_ANS_PMGR_T8142_BASE                UINT64_C(0x380700000)
 #define NTASI_ANS_PMGR_T8142_OFFSET_ANS          UINT64_C(0x300)
 #define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST     UINT64_C(0x410)
 #define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST_SYS UINT64_C(0x520)
+
+/* Verified from live 27.2 J713 ADT and Linux t8132-pmgr.dtsi / sleep.c.
+ * T8132 shares ASC base 0x481600000 and PMGR block 0x380700000 with T8142,
+ * but places ANS (+0x538), APCIE_ST (+0x540), and APCIE_SYS_ST (+0x548) at
+ * distinct offsets; APCIE_SYS_ST1 is absent. */
+#define NTASI_ANS_T8132_ASC_BASE                 UINT64_C(0x481600000)
+#define NTASI_ANS_PMGR_T8132_BASE                UINT64_C(0x380700000)
+#define NTASI_ANS_PMGR_T8132_OFFSET_ANS          UINT64_C(0x538)
+#define NTASI_ANS_PMGR_T8132_OFFSET_APCIE_ST     UINT64_C(0x540)
+#define NTASI_ANS_PMGR_T8132_OFFSET_APCIE_ST_SYS UINT64_C(0x548)
+
+/* Live-measured T8152/J804/J873 layout from /arm-io/pmgr-child (ps-group[0]
+ * base 0x300700000). ANS (+0x8a0) and APCIE_ST0 (+0xea0) lie in page 0;
+ * APCIE_SYS_ST0 (+0x1280 -> page 0x300701000 + 0x280) lies in page 1. */
+#define NTASI_ANS_T8152_ASC_BASE                     UINT64_C(0x321600000)
+#define NTASI_ANS_PMGR_T8152_BASE                    UINT64_C(0x300700000)
+#define NTASI_ANS_PMGR_T8152_SYS_ST0_PAGE            UINT64_C(0x300701000)
+#define NTASI_ANS_PMGR_T8152_OFFSET_ANS              UINT64_C(0x8a0)
+#define NTASI_ANS_PMGR_T8152_OFFSET_APCIE_ST0        UINT64_C(0xea0)
+#define NTASI_ANS_PMGR_T8152_OFFSET_APCIE_SYS_ST0    UINT64_C(0x280)
 
 enum ntasi_ans_pmgr_domain_policy {
     NTASI_ANS_PMGR_POLICY_ABSENT = 0,
@@ -312,6 +363,8 @@ struct ntasi_ans_pmgr_soc_layout {
     uint8_t policy[NTASI_ANS_PMGR_DOMAIN_COUNT];
     const char *domain_name[NTASI_ANS_PMGR_DOMAIN_COUNT];
     uint64_t domain_block[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    uint32_t chip_id;
+    uint32_t chip_id_alt;
 };
 
 static inline uint64_t
@@ -331,6 +384,58 @@ ntasi_ans_pmgr_domain_address(const struct ntasi_ans_pmgr_soc_layout *soc,
 
 const struct ntasi_ans_pmgr_soc_layout *
 ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base);
+
+/* Returns true when two or more SoC layouts share asc_base (e.g. T8103/T8112
+ * at 0x277400000 and T8132/T8142 at 0x481600000) and therefore need ADT chip
+ * ID or _CRS PMGR disambiguation. */
+bool ntasi_ans_pmgr_asc_base_is_shared(uint64_t asc_base);
+
+/* Disambiguate SoCs that share an ASC base (T8103 vs T8112 at 0x277400000,
+ * T8132 vs T8142 at 0x481600000) by chip ID when known, falling back to
+ * asc_base alone. */
+const struct ntasi_ans_pmgr_soc_layout *
+ntasi_ans_pmgr_soc_for_asc_and_chip(uint64_t asc_base, uint32_t chip_id);
+
+/* Disambiguate SoCs sharing an ASC base using the _CRS PMGR addresses when
+ * firmware published them, falling back to asc_base alone. */
+const struct ntasi_ans_pmgr_soc_layout *
+ntasi_ans_pmgr_soc_for_crs(uint64_t asc_base,
+                           const uint64_t *addresses,
+                           unsigned int count);
+
+/*
+ * Build a validated ntasi_ans_pmgr_soc_layout directly from raw live-ADT
+ * /arm-io/pmgr (or /arm-io/pmgr-child) device/ps-regs/ps-groups tables.
+ * Never invents any physical address; fails closed unless ANS/ANS2 and
+ * APCIE_ST/APCIE_ST0 uniquely resolve to 4-byte-aligned in-bounds PS words
+ * inside translated (> 4 GiB) MMIO reg apertures.
+ */
+bool ntasi_ans_pmgr_resolve_adt_layout(
+    uint64_t asc_base,
+    uint32_t chip_id,
+    const uint8_t *devices,
+    uint32_t devices_size,
+    const uint64_t *reg_bases,
+    const uint64_t *reg_sizes,
+    uint32_t reg_count,
+    const uint8_t *ps_regs,
+    uint32_t ps_regs_size,
+    const uint8_t *ps_groups,
+    uint32_t ps_groups_size,
+    struct ntasi_ans_pmgr_soc_layout *out_layout);
+
+/*
+ * Board-level ANS/RTKit bring-up quirks resolved from live ADT identity
+ * (chip-id + board-id and/or normalized root target-type / compatible token,
+ * e.g. "j704", "J704AP", or "apple,j704"). Table-driven so board quirks live
+ * in one standalone contract rather than per-SoC conditionals in AppleNvme.c.
+ */
+#define NTASI_ANS_BOARD_QUIRK_RTKIT_COLD_INIT (1u << 0)
+
+uint32_t ntasi_ans_board_quirks(uint32_t chip_id,
+                                bool board_id_valid,
+                                uint32_t board_id,
+                                const char *target_type);
 
 struct ntasi_ans_pmgr_domain_step {
     enum ntasi_ans_pmgr_domain_id domain;
@@ -443,21 +548,66 @@ struct ntasi_ans_hw {
     bool linear_sq_ctrl_present;
     bool prp_null_check_ctrl_present;
     bool max_pend_cmds_ctrl_present;
-    /* Newer ASC wrapper v6 parts admit I/O queues through the split secure
-     * NVMe controller BAR rather than the legacy ANS2 controls. */
+    /* Newer ASC wrapper v6/v8 parts admit I/O queues through secure queue
+     * registers rather than the legacy ANS2 controls. */
     bool secure_io_queue_registers;
+    /* Leave the NVMMU TCB opcode byte zero, as macOS and aura/m1n1 do.  Linux
+     * copies the SQE opcode; that is only known good on the single-BAR
+     * generations. */
+    bool tcb_opcode_zero;
+    /* Commands to keep outstanding unless the caller asks for another depth;
+     * 0 means every slot the hardware has. */
+    uint32_t default_queue_depth;
+    /* Split NVMe controller BAR (reg[9], M4/M5) vs single reg[3] window. */
+    bool split_nvme_bar;
+    /* T8152 `nvme-secure-reg-layout`: AQA/ASQ/ACQ and secure I/O queue regs
+     * shift by +0x4000 inside reg[3], and LINEAR_SQ_CTRL moves to +0x2813c. */
+    uint32_t queue_reg_shift;
+    uint32_t linear_sq_ctrl_offset;
 };
+
+/*
+ * Command tags on NVMMU hardware.  The NVMMU finds the buffers of a command by
+ * its tag alone, for both queues, so a tag may be in use only once (Linux:
+ * tagset.reserved_tags = APPLE_NVME_AQ_DEPTH).  How this can go wrong:
+ *  T1. Windows asks for the drive's health while a write runs and both carry
+ *      tag 0: finishing the admin command invalidates the write's entry under
+ *      its DMA.  The admin queue's tags are never given to asynchronous I/O.
+ *  T2. More commands than the completion queue has room for: one slot stays
+ *      free, as in Linux (max_queue_depth - 1 tags in all).
+ *  T3. Windows is promised more commands than there are tags and gets BUSY
+ *      over and over: the depth limit counts the tags that are really there.
+ *  T4. Hardware without an NVMMU (T8015) loses tags it could use.
+ *  T5. A restart after sleep or hibernation hands out other tags than the
+ *      first start: both take them from ntasi_ans_async_tags().
+ * The polled path (ntasi_ans_controller_execute) stays on tag 0: it runs only
+ * with asynchronous I/O drained, one command at a time on either queue.
+ */
+
+/* The tags asynchronous I/O may use, one bit each: `limit` of them, fewer when
+ * a queue of `slots` entries has no room for more. */
+uint64_t ntasi_ans_async_tags(const struct ntasi_ans_hw *hw, uint32_t slots,
+                              uint32_t limit);
+
+/* How many I/O commands may be outstanding: `requested` (0 = no request) or
+ * the contract's default, never above `cap` or the tags there are, at least
+ * 1. */
+uint32_t ntasi_ans_queue_depth_limit(const struct ntasi_ans_hw *hw,
+                                     uint32_t requested, uint32_t cap);
 
 /* Secure I/O queue registration window.  IOQA deliberately reuses the
  * legacy MAX_PEND_CMDS offset, but the two contracts are mutually exclusive. */
-#define NTASI_ANS_REG_SECURE_IOSQ_ADDR 0x1200u
-#define NTASI_ANS_REG_SECURE_IOCQ_ADDR 0x1208u
-#define NTASI_ANS_REG_SECURE_IOQA      0x1210u
+#define NTASI_ANS_REG_SECURE_IOSQ_ADDR      0x1200u
+#define NTASI_ANS_REG_SECURE_IOCQ_ADDR      0x1208u
+#define NTASI_ANS_REG_SECURE_IOQA           0x1210u
+#define NTASI_ANS_REG_SECURE_QREG_SHIFT     0x4000u
+#define NTASI_ANS_REG_SECURE_LINEAR_SQ_CTRL 0x2813cu
 
 extern const struct ntasi_ans_hw ntasi_ans_hw_t8015;
 extern const struct ntasi_ans_hw ntasi_ans_hw_t8103;
 extern const struct ntasi_ans_hw ntasi_ans_hw_t603x;
 extern const struct ntasi_ans_hw ntasi_ans_hw_secure_bar;
+extern const struct ntasi_ans_hw ntasi_ans_hw_t8152;
 
 /* ------------------------------------------------------------------ */
 /* Queue entry layouts (nvme.c:68-106, 119-121)                        */

@@ -604,6 +604,36 @@ TestNormalizeNullSafety(void)
     assert(AppleBcmBtNormalizePackageDirectory(NULL, 0, NULL) == 0);
 }
 
+static void
+TestParseManifestForMultiplePciVariants(void)
+{
+    char buffer[2048];
+    char *marker;
+    APPLE_BCM_BT_MANIFEST manifest;
+    APPLE_BCM_BT_MANIFEST_REJECT reject;
+
+    /* BCM4378 (M1: 14e4:5f69) */
+    strcpy(buffer, SampleManifestJson());
+    marker = strstr(buffer, "14e4:5f72");
+    assert(marker != NULL);
+    memcpy(marker, "14e4:5f69", 9);
+    assert(AppleBcmBtParseManifestForPciEx(buffer, strlen(buffer), "14e4:5f69",
+                                           &manifest, &reject));
+    assert(reject.Reason == AppleBcmBtManifestRejectNone);
+    assert(!AppleBcmBtParseManifestForPciEx(buffer, strlen(buffer), "14e4:5f72",
+                                            &manifest, &reject));
+    assert(reject.Reason == AppleBcmBtManifestRejectPciBluetooth);
+
+    /* BCM4387 (M2: 14e4:5f71) */
+    memcpy(marker, "14e4:5f71", 9);
+    assert(AppleBcmBtParseManifestForPciEx(buffer, strlen(buffer), "14e4:5f71",
+                                           &manifest, &reject));
+    assert(reject.Reason == AppleBcmBtManifestRejectNone);
+    assert(!AppleBcmBtParseManifestForPciEx(buffer, strlen(buffer), "14e4:5f69",
+                                            &manifest, &reject));
+    assert(reject.Reason == AppleBcmBtManifestRejectPciBluetooth);
+}
+
 int
 main(void)
 {
@@ -632,5 +662,6 @@ main(void)
     TestNormalizeRejectsNearMissPrefixes();
     TestNormalizeReportsEmpty();
     TestNormalizeNullSafety();
+    TestParseManifestForMultiplePciVariants();
     return 0;
 }

@@ -215,6 +215,11 @@ struct ntasi_mca_render_desc {
 };
 
 extern const struct ntasi_mca_render_desc ntasi_mca_j414s_render;
+extern const struct ntasi_mca_render_desc ntasi_mca_headphone_render;
+
+/* Only the immutable cluster-2 headphone descriptor may consume this token. */
+int ntasi_mca_render_authorise_headphones(bool route_ready,
+                                          struct ntasi_mca_render_auth *out);
 
 /* The TX SERDES unit offset within the cluster. */
 uint32_t ntasi_mca_render_serdes_offset(const struct ntasi_mca_render_desc *d);
@@ -431,18 +436,13 @@ enum ntasi_mca_render_packet_verdict {
 
 /*
  * `current_packet` is the packet being rendered now; `packet_count` is how
- * many packets the WaveRT buffer holds.
- *
- * The "currently transferring" half of the late test is suppressed while
- * current_packet is 0, and that is not an off-by-one: the OS pre-rolls packet
- * 0 before the stream runs, so treating equality as late unconditionally would
- * report a glitch on the first packet of every stream.  The case given up is a
- * client that rewrites packet 0 while packet 0 is playing.
+ * many packets the WaveRT buffer holds. Equality is valid until the first
+ * byte of the packet has been transferred (`current_started`).
  */
 int ntasi_mca_render_packet_verdict(uint32_t current_packet,
                                     uint32_t packet_count,
                                     bool eos_already_seen, uint32_t packet,
-                                    uint32_t flags);
+                                    uint32_t flags, bool current_started);
 
 /* ------------------------------------------------------------------------ */
 /*  Format                                                                  */
@@ -493,6 +493,34 @@ int ntasi_mca_render_format_supported(uint32_t channels, uint32_t rate,
  */
 int ntasi_mca_render_map_stereo_to_amps(const int32_t *in, size_t frames,
                                         int32_t *out, size_t out_capacity);
+
+/*
+ * Fixed-point 2-way Linkwitz-Riley (LR4, 24 dB/oct) crossover at 2000 Hz
+ * plus 80 Hz LR4 subsonic HPF on the woofers (fs = 48 kHz, pure int64_t,
+ * zero floating-point registers).
+ */
+struct ntasi_mca_biquad_state {
+    int64_t x1;
+    int64_t x2;
+    int64_t y1;
+    int64_t y2;
+};
+
+struct ntasi_mca_xover_channel {
+    struct ntasi_mca_biquad_state w_hpf[2]; /* 80 Hz LR4 subsonic HPF */
+    struct ntasi_mca_biquad_state w_lpf[2]; /* 2000 Hz LR4 woofer LPF */
+    struct ntasi_mca_biquad_state t_hpf[2]; /* 2000 Hz LR4 tweeter HPF */
+};
+
+struct ntasi_mca_xover_state {
+    struct ntasi_mca_xover_channel ch[2]; /* 0 = left, 1 = right */
+};
+
+void ntasi_mca_xover_reset(struct ntasi_mca_xover_state *st);
+
+int ntasi_mca_render_map_stereo_to_amps_xover(struct ntasi_mca_xover_state *st,
+                                              const int32_t *in, size_t frames,
+                                              int32_t *out, size_t out_capacity);
 
 /*
  * Per-slot peak and summed magnitude over one mapped period.

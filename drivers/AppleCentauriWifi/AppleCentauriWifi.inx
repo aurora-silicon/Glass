@@ -5,7 +5,7 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %Provider%
-DriverVer = 12/09/2026,0.2.2.0
+DriverVer = 01/01/2027,0.2.12.0
 CatalogFile = AppleCentauriWifi.cat
 PnpLockdown = 1
 
@@ -67,8 +67,13 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 ; default; see README.md): WifiRoamScanOff, WifiBusyScanDeferMs,
 ; WifiRxExtendedPrefix, WifiRxBadSkip, WifiDataPollUs, WifiDataIdleUs,
 ; WifiDataHoldMs, WifiDoorbellMinUs, WifiTxInflightMax, WifiLinkStatsMs,
-; WifiEnterprise, WifiEnterpriseFwAkm, WifiPhyExtended. None is set here, so an
-; update keeps whatever an administrator configured.
+; WifiEnterprise, WifiEnterpriseFwAkm, WifiPhyExtended, WifiFirmwareHandshake
+; (WPA3; needs the CentauriWifiHelper service), WifiPowerSave (1 lets the
+; firmware doze on an idle link), WifiAwdl (1 prepares memory and rings for
+; the firmware's second interface, 2 also starts it; the driver itself puts 2
+; back to 1 after a firmware fault), WifiRxLarge (1: 2047 receive buffers
+; instead of 511). None is set here, so an update keeps whatever an
+; administrator configured.
 
 [DriverFiles]
 AppleCentauriWifi.sys

@@ -75,12 +75,15 @@
 #include <wdf.h>
 
 #include "AppleDartClientAbi.h"
+#include "AppleBcmDartAdt.h"
 /* For NTASI_APPLE_BCM_MSI_DOORBELL_IOVA: the acquire path is the only place
  * that sees both the DART's mapped doorbell IOVA and the address this build
  * expects the HAL to publish, so it is where the two are compared. */
 #include "AppleBcmMsiDiag.h"
 
 #define APPLE_BCM_DART_POOL_TAG 'DmcB' /* "BcmD" */
+
+#define APPLE_BCM_DART_APCIE0_SIZE 0x4000u
 
 /*
  * The control code both clients issue, published here rather than hidden in
@@ -111,6 +114,11 @@ typedef struct _APPLE_BCM_DART_ARENA {
     SIZE_T Offset;   /* sub-allocation bump pointer */
     BOOLEAN Mapped;
     MEMORY_CACHING_TYPE CacheType;
+    /* Direct DART mapping state (used when BypassMode is active). */
+    PVOID DirectDartMmio;
+    PVOID DirectDartPtBase;
+    uint32_t DirectDartSid;
+    BOOLEAN DirectDartActive;
 } APPLE_BCM_DART_ARENA, *PAPPLE_BCM_DART_ARENA;
 
 typedef struct _APPLE_BCM_DART_CLIENT {
@@ -121,6 +129,7 @@ typedef struct _APPLE_BCM_DART_CLIENT {
 
     BOOLEAN TargetOpen;
     BOOLEAN Acquired;
+    BOOLEAN BypassMode;
     /*
      * Set by ClientClose iff the provider CONFIRMED the RELEASE (a reply was
      * received and its core_status was OK). ArenaDestroy's free decision
@@ -131,6 +140,10 @@ typedef struct _APPLE_BCM_DART_CLIENT {
     BOOLEAN ReleaseConfirmed;
     uint64_t Token;
     uint32_t Rid;
+    uint32_t BypassCompat;
+    uint64_t BypassDartBase;
+    uint32_t BypassSid;
+    uint32_t BypassPteFormat;
 
     /* Geometry learned from the provider -- never compiled in. */
     uint64_t PartitionBase;
@@ -180,6 +193,20 @@ typedef struct _APPLE_BCM_DART_CLIENT {
  *                              or arrival timeout)
  * Any other failure is the underlying WDF error, also logged.
  */
+/*
+ * Resolve whether this device should use direct T8020/T6000 DART bypass
+ * (and PAGE_WRITECOMBINE BAR mapping) or route through AppleDart.sys
+ * (PAGE_NOCACHE BAR mapping), inspecting live ADT /arm-io/dart-apcie0 plus
+ * the optional DartBypass device-key override.
+ *
+ * Fails closed with STATUS_DEVICE_CONFIGURATION_ERROR if DartBypass=1 is
+ * forced on an incompatible DART (e.g. dart,t8110 on M2 T8112 / M3 / M4 / J704)
+ * or if live ADT is unavailable/invalid when direct bypass is required.
+ */
+NTSTATUS AppleBcmDartClientResolvePolicy(WDFDEVICE Device, uint32_t Rid,
+                                         PCSTR LogPrefix,
+                                         PAPPLE_BCM_DART_POLICY OutPolicy);
+
 NTSTATUS AppleBcmDartClientOpen(WDFDEVICE Device,
                                 PAPPLE_BCM_DART_CLIENT Client,
                                 PCSTR LogPrefix);

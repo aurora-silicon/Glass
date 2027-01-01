@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "agxw_contract.h"
+#include "agxw_diagnostics.h"
 
 static int g_checks;
 
@@ -36,16 +37,59 @@ static void test_layout(void)
     check(offsetof(struct agxw_adapter_identity,
                    submit_private_max_version) == 44,
           "identity.submit_private_max_version at +44");
+    check(AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT == (UINT64_C(1) << 55),
+          "AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT pinned at bit 55");
+    check(AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN == (UINT64_C(1) << 56),
+          "AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN pinned at bit 56");
+    check(((AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT |
+            AGXW_IDENTITY_FEAT_KMD_WB_OVERFLOW_CLEAN) &
+           (AGXW_IDENTITY_FEAT_GRANULAR_SHADOW_SYNC |
+            AGXW_IDENTITY_FEAT_DIRECT_WB_CLEAN |
+            AGXW_IDENTITY_FEAT_D3D11_TEST |
+            AGXW_IDENTITY_FEAT_D3D11_PRESENT |
+            AGXW_IDENTITY_FEAT_D3D11_ALL |
+            AGXW_IDENTITY_FEAT_D3D11_UMD |
+            AGXW_IDENTITY_FEAT_GATE_POLICY)) == 0u,
+          "new direct-WB identity feature bits disjoint from existing bits 57..63");
     check(sizeof(struct agxw_alloc_private) == 32, "alloc_private is 32 bytes");
     check(sizeof(struct agxw_context_private) == 24, "context_private is 24 bytes");
     check(sizeof(struct agxw_dma_header) == 16, "dma_header is 16 bytes");
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 14496,
-          "paging diagnostics v142 is 14496 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 142,
-          "paging diagnostics version 142");
+    check(sizeof(struct agxw_paging_diagnostics) == 14688,
+          "paging diagnostics v143 is 14688 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 143,
+          "paging diagnostics version 143");
+    check(AGXW_PAGING_DIAGNOSTICS_V142_VERSION == 142 &&
+              AGXW_PAGING_DIAGNOSTICS_V142_SIZE == 14496,
+          "paging diagnostics preserves v142 wire compatibility constants");
+    /* v143 appends only; the v142 prefix keeps every offset intact. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   reserved_v142_tail) == 14492 &&
+              offsetof(struct agxw_paging_diagnostics,
+                       primary_pool_ready) == AGXW_PAGING_DIAGNOSTICS_V142_SIZE &&
+              offsetof(struct agxw_paging_diagnostics,
+                       primary_allocation_count) == 14560 &&
+              offsetof(struct agxw_paging_diagnostics,
+                       primary_create_count) == 14624 &&
+              offsetof(struct agxw_paging_diagnostics,
+                       destroy_allocation_last_error_args) == 14684,
+          "primary-pool and allocation lifecycle diagnostics append v143 without moving v142");
+    {
+        uint32_t out_ver = 0u;
+        check(agxw_diag_output_version_for_size(
+                  sizeof(struct agxw_paging_diagnostics), &out_ver) == 1 &&
+                  out_ver == 143u,
+              "v143 output size selects version 143");
+        check(agxw_diag_output_version_for_size(
+                  AGXW_PAGING_DIAGNOSTICS_V142_SIZE, &out_ver) == 1 &&
+                  out_ver == 142u,
+              "v142 output size selects version 142 compat prefix");
+        check(agxw_diag_output_version_for_size(
+                  sizeof(struct agxw_adapter_identity), &out_ver) == 0,
+              "48-byte identity size is not a paging diagnostics record");
+    }
     /* v140 appends only; the v139 present block keeps every offset. */
     check(offsetof(struct agxw_paging_diagnostics,
                    submit_to_completion_ticks) == 13736,
@@ -1538,6 +1582,51 @@ static void test_submit_private(void)
     check(agxw_submit_private_derived_sync_mode(NULL) ==
               AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
           "missing submit metadata retains conservative publication");
+
+    {
+        struct {
+            struct agxw_submit_private_v6 header;
+            struct agxw_submit_read_range read_ranges[1];
+        } v6;
+        const uint32_t v6_base =
+            AGXW_SUBMIT_READ_SET_COMPLETE |
+            AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE |
+            AGXW_SUBMIT_HOST_WRITES_RELEASED;
+        const uint32_t granular_cases[] = {
+            0u,
+            AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS,
+            AGXW_SUBMIT_SYNC_WC_SHADOWS,
+            AGXW_SUBMIT_SYNC_WB_SHADOWS,
+            AGXW_SUBMIT_SYNC_EXPLICIT_ONLY,
+            AGXW_SUBMIT_SYNC_WC_SHADOWS | AGXW_SUBMIT_SYNC_WB_SHADOWS,
+            AGXW_SUBMIT_SYNC_WC_SHADOWS | AGXW_SUBMIT_SYNC_EXPLICIT_ONLY,
+            AGXW_SUBMIT_V6_SYNC_FLAGS_MASK,
+        };
+
+        memset(&v6, 0, sizeof(v6));
+        v6.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V6;
+        v6.header.base.struct_size = (uint32_t)sizeof(v6.header);
+        v6.header.read_range_count = 1u;
+        v6.header.primary_write_range_count = 0u;
+        v6.read_ranges[0].gpu_va = UINT64_C(0x1500000000);
+        v6.read_ranges[0].length = UINT64_C(0x10000);
+
+        for (size_t i = 0; i < sizeof(granular_cases) / sizeof(granular_cases[0]);
+             ++i) {
+            v6.header.base.flags = v6_base | granular_cases[i];
+            check(agxw_submit_private_validate(
+                      &v6.header.base, (uint32_t)sizeof(v6)) == 0,
+                  "version 6 accepts legacy and granular shadow-sync flags");
+            check(agxw_submit_private_host_writes_released(&v6.header.base),
+                  "version 6 preserves host_writes_released with granular sync flags");
+        }
+        v6.header.base.flags = v6_base | UINT32_C(0x00000200);
+        check(agxw_submit_private_validate(
+                  &v6.header.base, (uint32_t)sizeof(v6)) == -1,
+              "version 6 rejects unknown shadow-sync flag bit");
+        check(!agxw_submit_private_host_writes_released(&v6.header.base),
+              "version 6 refuses host_writes_released with unknown sync flag");
+    }
 }
 
 static void test_escape(void)
@@ -2175,9 +2264,32 @@ static void test_va_layouts(void)
     }
 }
 
+static void test_unprobed_adapter_identity(void)
+{
+    struct agxw_adapter_identity id;
+
+    /* I1 & I2: AddDevice must zero all silicon identity fields (never stamp
+     * J414s / T6020 / G14S) while keeping the 48-byte AGXW wire envelope valid. */
+    memset(&id, 0xa5, sizeof(id));
+    agxw_adapter_identity_init_unprobed(&id);
+    check(id.magic == AGXW_ADAPTER_IDENTITY_MAGIC &&
+              id.version == AGXW_ADAPTER_IDENTITY_VERSION &&
+              id.struct_size == sizeof(struct agxw_adapter_identity) &&
+              id.contract_version == AGXW_CONTRACT_VERSION &&
+              id.submit_private_max_version == AGXW_SUBMIT_PRIVATE_VERSION_V5,
+          "I2: unprobed identity preserves valid AGXW wire envelope");
+    check(id.chip_id == 0u && id.gpu_generation == 0u &&
+              id.gpu_variant == 0u && id.gpu_revision == 0u &&
+              id.features == 0u && id.params_blob_size == 0u,
+          "I1: unprobed identity zeros all silicon fields (no J414s stamp)");
+    /* NULL must not crash. */
+    agxw_adapter_identity_init_unprobed(NULL);
+}
+
 int main(void)
 {
     test_layout();
+    test_unprobed_adapter_identity();
     test_diagnostics_persistence_policy();
     test_pinned_constants();
     test_standard_allocation_descriptor();

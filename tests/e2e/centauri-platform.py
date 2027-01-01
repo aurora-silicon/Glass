@@ -11,7 +11,8 @@ import shutil
 import subprocess
 
 REPO = Path(__file__).resolve().parents[2]
-CASES = ("success", "identity", "locked", "busy-pre", "busy-after", "allocation",
+CASES = ("success", "identity", "t8152-board-any", "t8152-board-zero-reject", "t8152-board-over-reject",
+         "locked", "busy-pre", "busy-after", "allocation",
          "authentication", "duplicate", "sparse-overlap", "overlap", "rom", "cycle",
          "os-stage", "cchi", "radio", "quiet-one", "quiet-one-abandon", "crash-region", "quiet-all", "unmap-busy",
          "alignment", "va-alignment", "va-4k", "pa-width", "inherited", "page-size", "rom-timeout", "ipc-timeout", "cchi-timeout",

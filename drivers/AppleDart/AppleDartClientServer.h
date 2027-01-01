@@ -45,6 +45,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 
+#include "../../common/dart/AppleDartCommon.h"
 #include "../AppleBcmCommon/AppleDartClientAbi.h"
 #include "AppleDartClientTableCore.h"
 #include "AppleDartWirelessCore.h"
@@ -69,6 +70,8 @@
 #define APPLE_DART_CLIENT_TLB_POLL_ATTEMPTS 1000u
 #define APPLE_DART_CLIENT_TLB_POLL_MICROSECONDS 1u
 
+typedef VOID (*APPLE_DART_ENSURE_HARDWARE_READY_FN)(PVOID Context);
+
 typedef struct _APPLE_DART_CLIENT_SERVER {
     WDFDEVICE Device;
     WDFQUEUE Queue;
@@ -83,11 +86,17 @@ typedef struct _APPLE_DART_CLIENT_SERVER {
     WDFWAITLOCK Lock;
 
     /* Live only between a successful PrepareHardware and ReleaseHardware. */
-    volatile ULONG *DartRegisters; /* for the single TLB_CMD write */
+    volatile ULONG *DartRegisters; /* for generation-appropriate TLBI/unlock writes */
     ULONG DartRegisterLength;
+    struct apple_dart_hw_info DartHwInfo;
+    const struct ntasi_dart_params *DartParams;
+    uint32_t BoundSid;
     uint64_t *L1;                  /* carveout + 0x0000 */
     uint64_t *ClientL2;            /* carveout + 0x8000 */
     uint64_t ClientL2Physical;
+    uint64_t ExpectedL1Entry;
+    APPLE_DART_ENSURE_HARDWARE_READY_FN EnsureHardwareReady;
+    PVOID HardwareContext;
 
     struct ntasi_dart_wireless_core Core;
     struct ntasi_dart_wireless_allocation_storage
@@ -110,6 +119,7 @@ typedef struct _APPLE_DART_CLIENT_SERVER {
             Handles[APPLE_DART_CLIENT_MAX_ALLOCATIONS];
         uint64_t HandleIova[APPLE_DART_CLIENT_MAX_ALLOCATIONS];
         uint64_t HandleLength[APPLE_DART_CLIENT_MAX_ALLOCATIONS];
+        BOOLEAN HandleColdCleared[APPLE_DART_CLIENT_MAX_ALLOCATIONS];
         ULONG HandleCount;
     } Clients[2];
 
@@ -217,6 +227,9 @@ NTSTATUS AppleDartClientServerCreate(PAPPLE_DART_CLIENT_SERVER Server,
 NTSTATUS AppleDartClientServerStart(PAPPLE_DART_CLIENT_SERVER Server,
                                     volatile ULONG *DartRegisters,
                                     ULONG DartRegisterLength,
+                                    const struct apple_dart_hw_info *DartHwInfo,
+                                    const struct ntasi_dart_params *DartParams,
+                                    uint32_t BoundSid,
                                     PUCHAR CarveoutBase,
                                     ULONG CarveoutLength,
                                     uint64_t CarveoutPhysical);
@@ -229,5 +242,22 @@ NTSTATUS AppleDartClientServerStart(PAPPLE_DART_CLIENT_SERVER Server,
  * is logged with the exact reason.
  */
 NTSTATUS AppleDartClientServerStop(PAPPLE_DART_CLIENT_SERVER Server);
+
+/*
+ * Register the device-level DART hardware register restore callback so both
+ * EvtDeviceD0Entry and an early wireless client IOCTL (sibling ACPI/PCIe
+ * resume race) can restore TTBR/TCR + L1[16] atomically under Server->Lock.
+ */
+VOID AppleDartClientServerSetHardwareRestoreCallback(
+    PAPPLE_DART_CLIENT_SERVER Server,
+    APPLE_DART_ENSURE_HARDWARE_READY_FN Callback,
+    PVOID Context);
+
+/*
+ * Re-install L1[16] -> ClientL2 after a cold S4 boot where the firmware
+ * re-initialized the EfiReservedMemoryType page-table carveout to deny-all.
+ * Warm S0ix leaves L1[16] intact and performs zero writes.
+ */
+NTSTATUS AppleDartClientServerRestoreL1(PAPPLE_DART_CLIENT_SERVER Server);
 
 #endif

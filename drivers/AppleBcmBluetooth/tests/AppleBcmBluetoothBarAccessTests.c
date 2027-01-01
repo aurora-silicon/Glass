@@ -194,6 +194,8 @@ TestVariantIsIdentifiedFromConfigurationSpace(void)
 {
     /* Configuration dword 0x00 is vendor in the low half, device in the high
      * half. A live J414s Bluetooth function reads 14e4:5f72. */
+    assert(AppleBcmBtDeviceIdFromConfigDword(0x5f6914e4u) ==
+           APPLE_BCM4378_BT_DEVICE_ID);
     assert(AppleBcmBtDeviceIdFromConfigDword(0x5f7214e4u) ==
            APPLE_BCM4388_BT_DEVICE_ID);
     assert(AppleBcmBtDeviceIdFromConfigDword(0x5f7114e4u) ==
@@ -209,6 +211,7 @@ TestBcm4388VariantCarriesTheMeasuredConstants(void)
 {
     const APPLE_BCM_BT_VARIANT *variant =
         AppleBcmBtGetVariant(APPLE_BCM4388_BT_DEVICE_ID);
+    APPLE_BCM_BT_CONFIG_WINDOWS windows;
 
     assert(variant != NULL);
     /* hci_bcm4377.c bcm4377_hw_variants[BCM4388]: .id = 0x4388,
@@ -216,6 +219,25 @@ TestBcm4388VariantCarriesTheMeasuredConstants(void)
     assert(variant->ChipId == 0x4388u);
     assert(variant->OtpOffset == 0x415cu);
     assert(variant->Bar2Offset == 0x200000u);
+    assert(variant->ClearSubsysCtrlBit19 == 0u);
+    assert(variant->HasCore2Window2 == 1u);
+    assert(variant->CalibrationMode == AppleBcmBtCalAlwaysBf);
+    assert(variant->ManifestPciId != NULL &&
+           variant->ManifestPciId[5] == '5' &&
+           variant->ManifestPciId[8] == '2');
+
+    assert(AppleBcmBtVariantGetConfigWindows(variant, &windows));
+    assert(windows.Bar0Window1 == 0x18002000u);
+    assert(windows.Bar0Window2 == 0x18109000u);
+    assert(windows.Core2Window1 == 0x18011000u);
+    assert(windows.Core2Window2 == 0x18106000u);
+    assert(windows.Bar2Window == 0x19000000u);
+    /* BCM4388 never clears bit 19 of subsystem control. */
+    assert(AppleBcmBtVariantApplySubsystemControl(variant, 1u << 19) ==
+           ((1u << 19) | (1u << 16)));
+    /* BCM4388 always uses beamforming calibration regardless of stepping. */
+    assert(AppleBcmBtVariantUsesBeamformingCalibration(variant, "c0") == 1);
+    assert(AppleBcmBtVariantUsesBeamformingCalibration(variant, "b0") == 1);
 
     /* The chip id is what the BD_ADDR placeholder test needs -- NOT the PCI
      * device id. bcm4377_is_valid_bdaddr() compares against hw->id, so a
@@ -240,47 +262,85 @@ TestBcm4388VariantCarriesTheMeasuredConstants(void)
 }
 
 /*
- * BCM4387 is bound by the INF and must be REFUSED, not silently given
- * BCM4388's numbers.
- *
- * The test also proves why: 4387's own constants (hci_bcm4377.c
- * bcm4377_hw_variants[BCM4387], .otp_offset = 0x413c, no .bar2_offset) differ
- * from 4388's in exactly the two places that decide where an MMIO access
- * lands.
+ * BCM4378 (M1, 0x5f69) and BCM4387 (M2, 0x5f71) carry their own verified
+ * hci_bcm4377.c windows, OTP offsets, BAR2 offsets, subsystem-control quirks,
+ * manifest PCI IDs, and calibration selectors, while unknown devices fail
+ * closed with NULL.
  */
 static void
-TestUnsupportedVariantsFailClosed(void)
+TestAllSupportedVariantsAndFailClosed(void)
 {
-    const uint32_t bcm4387OtpOffset = 0x413cu; /* hci_bcm4377.c:2494 */
-    const uint32_t bcm4387Bar2Offset = 0u;     /* absent from the 4387 entry */
+    const APPLE_BCM_BT_VARIANT *v4378 =
+        AppleBcmBtGetVariant(APPLE_BCM4378_BT_DEVICE_ID);
+    const APPLE_BCM_BT_VARIANT *v4387 =
+        AppleBcmBtGetVariant(APPLE_BCM4387_BT_DEVICE_ID);
+    APPLE_BCM_BT_CONFIG_WINDOWS windows;
 
-    assert(AppleBcmBtGetVariant(APPLE_BCM4387_BT_DEVICE_ID) == NULL);
+    /* BCM4378 (M1, PCI 14e4:5f69, hci_bcm4377.c bcm4377_hw_variants[BCM4378]). */
+    assert(v4378 != NULL);
+    assert(v4378->ChipId == 0x4378u);
+    assert(v4378->OtpOffset == 0x4120u);
+    assert(v4378->Bar2Offset == 0u);
+    assert(v4378->HasCore2Window2 == 1u);
+    assert(v4378->ClearSubsysCtrlBit19 == 0u);
+    assert(v4378->CalibrationMode == AppleBcmBtCalB1B3);
+    assert(AppleBcmBtVariantGetConfigWindows(v4378, &windows));
+    assert(windows.Bar0Window1 == 0x18002000u);
+    assert(windows.Bar0Window2 == 0x1810a000u);
+    assert(windows.Core2Window1 == 0x18011000u);
+    assert(windows.Core2Window2 == 0x18107000u);
+    assert(windows.Bar2Window == 0x19000000u);
+    assert(AppleBcmBtVariantApplySubsystemControl(v4378, 1u << 19) ==
+           ((1u << 19) | (1u << 16)));
+    assert(AppleBcmBtVariantUsesBeamformingCalibration(v4378, "b1") == 1);
+    assert(AppleBcmBtVariantUsesBeamformingCalibration(v4378, "B3") == 1);
+    assert(AppleBcmBtVariantUsesBeamformingCalibration(v4378, "b0") == 0);
+    assert(AppleBcmBtVariantValidateBarCoverage(v4378, 0x4200u, 0x2004a0u));
+    assert(!AppleBcmBtVariantValidateBarCoverage(v4378, 0x41ffu, 0x2004a0u));
+
+    /* BCM4387 (M2, PCI 14e4:5f71, hci_bcm4377.c bcm4377_hw_variants[BCM4387]). */
+    assert(v4387 != NULL);
+    assert(v4387->ChipId == 0x4387u);
+    assert(v4387->OtpOffset == 0x413cu);
+    assert(v4387->Bar2Offset == 0u);
+    assert(v4387->HasCore2Window2 == 1u);
+    assert(v4387->ClearSubsysCtrlBit19 == 1u);
+    assert(v4387->CalibrationMode == AppleBcmBtCalC2);
+    assert(AppleBcmBtVariantGetConfigWindows(v4387, &windows));
+    assert(windows.Bar0Window1 == 0x18002000u);
+    assert(windows.Bar0Window2 == 0x18109000u);
+    assert(windows.Core2Window1 == 0x18011000u);
+    assert(windows.Core2Window2 == 0x18106000u);
+    assert(windows.Bar2Window == 0x19000000u);
+    /* BCM4387 clears bit 19 and sets bit 16 (hci_bcm4377.c:2670-2673). */
+    assert(AppleBcmBtVariantApplySubsystemControl(v4387, (1u << 19) | 0x5u) ==
+           ((1u << 16) | 0x5u));
+    assert(AppleBcmBtVariantUsesBeamformingCalibration(v4387, "c2") == 1);
+    assert(AppleBcmBtVariantUsesBeamformingCalibration(v4387, "C2") == 1);
+    assert(AppleBcmBtVariantUsesBeamformingCalibration(v4387, "c1") == 0);
+    assert(AppleBcmBtVariantValidateBarCoverage(v4387, 0x421cu, 0x2004a0u));
+    assert(!AppleBcmBtVariantValidateBarCoverage(v4387, 0x421bu, 0x2004a0u));
+
+    /* Unknown / unsupported IDs still fail closed. */
     assert(AppleBcmBtGetVariant(0x0000u) == NULL);
     assert(AppleBcmBtGetVariant(0xffffu) == NULL);
-    /* Wi-Fi function ids are not Bluetooth variants either. */
-    assert(AppleBcmBtGetVariant(0x4434u) == NULL);
+    assert(AppleBcmBtGetVariant(0x5fa0u) == NULL); /* BCM4377 not bound */
+    assert(AppleBcmBtGetVariant(0x4434u) == NULL); /* Wi-Fi function */
 
-    /* The two constants really do differ, so "close enough" was never true. */
-    assert(bcm4387OtpOffset != APPLE_BCM_BT_4388_OTP_OFFSET);
-    assert(bcm4387Bar2Offset != 0x200000u);
-    /* Running BCM4388's BAR2 offset on a 4387 addresses 0x400454 where the
-     * register is at 0x200454 -- 2 MiB of wrong, and outside the aperture
-     * entirely if 4387's BAR2 is the same 4 MiB the offsets suggest. */
+    /* Prove 4387/4378 use Bar2Offset == 0 while 4388 uses 0x200000. */
     {
         uint32_t wrong = 0;
         uint32_t right = 0;
 
         assert(AppleBcmBtPlanBar2Access(0x1000000u, 0x200000u,
                                         TEST_BAR2_BOOTSTAGE, 4u, &wrong));
-        assert(AppleBcmBtPlanBar2Access(0x1000000u, bcm4387Bar2Offset,
+        assert(AppleBcmBtPlanBar2Access(0x1000000u, v4387->Bar2Offset,
                                         TEST_BAR2_BOOTSTAGE, 4u, &right));
         assert(wrong != right);
         assert(wrong - right == 0x200000u);
-        /* And on an aperture sized for the 4387 layout, the 4388 sum is
-         * refused rather than issued -- fail closed, exactly as intended. */
         assert(!AppleBcmBtPlanBar2Access(0x201000u, 0x200000u,
                                          TEST_BAR2_BOOTSTAGE, 4u, NULL));
-        assert(AppleBcmBtPlanBar2Access(0x201000u, bcm4387Bar2Offset,
+        assert(AppleBcmBtPlanBar2Access(0x201000u, v4387->Bar2Offset,
                                         TEST_BAR2_BOOTSTAGE, 4u, NULL));
     }
 }
@@ -335,7 +395,7 @@ main(void)
     TestBar2SumMatchesTheReferenceDriver();
     TestVariantIsIdentifiedFromConfigurationSpace();
     TestBcm4388VariantCarriesTheMeasuredConstants();
-    TestUnsupportedVariantsFailClosed();
+    TestAllSupportedVariantsAndFailClosed();
     TestCoverageGateAndPerAccessPlannerAgree();
     printf("AppleBcmBluetoothBarAccessTests: all tests passed\n");
     return 0;

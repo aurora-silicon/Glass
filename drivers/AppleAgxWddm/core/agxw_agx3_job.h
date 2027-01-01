@@ -233,7 +233,11 @@ enum agxw_g17_job_result {
     /* 0.19.20.0: a compute refused in the ENOTSUPP class (prior, profile,
      * stream length or words, session): Mesa drops the batch, the session
      * continues. Nothing written. */
-    AGXW_G17_JOB_ERR_UNSUPPORTED = -13
+    AGXW_G17_JOB_ERR_UNSUPPORTED = -13,
+    /* The firmware halted the GPU and waits for the host: nothing is faulted,
+     * everything in flight is kept. agxw_g17_job_recover() resets the GPU, or
+     * agxw_g17_job_fail_stop() gives the session up. */
+    AGXW_G17_JOB_ERR_HALTED = -14
 };
 
 /* User-VM placements, in this order in agxw_g17_job_trace.placements. */
@@ -567,6 +571,33 @@ struct agxw_g17_job_c26 {
 };
 _Static_assert(sizeof(struct agxw_g17_job_c26) == 0x58, "AgxwC26Locator layout");
 
+/* agxw_g17_job_recover(): counters since the job opened, and the last run. The
+ * generations [first, last] were ended by a GPU reset: they are retired, but
+ * their scheduler words never reach the state a finished job leaves. */
+struct agxw_g17_job_recovery {
+    uint32_t attempts;
+    uint32_t completed;
+    uint32_t failed;
+    uint32_t refused;
+    uint32_t repeats;        /* halted again before the queues stood at their targets */
+    int32_t last_status;
+    uint32_t ended_draws;
+    uint32_t ended_computes;
+    uint32_t settle_us;
+    uint32_t graphics_first, graphics_last;
+    uint32_t compute_first, compute_last;
+    uint32_t targets[3];     /* queues 10, 11, 12 */
+    uint32_t outer[3];       /* after the reset */
+    uint32_t inner[2][3];    /* after the reset */
+    uint32_t compute[3];     /* after the reset */
+    uint64_t list[2];        /* the job lists' first word after the reset */
+    uint64_t pool_submitted; /* shader pool stages counted at the halt */
+    uint64_t pool_completed[2]; /* finished ones, at the halt and after the reset */
+    uint64_t targets_cleared;   /* target slots whose render a reset ended */
+    uint64_t draw_start;        /* oldest draw at the last halt or wait: its tiler start, 0 = none */
+    uint64_t pb_resets;         /* resets that also started the parameter buffer again */
+};
+
 struct agxw_g17_job {
     struct agxw_g17_job_ops ops;
     struct agxw_g17_boot *boot;
@@ -721,6 +752,12 @@ struct agxw_g17_job {
     /* Opaque J313 T8103 G13G 26B131 (g14_v27_2) job/PB/unit runtime state
      * (allocated via ops->allocate when boot->config.is_g14_v27_2 != 0). */
     void *g14;
+    /* Opaque J804/J873 T8152 M6 G18G (26A428/26B123) job/UMA/PB runtime state
+     * (allocated via ops->allocate when boot->config.is_g18g != 0). */
+    void *g18;
+    /* Opaque T6040/T6041 M4 Pro/Max G16S/G16C (single-ASC merged-root + HAL200 DUAL)
+     * job/PB/queue runtime state (allocated when boot->config.is_g16x != 0). */
+    void *g16x;
     /* G17G on GPU firmware 26B123 (AGXW_G17_PROFILE_26B123): where the firmware's
      * queue registration table was found in its DATA, persisted as AgxwC26Locator. */
     struct agxw_g17_job_c26 c26;
@@ -738,7 +775,78 @@ struct agxw_g17_job {
     uint32_t next_render_flags;
     uint64_t early_tiling_no_barrier;
     uint64_t early_tiling_slot_barrier;
+    struct agxw_g17_job_recovery recovery;
+    uint32_t graphics_rearm; /* a reset ended the last draws: the next one registers its queues again */
+    /* Bound once at agxw_g17_job_open*() (resolved via boot->config if zero-init). */
+    const struct agxw_job_backend_ops *backend_ops;
 };
+
+struct agxw_g17_job_vm;
+
+struct agxw_job_backend_ops {
+    const char *name;
+    int (*open)(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
+                const struct agxw_g17_job_vm *vm, const void *first, size_t bytes);
+    int (*open_ex)(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                   const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
+                   const struct agxw_g17_job_vm *vm, const void *first, size_t bytes,
+                   const struct agxw_g17_render_resource_plan *render_plan);
+    int (*open_compute)(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                        const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
+                        const struct agxw_g17_job_vm *vm, const void *first, size_t bytes);
+    int (*prepare_graphics)(struct agxw_g17_job *j, const void *command, size_t bytes);
+    int (*prepare_graphics_ex)(struct agxw_g17_job *j, const void *command, size_t bytes,
+                               const struct agxw_g17_render_resource_plan *render_plan);
+    int (*check_command)(struct agxw_g17_job *j, const void *command, size_t command_bytes,
+                         int compare,
+                         int (*vm_covers)(void *context, uint64_t va, uint64_t size, int write),
+                         void *vm_context, struct agxw_g17_job_refusal *refusal);
+    int (*check_compute_vm)(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper,
+                            const void *payload, size_t bytes);
+    int (*check_render_vm)(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper,
+                           const void *payload, size_t bytes);
+    int (*submit)(struct agxw_g17_job *j, const void *command, size_t command_bytes, uint64_t tag,
+                  const struct agxw_g17_job_expect *expect);
+    int (*submit_ex)(struct agxw_g17_job *j, const void *command, size_t command_bytes,
+                     const struct agxw_g17_render_resource_plan *render_plan, uint64_t tag,
+                     const struct agxw_g17_job_expect *expect);
+    int (*submit_compute)(struct agxw_g17_job *j, const void *payload, size_t bytes, uint64_t tag);
+    int (*submit_compute_ex)(struct agxw_g17_job *j, const void *payload, size_t bytes,
+                             const struct agxw_g17_compute_resource_plan *resource_plan,
+                             uint64_t tag);
+    int (*flush_doorbell)(struct agxw_g17_job *j);
+    int (*service)(struct agxw_g17_job *j, uint64_t *tag);
+    int (*recover)(struct agxw_g17_job *j);
+    void (*fail_stop)(struct agxw_g17_job *j, int status, uint64_t detail);
+    int (*retirement_proven)(struct agxw_g17_job *j);
+    int (*generation_retired_proven)(struct agxw_g17_job *j, uint32_t generation);
+    int (*compute_generation_retired_proven)(struct agxw_g17_job *j, uint32_t generation);
+    int (*can_pipeline)(const struct agxw_g17_job *j, const void *command, size_t bytes);
+    int (*can_pipeline_compute)(const struct agxw_g17_job *j);
+    int (*can_pipeline_compute_cmd)(const struct agxw_g17_job *j, const void *payload,
+                                    size_t bytes);
+    int (*needs_settle)(const struct agxw_g17_job *j);
+    int (*tail_needs_settle)(const struct agxw_g17_job *j);
+    int (*read_timestamps)(const struct agxw_g17_job *j, uint32_t generation, uint64_t *ta_start,
+                           uint64_t *ta_end, uint64_t *frag_start, uint64_t *frag_end);
+    int (*read_compute_timestamps)(const struct agxw_g17_job *j, uint32_t generation,
+                                   uint64_t *start_out, uint64_t *end_out);
+    int (*handoff_ready)(struct agxw_g17_job *j);
+    uint32_t (*collect_objects)(struct agxw_g17_job *j, const struct agxw_g17_job_object **out,
+                                uint32_t capacity);
+    int (*scrub)(struct agxw_g17_job *j);
+    int (*rebind_ex)(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm, uint32_t flags);
+    int (*handoff_fast)(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm);
+    int (*ta_split_ready_at)(const struct agxw_g17_job *j, uint32_t expected_outer_head);
+    void (*stall_progress)(struct agxw_g17_job *j, int snapshot_trace,
+                           struct agxw_g17_stall_progress *out);
+    uint32_t (*copy_fault_work_regs)(const struct agxw_g17_job *j, uint8_t *dst, size_t dst_cap,
+                                     uint32_t *out_cdm_len);
+};
+
+const struct agxw_job_backend_ops *agxw_job_backend_for_boot(const struct agxw_g17_boot *boot);
+const struct agxw_job_backend_ops *agxw_job_ops(const struct agxw_g17_job *job);
 
 enum agxw_g17_job_phase {
     AGXW_G17_JOB_PHASE_NONE = 0,
@@ -885,6 +993,17 @@ int agxw_g17_job_open_ex(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
  * its last generation retired with every retirement condition, nothing in
  * flight, not faulted, the boot running. Reads shared words only. */
 int agxw_g17_job_handoff_ready(struct agxw_g17_job *job);
+/*
+ * A driver update without a restart (FAILURE-MODES-live-update.md): the job
+ * keeps its queues, memory and generations; `detach` drops the callbacks, the
+ * address space and everything cached for one, `adopt` binds the next driver's.
+ * The job must be idle and its address space unpublished; the next one comes
+ * with agxw_g17_job_handoff. What shaped the job (pb_block_count, doorbell_low)
+ * stays as it was built, whatever `ops` says.
+ */
+int agxw_g17_job_handover_detach(struct agxw_g17_job *job);
+int agxw_g17_job_handover_adopt(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
+                                const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view);
 /* Genuine all-queue/stamp/outer-head retirement, without the next-generation
  * handoff admission limit. Does not synthesize display/VSync retirement. */
 int agxw_g17_job_retirement_proven(struct agxw_g17_job *job);
@@ -1043,8 +1162,19 @@ int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *job, const void *payload
  * publishes a split generation's fragment record once its TA retired, and
  * reports retirement (*tag) or a failure (faulted, terminal). A compute: the
  * install (1 s) then the dispatch (10 s), each from its doorbell; a timeout
- * or a firmware error faults (device lost). */
+ * or a firmware error faults (device lost). AGXW_G17_JOB_ERR_HALTED does not:
+ * a generation that finished before the halt still retires first. */
 int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag);
+/* The firmware stopped the GPU (AGXW_G17_JOB_ERR_HALTED, or a halt seen with
+ * nothing in flight): lets it reset the GPU and ends everything in flight. The
+ * session goes on with the next generation. May sleep.
+ *   0                       reset; nothing is in flight any more
+ *   AGXW_G17_JOB_ERR_BUSY   the GPU is not halted, or this firmware has no such
+ *                           handshake: nothing touched
+ *   other                   not recovered: agxw_g17_job_fail_stop() */
+int agxw_g17_job_recover(struct agxw_g17_job *job);
+/* Gives the session up: faults it, ends what is in flight with `status`. */
+void agxw_g17_job_fail_stop(struct agxw_g17_job *job, int status);
 /* Lockless read-only split-TA readiness peek for completion-thread fast polling:
  * inspects only immutable job/boot rings (outer pointers and TA end timestamp). */
 int agxw_g17_job_ta_split_ready_at(const struct agxw_g17_job *job, uint32_t expected_outer_head);
