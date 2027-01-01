@@ -2439,8 +2439,11 @@ static NTSTATUS AtcPhyConfigureMode(
         BOOLEAN allowProxyDp = (Mode == APPLE_TYPEC_MODE_DP &&
                                 Ctx->Profile != NULL && Ctx->Profile->SupportsDpAltMode);
         if (Mode != APPLE_TYPEC_MODE_USB4 && !allowProxyDp) {
-            if (Port->ActivePhyMode == APPLE_TYPEC_MODE_USB4 ||
-                Port->ActivePhyMode == APPLE_TYPEC_MODE_DP) {
+            /* Power off the high-speed ATCPHY core whenever mapped: callers
+             * clear ActivePhyMode to OFF before NotifyUsb4Quiesce(), and
+             * AtcPhyPowerOff() early-returns if already powered down while
+             * leaving USB2PHY and PIPEHANDLER untouched. */
+            if (Port->Core != NULL) {
                 (void)AtcPhyPowerOff(Port);
             }
             Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
@@ -2579,9 +2582,9 @@ static NTSTATUS AtcPhyConfigureMode(
         crossbar = Flipped ? ACIOPHY_CROSSBAR_USB4_SWAP : ACIOPHY_CROSSBAR_USB4;
     } else if (Mode == APPLE_TYPEC_MODE_DP) {
         if (DpTwoLane) {
-            /* Pin Assignment D (2-lane DP + USB3) on a proxy-shared port: route
-             * DP lanes 0/1 to the DP pair and keep the USB3 pair OFF (3u) so
-             * Aura's DWC3/PIPEHANDLER stay untouched. */
+            /* Pin Assignment D (2-lane DP + USB3): route DP lanes 0/1 to the DP pair
+             * and keep the USB3 pair OFF (3u) (for proxy-shared ports where Aura owns
+             * USB2/PIPE, and non-proxy UFP ports where host USB3 is gated off). */
             laneMode = Flipped ? ((2u << 0) | (2u << 3) | (3u << 6) | (3u << 9))
                                : ((3u << 0) | (3u << 3) | (2u << 6) | (2u << 9));
             crossbar = Flipped ? ACIOPHY_CROSSBAR_USB3_SWAP : ACIOPHY_CROSSBAR_USB3_DP;
@@ -3285,6 +3288,7 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
             desiredMode = APPLE_TYPEC_MODE_USB3;
         } else if ((dataStatus & ACE3_DS_DP_CONN) != 0) {
             desiredMode = APPLE_TYPEC_MODE_DP;
+            desiredDpTwoLane = ((dataStatus & ACE3_DS_USB3_CONN) != 0u) ? TRUE : FALSE;
         } else if (wantUsbHost) {
             desiredMode = APPLE_TYPEC_MODE_USB2;
         } else {
