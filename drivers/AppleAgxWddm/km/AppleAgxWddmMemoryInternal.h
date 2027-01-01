@@ -221,6 +221,8 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
      * backing during the adapter's active final-submit sync epoch. DeviceLock
      * serializes the stamp with rebind, release, and every submit walk. */
     uint64_t LastCopyInSyncEpoch;
+    /* First pin's lookup generation, stable until the last DART unmap. */
+    uint64_t DisplayPinGeneration;
     volatile LONG DisplayReferenceCount;
     ULONG NonPrimaryWriteRefs;
     ULONG UatLeafRefCount;
