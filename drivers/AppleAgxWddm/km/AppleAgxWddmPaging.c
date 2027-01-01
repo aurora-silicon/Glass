@@ -5169,10 +5169,18 @@ BOOLEAN AgxwUpdatePageTableTakesNothingLocked(
         return FALSE;
     if (shadow == NULL && (flags & 0x2u) == 0u)
         return FALSE;
-    if (shadow != NULL &&
-        (!AgxwPageTableShadowLiveValid(shadow) || shadow->HardwareCpuAddress == NULL ||
-         shadow->OwnerProcess != Update->hProcess))
-        return FALSE;
+    if (shadow != NULL) {
+        UINT recorded_level = 0u;
+
+        if (!AgxwPageTableShadowLiveValid(shadow) || shadow->HardwareCpuAddress == NULL ||
+            shadow->OwnerProcess != Update->hProcess)
+            return FALSE;
+        /* A twin repurposed to another level is un-named from its parent and
+         * zeroed in PrepareCpuShadowLocked, which takes live mappings. */
+        if (AgxwTwinLevelLocked(shadow, &recorded_level) &&
+            recorded_level != Update->PageTableLevel)
+            return FALSE;
+    }
     /* NULL: a new table, every entry is empty. Its children may still be in
      * use elsewhere. */
     hw = shadow != NULL ? (const volatile LONG64 *)shadow->HardwareCpuAddress : NULL;
@@ -5181,13 +5189,14 @@ BOOLEAN AgxwUpdatePageTableTakesNothingLocked(
         const BOOLEAN valid = (current & NTASI_AGX_UAT_PTE_VALID) != 0u ? TRUE : FALSE;
         const DXGK_PTE *entry;
 
+        /* An initial update above the leaves zeroes the entire twin first in
+         * PrepareCpuShadowLocked, taking any valid entry (inside or outside
+         * the written range) before repopulating it. */
+        if (valid && (flags & 0x2u) != 0u)
+            return FALSE;
         if (index < Update->StartIndex ||
-            index - Update->StartIndex >= Update->NumPageTableEntries) {
-            /* An initial update clears what it does not write. */
-            if (valid && (flags & 0x2u) != 0u)
-                return FALSE;
+            index - Update->StartIndex >= Update->NumPageTableEntries)
             continue;
-        }
         entry = &Update->pPageTableEntries[repeat ? 0u : index - Update->StartIndex];
         if (entry->Valid ? !AgxwTableEntryKeepsLocked(Adapter, Update, entry, current) : valid)
             return FALSE;

@@ -356,11 +356,22 @@ static void h4(void)
     m.shadow[8].TableLevel = 0u; CHECK(AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &n));
     n.Flags.Value = 1u; CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &n)); /* unknown, not new */
 
-    begin("H4 other shapes"); vm(1u, 0u); m.mid[0][7] = 0x8000u | 1u; warm(1u, 1u); take_page(0u);
+    begin("H4 other shapes"); vm(1u, 0u); m.mid[0][7] = names(m.spare); warm(1u, 1u); take_page(0u);
     queue(1u, 2u, TRUE, NULL); poll(1u);
     DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE u = {1u, 0u, 0u, 1u, &m.process[0], {(PVOID)(uintptr_t)MID(0)}, &on, {0u}};
     CHECK(AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u));
     u.Flags.Value = 2u; CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u)); /* clears entry 7 */
+    /* InitialUpdate on a non-empty non-leaf twin zeroes the entire twin first,
+     * even when the valid entry lies inside [StartIndex, StartIndex + Num). */
+    u.StartIndex = 7u; u.NumPageTableEntries = 1u; u.pPageTableEntries = &same; u.Flags.Value = 0u;
+    CHECK(AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u));
+    u.Flags.Value = 2u;
+    CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u));
+    /* Target twin recorded at a different level is unnamed and zeroed. */
+    u.StartIndex = 0u; u.NumPageTableEntries = 1u; u.pPageTableEntries = &on; u.Flags.Value = 0u;
+    m.mid[0][7] = 0u; m.shadow[0].TableLevel = 0u;
+    CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u));
+    m.shadow[0].TableLevel = 1u; m.mid[0][7] = names(m.spare);
     u.Flags.Value = 4u; CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u)); /* eviction */
     u.Flags.Value = 0u; u.StartIndex = 2047u; u.NumPageTableEntries = 2u;
     CHECK(!AgxwUpdatePageTableTakesNothingLocked(&m.adapter, &u));                     /* past the table */

@@ -54,6 +54,7 @@ PLANTED = [
     ('H3 no process', 'if (Vm->Process == NULL)', 'if (FALSE)'),
     ('H4 takes', 'entry, current) : valid)', 'entry, current) : FALSE)'),
     ('H4 clears', 'if (valid && (flags & 0x2u) != 0u)', 'if (FALSE)'),
+    ('H4 target level', 'AgxwTwinLevelLocked(shadow, &recorded_level) &&\n            recorded_level != Update->PageTableLevel)', 'FALSE)'),
     ('H4 another table', 'AgxwUatEntryFrame(Current) ==\n               AgxwUatEntryFrame((uint64_t)child->'
                          'HardwarePhysicalAddress.QuadPart);', 'TRUE;'),
     ('H4 refused', 'return reason == AGXW_TABLE_ADMIT &&', 'return'),
