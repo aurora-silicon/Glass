@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "AppleMemoryFloorCore.h"
+
 #define APPLE_CPUFREQ_CORE_MAX_DOMAINS   8u
 #define APPLE_CPUFREQ_CORE_MAX_CPUS      32u
 #define APPLE_CPUFREQ_CORE_MAX_STATES    32u
@@ -111,6 +113,7 @@ typedef struct _APPLE_CPUFREQ_SOC_PROFILE {
     APPLE_CPUFREQ_ACPI_PATH_KIND AcpiPathKind;
     APPLE_CPUFREQ_DOMAIN_DESC Domains[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     APPLE_CPUFREQ_THERMAL_CFG Thermal;
+    const struct _APPLE_MEMORY_FLOOR_DESC *MemoryFloor; /* AppleMemoryFloorCore.h; NULL: unknown here */
 } APPLE_CPUFREQ_SOC_PROFILE;
 
 /*
@@ -172,6 +175,8 @@ typedef struct _APPLE_CPUFREQ_RESOLVED_PROFILE {
     uint32_t AdtOppDomainMask;      /* Bit i set when domain i OPP ladder came from live ADT */
     uint32_t LiveDomainMembers[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     APPLE_CPUFREQ_FAST_DIE FastDie;
+    APPLE_MEMORY_FLOOR_DESC MemoryFloor;
+    bool MemoryFloorPresent;
 } APPLE_CPUFREQ_RESOLVED_PROFILE;
 
 typedef struct _APPLE_CPUFREQ_THERMAL_STATE {
@@ -235,6 +240,19 @@ bool AppleCpuFreqResolveProfileFromAdt(
     const uint8_t *AdtBuf,
     uint32_t AdtSize,
     APPLE_CPUFREQ_RESOLVED_PROFILE *Out);
+
+/* Resolve PMC voter/rail physical addresses, agent indices, rail counts, and
+ * per-SoC CLPC memory/fabric floor policy from live ADT:
+ *   - /arm-io* /disp0 (or dispext0 fallback on headless/Ultra) last reg[] -> (VotersPa, WindowSize)
+ *   - RailsPa = VotersPa + (WindowSize == 0xbc000 ? 0xaa000 : WindowSize - 0xe000)
+ *   - /arm-io* /pmgr* (incl. pmgr-child on T8152) -> voter-agent, voter-rail-data,
+ *     clpc/pmp/ap-voter-agent-idx.
+ * Returns false (cleanly disabled) on M1-M3 or malformed ADTs. */
+bool AppleCpuFreqResolvePmcFromAdt(
+    uint32_t ChipId,
+    const uint8_t *AdtBuf,
+    uint32_t AdtSize,
+    APPLE_MEMORY_FLOOR_DESC *Out);
 
 /* Scan /arm-io* (/arm-io, /arm-io0, /arm-io1) at depth 2 for all SoC sleep-gate
  * role nodes (APPLE_SOC_ROLE_ADT_NAMES, including dcpext2/dcpext3). */

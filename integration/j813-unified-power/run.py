@@ -221,6 +221,13 @@ MUTANTS = {
         "        agxw_agx3_boot_retains_mailbox_on_reset(&p->boot))",
         "        TRUE)",
         ["shutdown_d3_reset_t6050"]),
+    # The GPU goes off without telling the memory speed floor, which then stays up.
+    "m2_floor_not_told": (
+        "AppleAgxWddmUnifiedGpu.c",
+        "    if (p->memory_floor != NULL)\n        p->memory_floor->Report(AppleMemoryFloorGpu, false);\n"
+        "    if (p->pmc.raised)\n        (VOID)agxw_g17_pmc_restore(&p->pmc);\n    p->boot.suspended_off = 1u;",
+        "    if (p->pmc.raised)\n        (VOID)agxw_g17_pmc_restore(&p->pmc);\n    p->boot.suspended_off = 1u;",
+        POWER_OFF_CASES),
     # M2: agx3_boot_gpu_off skips on_power_state(0) before cutting PMGR_GFX,
     # leaving hardware I2A FIFOs undrained and G17IrqArmed armed across power-off.
     "m2_on_power_state_skipped": (
