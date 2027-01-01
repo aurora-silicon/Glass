@@ -5,6 +5,8 @@
 C_ASSERT(NTASI_SMC_BATTERY_STATUS_UNSUCCESSFUL == (int32_t)STATUS_UNSUCCESSFUL);
 C_ASSERT(NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND ==
          (int32_t)STATUS_OBJECT_NAME_NOT_FOUND);
+C_ASSERT(NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_STATE ==
+         (int32_t)STATUS_INVALID_DEVICE_STATE);
 C_ASSERT(NTASI_SMC_BATTERY_STATUS_NOT_FOUND == (int32_t)STATUS_NOT_FOUND);
 
 /*
@@ -1017,14 +1019,15 @@ AppleSmcBatteryPollOnce(
                 status = AppleSmcBatteryLinkReadKey(
                     &Context->Link, (const UCHAR *)entry->name, entry->size,
                     raw);
+                if (AppleSmcBatteryStopping(Context))
+                    return;
                 if (NT_SUCCESS(status)) {
                     ok = TRUE;
                     accepted = ntasi_smc_battery_ingest(&sample, entry->key,
                                                         raw, entry->size);
                 } else if (fromCache &&
-                           (status == STATUS_INVALID_DEVICE_STATE ||
-                            ntasi_smc_battery_status_is_key_not_found(
-                                (int32_t)status))) {
+                           ntasi_smc_battery_read_status_invalidates_width(
+                               (int32_t)status)) {
                     /* Cached width stopped matching live READ_KEY: re-verify
                      * via GET_KEY_INFO on the next poll pass. */
                     ntasi_smc_battery_width_cache_clear_slot(
@@ -1103,6 +1106,83 @@ AppleSmcBatteryPollOnce(
     ntasi_smc_battery_derive(&sample, &report);
     AppleSmcBatteryCommit(Context, &report, &stats, TRUE, failedRequired,
                           failedRequiredFirmwareSize);
+}
+
+/*
+ * Lightweight display-on probe of the charge-state / AC-presence keys only.
+ * Runs every NTASI_SMC_BATTERY_FAST_PROBE_MS (500 ms) between full polls so
+ * MagSafe / USB-C charger plug and unplug reach Windows within ~0.5 s instead
+ * of waiting up to 30 s for the next full catalogue sweep.
+ *
+ * Returns TRUE whenever PowerState differs from ExpectedPowerState or any
+ * cached-present key read fails (triggering an immediate full poll, which
+ * owns link recovery, staleness, telemetry, and BatteryClassStatusNotify).
+ */
+static BOOLEAN
+AppleSmcBatteryFastProbePowerStateChanged(
+    PAPPLE_SMC_BATTERY_CONTEXT Context,
+    UINT32 ExpectedPowerState
+    )
+{
+    struct ntasi_smc_battery_sample sample;
+    size_t index;
+    UINT32 probedPowerState;
+
+    PAGED_CODE();
+
+    if (AppleSmcBatteryStopping(Context))
+        return FALSE;
+
+    if (!Context->Link.Open)
+        return TRUE;
+
+    ntasi_smc_battery_sample_init(&sample);
+    (void)ntasi_smc_battery_width_cache_sync_epoch(
+        &Context->WidthCache, Context->Link.SessionEpoch);
+
+    for (index = 0; index < ntasi_smc_battery_plan_count(); index++) {
+        const struct ntasi_smc_battery_key *entry =
+            ntasi_smc_battery_plan_at(index);
+        uint8_t cachedWidth = 0;
+        enum ntasi_smc_battery_width_state widthState;
+        UCHAR raw[APPLE_SMCGPIO_DIAG_MAX_READ];
+        NTSTATUS status;
+
+        if (AppleSmcBatteryStopping(Context))
+            return FALSE;
+
+        if (!ntasi_smc_battery_key_is_power_state(entry->key))
+            continue;
+
+        (void)ntasi_smc_battery_width_cache_sync_epoch(
+            &Context->WidthCache, Context->Link.SessionEpoch);
+        widthState = ntasi_smc_battery_width_cache_get(
+            &Context->WidthCache, index, &cachedWidth);
+        if (ntasi_smc_battery_fast_probe_slot_action(
+                widthState, cachedWidth, entry) !=
+            NTASI_SMC_BATTERY_FAST_PROBE_READ)
+            continue;
+
+        status = AppleSmcBatteryLinkReadKey(
+            &Context->Link, (const UCHAR *)entry->name, entry->size, raw);
+        if (AppleSmcBatteryStopping(Context))
+            return FALSE;
+        if (ntasi_smc_battery_width_cache_sync_epoch(
+                &Context->WidthCache, Context->Link.SessionEpoch))
+            return TRUE;
+        if (!NT_SUCCESS(status)) {
+            if (ntasi_smc_battery_read_status_invalidates_width(
+                    (int32_t)status)) {
+                ntasi_smc_battery_width_cache_clear_slot(
+                    &Context->WidthCache, index);
+            }
+            return TRUE;
+        }
+        (VOID)ntasi_smc_battery_ingest(&sample, entry->key, raw, entry->size);
+    }
+
+    probedPowerState = ntasi_smc_battery_derive_power_state(&sample, NULL);
+    return (probedPowerState != ExpectedPowerState) ? TRUE : FALSE;
 }
 
 static VOID
@@ -1198,13 +1278,57 @@ AppleSmcBatteryPollThread(
         context->PollIntervalMs = intervalMs;
         ExReleaseFastMutex(&context->Lock);
 
-        /* Relative timeout, 100 ns units. */
-        timeout.QuadPart = -((LONGLONG)intervalMs * 10000);
-        status = KeWaitForMultipleObjects(2, waitObjects, WaitAny, Executive,
-                                          KernelMode, FALSE, &timeout, NULL);
-        if (status == STATUS_WAIT_0)
-            break; /* PollStop */
-        /* STATUS_WAIT_1 (PollWake) and STATUS_TIMEOUT both mean "poll now". */
+        if (!dark && publishable && context->Link.Open &&
+            intervalMs > NTASI_SMC_BATTERY_FAST_PROBE_MS) {
+            ULONG64 deadlineMs =
+                AppleSmcBatteryMonotonicMs() + (ULONG64)intervalMs;
+            BOOLEAN stopRequested = FALSE;
+
+            for (;;) {
+                ULONG64 nowMs = AppleSmcBatteryMonotonicMs();
+                ULONG sliceMs;
+
+                if (nowMs >= deadlineMs)
+                    break;
+                sliceMs =
+                    ((deadlineMs - nowMs) >
+                     (ULONG64)NTASI_SMC_BATTERY_FAST_PROBE_MS)
+                        ? NTASI_SMC_BATTERY_FAST_PROBE_MS
+                        : (ULONG)(deadlineMs - nowMs);
+                timeout.QuadPart = -((LONGLONG)sliceMs * 10000);
+                status = KeWaitForMultipleObjects(
+                    2, waitObjects, WaitAny, Executive, KernelMode, FALSE,
+                    &timeout, NULL);
+                if (status == STATUS_WAIT_0) {
+                    stopRequested = TRUE;
+                    break; /* PollStop */
+                }
+                if (status == STATUS_WAIT_1)
+                    break; /* PollWake */
+                if (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
+                    break; /* Display turned off; switch to dark cadence */
+                if (AppleSmcBatteryMonotonicMs() >= deadlineMs)
+                    break; /* Full poll interval reached */
+                if (AppleSmcBatteryFastProbePowerStateChanged(
+                        context, snapshot.power_state)) {
+                    break; /* PowerState changed; poll full catalogue now */
+                }
+                if (AppleSmcBatteryStopping(context)) {
+                    stopRequested = TRUE;
+                    break;
+                }
+            }
+            if (stopRequested)
+                break;
+        } else {
+            /* Relative timeout, 100 ns units. */
+            timeout.QuadPart = -((LONGLONG)intervalMs * 10000);
+            status = KeWaitForMultipleObjects(2, waitObjects, WaitAny, Executive,
+                                              KernelMode, FALSE, &timeout, NULL);
+            if (status == STATUS_WAIT_0)
+                break; /* PollStop */
+            /* STATUS_WAIT_1 (PollWake) and STATUS_TIMEOUT both mean "poll now". */
+        }
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
