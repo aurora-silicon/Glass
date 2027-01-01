@@ -31,6 +31,9 @@
  * driver's own polling thread.
  */
 
+#define APPLE_SMC_BATTERY_KEY_CACHE_SLOTS 32u
+#define APPLE_SMC_BATTERY_KEY_MISSING     0xFFu
+
 typedef struct _APPLE_SMC_BATTERY_LINK {
     APPLE_SMC_CLIENT Client; /* kernel handle/object to the SMC device interface */
     BOOLEAN Open;
@@ -55,6 +58,10 @@ typedef struct _APPLE_SMC_BATTERY_LINK {
     NTSTATUS LastKeyInfoStatus;
     NTSTATUS LastReadKeyStatus;
     UINT32 OpenCount;
+    /* Per-session GET_KEY_INFO width cache indexed by plan slot:
+     * 0 = unprobed, 1..32 = firmware size, APPLE_SMC_BATTERY_KEY_MISSING = absent.
+     * Cleared on every link close/reopen so widths are re-validated once per session. */
+    UCHAR KeyWidthCache[APPLE_SMC_BATTERY_KEY_CACHE_SLOTS];
 } APPLE_SMC_BATTERY_LINK, *PAPPLE_SMC_BATTERY_LINK;
 
 _IRQL_requires_(PASSIVE_LEVEL)

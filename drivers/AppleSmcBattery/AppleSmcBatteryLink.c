@@ -32,6 +32,7 @@ AppleSmcBatteryLinkClose(
     AppleSmcClientClose(&Link->Client);
     Link->Open = FALSE;
     Link->SessionUp = 0;
+    RtlZeroMemory(Link->KeyWidthCache, sizeof(Link->KeyWidthCache));
 }
 
 NTSTATUS

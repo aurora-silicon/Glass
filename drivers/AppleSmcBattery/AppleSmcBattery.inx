@@ -70,7 +70,12 @@ Provider = %ProviderName%
 ; 0.5.5.0: a battery that Windows was told is gone, because it asked for a
 ;          reading that had grown old in a deep sleep, comes back with the next
 ;          good pass and not only when the charge changes.
-DriverVer = 12/30/2026,0.5.5.0
+; 0.5.5.1: cache GET_KEY_INFO widths per SMC link session and run a 500 ms
+;          display-on fast probe of the charge/AC state keys between full
+;          polls so MagSafe/USB-C plug and unplug reach Windows within ~0.5 s
+;          instead of waiting up to 30 s, while keeping Modern Standby dark
+;          cadence and registry write throttling unchanged.
+DriverVer = 01/01/2027,0.5.5.1
 CatalogFile = AppleSmcBattery.cat
 PnpLockdown = 1
 
