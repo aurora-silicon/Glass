@@ -154,9 +154,7 @@ int main(int argc, char **argv) {
     buf = load_file(argv[1], &len);
     CHECK(buf != NULL, "load t8142_full");
     CHECK(AppleAdtDetectChipId(buf, len) == 0x8142u, "t8142 chip-id detected");
-    CHECK(!AppleCpuFreqAdtHasAuraCppcV1(buf, len), "t8142 full has no cppc-v1");
     CHECK(AppleCpuFreqResolveProfileFromAdt(0x8142u, buf, len, &rp), "resolve t8142_full");
-    CHECK(!rp.AuraCppcOwned, "t8142_full not cppc-owned");
     CHECK(rp.AdtOppDomainMask == 0x3u, "t8142_full loaded E and P from ADT");
     CHECK(rp.Profile.StepUpOnly == true, "t8142 StepUpOnly enabled");
     CHECK(AppleCpuFreqTransitionTimeoutUs(&rp.Profile) == 2000u, "t8142 timeout 2000us");
@@ -338,13 +336,13 @@ int main(int argc, char **argv) {
     CHECK(AppleCpuFreqResolveProfileFromAdt(0x8142u, NULL, 0u, &rp), "NULL ADT falls back");
     free(buf);
 
-    /* 7. Aura CPPC mutual exclusion (/chosen/aura,windows-cppc-v1 = 1) */
+    /* 7. Retired /chosen/aura,windows-cppc-v1 = 1 (Aura PR #1115 retired hv_cppc):
+     *    PEP must ignore the stale property and resolve the profile normally. */
     buf = load_file(argv[7], &len);
     CHECK(buf != NULL, "load cppc_owned");
-    CHECK(AppleCpuFreqAdtHasAuraCppcV1(buf, len), "detected aura,windows-cppc-v1 == 1");
-    CHECK(!AppleCpuFreqResolveProfileFromAdt(0x8142u, buf, len, &rp),
-          "PEP backs off when Aura owns CPPC");
-    CHECK(rp.AuraCppcOwned == true, "AuraCppcOwned flag reported");
+    CHECK(AppleCpuFreqResolveProfileFromAdt(0x8142u, buf, len, &rp),
+          "PEP ignores retired aura,windows-cppc-v1 and resolves profile");
+    CHECK(rp.AdtOppDomainMask == 0x3u, "retired cppc-v1 ADT still loads OPP tables");
     free(buf);
 
     /* 8. Platform idle residency: generic-timer ticks -> 100 ns units */

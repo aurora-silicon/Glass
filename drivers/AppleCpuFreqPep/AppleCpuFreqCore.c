@@ -4,6 +4,7 @@
 #include "AppleCpuFreqCore.h"
 #include "AppleAdtCore.h"
 #include "../../common/smc/AppleSmcDiagProtocol.h"
+#include "../../include/AppleSocSleepGate.h"
 
 /* ---- SoC OPP & SMC Sensor Tables ----------------------------------------- */
 
@@ -208,7 +209,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8142 = {
     .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_T8142_US,
     .HasStatusCurPs = false,
     .StepUpOnly = true,
-    .AcpiPathKind = AppleCpuFreqAcpiPathCluCpu,
+    .AcpiPathKind = AppleCpuFreqAcpiPathFlexible,
     .Domains = {
         {
             .Name = "ECPU0",
@@ -275,7 +276,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6031 = {
     .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_DEFAULT_US,
     .HasStatusCurPs = true,
     .StepUpOnly = false,
-    .AcpiPathKind = AppleCpuFreqAcpiPathDieCl0C0,
+    .AcpiPathKind = AppleCpuFreqAcpiPathFlexible,
     .Domains = {
         {
             .Name = "ECPU0",
@@ -338,6 +339,144 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6031 = {
     },
 };
 
+/* T6032 (Apple M3 Ultra / J575D): dual-die T6031 topology verified against
+ * Aura src/cpufreq.c (t6032_clusters: die0 0x210e/211e/212e00000 + die1
+ * 0x2210e/2211e/2212e00000) and Mu T6032FamilyPkg (32 cores: 4+6+6 + 4+6+6,
+ * t6032.dtsi + t6031-base.dtsi Sawtooth/Everest OPP ladders). */
+static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6032 = {
+    .ChipId = 0x6032u,
+    .Name = "Apple M3 Ultra (T6032)",
+    .DomainCount = 6u,
+    .MaxCpus = 32u,
+    .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_DEFAULT_US,
+    .HasStatusCurPs = true,
+    .HasDesired2 = false,
+    .StepUpOnly = false,
+    .AcpiPathKind = AppleCpuFreqAcpiPathFlexible,
+    .Domains = {
+        {
+            .Name = "ECPU0",
+            .AdtOppPropName = "voltage-states1-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x210E20000),
+            .FirstCpuUid = 0u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 1u,
+            .MaxState = 6u,
+            .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
+            .StateTableLen = 7u,
+            .StateMhz = kT6031EcpuMhz,
+            .ThermalMaxState = { 6u, 5u, 4u, 2u },
+        },
+        {
+            .Name = "PCPU0",
+            .AdtOppPropName = "voltage-states5-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x211E20000),
+            .FirstCpuUid = 4u,
+            .Members = 6u,
+            .MinState = 2u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 21u,
+            .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
+            .StateTableLen = 22u,
+            .StateMhz = kT6031PcpuMhz,
+            .ThermalMaxState = { 21u, 18u, 13u, 8u },
+        },
+        {
+            .Name = "PCPU1",
+            .AdtOppPropName = "voltage-states13-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x212E20000),
+            .FirstCpuUid = 10u,
+            .Members = 6u,
+            .MinState = 2u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 21u,
+            .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
+            .StateTableLen = 22u,
+            .StateMhz = kT6031PcpuMhz,
+            .ThermalMaxState = { 21u, 18u, 13u, 8u },
+        },
+        {
+            .Name = "ECPU1",
+            .AdtOppPropName = "voltage-states1-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x2210E20000),
+            .FirstCpuUid = 16u,
+            .Members = 4u,
+            .MinState = 1u,
+            .LowestNonlinearState = 1u,
+            .MaxState = 6u,
+            .SkipStateMask = 0u,
+            .IpcWeightPermille = 550u,
+            .StateTableLen = 7u,
+            .StateMhz = kT6031EcpuMhz,
+            .ThermalMaxState = { 6u, 5u, 4u, 2u },
+        },
+        {
+            .Name = "PCPU2",
+            .AdtOppPropName = "voltage-states5-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x2211E20000),
+            .FirstCpuUid = 20u,
+            .Members = 6u,
+            .MinState = 2u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 21u,
+            .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
+            .StateTableLen = 22u,
+            .StateMhz = kT6031PcpuMhz,
+            .ThermalMaxState = { 21u, 18u, 13u, 8u },
+        },
+        {
+            .Name = "PCPU3",
+            .AdtOppPropName = "voltage-states13-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x2212E20000),
+            .FirstCpuUid = 26u,
+            .Members = 6u,
+            .MinState = 2u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 21u,
+            .SkipStateMask = 0u,
+            .IpcWeightPermille = 1000u,
+            .StateTableLen = 22u,
+            .StateMhz = kT6031PcpuMhz,
+            .ThermalMaxState = { 21u, 18u, 13u, 8u },
+        },
+    },
+    .Thermal = {
+        .DieWarmUpDc = 920,  .DieWarmDnDc = 880,
+        .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
+        .DieCritUpDc = 1040, .DieCritDnDc = 1000,
+        .UseSkinTemp = false,
+        .DieSmcKeyCount = 13u,
+        .DieSmcKeys = kT6031DieKeys,
+        .SkinSmcKeyCount = 0u,
+        .SkinSmcKeys = NULL,
+    },
+};
+
+/*
+ * T8152 (Apple M6 / J804, J873g) hardware DVFS layout verified against Aura
+ * src/cpufreq.c (t8152_clusters) and Mu T8152FamilyPkg/AcpiTables/{PPTT,MADT_Static}.aslc:
+ *   - Hardware exposes ONLY 2 DVFS clock/voltage domains:
+ *       ECPU0 (0x210e20000, voltage-states1-sram, ADT cluster-id 0, 6 E-cores)
+ *       PCPU0 (0x211e20000, voltage-states5-sram, ADT cluster-id 1, 20 MiB shared L2)
+ *   - CLU1 (2 P-cores, UIDs 6..7) and CLU2 (4 M-cores, UIDs 8..11) share the
+ *     single hardware CLUSTER_PSTATE register at 0x211e20020 and voltage-states5-sram
+ *     OPP table (unlike T6050/T6051 which have separate MCPU0/MCPU1/PCPU0 blocks
+ *     and voltage-states22/23/5-sram). Splitting PCPU0 into two domains would
+ *     double-map 0x211e20000 under separate spinlocks and break SW_ANY coordination;
+ *     heterogeneous E/M/P scheduling hints are already published via MADT GICC
+ *     EfficiencyClass (E=0, M=1, P=2) and PPTT CLU0/CLU1/CLU2 containers.
+ */
 static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8152 = {
     .ChipId = 0x8152u,
     .Name = "Apple M6 (T8152)",
@@ -404,7 +543,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6030 = {
     .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_DEFAULT_US,
     .HasStatusCurPs = true,
     .StepUpOnly = false,
-    .AcpiPathKind = AppleCpuFreqAcpiPathDieCl0C0,
+    .AcpiPathKind = AppleCpuFreqAcpiPathFlexible,
     .Domains = {
         {
             .Name = "ECPU0",
@@ -460,7 +599,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8103 = {
     .HasStatusCurPs = false,
     .HasDesired2 = true,
     .StepUpOnly = false,
-    .AcpiPathKind = AppleCpuFreqAcpiPathCluCpu,
+    .AcpiPathKind = AppleCpuFreqAcpiPathFlexible,
     .Domains = {
         {
             .Name = "ECPU0",
@@ -529,7 +668,7 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6000 = {
     .HasStatusCurPs = false,
     .HasDesired2 = true,
     .StepUpOnly = false,
-    .AcpiPathKind = AppleCpuFreqAcpiPathDieCl0C0,
+    .AcpiPathKind = AppleCpuFreqAcpiPathFlexible,
     .Domains = {
         {
             .Name = "ECPU0",
@@ -1294,6 +1433,10 @@ static const uint32_t kT6041PcpuMhz[21] = {
     3996u, 4044u, 4104u, 4416u, 4512u
 };
 
+/* T6040 (M4 Pro) shares Mu's 16-slot die table (4+6+6, UIDs 0..15) with T6041
+ * and trims binned 14-core SKUs (e.g. J616s) without renumbering UIDs (leaving
+ * C014 at uid=14). Keep MaxCpus=16 and die-ceiling Members={4,6,6} so sparse
+ * UIDs are accepted while LiveDomainMembers counts exact live ADT /cpus per cluster. */
 static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6040 = {
     .ChipId = 0x6040u,
     .Name = "Apple M4 Pro (T6040)",
@@ -1621,6 +1764,8 @@ AppleCpuFreqProfileForChipId(uint32_t ChipId)
     case 0x6031u:
     case 0x6034u:
         return &kProfileT6031;
+    case 0x6032u:
+        return &kProfileT6032;
     case 0x8132u:
         return &kProfileT8132;
     case 0x6040u:
@@ -1640,44 +1785,27 @@ AppleCpuFreqProfileForChipId(uint32_t ChipId)
     }
 }
 
-typedef struct _APPLE_CPUFREQ_CPPC_SCAN {
-    bool Owned;
-} APPLE_CPUFREQ_CPPC_SCAN;
-
-static int
-CpuFreqAuraCppcCallback(
-    const char *const *path,
-    const uint32_t *pathLen,
-    uint32_t depth,
-    const char *propName,
-    const uint8_t *propVal,
-    uint32_t propSize,
-    uint32_t propRawSize,
-    void *userCtx)
+/* Matches /arm-io, /arm-io0, /arm-io1, ... without matching unrelated /arm-io-* nodes. */
+static bool
+CpuFreqIsArmIoNode(const char *NodeName, uint32_t NodeLen)
 {
-    APPLE_CPUFREQ_CPPC_SCAN *scan = (APPLE_CPUFREQ_CPPC_SCAN *)userCtx;
-    (void)propRawSize;
+    uint32_t idx = 0u;
 
-    if (depth == 1u && AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
-        AppleAdtStrEq(propName, 32u, "aura,windows-cppc-v1") &&
-        propSize >= 4u) {
-        if (AppleAdtRd32(propVal) != 0u)
-            scan->Owned = true;
-        return 0;
-    }
-    return 1;
+    if (AppleAdtStrEq(NodeName, NodeLen, "arm-io"))
+        return true;
+    return AppleAdtMatchIndexedNode(NodeName, NodeLen, "arm-io", 8u, &idx) != 0;
 }
 
-bool
-AppleCpuFreqAdtHasAuraCppcV1(const uint8_t *AdtBuf, uint32_t AdtSize)
+static uint32_t
+CpuFreqDie1FirstDomain(const APPLE_CPUFREQ_SOC_PROFILE *Profile)
 {
-    APPLE_CPUFREQ_CPPC_SCAN scan;
+    uint32_t idx;
 
-    if (AdtBuf == NULL || AdtSize < 64u)
-        return false;
-    scan.Owned = false;
-    (void)AppleAdtWalkProps(AdtBuf, AdtSize, CpuFreqAuraCppcCallback, &scan);
-    return scan.Owned;
+    for (idx = 0u; idx < Profile->DomainCount && idx < APPLE_CPUFREQ_CORE_MAX_DOMAINS; idx++) {
+        if (Profile->Domains[idx].BasePa >= UINT64_C(0x2000000000))
+            return idx;
+    }
+    return Profile->DomainCount;
 }
 
 typedef struct _APPLE_CPUFREQ_PMGR_SLOT {
@@ -1688,11 +1816,96 @@ typedef struct _APPLE_CPUFREQ_PMGR_SLOT {
     uint32_t OppSize[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
 } APPLE_CPUFREQ_PMGR_SLOT;
 
+typedef struct _APPLE_CPUFREQ_ADT_CPU_NODE {
+    const char *NodePtr;
+    bool HasCpuId;
+    bool HasClusterId;
+    bool HasDieId;
+    bool HasDieClusterId;
+    bool HasReg;
+    uint32_t CpuId;
+    uint32_t ClusterId;
+    uint32_t DieId;
+    uint32_t DieClusterId;
+    uint32_t Reg;
+} APPLE_CPUFREQ_ADT_CPU_NODE;
+
 typedef struct _APPLE_CPUFREQ_PMGR_SCAN {
     const APPLE_CPUFREQ_SOC_PROFILE *Profile;
-    APPLE_CPUFREQ_PMGR_SLOT Slots[2]; /* 0: /arm-io/pmgr, 1: /arm-io/pmgr-child */
-    uint32_t LiveCpuMask[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
+    uint32_t Die1FirstDomain;
+    APPLE_CPUFREQ_PMGR_SLOT Slots[2]; /* 0: /arm-io* /pmgr, 1: /arm-io* /pmgr-child */
+    APPLE_CPUFREQ_ADT_CPU_NODE CurCpu;
+    uint64_t LiveCpuMask[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
 } APPLE_CPUFREQ_PMGR_SCAN;
+
+static void
+CpuFreqCommitAdtCpuNode(APPLE_CPUFREQ_PMGR_SCAN *Scan)
+{
+    const APPLE_CPUFREQ_ADT_CPU_NODE *cpu = &Scan->CurCpu;
+    uint32_t domCount = Scan->Profile->DomainCount;
+    uint32_t die1First = Scan->Die1FirstDomain;
+    uint32_t die = 0u;
+    uint32_t localCluster = 0u;
+    uint32_t domIdx = APPLE_CPUFREQ_CORE_MAX_DOMAINS;
+    bool haveCluster = false;
+
+    if (cpu->NodePtr == NULL || !cpu->HasCpuId || cpu->CpuId >= 64u) {
+        Scan->CurCpu = (APPLE_CPUFREQ_ADT_CPU_NODE){ 0 };
+        return;
+    }
+
+    if (cpu->HasDieId && cpu->HasDieClusterId) {
+        die = cpu->DieId;
+        localCluster = cpu->DieClusterId;
+        haveCluster = true;
+    } else if (cpu->HasClusterId) {
+        /* Apple ADT global cluster-id is die * 8 + die-cluster-id (0..2 on die 0,
+         * 8..10 on die 1 for dual-die Ultra parts). */
+        if (cpu->HasDieId) {
+            die = cpu->DieId;
+            localCluster = (cpu->ClusterId >= die * 8u)
+                               ? (cpu->ClusterId - die * 8u)
+                               : cpu->ClusterId;
+        } else {
+            die = cpu->ClusterId / 8u;
+            localCluster = cpu->ClusterId % 8u;
+        }
+        haveCluster = true;
+    } else if (cpu->HasDieClusterId) {
+        die = cpu->HasReg ? ((cpu->Reg >> 11) & 0xFu) : 0u;
+        localCluster = cpu->DieClusterId;
+        haveCluster = true;
+    } else if (cpu->HasReg) {
+        die = cpu->HasDieId ? cpu->DieId : ((cpu->Reg >> 11) & 0xFu);
+        localCluster = (cpu->Reg >> 8) & 0x7u;
+        haveCluster = true;
+    }
+
+    if (haveCluster) {
+        if (die == 0u) {
+            if (localCluster < die1First && localCluster < domCount)
+                domIdx = localCluster;
+        } else if (die == 1u) {
+            if (die1First < domCount && die1First + localCluster < domCount)
+                domIdx = die1First + localCluster;
+        }
+    } else {
+        /* Fallback only for minimal synthetic ADTs carrying cpu-id without cluster/reg. */
+        uint32_t i;
+        for (i = 0u; i < domCount && i < APPLE_CPUFREQ_CORE_MAX_DOMAINS; i++) {
+            const APPLE_CPUFREQ_DOMAIN_DESC *d = &Scan->Profile->Domains[i];
+            if (cpu->CpuId >= d->FirstCpuUid && cpu->CpuId < d->FirstCpuUid + d->Members) {
+                domIdx = i;
+                break;
+            }
+        }
+    }
+
+    if (domIdx < domCount && domIdx < APPLE_CPUFREQ_CORE_MAX_DOMAINS)
+        Scan->LiveCpuMask[domIdx] |= (UINT64_C(1) << cpu->CpuId);
+
+    Scan->CurCpu = (APPLE_CPUFREQ_ADT_CPU_NODE){ 0 };
+}
 
 static int
 CpuFreqPmgrScanCallback(
@@ -1712,22 +1925,38 @@ CpuFreqPmgrScanCallback(
     (void)propRawSize;
 
     if (depth == 2u && AppleAdtStrEq(path[1], pathLen[1], "cpus")) {
-        if (AppleAdtStrEq(propName, 32u, "cpu-id") && propSize == 4u) {
-            uint32_t uid = AppleAdtRd32(propVal);
-            for (i = 0u; i < scan->Profile->DomainCount && i < APPLE_CPUFREQ_CORE_MAX_DOMAINS; i++) {
-                const APPLE_CPUFREQ_DOMAIN_DESC *d = &scan->Profile->Domains[i];
-                if (uid >= d->FirstCpuUid && uid < d->FirstCpuUid + d->Members) {
-                    uint32_t bit = uid - d->FirstCpuUid;
-                    if (bit < 32u)
-                        scan->LiveCpuMask[i] |= (1u << bit);
-                    break;
-                }
+        if (scan->CurCpu.NodePtr != path[2]) {
+            CpuFreqCommitAdtCpuNode(scan);
+            scan->CurCpu.NodePtr = path[2];
+        }
+        if (propSize == 4u) {
+            if (AppleAdtStrEq(propName, 32u, "cpu-id")) {
+                scan->CurCpu.HasCpuId = true;
+                scan->CurCpu.CpuId = AppleAdtRd32(propVal);
+            } else if (AppleAdtStrEq(propName, 32u, "cluster-id")) {
+                scan->CurCpu.HasClusterId = true;
+                scan->CurCpu.ClusterId = AppleAdtRd32(propVal);
+            } else if (AppleAdtStrEq(propName, 32u, "die-id")) {
+                scan->CurCpu.HasDieId = true;
+                scan->CurCpu.DieId = AppleAdtRd32(propVal);
+            } else if (AppleAdtStrEq(propName, 32u, "die-cluster-id")) {
+                scan->CurCpu.HasDieClusterId = true;
+                scan->CurCpu.DieClusterId = AppleAdtRd32(propVal);
+            } else if (AppleAdtStrEq(propName, 32u, "reg")) {
+                scan->CurCpu.HasReg = true;
+                scan->CurCpu.Reg = AppleAdtRd32(propVal);
             }
+        } else if (propSize == 8u && AppleAdtStrEq(propName, 32u, "reg")) {
+            scan->CurCpu.HasReg = true;
+            scan->CurCpu.Reg = AppleAdtRd32(propVal);
         }
         return 1;
     }
 
-    if (depth != 2u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
+    if (scan->CurCpu.NodePtr != NULL)
+        CpuFreqCommitAdtCpuNode(scan);
+
+    if (depth != 2u || !CpuFreqIsArmIoNode(path[1], pathLen[1]))
         return 1;
     if (AppleAdtStrEq(path[2], pathLen[2], "pmgr")) {
         slotIdx = 0u;
@@ -1739,15 +1968,17 @@ CpuFreqPmgrScanCallback(
 
     slot = &scan->Slots[slotIdx];
     if (AppleAdtStrEq(propName, 32u, "cpu-perf-state0-index")) {
-        if (propSize != 4u) {
-            slot->State0Invalid = true;
-        } else {
-            uint32_t v = AppleAdtRd32(propVal);
-            if (v == 0u || v >= 16u) {
+        if (!slot->HasState0) {
+            if (propSize != 4u) {
                 slot->State0Invalid = true;
             } else {
-                slot->HasState0 = true;
-                slot->State0 = v;
+                uint32_t v = AppleAdtRd32(propVal);
+                if (v == 0u || v >= 16u) {
+                    slot->State0Invalid = true;
+                } else {
+                    slot->HasState0 = true;
+                    slot->State0 = v;
+                }
             }
         }
         return 1;
@@ -1755,7 +1986,7 @@ CpuFreqPmgrScanCallback(
 
     for (i = 0u; i < scan->Profile->DomainCount && i < APPLE_CPUFREQ_CORE_MAX_DOMAINS; i++) {
         const char *want = scan->Profile->Domains[i].AdtOppPropName;
-        if (want != NULL && AppleAdtStrEq(propName, 32u, want)) {
+        if (want != NULL && slot->OppVal[i] == NULL && AppleAdtStrEq(propName, 32u, want)) {
             slot->OppVal[i] = propVal;
             slot->OppSize[i] = propSize;
         }
@@ -1921,12 +2152,6 @@ AppleCpuFreqResolveProfileFromAdt(
     for (k = 0u; k < sizeof(*Out); k++)
         rawOut[k] = 0u;
 
-    if (AdtBuf != NULL && AdtSize >= 64u &&
-        AppleCpuFreqAdtHasAuraCppcV1(AdtBuf, AdtSize)) {
-        Out->AuraCppcOwned = true;
-        return false;
-    }
-
     base = AppleCpuFreqProfileForChipId(ChipId);
     if (base == NULL || base->DomainCount == 0u ||
         base->DomainCount > APPLE_CPUFREQ_CORE_MAX_DOMAINS) {
@@ -1954,14 +2179,16 @@ AppleCpuFreqResolveProfileFromAdt(
         for (k = 0u; k < sizeof(scan); k++)
             rawScan[k] = 0u;
         scan.Profile = &Out->Profile;
+        scan.Die1FirstDomain = CpuFreqDie1FirstDomain(&Out->Profile);
 
         if (AppleAdtWalkProps(AdtBuf, AdtSize, CpuFreqPmgrScanCallback, &scan)) {
+            CpuFreqCommitAdtCpuNode(&scan);
             for (i = 0u; i < Out->Profile.DomainCount; i++) {
                 const APPLE_CPUFREQ_PMGR_SLOT *chosen = NULL;
-                uint32_t liveMask = scan.LiveCpuMask[i];
+                uint64_t liveMask = scan.LiveCpuMask[i];
                 uint32_t liveCount = 0u;
                 while (liveMask != 0u) {
-                    liveCount += (liveMask & 1u);
+                    liveCount += (uint32_t)(liveMask & 1u);
                     liveMask >>= 1u;
                 }
                 if (liveCount > 0u && liveCount <= Out->Profile.Domains[i].Members)
@@ -1981,6 +2208,166 @@ AppleCpuFreqResolveProfileFromAdt(
     }
 
     return true;
+}
+
+static int
+SocGateRolesAdtCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    static const char *const kRoleNames[] = APPLE_SOC_ROLE_ADT_NAMES;
+    uint64_t *present = (uint64_t *)userCtx;
+    uint32_t r;
+
+    _Static_assert(sizeof(kRoleNames) / sizeof(kRoleNames[0]) == APPLE_SOC_ROLE_COUNT,
+                   "APPLE_SOC_ROLE_ADT_NAMES must match APPLE_SOC_ROLE_COUNT");
+
+    (void)propName;
+    (void)propVal;
+    (void)propSize;
+    (void)propRawSize;
+    if (depth != 2u || !CpuFreqIsArmIoNode(path[1], pathLen[1]))
+        return 1;
+    for (r = 0u; r < APPLE_SOC_ROLE_COUNT; r++) {
+        if (AppleAdtStrEq(path[2], pathLen[2], kRoleNames[r]))
+            *present |= APPLE_SOC_ROLE_BIT(r);
+    }
+    return 1;
+}
+
+uint64_t
+AppleCpuFreqScanSocGateRolesFromAdt(const uint8_t *AdtBuf, uint32_t AdtSize)
+{
+    uint64_t present = 0ull;
+
+    if (AdtBuf == NULL || AdtSize < 64u)
+        return 0ull;
+    (void)AppleAdtWalkProps(AdtBuf, AdtSize, SocGateRolesAdtCallback, &present);
+    return present;
+}
+
+typedef struct _APPLE_CPUFREQ_CLPC_QUERY {
+    uint32_t Mhz;
+    uint32_t TargetMw;
+    bool FoundMhz;
+    bool FoundTarget;
+} APPLE_CPUFREQ_CLPC_QUERY;
+
+static int
+ClpcLpmAdtCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_CPUFREQ_CLPC_QUERY *q = (APPLE_CPUFREQ_CLPC_QUERY *)userCtx;
+    (void)propRawSize;
+
+    if (depth == 3u && propSize >= 4u &&
+        CpuFreqIsArmIoNode(path[1], pathLen[1]) &&
+        AppleAdtHasPrefix(path[2], pathLen[2], "pmgr") &&
+        AppleAdtStrEq(path[3], pathLen[3], "clpc")) {
+        if (!q->FoundMhz && AppleAdtStrEq(propName, 32u, "cpu-low-power-frequency-max")) {
+            uint32_t mhz = AppleAdtRd32(propVal);
+            if (mhz >= 300u && mhz < 100000u) {
+                q->Mhz = mhz;
+                q->FoundMhz = true;
+            }
+        } else if (!q->FoundTarget && AppleAdtStrEq(propName, 32u, "pkg-lpm-power-target")) {
+            uint32_t mw = AppleAdtRd32(propVal);
+            if (mw >= 1000u && mw <= 100000u) {
+                q->TargetMw = mw;
+                q->FoundTarget = true;
+            }
+        }
+        if (q->FoundMhz && q->FoundTarget)
+            return 0;
+    }
+    return 1;
+}
+
+void
+AppleCpuFreqReadClpcLpmFromAdt(
+    const uint8_t *AdtBuf,
+    uint32_t AdtSize,
+    uint32_t *OutMhz,
+    uint32_t *OutTargetMw)
+{
+    APPLE_CPUFREQ_CLPC_QUERY q = { 0u, 0u, false, false };
+
+    if (OutMhz != NULL)
+        *OutMhz = 0u;
+    if (OutTargetMw != NULL)
+        *OutTargetMw = 0u;
+    if (AdtBuf == NULL || AdtSize < 64u)
+        return;
+
+    (void)AppleAdtWalkProps(AdtBuf, AdtSize, ClpcLpmAdtCallback, &q);
+    if (OutMhz != NULL && q.FoundMhz)
+        *OutMhz = q.Mhz;
+    if (OutTargetMw != NULL && q.FoundTarget)
+        *OutTargetMw = q.TargetMw;
+}
+
+void
+AppleCpuFreqComputeLpmMaxStates(
+    const APPLE_CPUFREQ_SOC_PROFILE *Profile,
+    uint32_t CeilingMhz,
+    uint32_t OutLpmMaxState[APPLE_CPUFREQ_CORE_MAX_DOMAINS])
+{
+    uint32_t i;
+
+    if (OutLpmMaxState == NULL)
+        return;
+    for (i = 0u; i < APPLE_CPUFREQ_CORE_MAX_DOMAINS; i++)
+        OutLpmMaxState[i] = 0u;
+    if (Profile == NULL)
+        return;
+
+    for (i = 0u; i < Profile->DomainCount && i < APPLE_CPUFREQ_CORE_MAX_DOMAINS; i++) {
+        const APPLE_CPUFREQ_DOMAIN_DESC *d = &Profile->Domains[i];
+        uint32_t top = AppleCpuFreqStateMhz(Profile, i, d->MaxState);
+        uint32_t s;
+
+        OutLpmMaxState[i] = d->MaxState;
+        if (CeilingMhz == 0u || top == 0u || CeilingMhz >= top)
+            continue;
+        for (s = d->MaxState; s > d->MinState; s--) {
+            if (s < 32u && (d->SkipStateMask & (1u << s)) != 0u)
+                continue;
+            if (AppleCpuFreqStateMhz(Profile, i, s) <= CeilingMhz)
+                break;
+        }
+        OutLpmMaxState[i] = s;
+    }
+}
+
+APPLE_CPUFREQ_HIBER_STATE
+AppleCpuFreqDecodeAuroraHibernation(
+    bool Found,
+    const uint8_t *Data,
+    uint32_t Size)
+{
+    uint32_t val;
+
+    if (!Found || Data == NULL || Size != 4u)
+        return AppleCpuFreqHiberUnknown;
+    val = AppleAdtRd32(Data);
+    if (val == 1u)
+        return AppleCpuFreqHiberReady;
+    if (val == 0u)
+        return AppleCpuFreqHiberUnsupported;
+    return AppleCpuFreqHiberUnknown;
 }
 
 bool
@@ -2357,7 +2744,6 @@ AppleCpuFreqIdentifyAcpiProcessor(
     size_t pos;
     uint32_t domain = 0u;
     uint32_t uid = 0u;
-    const APPLE_CPUFREQ_DOMAIN_DESC *d;
 
     if (Profile == NULL || Name == NULL || OutUid == NULL || OutDomain == NULL)
         return false;
@@ -2585,9 +2971,6 @@ AppleCpuFreqIdentifyAcpiProcessor(
     }
 
     if (domain >= Profile->DomainCount || uid >= Profile->MaxCpus)
-        return false;
-    d = &Profile->Domains[domain];
-    if (uid < d->FirstCpuUid || uid >= d->FirstCpuUid + d->Members)
         return false;
 
     *OutUid = uid;
@@ -2905,13 +3288,15 @@ AppleCpuFreqSleepInit(
     if (State == NULL)
         return;
     *State = (APPLE_CPUFREQ_SLEEP_STATE){ 0 };
-    valid = (AuraCaps & APPLE_CPUFREQ_AURA_CAP_VALID) != 0u;
+    valid = (AuraCaps & APPLE_CPUFREQ_AURA_CAP_VALID) != 0u &&
+            (AuraCaps & APPLE_CPUFREQ_AURA_CAP_RESERVED) == 0u;
     if (!valid)
         return;
     State->HasDeepWfi = (AuraCaps & APPLE_CPUFREQ_AURA_CAP_DEEP_WFI) != 0u;
     if (!StandbyWakeDisable) {
         State->HasStandbyWake = (AuraCaps & APPLE_CPUFREQ_AURA_CAP_STANDBY_WAKE) != 0u;
         State->HasSocSleep = (AuraCaps & APPLE_CPUFREQ_AURA_CAP_SOC_SLEEP) != 0u;
+        State->HasStandbySleep = (AuraCaps & APPLE_CPUFREQ_AURA_CAP_STANDBY_SLEEP) != 0u;
     }
 }
 
@@ -2943,7 +3328,7 @@ AppleCpuFreqSleepUpdateEpoch(
     if (wantStandby) {
         if (State->HasSocSleep)
             return APPLE_CPUFREQ_SLEEP_ACT_SOC_PREPARE;
-        if (State->HasStandbyWake)
+        if (State->HasStandbyWake || State->HasStandbySleep)
             return APPLE_CPUFREQ_SLEEP_ACT_STBY_ENTER;
         return APPLE_CPUFREQ_SLEEP_ACT_NONE;
     }
@@ -2951,7 +3336,7 @@ AppleCpuFreqSleepUpdateEpoch(
     State->Prepared = false;
     if (State->HasSocSleep)
         return APPLE_CPUFREQ_SLEEP_ACT_SOC_RESUME;
-    if (State->HasStandbyWake)
+    if (State->HasStandbyWake || State->HasStandbySleep)
         return APPLE_CPUFREQ_SLEEP_ACT_STBY_EXIT;
     return APPLE_CPUFREQ_SLEEP_ACT_NONE;
 }

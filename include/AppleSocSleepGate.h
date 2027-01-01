@@ -107,6 +107,21 @@
 #define APPLE_SOC_SLEEP_GATE_CALLBACK_NAME L"\\Callback\\AppleSocSleepGate"
 #define APPLE_SOC_SLEEP_GATE_VERSION       3u
 
+/*
+ * Aura HV capability query (AURAFBCT op 3, matching aura/src/hv/windows/hv.h).
+ * Drivers can query HV_AURA_CAP_STANDBY_SLEEP (BIT(5)) via the helpers below
+ * instead of requiring per-driver SocSleep=1 registry keys, while preserving
+ * explicit SocSleep registry overrides (1 = force on, 0 = kill-switch).
+ */
+#define APPLE_SOC_SLEEP_AURAFBCT_MAGIC      UINT64_C(0x4155524146424354) /* "AURAFBCT" */
+#define APPLE_SOC_SLEEP_AURAFBCT_QUERY_CAPS UINT64_C(3)
+#define APPLE_SOC_SLEEP_AURA_CAP_VALID      (UINT64_C(1) << 63)
+#define APPLE_SOC_SLEEP_AURA_CAP_RESERVED   UINT64_C(0x7FFFFFFF00000000)
+#define APPLE_SOC_SLEEP_AURA_CAP_STANDBY_SLEEP (UINT64_C(1) << 5)
+#ifndef HV_AURA_CAP_STANDBY_SLEEP
+#define HV_AURA_CAP_STANDBY_SLEEP           (1ULL << 5)
+#endif
+
 /* Argument1 of ExNotifyCallback; Argument2 is the gate (ANNOUNCE, QUERY, LOOK) or APPLE_SOC_SLEEP_GATE ** (HELLO). */
 #define APPLE_SOC_SLEEP_GATE_ANNOUNCE ((void *)(uintptr_t)0x47415445u) /* "GATE" */
 #define APPLE_SOC_SLEEP_GATE_HELLO    ((void *)(uintptr_t)0x48454c4fu) /* "HELO" */
@@ -114,9 +129,12 @@
 #define APPLE_SOC_SLEEP_GATE_LOOK     ((void *)(uintptr_t)0x4c4f4f4bu) /* "LOOK" */
 
 /*
- * Roles: the coprocessors Aura's T8142 sleep needs stopped or handed over by their owner, by the
- * ADT node name under /arm-io that Aura's hv_soc_sleep.c resolves too. PMP is Aura's own, so it has
- * no role here.
+ * Roles: the coprocessors Aura's SoC sleep needs stopped or handed over by their owner, by the
+ * ADT node name under /arm-io* (/arm-io, /arm-io0, /arm-io1) that Aura's hv_soc_sleep.c resolves
+ * too. PMP is Aura's own, so it has no role here.
+ *
+ * Ordinals 0..8 (ANS..GPU) are frozen for v3 ABI compatibility with already-built drivers;
+ * dcpext2 and dcpext3 (Pro/Max/Ultra external display ports) append at 9 and 10.
  */
 enum apple_soc_sleep_role {
     APPLE_SOC_ROLE_ANS = 0,  /* "ans":     AppleNvme */
@@ -125,18 +143,105 @@ enum apple_soc_sleep_role {
     APPLE_SOC_ROLE_SMC,      /* "smc":     AppleSmcGpio */
     APPLE_SOC_ROLE_SEP,      /* "sep":     the SEP owner */
     APPLE_SOC_ROLE_DCP,      /* "dcp":     AppleDcp */
-    APPLE_SOC_ROLE_DCPEXT0,  /* "dcpext0": the external display owner */
-    APPLE_SOC_ROLE_DCPEXT1,  /* "dcpext1" */
-    APPLE_SOC_ROLE_GPU,      /* "gfx-asc": AppleAgxWddm */
+    APPLE_SOC_ROLE_DCPEXT0,  /* "dcpext0": external display owner (port 0) */
+    APPLE_SOC_ROLE_DCPEXT1,  /* "dcpext1": external display owner (port 1) */
+    APPLE_SOC_ROLE_GPU,      /* "gfx-asc": AppleAgxWddm (ordinal 8 frozen for v3 ABI) */
+    APPLE_SOC_ROLE_DCPEXT2,  /* "dcpext2": external display owner (port 2, Pro/Max/Ultra) */
+    APPLE_SOC_ROLE_DCPEXT3,  /* "dcpext3": external display owner (port 3, Max/Ultra) */
     APPLE_SOC_ROLE_COUNT,
 };
+
+#if defined(__cplusplus)
+static_assert(APPLE_SOC_ROLE_COUNT <= 32, "role bitmask must fit in 32-bit telemetry and 64-bit gate words");
+static_assert(APPLE_SOC_ROLE_GPU == 8, "APPLE_SOC_ROLE_GPU ordinal must stay 8 for v3 ABI");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(APPLE_SOC_ROLE_COUNT <= 32, "role bitmask must fit in 32-bit telemetry and 64-bit gate words");
+_Static_assert(APPLE_SOC_ROLE_GPU == 8, "APPLE_SOC_ROLE_GPU ordinal must stay 8 for v3 ABI");
+#else
+typedef char apple_soc_role_count_fits_check[(APPLE_SOC_ROLE_COUNT <= 32) ? 1 : -1];
+typedef char apple_soc_role_gpu_abi_check[(APPLE_SOC_ROLE_GPU == 8) ? 1 : -1];
+#endif
 
 #define APPLE_SOC_ROLE_BIT(r) (1ull << (unsigned)(r))
 #define APPLE_SOC_ROLE_ALL    (APPLE_SOC_ROLE_BIT(APPLE_SOC_ROLE_COUNT) - 1ull)
 
-/* The ADT node of each role, under /arm-io; same order as the enum. */
-#define APPLE_SOC_ROLE_ADT_NAMES                                                     \
-    { "ans", "mtp", "aop", "smc", "sep", "dcp", "dcpext0", "dcpext1", "gfx-asc" }
+/* The ADT node of each role, under /arm-io*; same order as the enum. */
+#define APPLE_SOC_ROLE_ADT_NAMES                                                   \
+    { "ans", "mtp", "aop", "smc", "sep", "dcp", "dcpext0", "dcpext1", "gfx-asc",   \
+      "dcpext2", "dcpext3" }
+
+/* Map external display port index 0..3 to its sleep-gate role (or APPLE_SOC_ROLE_COUNT). */
+static inline enum apple_soc_sleep_role
+AppleSocSleepRoleForDcpExt(uint32_t PortIndex)
+{
+    switch (PortIndex) {
+    case 0u:
+        return APPLE_SOC_ROLE_DCPEXT0;
+    case 1u:
+        return APPLE_SOC_ROLE_DCPEXT1;
+    case 2u:
+        return APPLE_SOC_ROLE_DCPEXT2;
+    case 3u:
+        return APPLE_SOC_ROLE_DCPEXT3;
+    default:
+        return APPLE_SOC_ROLE_COUNT;
+    }
+}
+
+/*
+ * Validate an AURAFBCT op 3 capability word. Rejects 0 (no Aura) and negative
+ * SMCCC error codes such as UINT64_MAX (-1) where bit 63 and reserved bits
+ * [62:32] are set.
+ */
+static inline int
+AppleSocSleepAuraCapsValid(uint64_t AuraCaps)
+{
+    return (AuraCaps & APPLE_SOC_SLEEP_AURA_CAP_VALID) != 0ull &&
+           (AuraCaps & APPLE_SOC_SLEEP_AURA_CAP_RESERVED) == 0ull;
+}
+
+/* Nonzero when AuraCaps advertises HV_AURA_CAP_STANDBY_SLEEP (BIT(5)). */
+static inline int
+AppleSocSleepAuraCapsHaveStandbySleep(uint64_t AuraCaps)
+{
+    return AppleSocSleepAuraCapsValid(AuraCaps) &&
+           (AuraCaps & APPLE_SOC_SLEEP_AURA_CAP_STANDBY_SLEEP) != 0ull;
+}
+
+/*
+ * Resolve whether a driver should join the SoC sleep gate:
+ *  - If an explicit registry override (e.g. SocSleep / GpuSocSleep / DcpSocSleep)
+ *    is present, its value wins (nonzero forces enable; 0 forces disable).
+ *  - Otherwise, follow Aura's HV_AURA_CAP_STANDBY_SLEEP (BIT(5)) capability.
+ */
+static inline int
+AppleSocSleepShouldEnable(int RegOverridePresent, uint32_t RegOverrideValue, uint64_t AuraCaps)
+{
+    if (RegOverridePresent != 0)
+        return RegOverrideValue != 0u ? 1 : 0;
+    return AppleSocSleepAuraCapsHaveStandbySleep(AuraCaps);
+}
+
+/* Query Aura's capability bitmask directly via AURAFBCT op 3 (0 on non-ARM64 host builds). */
+static inline uint64_t
+AppleSocSleepQueryAuraCaps(void)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register uint64_t x0 __asm__("x0") = APPLE_SOC_SLEEP_AURAFBCT_MAGIC;
+    register uint64_t x1 __asm__("x1") = APPLE_SOC_SLEEP_AURAFBCT_QUERY_CAPS;
+    __asm__ __volatile__("hvc #0" : "+r"(x0) : "r"(x1) : "memory");
+    return x0;
+#else
+    return 0ull;
+#endif
+}
+
+/* Convenience wrapper for kernel drivers: query Aura directly for HV_AURA_CAP_STANDBY_SLEEP. */
+static inline int
+AppleSocSleepAuraStandbySleepSupported(void)
+{
+    return AppleSocSleepAuraCapsHaveStandbySleep(AppleSocSleepQueryAuraCaps());
+}
 
 /*
  * AURASTBY op 6 (SOC_GENERATION): bit 63 valid; the rest changes with every SoC sleep and with
