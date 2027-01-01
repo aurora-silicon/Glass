@@ -246,6 +246,7 @@ typedef struct _DXGKARG_SUBMITCOMMAND {
 #include "agxw_completion.h"
 #include "agxw_submit.h"
 #include "agxw_agx3_boot.h"
+#include "agxw_boot_common.h"
 #include "agxw_dma_copy.h"
 #include "agxw_profile.h"
 #include "agxw_context.h"

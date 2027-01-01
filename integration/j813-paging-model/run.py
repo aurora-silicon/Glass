@@ -126,7 +126,8 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       # Keep-table-page per VA range (FAILURE-MODES-keep-table-pages.md).
                       'AgxwKeepTablePagesOn', 'AgxwKeptTableLossNoteLocked',
                       'AgxwTableFramesNamedLocked', 'AgxwTableMayMoveLocked',
-                      'AgxwTablePagesSwapLocked', 'AgxwKeepTablePageLocked']
+                      'AgxwTablePagesSwapLocked', 'AgxwKeepTablePageLocked',
+                      'AgxwTableEntryKeepsLocked', 'AgxwUpdatePageTableTakesNothingLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
@@ -397,7 +398,10 @@ LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17rNoteWalkedLocked', 'Ag
                            'AgxwG17rSyncHeadNotifyLocked', 'AgxwG17rV27RecoverDiag',
                            'AgxwG17rVmHasStandardPrimaryInflight', 'AgxwG17rVmHasTimestampInflight',
                            'AgxwG17rDropAfterRecoveryLocked', 'AgxwG17rWritesOfFenceLocked',
-                           'AgxwG17rIdlePollLocked']
+                           'AgxwG17rIdlePollLocked',
+                           # The draw that waits for the shader helper page.
+                           'AgxwG17rHelperPageReadyLocked', 'AgxwG17rHelperHoldEndLocked',
+                           'AgxwG17rHelperHoldLocked', 'AgxwG17RenderProcessHeldLocked']
 LOST_TYPES = ['AGXW_G17R_PENDING_SUBMIT', 'AGXW_G17R_PARSED_CMD', 'AGXW_G17R_INFLIGHT_SLOT',
               'AGXW_G17R_VM', 'AGXW_G17R_TABLE', 'AGXW_LEAF_EDIT', 'AGXW_G17R_STATE',
               'AGXW_G17R_RECOVERY_RECORD', 'AGXW_G17R_HALT_CH1', 'AGXW_G17R_HALT_SNAPSHOT']
@@ -427,6 +431,9 @@ def lost(tree, d, out):
     m_contain = re.search(r'(?ms)^enum agxw_g17r_contain_site \{.*?^\};$', g17r)
     if m_contain:
         types.append(m_contain.group(0))
+    m_hold = re.search(r'(?ms)^typedef enum _AGXW_G17R_HELPER_HOLD \{.*?^\} AGXW_G17R_HELPER_HOLD;$', g17r)
+    if m_hold:
+        types.append(m_hold.group(0))
     if 'static volatile const AGXW_G17R_HALT_SNAPSHOT *g_AgxwLastHaltSnapPtr;' in g17r:
         types.append('static volatile const AGXW_G17R_HALT_SNAPSHOT *g_AgxwLastHaltSnapPtr;')
     sub_fn = function(g17r, 'AgxwG17RenderSubmitLocked')
