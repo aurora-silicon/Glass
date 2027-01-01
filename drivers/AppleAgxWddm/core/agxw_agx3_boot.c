@@ -3268,12 +3268,29 @@ static const struct power_target_layout power_target_layouts[3] = {
 #define POWER_TARGET_REASON_LOW_POWER 0x31200003u
 #define POWER_TARGET_REASON_RESTORE 0x3000001du
 
+static int power_target_profile_verified(const struct agxw_g17_boot *b)
+{
+    /* Only base M5 (T8142) profiles have hardware-verified power-target control
+     * words and reason codes in PRIVATE. T8140 (J700 / g17p_regs) shares
+     * layout_class == 1 (common26) but its 0xeba8/0xebac/0xebc4 runtime words
+     * are unverified on silicon; fail closed so AppleCpuFreqPep stays in charge
+     * on the CPU side without poking unverified firmware fields. */
+    if (b->config.g17p_regs != 0u)
+        return 0;
+    return b->profile == AGXW_G17_PROFILE_25G76 ||
+           b->profile == AGXW_G17_PROFILE_26B123 ||
+           b->profile == AGXW_G17_PROFILE_J704_26B123 ||
+           b->profile == AGXW_G17_PROFILE_26C62 ||
+           b->profile == AGXW_G17_PROFILE_J704_26C62;
+}
+
 static const struct power_target_layout *power_target_layout(const struct agxw_g17_boot *b)
 {
     const struct power_target_layout *l;
 
     if (b == NULL || !b->running || b->faulted || b->powered_off || b->soc_held ||
-        agxw_boot_ops(b) != &g_agx3_boot_ops || b->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu == NULL)
+        agxw_boot_ops(b) != &g_agx3_boot_ops || b->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu == NULL ||
+        !power_target_profile_verified(b))
         return NULL;
     l = &power_target_layouts[layout_class(b)];
     return l->enable != 0u ? l : NULL;

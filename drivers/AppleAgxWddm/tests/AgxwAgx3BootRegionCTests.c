@@ -1215,10 +1215,54 @@ static void test_power_target(uint32_t profile, uint32_t enable, uint32_t target
     free(b);
 }
 
+/* FM-PT-1: Unverified layout_class == 1 profiles (T8140 / J700) and M5 Pro/Max graphs
+ * must refuse power-target writes cleanly without touching PRIVATE memory. */
+static void test_power_target_unverified_profiles(void)
+{
+    static const struct {
+        uint32_t profile;
+        uint32_t g17p_regs;
+    } kRefused[] = {
+        { AGXW_G17_PROFILE_J700_26B123, 0u },
+        { AGXW_G17_PROFILE_J700_26B123, 1u },
+        { AGXW_G17_PROFILE_J700_26C62,  1u },
+        { AGXW_G17_PROFILE_26B123,      1u }, /* g17p_regs guard even if profile mismatched */
+        { AGXW_G17_PROFILE_J714_26B123, 0u },
+        { AGXW_G17_PROFILE_J716C_26C62, 0u },
+        { AGXW_G17_PROFILE_J775D_26C62, 0u },
+    };
+
+    for (size_t i = 0; i < sizeof(kRefused) / sizeof(kRefused[0]); i++)
+    {
+        struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+        uint8_t *priv = (uint8_t *)calloc(1u, 0x10000u);
+        CHECK(b != NULL && priv != NULL);
+        b->profile = kRefused[i].profile;
+        b->config.g17p_regs = kRefused[i].g17p_regs;
+        b->running = 1u;
+        b->ops.barrier = power_target_barrier;
+        b->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu = priv;
+        wr32_le(priv, 0xeba8u, 1u);
+        wr32_le(priv, 0xebacu, 24240u);
+        g_pt.base = priv; g_pt.n = 0u;
+        g_pt.off[0] = 0xebc4u; g_pt.off[1] = 0xebacu; g_pt.off[2] = 0xeba8u;
+
+        CHECK(!agxw_g17_boot_takes_power_target(b));
+        CHECK(agxw_g17_boot_set_power_target(b, 5000u) == AGXW_G17_BOOT_ERR_STATE);
+        CHECK(g_pt.n == 0u && rd32_le(priv, 0xebacu) == 24240u && rd32_le(priv, 0xebc4u) == 0u);
+        free(priv);
+        free(b);
+    }
+}
+
 int main(void)
 {
     test_power_target(AGXW_G17_PROFILE_25G76, 0xe8a8u, 0xe8acu, 0xe8c4u);
     test_power_target(AGXW_G17_PROFILE_26B123, 0xeba8u, 0xebacu, 0xebc4u);
+    test_power_target(AGXW_G17_PROFILE_J704_26B123, 0xeba8u, 0xebacu, 0xebc4u);
+    test_power_target(AGXW_G17_PROFILE_26C62, 0xeba8u, 0xebacu, 0xebc4u);
+    test_power_target(AGXW_G17_PROFILE_J704_26C62, 0xeba8u, 0xebacu, 0xebc4u);
+    test_power_target_unverified_profiles();
     test_effort_profile(AGXW_G17_PROFILE_25G76);
     test_effort_profile(AGXW_G17_PROFILE_26B123);
     test_tvb_grow_tally_profile(AGXW_G17_PROFILE_25G76);

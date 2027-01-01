@@ -427,6 +427,8 @@ static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER Adapter)
 { return Adapter == &lm.adapter ? &lm.platform : NULL; }
 VOID AgxwG17SessionReportWork(PAGXW_ADAPTER Adapter, BOOLEAN Working)
 { (void)Adapter; (void)Working; } /* no memory speed floor in this model */
+VOID AgxwG17SessionFollowPowerCap(PAGXW_ADAPTER Adapter)
+{ (void)Adapter; } /* no GPU power cap in this model */
 VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *Counters)
 { (void)Adapter; memset(Counters, 0, sizeof(*Counters)); }
 NTSTATUS AgxwUnifiedNoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
