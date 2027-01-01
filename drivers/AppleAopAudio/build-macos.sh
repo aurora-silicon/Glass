@@ -7,7 +7,7 @@ aurora_kmdf_init "${0:A:h}" apple-aop-audio
 KMDF_MODEL=acx
 KMDF_SIGN=optional
 KMDF_SIGN_NAME="Aurora AppleAopAudio Driver"
-KMDF_DRIVERVER_PREFIX="0.1"
+KMDF_DRIVERVER_PREFIX="0.2"
 KMDF_EXTRA_CFLAGS=(/DNTASI_SPKSAFE_OUTPUT_AUTHORISED=1)
 
 aurora_kmdf_build_driver AppleAopAudio "$driver/AppleAopAudio.inx" \
