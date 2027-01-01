@@ -2703,8 +2703,12 @@ static void power_hook(struct agxw_g17_boot *b, uint32_t state)
 
 int agxw_g17_boot_soc_hold(struct agxw_g17_boot *b)
 {
-    if (b == NULL || !agxw_boot_ops(b)->supports_soc_sleep ||
-        b->config.g17p_regs != 0u || b->config.m5_graph != 0u)
+    const struct agxw_boot_backend_ops *be;
+
+    if (b == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    be = agxw_boot_backend_for_config(&b->config);
+    if (be == NULL || (!be->supports_handover && !be->supports_soc_sleep))
         return AGXW_G17_BOOT_ERR_STATE;
     if (!usable(b) || b->powered_off || b->soc_held || b->retained_stop != 0u)
         return AGXW_G17_BOOT_ERR_STATE;
@@ -2857,6 +2861,11 @@ uint32_t agxw_g17_boot_soc_release(struct agxw_g17_boot *b, uint32_t slept)
         power_hook(b, AGXW_G17_POWER_HOOK_ON);
         return AGXW_G17_SOC_KEPT;
     }
+    /* soc_restart() below is currently only generalized for base T8142;
+     * fail closed if a non-T8142 SoC ever reports slept != 0. */
+    if (!agxw_boot_ops(b)->supports_soc_sleep ||
+        b->config.g17p_regs != 0u || b->config.m5_graph != 0u)
+        return soc_lost(b);
 
     b->running = 0;
     b->warm = 1;
@@ -2890,11 +2899,10 @@ int agxw_g17_boot_handover_ready(const struct agxw_g17_boot *b)
     if (b == NULL || !b->running || b->faulted || b->powered_off || b->suspended_off || b->warm ||
         b->retained_stop != 0u || !b->mapper.configured ||
         b->mapper.transaction_active || b->mapper.recovery_required ||
-        b->g15 != NULL || b->g14 != NULL || b->g18 != NULL || b->g16x != NULL ||
-        b->config.g17p_regs != 0u || b->config.m5_graph != 0u)
+        b->g15 != NULL || b->g14 != NULL || b->g18 != NULL || b->g16x != NULL)
         return 0;
     be = agxw_boot_backend_for_config(&b->config);
-    return be != NULL && be->supports_soc_sleep;
+    return be != NULL && be->supports_handover;
 }
 
 int agxw_g17_boot_handover_detach(struct agxw_g17_boot *b)
@@ -3229,12 +3237,12 @@ static int g18_v27_recover(struct agxw_g17_boot *b)
     return agxw_g18_boot_recover(b, 1, NULL, NULL);
 }
 
-#define AGXW_BOOT_BACKEND_ENTRY(NM, PFX, CAP_FB, V27_REC, M5_DVFS, SOC_SLP, PWR_LOST, REC_DIAG, \
-                                PHASE_FN, HALTED_FN, REC_FN, XRAY_FN)                           \
+#define AGXW_BOOT_BACKEND_ENTRY(NM, PFX, CAP_FB, V27_REC, M5_DVFS, SOC_SLP, HANDOVER, PWR_LOST, \
+                                REC_DIAG, PHASE_FN, HALTED_FN, REC_FN, XRAY_FN)                 \
     {                                                                                           \
         .name = (NM), .default_pstate_cap_fallback = (CAP_FB),                                  \
         .is_v27_recoverable = (V27_REC), .is_m5_regionc_dvfs = (M5_DVFS),                       \
-        .supports_soc_sleep = (SOC_SLP),                                                        \
+        .supports_soc_sleep = (SOC_SLP), .supports_handover = (HANDOVER),                       \
         .run = PFX##_run, .power_lost = (PWR_LOST), .poll = PFX##_poll,                         \
         .reports_pending = PFX##_reports_pending, .reports_need_wake = PFX##_reports_need_wake, \
         .send_control = PFX##_send_control, .publish_context = PFX##_publish_context,           \
@@ -3247,19 +3255,19 @@ static int g18_v27_recover(struct agxw_g17_boot *b)
     }
 
 static const struct agxw_boot_backend_ops g_agx3_boot_ops = AGXW_BOOT_BACKEND_ENTRY(
-    "agx3", agx3_boot, 1200u, 0u, 1u, 1u, agx3_boot_power_lost, NULL, NULL, agx3_v27_halted,
+    "agx3", agx3_boot, 1200u, 0u, 1u, 1u, 1u, agx3_boot_power_lost, NULL, NULL, agx3_v27_halted,
     agx3_v27_recover, NULL);
 static const struct agxw_boot_backend_ops g_g15_boot_ops = AGXW_BOOT_BACKEND_ENTRY(
-    "g15", agxw_g15_boot, 800u, 1u, 0u, 0u, agxw_g15_boot_power_lost, agxw_g15_boot_recover_diag,
+    "g15", agxw_g15_boot, 800u, 1u, 0u, 0u, 0u, agxw_g15_boot_power_lost, agxw_g15_boot_recover_diag,
     agxw_g15_boot_phase, agxw_g15_boot_halted, g15_v27_recover, agxw_g15_boot_copy_xray);
 static const struct agxw_boot_backend_ops g_g14_v27_2_boot_ops = AGXW_BOOT_BACKEND_ENTRY(
-    "g14_v27_2", agxw_g14_v27_2_boot, 600u, 1u, 0u, 0u, NULL, agxw_g14_v27_2_boot_recover_diag,
+    "g14_v27_2", agxw_g14_v27_2_boot, 600u, 1u, 0u, 0u, 0u, NULL, agxw_g14_v27_2_boot_recover_diag,
     agxw_g14_v27_2_boot_phase, agxw_g14_v27_2_boot_halted, g14_v27_recover,
     agxw_g14_v27_2_boot_copy_xray);
 static const struct agxw_boot_backend_ops g_g16x_boot_ops = AGXW_BOOT_BACKEND_ENTRY(
-    "g16x", agxw_g16x_boot, 1000u, 1u, 0u, 0u, NULL, NULL, NULL, NULL, g16x_v27_recover, NULL);
+    "g16x", agxw_g16x_boot, 1000u, 1u, 0u, 0u, 0u, NULL, NULL, NULL, NULL, g16x_v27_recover, NULL);
 static const struct agxw_boot_backend_ops g_g18_boot_ops = AGXW_BOOT_BACKEND_ENTRY(
-    "g18", agxw_g18_boot, 1300u, 1u, 0u, 0u, NULL, NULL, NULL, NULL, g18_v27_recover, NULL);
+    "g18", agxw_g18_boot, 1300u, 1u, 0u, 0u, 0u, NULL, NULL, NULL, NULL, g18_v27_recover, NULL);
 #undef AGXW_BOOT_BACKEND_ENTRY
 
 const struct agxw_boot_backend_ops *agxw_boot_backend_for_config(

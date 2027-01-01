@@ -3486,7 +3486,9 @@ NTSTATUS AgxwG17SessionSocHoldLocked(PAGXW_ADAPTER Adapter)
     int result;
 
     if (p == NULL || gate == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) != 0)
+        InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) != 0 ||
+        !agxw_boot_ops(&p->boot)->supports_soc_sleep ||
+        p->boot.config.g17p_regs != 0u || p->boot.config.m5_graph != 0u)
         return STATUS_INVALID_DEVICE_STATE;
     generation = gate->Generation(gate);
     if ((generation & APPLE_SOC_SLEEP_GEN_VALID) == 0u)
@@ -3569,6 +3571,8 @@ NTSTATUS AgxwG17SessionHandoverHoldLocked(PAGXW_ADAPTER Adapter)
         return STATUS_INVALID_DEVICE_STATE;
     if (!AgxwG17IrqRingsEmpty(Adapter))
         return STATUS_DEVICE_BUSY;
+    if (p->memory_floor != NULL)
+        p->memory_floor->Report(AppleMemoryFloorGpu, false);
     if (p->pmc.raised)
         (VOID)agxw_g17_pmc_restore(&p->pmc);
     (VOID)InterlockedExchange(&Adapter->G17HandoverHold, 1);
@@ -3618,6 +3622,8 @@ NTSTATUS AgxwG17SessionHandoverRelease(PAGXW_ADAPTER Adapter, PAGXW_G17_HANDOVER
         if (p->held.block[i].state == AGXW_G17_HELD_POOL)
             p->held.block[i].state = AGXW_G17_HELD_FREE;
     agxw_g17_pmc_init(&p->pmc, NULL);
+    p->memory_floor = NULL;
+    p->memory_floor_asked = FALSE;
     RtlZeroMemory(&p->config.uat_ops, sizeof(p->config.uat_ops));
     RtlZeroMemory(&p->config.graph_ops, sizeof(p->config.graph_ops));
     p->job = NULL;
@@ -3684,6 +3690,7 @@ NTSTATUS AgxwG17SessionAdopt(PAGXW_ADAPTER Adapter, const AGXW_G17_HANDOVER *In)
     AgxwG17SessionRaiseFloor(p);
     AgxwG17Persist(Adapter, p, AGXW_G17_STATUS_RUNNING);
     Adapter->G17Session = p;
+    AgxwG17SessionFollowPowerCap(Adapter);
     return STATUS_SUCCESS;
 }
 

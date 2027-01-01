@@ -843,10 +843,10 @@ static NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER a)
 { NTSTATUS s = effect(3, "pool"); if (NT_SUCCESS(s)) a->G17PrimaryPool = a; return s; }
 
 /* ---- the next driver (AppleAgxWddmHandover.c, modelled) ---------------------------- */
-typedef struct _AGXW_HANDOVER_RECORD { int Gpu, Display; } AGXW_HANDOVER_RECORD;
+typedef struct _AGXW_HANDOVER_RECORD { int Gpu; uint32_t HasDisplay; int Display; } AGXW_HANDOVER_RECORD;
 static enum { PLAN_NONE, PLAN_ACCEPTED, PLAN_HELD } plan; /* what the query agreed to */
 static AGXW_HANDOVER_RECORD record_left;
-static int record_there, record_saved, hold_refused;
+static int record_there, record_saved, hold_refused, plan_has_display = 1;
 static BOOLEAN AgxwHandoverHold(PAGXW_ADAPTER a)
 {
     (void)a;
@@ -863,6 +863,7 @@ static void AgxwHandoverSave(PAGXW_ADAPTER a)
 {
     if (plan != PLAN_HELD) return;
     check(!a->Started && !a->DisplayStarted, "saved when the driver no longer uses anything");
+    record_left.HasDisplay = plan_has_display ? 1u : 0u;
     record_saved++;
     event("HANDOVER:save");
 }
@@ -1282,7 +1283,7 @@ static void reset_world(void)
     pmgr_gfx_reg = pmgr_gpx_reg = 0;
     final_rx[0] = final_rx[1] = rx_low[0] = rx_low[1] = 0;
     sync_busy = sync_closed = sync_attempts = in_sync = 0;
-    plan = PLAN_NONE, record_there = record_saved = hold_refused = thermal_stuck = 0;
+    plan = PLAN_NONE, record_there = record_saved = hold_refused = thermal_stuck = 0, plan_has_display = 1;
     pmgr_writes = irq_syncs = irq_hw_drains[0] = irq_hw_drains[1] = irq_cold_disarms = 0;
     thermal_stops = display_off_calls = pmc_restores = render_poll_pauses = render_resumes = 0;
     memset(&g17_plat, 0, sizeof(g17_plat));
@@ -2069,6 +2070,7 @@ static PAGXW_ADAPTER next_driver(void)
     memset(&freed_adapter, 0, sizeof(freed_adapter));
     record_there = record_saved, record_saved = 0;
     plan = PLAN_NONE;
+    plan_has_display = 1;
     clear_trace();
     return add_device();
 }
@@ -2167,6 +2169,27 @@ static void handover_report_owed(const char *dir)
     }
 }
 
+static void handover_desktop_no_display(const char *dir)
+{
+    PAGXW_ADAPTER a, b;
+    reset_world();
+    a = started_owner();
+    plan_has_display = 0;
+    check(leave(a) == STATUS_SUCCESS && plan == PLAN_HELD && has("HANDOVER:hold") && record_saved == 1,
+          "desktop stopped, held, and one GPU-only record left");
+    check(record_left.HasDisplay == 0u, "HasDisplay=0 recorded for DisplayExt/desktop Mac");
+    b = next_driver();
+    check(b->Handover == &record_left && b->Handover->HasDisplay == 0u,
+          "next driver claims GPU-only handover record");
+    check(start_device(b) == STATUS_SUCCESS && b->Started && b->DisplayStarted,
+          "desktop start succeeds from GPU-only handover");
+    check(has("gpu-adopt") && has("job-adopt") && !has("HANDOVER:display") && !has("gpu-boot"),
+          "adopts GPU without Direct DCP accept and without second GPU boot");
+    check(cpu_writes == 0 && hw_touches == 0 && g17_plat.boot.running, "nothing restarted");
+    b->Handover = NULL;
+    save(dir, "handover_desktop_no_display", NULL);
+}
+
 static void handover_start_fails(const char *dir)
 {
     static const struct { const char *name; int stage; } at[] = {
@@ -2216,6 +2239,7 @@ int main(int argc, char **argv)
     kept_vsync_worker_in_flight(argv[1]);
     kept_set_power_state(argv[1]);
     handover_twice(argv[1]);
+    handover_desktop_no_display(argv[1]);
     handover_not_possible(argv[1]);
     handover_report_owed(argv[1]);
     handover_start_fails(argv[1]);

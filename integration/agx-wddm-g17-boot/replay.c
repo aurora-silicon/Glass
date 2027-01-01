@@ -1289,7 +1289,7 @@ static void soc_sleep_cases(void)
         if (i == 2)
             boot->roles[1].rx.count = 1;
         if (i == 3)
-            boot->config.g17p_regs = 1;
+            boot->config.is_g15c = 1;
         if (i == 4)
             boot->faulted = 1;
         if (i == 5)
@@ -1569,7 +1569,7 @@ static void handover_cases(void)
         if (i == 5)
             boot->retained_stop = 1;
         if (i == 6)
-            boot->config.g17p_regs = 1;
+            boot->config.is_g15c = 1;
         if (i == 7)
             boot->mapper.transaction_active = 1;
         if (i == 8)
@@ -1666,6 +1666,37 @@ static void handover_cases(void)
           "H7: kept memory is seen before the adoption");
     new_boot();
     check(agxw_g17_boot_power_lost(boot) != AGXW_G17_POWER_KEPT, "H7: and so is lost memory");
+
+    /* H8: all dual-ASC AGX3 SoCs (T8140 g17p_regs, T6050/T6051 m5_graph) support
+     * live handover (slept == 0), while slept != 0 fails closed without soc_restart(). */
+    for (int variant = 0; variant < 2; variant++)
+    {
+        const char *tag = variant == 0 ? "g17p_regs" : "m5_graph";
+        held_session();
+        release(0);
+        if (variant == 0)
+            boot->config.g17p_regs = 1u;
+        else
+            boot->config.m5_graph = 1u;
+        check(agxw_g17_boot_handover_ready(boot) == 1, "H8: %s is handover-ready", tag);
+        m.pwr[1] = IDLE_WORD;
+        check(agxw_g17_boot_soc_hold(boot) == AGXW_G17_BOOT_OK, "H8: %s holds for handover", tag);
+        m.held = 1;
+        check(agxw_g17_boot_handover_detach(boot) == AGXW_G17_BOOT_OK, "H8: %s detaches", tag);
+        check(adopt_by(variant) == AGXW_G17_BOOT_OK, "H8: %s adopts", tag);
+        w0 = mmio_writes;
+        got = release(0);
+        check(got == AGXW_G17_SOC_KEPT && mmio_writes == w0 && boot->running && !boot->faulted,
+              "H8: %s slept=0 release keeps firmware without restart (%u)", tag, got);
+        /* slept != 0 must fail closed on non-T8142 AGX3 without touching MMIO. */
+        m.pwr[1] = IDLE_WORD;
+        check(agxw_g17_boot_soc_hold(boot) == AGXW_G17_BOOT_OK, "H8: %s re-holds", tag);
+        m.held = 1;
+        w0 = mmio_writes;
+        got = release(1);
+        check(got == AGXW_G17_SOC_LOST && mmio_writes == w0 && boot->faulted && boot->powered_off,
+              "H8: %s slept=1 fails closed without soc_restart (%u)", tag, got);
+    }
 }
 
 static void expect_failure(const char *name, const struct knobs *k, uint32_t stage, int status,

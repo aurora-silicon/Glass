@@ -813,7 +813,7 @@ struct agxw_boot_backend_ops {
     uint8_t is_v27_recoverable;
     uint8_t is_m5_regionc_dvfs;
     uint8_t supports_soc_sleep;
-    uint8_t pad;
+    uint8_t supports_handover;
     int (*run)(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                const struct agxw_g17_boot_config *config);
     uint32_t (*power_lost)(struct agxw_g17_boot *b);

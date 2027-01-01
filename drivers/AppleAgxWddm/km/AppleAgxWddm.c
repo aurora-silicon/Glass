@@ -1876,7 +1876,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
          * grows A458 swap_submit from 0xff4 to 0x1144 bytes). */
         AppleDisplayDirectSetFirmwareProtoOverride(
             AgxwG17GetDetectedDcpProtoOverride(adapter));
-        if (adapter->Handover != NULL)
+        if (adapter->Handover != NULL && adapter->Handover->HasDisplay != 0u)
             AppleDisplayLibraryHandoverAccept(&adapter->Handover->Display);
 #endif
         /* Use the admitted embedded inventory. The independent DCP platform

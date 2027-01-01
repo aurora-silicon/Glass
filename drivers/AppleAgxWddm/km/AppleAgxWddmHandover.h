@@ -18,6 +18,7 @@
 typedef struct _AGXW_HANDOVER_RECORD {
     struct agxw_handover_header Header;
     AGXW_G17_HANDOVER Gpu;
+    uint32_t HasDisplay; /* 1: built-in Direct DCP carried in Display; 0: desktop / DisplayExt-only */
 #if APPLE_DISPLAY_DIRECT_SESSION
     APPLE_DISPLAY_DIRECT_HANDOVER Display;
 #endif

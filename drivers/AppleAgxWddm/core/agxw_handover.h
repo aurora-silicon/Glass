@@ -17,7 +17,7 @@
 #include <stdint.h>
 
 #define AGXW_HANDOVER_MAGIC   UINT32_C(0x4f485841) /* 'AXHO' */
-#define AGXW_HANDOVER_VERSION 2u
+#define AGXW_HANDOVER_VERSION 3u
 #define AGXW_HANDOVER_SIZES   12u
 
 /* The record starts with this. `sizes` are those of the structures behind the

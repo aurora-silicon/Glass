@@ -52,6 +52,7 @@ static PDRIVER_OBJECT HandoverDriver;
 static WCHAR HandoverServiceKey[HANDOVER_PATH_CHARS]; /* empty: no hand-over */
 static WCHAR HandoverOwnImage[HANDOVER_PATH_CHARS];
 static volatile LONG HandoverPlan;
+static volatile LONG HandoverHasDisplay; /* latched at Query: Direct DCP owner was active */
 
 /* The service's key, or the volatile one below it that a record waits in. */
 #define HANDOVER_KEY_NAME L"Handover"
@@ -179,8 +180,10 @@ static int HandoverUpdateWanted(PAGXW_ADAPTER Adapter)
 BOOLEAN AgxwHandoverQuery(PAGXW_ADAPTER Adapter)
 {
     int wanted;
+    BOOLEAN hasDisplay;
 
     (VOID)InterlockedExchange(&HandoverPlan, HANDOVER_PLAN_NONE);
+    (VOID)InterlockedExchange(&HandoverHasDisplay, 0);
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return FALSE;
     wanted = HandoverUpdateWanted(Adapter);
@@ -213,12 +216,14 @@ BOOLEAN AgxwHandoverQuery(PAGXW_ADAPTER Adapter)
         HANDOVER_LEAVE(Adapter, HANDOVER_STEP_STATE, STATUS_INVALID_DEVICE_STATE, 2);
         return FALSE;
     }
-    if (!AppleDisplayDirectOwnerHandoverReady())
+    hasDisplay = AppleDisplayDirectOwnerActive();
+    if (hasDisplay && !AppleDisplayDirectOwnerHandoverReady())
     {
         HANDOVER_LEAVE(Adapter, HANDOVER_STEP_STATE, STATUS_INVALID_DEVICE_STATE, 3);
         return FALSE;
     }
-    HANDOVER_LEAVE(Adapter, HANDOVER_STEP_QUERY, STATUS_SUCCESS, 0);
+    HANDOVER_LEAVE(Adapter, HANDOVER_STEP_QUERY, STATUS_SUCCESS, hasDisplay ? 1u : 0u);
+    (VOID)InterlockedExchange(&HandoverHasDisplay, hasDisplay ? 1 : 0);
     (VOID)InterlockedExchange(&HandoverPlan, HANDOVER_PLAN_ACCEPTED);
     return TRUE;
 }
@@ -226,25 +231,38 @@ BOOLEAN AgxwHandoverQuery(PAGXW_ADAPTER Adapter)
 VOID AgxwHandoverCancel(VOID)
 {
     /* U6: nothing was done for an accepted plan yet. */
-    (VOID)InterlockedCompareExchange(&HandoverPlan, HANDOVER_PLAN_NONE, HANDOVER_PLAN_ACCEPTED);
+    if (InterlockedCompareExchange(&HandoverPlan, HANDOVER_PLAN_NONE, HANDOVER_PLAN_ACCEPTED) ==
+        HANDOVER_PLAN_ACCEPTED)
+        (VOID)InterlockedExchange(&HandoverHasDisplay, 0);
 }
 
 BOOLEAN AgxwHandoverHold(PAGXW_ADAPTER Adapter)
 {
     const LONG plan = InterlockedCompareExchange(&HandoverPlan, 0, 0);
+    BOOLEAN hasDisplay;
     NTSTATUS status;
 
     if (plan != HANDOVER_PLAN_ACCEPTED)
         return plan == HANDOVER_PLAN_HELD;
+    hasDisplay = InterlockedCompareExchange(&HandoverHasDisplay, 0, 0) != 0;
+    if (hasDisplay != AppleDisplayDirectOwnerActive())
+    {
+        HANDOVER_LEAVE(Adapter, HANDOVER_STEP_HOLD, STATUS_INVALID_DEVICE_STATE, 1);
+        (VOID)InterlockedExchange(&HandoverHasDisplay, 0);
+        (VOID)InterlockedExchange(&HandoverPlan, HANDOVER_PLAN_NONE);
+        return FALSE;
+    }
     status = AgxwG17RenderHandoverHold(Adapter);
     if (!NT_SUCCESS(status))
     {
         HANDOVER_LEAVE(Adapter, HANDOVER_STEP_HOLD, status, 0);
+        (VOID)InterlockedExchange(&HandoverHasDisplay, 0);
         (VOID)InterlockedExchange(&HandoverPlan, HANDOVER_PLAN_NONE);
         return FALSE;
     }
     /* Before the display stops: it would silence its mailbox. */
-    AppleDisplayDirectIrqKeep(TRUE);
+    if (hasDisplay)
+        AppleDisplayDirectIrqKeep(TRUE);
     (VOID)InterlockedExchange(&HandoverPlan, HANDOVER_PLAN_HELD);
     return TRUE;
 }
@@ -252,12 +270,14 @@ BOOLEAN AgxwHandoverHold(PAGXW_ADAPTER Adapter)
 VOID AgxwHandoverAbandon(PAGXW_ADAPTER Adapter)
 {
     const LONG plan = InterlockedExchange(&HandoverPlan, HANDOVER_PLAN_NONE);
+    const BOOLEAN hasDisplay = InterlockedExchange(&HandoverHasDisplay, 0) != 0;
 
     if (plan == HANDOVER_PLAN_NONE)
         return;
     HANDOVER_LEAVE(Adapter, HANDOVER_STEP_STOP, STATUS_CANCELLED,
                    Adapter->J813UnifiedStopStage << 8 | (ULONG)plan);
-    AppleDisplayDirectIrqKeep(FALSE);
+    if (hasDisplay)
+        AppleDisplayDirectIrqKeep(FALSE);
     AgxwG17SessionHandoverEnd(Adapter);
 }
 
@@ -285,8 +305,8 @@ static BOOLEAN HandoverNamesUs(PAGXW_ADAPTER Adapter, const VOID *Render, SIZE_T
         {Record, sizeof(*Record)},
         {Record->Gpu.Platform, Sizes[1]},
         {Record->Gpu.Job, Record->Gpu.Job != NULL ? Sizes[3] : 0u},
-        {Record->Display.Session, Sizes[5]},
-        {Record->Display.Probe, Sizes[6]},
+        {Record->Display.Session, Record->HasDisplay != 0u ? Sizes[5] : 0u},
+        {Record->Display.Probe, Record->HasDisplay != 0u ? Sizes[6] : 0u},
     };
     const uint64_t range[][2] = {
         {(uint64_t)(ULONG_PTR)HandoverDriver->DriverStart, HandoverDriver->DriverSize},
@@ -340,6 +360,8 @@ VOID AgxwHandoverSave(PAGXW_ADAPTER Adapter)
     PVOID render;
     NTSTATUS status;
 
+    const BOOLEAN hasDisplay = InterlockedCompareExchange(&HandoverHasDisplay, 0, 0) != 0;
+
     if (InterlockedCompareExchange(&HandoverPlan, 0, 0) != HANDOVER_PLAN_HELD)
     {
         AgxwHandoverAbandon(Adapter);
@@ -357,7 +379,8 @@ VOID AgxwHandoverSave(PAGXW_ADAPTER Adapter)
      * without a hand-over. A failure after the third leaves the firmware idle
      * and held; the next driver finds no record (U15). */
     step = HANDOVER_STEP_DISPLAY;
-    status = AppleDisplayLibraryHandoverRelease(&record->Display);
+    record->HasDisplay = hasDisplay ? 1u : 0u;
+    status = hasDisplay ? AppleDisplayLibraryHandoverRelease(&record->Display) : STATUS_SUCCESS;
     if (NT_SUCCESS(status))
     {
         step = HANDOVER_STEP_RENDER;
@@ -376,6 +399,7 @@ VOID AgxwHandoverSave(PAGXW_ADAPTER Adapter)
         return; /* the record's parts may still be in use: it stays */
     }
     (VOID)InterlockedExchange(&HandoverPlan, HANDOVER_PLAN_NONE);
+    (VOID)InterlockedExchange(&HandoverHasDisplay, 0);
 
     HandoverSizes(sizes);
     step = HANDOVER_STEP_POINTER;
@@ -391,7 +415,7 @@ VOID AgxwHandoverSave(PAGXW_ADAPTER Adapter)
         KeMemoryBarrier();
         status = HandoverWriteTicket(&ticket);
     }
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status) && hasDisplay)
         AppleDisplayDirectIrqKeep(FALSE);
     HANDOVER_LEAVE(Adapter, NT_SUCCESS(status) ? HANDOVER_STEP_SAVED : step, status, detail);
 }
@@ -441,8 +465,10 @@ VOID AgxwHandoverClaim(PAGXW_ADAPTER Adapter)
         record = (AGXW_HANDOVER_RECORD *)(ULONG_PTR)ticket.Record;
         if (!agxw_handover_check(record, sizeof(*record), sizes) || record->Gpu.Platform == NULL ||
             record->Gpu.Rings == NULL || record->Gpu.InterruptCount == 0u ||
-            record->Display.Session == NULL || record->Display.Probe == NULL ||
-            record->Display.Carry == NULL)
+            record->HasDisplay > 1u ||
+            (record->HasDisplay != 0u &&
+             (record->Display.Session == NULL || record->Display.Probe == NULL ||
+              record->Display.Carry == NULL)))
             status = STATUS_DATA_ERROR;
     }
     if (!NT_SUCCESS(status))
@@ -454,7 +480,7 @@ VOID AgxwHandoverClaim(PAGXW_ADAPTER Adapter)
      * The interrupt routine answers them as long as Handover is set. */
     AgxwG17HandoverArm(Adapter, &record->Gpu);
     Adapter->Handover = record;
-    if (record->Display.MailboxPhys != 0u)
+    if (record->HasDisplay != 0u && record->Display.MailboxPhys != 0u)
         status = AppleDisplayDirectIrqAdopt(record->Display.MailboxPhys,
                                             (SIZE_T)record->Display.MailboxLength,
                                             record->Display.PostOffice != 0u,
@@ -486,7 +512,8 @@ NTSTATUS AgxwHandoverStarted(PAGXW_ADAPTER Adapter, NTSTATUS Status)
     Adapter->Handover = NULL;
     if (record->Gpu.PrimaryRaw != NULL)
         ExFreePoolWithTag(record->Gpu.PrimaryRaw, 'pPGA');
-    AppleDisplayDirectHandoverFree(&record->Display);
+    if (record->HasDisplay != 0u)
+        AppleDisplayDirectHandoverFree(&record->Display);
     ExFreePoolWithTag(record, HANDOVER_TAG);
     HANDOVER_ARRIVE(Adapter, HANDOVER_STEP_DONE, STATUS_SUCCESS, 0);
     return Status;
