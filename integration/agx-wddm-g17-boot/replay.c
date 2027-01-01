@@ -14,6 +14,7 @@
  * and main(), plus the `ext` hooks below (all NULL here).
  */
 #include "agxw_agx3_boot.h"
+#include "../../tests/image_pointers.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1288,7 +1289,7 @@ static void soc_sleep_cases(void)
         if (i == 2)
             boot->roles[1].rx.count = 1;
         if (i == 3)
-            boot->config.g17p_regs = 1;
+            boot->config.is_g15c = 1;
         if (i == 4)
             boot->faulted = 1;
         if (i == 5)
@@ -1484,6 +1485,218 @@ static void soc_sleep_cases(void)
           "S12: a new boot's memory: handed to the cold start, nothing touched (%u)", got);
     s = agxw_g17_boot_run_cold(boot, &last_ops, &last_cfg);
     check(s == 0 && boot->running && !boot->soc_held && m.violations == 0, "S12: which runs (%d)", s);
+}
+
+/* ---- FAILURE-MODEL.md, "Hand-over to an updated driver" ---- */
+
+/* The updated driver's callbacks: the same machine, and a count of what came
+ * through them. The last driver's are the plain ones. */
+static struct next_driver
+{
+    uint32_t calls, tables;
+} next_driver[2];
+static uint32_t next_read32(void *c, uint32_t w, uint32_t off)
+{
+    ((struct next_driver *)c)->calls++;
+    return mmio_read32(&m, w, off);
+}
+static void next_write32(void *c, uint32_t w, uint32_t off, uint32_t v)
+{
+    ((struct next_driver *)c)->calls++;
+    mmio_write32(&m, w, off, v);
+}
+static uint64_t next_read64(void *c, uint32_t w, uint32_t off)
+{
+    ((struct next_driver *)c)->calls++;
+    return mmio_read64(&m, w, off);
+}
+static void next_write64(void *c, uint32_t w, uint32_t off, uint64_t v)
+{
+    ((struct next_driver *)c)->calls++;
+    mmio_write64(&m, w, off, v);
+}
+static int32_t next_table_read(void *c, const struct agxw_kernel_uat_page *p, uint32_t o, uint64_t *v)
+{
+    ((struct next_driver *)c)->tables++;
+    return uat_read(&m, p, o, v);
+}
+static int adopt_by(int n)
+{
+    struct agxw_g17_boot_ops ops = last_ops;
+    struct agxw_kernel_uat_ops tables = last_cfg.uat_ops;
+
+    memset(&next_driver[n], 0, sizeof(next_driver[n]));
+    ops.context = &next_driver[n];
+    ops.read32 = next_read32;
+    ops.write32 = next_write32;
+    ops.read64 = next_read64;
+    ops.write64 = next_write64;
+    tables.context = &next_driver[n];
+    tables.read64 = next_table_read;
+    return agxw_g17_boot_handover_adopt(boot, &ops, &tables, &last_cfg.graph_ops);
+}
+
+static void handover_cases(void)
+{
+    static struct agxw_g17_boot before;
+    struct agxw_g17_boot_ops ops;
+    struct agxw_kernel_uat_ops tables;
+    struct agxw_g17_ops graph;
+    unsigned long w0, r0;
+    uint32_t counters[2][6], got;
+    size_t at;
+    int s;
+
+    vclock.num = vclock.den = 1, vclock.read_ps = 0;
+
+    /* H1 */
+    for (int i = 0; i < 9; i++)
+    {
+        static const char *const what[9] = {"not running", "faulted", "powered off", "suspended",
+                                            "a warm start under way", "the stop under way",
+                                            "another chip", "a map being changed", "not held"};
+        held_session();
+        if (i == 0)
+            boot->running = 0;
+        if (i == 1)
+            boot->faulted = 1;
+        if (i == 2)
+            boot->powered_off = 1;
+        if (i == 3)
+            boot->suspended_off = 1;
+        if (i == 4)
+            boot->warm = 1;
+        if (i == 5)
+            boot->retained_stop = 1;
+        if (i == 6)
+            boot->config.is_g15c = 1;
+        if (i == 7)
+            boot->mapper.transaction_active = 1;
+        if (i == 8)
+            release(0);
+        before = *boot;
+        check(agxw_g17_boot_handover_ready(boot) == (i == 8) &&
+                  agxw_g17_boot_handover_detach(boot) == AGXW_G17_BOOT_ERR_STATE &&
+                  !memcmp(&before, boot, sizeof(before)),
+              "H1: %s: kept, the session untouched", what[i]);
+    }
+
+    /* H2, H3, H4, H5: two updates in a row. */
+    held_session();
+    agxw_g17_counters(boot, counters[0]);
+    for (int n = 0; n < 2; n++)
+    {
+        w0 = mmio_writes, r0 = mmio_reads;
+        m.norder = 0;
+        check(adopt_by(n) == AGXW_G17_BOOT_ERR_STATE, "H4: %d: not adopted while its driver has it", n);
+        check(agxw_g17_boot_handover_ready(boot) && agxw_g17_boot_handover_detach(boot) == 0,
+              "H2: %d: the last driver lets go", n);
+        at = image_pointer(boot, sizeof(*boot), &next_driver[!n], sizeof(next_driver[0]));
+        check(at == SIZE_MAX, "H2: %d: nothing of it is left (word at 0x%zx)", n, at);
+        before = *boot;
+        check(agxw_g17_boot_handover_detach(boot) == 0 && !memcmp(&before, boot, sizeof(before)),
+              "H2: %d: letting go twice changes nothing", n);
+        for (int i = 0; i < 4; i++)
+        {
+            ops = last_ops, tables = last_cfg.uat_ops, graph = last_cfg.graph_ops;
+            if (i == 0)
+                ops.write32 = NULL;
+            if (i == 1)
+                ops.alloc_dma = NULL;
+            if (i == 2)
+                tables.resolve_page = NULL;
+            if (i == 3)
+                graph.allocate = NULL;
+            check(agxw_g17_boot_handover_adopt(boot, &ops, &tables, &graph) == AGXW_G17_BOOT_ERR_ARGUMENT &&
+                      !memcmp(&before, boot, sizeof(before)),
+                  "H4: %d: a driver without callback %d is refused", n, i);
+        }
+        s = adopt_by(n);
+        check(s == 0 && boot->soc_held && boot->running, "H3: %d: adopted, still held (%d)", n, s);
+        if (s != 0)
+            return; /* a session without callbacks: nothing may be called on it */
+        check(adopt_by(n) == AGXW_G17_BOOT_ERR_STATE, "H4: %d: once", n);
+        check(mmio_writes == w0 && mmio_reads == r0 && m.norder == 0 && next_driver[n].calls == 0,
+              "H3: %d: no register was touched and no handler told", n);
+        /* A report that came between the two drivers. */
+        report(0, 0, 9);
+        got = release(0);
+        check(got == AGXW_G17_SOC_KEPT && mmio_writes == w0 && mmio_reads == r0 && ORDER_IS("hook1"),
+              "H3: %d: released as after no sleep (%u)", n, got);
+        m.pwr[1] = 0xff;
+        s = (int)boot->trace.reports_drained;
+        check(agxw_g17_boot_poll(boot) == 0 && (int)boot->trace.reports_drained == s + 1 &&
+                  next_driver[n].calls > 0,
+              "H5: %d: the report that came meanwhile is read, by the updated driver", n);
+        got = next_driver[n].calls;
+        m.warm = 0; /* running again: what a session sends is judged as usual */
+        check(agxw_g17_boot_send_control(boot, 0, UINT64_C(0x0084000000000011)) == 0 &&
+                  next_driver[n].calls > got && last_hook("idle"),
+              "H5: %d: a message to the firmware goes out through it", n);
+        {
+            uint64_t pa = 0, pte = 0;
+            s = agxw_kernel_uat_translate(&boot->mapper, PRIVATE_VA, &pa, &pte);
+            check(s == 0 && pa == boot->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].pages[0] &&
+                      next_driver[n].tables > 0,
+                  "H5: %d: the kernel tables are walked through it (%d)", n, s);
+        }
+        agxw_g17_counters(boot, counters[1]);
+        check(!memcmp(counters[0], counters[1], sizeof(counters[0])), "H5: %d: the control counters go on", n);
+        check(agxw_g17_boot_poll(boot) == 0 && m.violations == 0, "H5: %d: and the session goes on", n);
+        /* A real SoC sleep afterwards, then held for the next update. */
+        m.pwr[1] = IDLE_WORD;
+        m.norder = 0;
+        s = agxw_g17_boot_soc_hold(boot);
+        m.held = 1;
+        check(s == 0, "H6: %d: held for a sleep (%d)", n, s);
+        commit_sleep();
+        got = release(1);
+        check(got == AGXW_G17_SOC_RESTARTED && boot->running && !boot->faulted && m.violations == 0,
+              "H6: %d: a SoC sleep after the update restarts the firmware (%u)", n, got);
+        m.pwr[1] = IDLE_WORD;
+        m.norder = 0;
+        s = agxw_g17_boot_soc_hold(boot);
+        m.held = 1;
+        check(s == 0, "H6: %d: held again (%d)", n, s);
+    }
+
+    /* H7: the memory was lost between the two drivers. */
+    held_session();
+    check(agxw_g17_boot_handover_detach(boot) == 0 && agxw_g17_boot_power_lost(boot) == AGXW_G17_POWER_KEPT,
+          "H7: kept memory is seen before the adoption");
+    new_boot();
+    check(agxw_g17_boot_power_lost(boot) != AGXW_G17_POWER_KEPT, "H7: and so is lost memory");
+
+    /* H8: all dual-ASC AGX3 SoCs (T8140 g17p_regs, T6050/T6051 m5_graph) support
+     * live handover (slept == 0), while slept != 0 fails closed without soc_restart(). */
+    for (int variant = 0; variant < 2; variant++)
+    {
+        const char *tag = variant == 0 ? "g17p_regs" : "m5_graph";
+        held_session();
+        release(0);
+        if (variant == 0)
+            boot->config.g17p_regs = 1u;
+        else
+            boot->config.m5_graph = 1u;
+        check(agxw_g17_boot_handover_ready(boot) == 1, "H8: %s is handover-ready", tag);
+        m.pwr[1] = IDLE_WORD;
+        check(agxw_g17_boot_soc_hold(boot) == AGXW_G17_BOOT_OK, "H8: %s holds for handover", tag);
+        m.held = 1;
+        check(agxw_g17_boot_handover_detach(boot) == AGXW_G17_BOOT_OK, "H8: %s detaches", tag);
+        check(adopt_by(variant) == AGXW_G17_BOOT_OK, "H8: %s adopts", tag);
+        w0 = mmio_writes;
+        got = release(0);
+        check(got == AGXW_G17_SOC_KEPT && mmio_writes == w0 && boot->running && !boot->faulted,
+              "H8: %s slept=0 release keeps firmware without restart (%u)", tag, got);
+        /* slept != 0 must fail closed on non-T8142 AGX3 without touching MMIO. */
+        m.pwr[1] = IDLE_WORD;
+        check(agxw_g17_boot_soc_hold(boot) == AGXW_G17_BOOT_OK, "H8: %s re-holds", tag);
+        m.held = 1;
+        w0 = mmio_writes;
+        got = release(1);
+        check(got == AGXW_G17_SOC_LOST && mmio_writes == w0 && boot->faulted && boot->powered_off,
+              "H8: %s slept=1 fails closed without soc_restart (%u)", tag, got);
+    }
 }
 
 static void expect_failure(const char *name, const struct knobs *k, uint32_t stage, int status,
@@ -1772,6 +1985,7 @@ int main(int argc, char **argv)
     {
         cold_restart_cases();
         soc_sleep_cases();
+        handover_cases();
         return result();
     }
 
@@ -2055,6 +2269,7 @@ int main(int argc, char **argv)
 
     cold_restart_cases();
     soc_sleep_cases();
+    handover_cases();
 
     return result();
 }

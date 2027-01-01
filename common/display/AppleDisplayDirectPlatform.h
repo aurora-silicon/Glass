@@ -38,6 +38,15 @@ NTSTATUS AppleDisplayDirectPlatformProbeInventoryStart(
     PDEVICE_OBJECT PhysicalDeviceObject, const struct asi_direct_range *Memory,
     SIZE_T Count, PBOOLEAN Handled);
 
+#if APPLE_DISPLAY_DIRECT_SESSION
+#include "AppleDisplayDirectSessionPlatform.h"
+
+/* The next start takes over the last driver's session: no probe and no arm.
+ * It fails with STATUS_PNP_REBOOT_REQUIRED when the hand-over does not fit. */
+VOID AppleDisplayDirectPlatformAccept(
+    _In_ const APPLE_DISPLAY_DIRECT_HANDOVER *In);
+#endif
+
 /* The read-only probe again, without an arm and without a record, for the
  * panel owner's resume after a cold boot (S4). PASSIVE_LEVEL. Success only
  * on a clean probe; Result is filled either way. */

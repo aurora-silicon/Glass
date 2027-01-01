@@ -456,6 +456,8 @@ typedef struct _AGXW_ADAPTER {
     ULONG J813UnifiedStopStage;
     struct agxw_kmd_wait_record KmdWaits;
     uint32_t UnifiedChipId;
+    struct _AGXW_HANDOVER_RECORD *Handover;
+    volatile LONG G17HandoverHold;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 #define AGXW_CONTEXT_MAGIC 0x54584347u
 typedef struct { ULONG Magic; PAGXW_ADAPTER Adapter; } AGXW_CONTEXT, *PAGXW_CONTEXT;
@@ -491,6 +493,7 @@ static AGXW_G17R_STATE g17_render;
 static int pmgr_gfx_off, pmgr_gpx_off, pmgr_gpx_pinned_on, pmgr_gfx_refuse_off;
 static uint32_t pmgr_gfx_reg, pmgr_gpx_reg;
 static int pmgr_writes, irq_syncs, irq_hw_drains[2], irq_cold_disarms, thermal_stops, display_off_calls;
+static int thermal_stuck; /* a temperature or PMP worker does not end */
 static int pmc_restores, render_poll_pauses, render_resumes;
 
 /* AppleCpuFreqPep's side of the memory speed floor: the GPU's last report. */
@@ -531,7 +534,7 @@ static void AgxwCompletionPausePollForSuspend(PAGXW_ADAPTER a)
 static NTSTATUS AgxwG17RenderResume(PAGXW_ADAPTER a)
 { (void)a; render_resumes++; event("G17:render-resume"); return STATUS_SUCCESS; }
 static BOOLEAN AgxwG17RenderStopThermal(PAGXW_ADAPTER a)
-{ (void)a; thermal_stops++; event("G17:stop-thermal"); return TRUE; }
+{ (void)a; thermal_stops++; event("G17:stop-thermal"); return !thermal_stuck; }
 static void AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER a, BOOLEAN off)
 { (void)a; display_off_calls++; event(off ? "G17:display-off" : "G17:display-on"); }
 static void AgxwG17IrqRestart(PAGXW_ADAPTER a)
@@ -839,6 +842,49 @@ static void agxw_probe_init(void *p, int m) { (void)p, (void)m; }
 static NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER a)
 { NTSTATUS s = effect(3, "pool"); if (NT_SUCCESS(s)) a->G17PrimaryPool = a; return s; }
 
+/* ---- the next driver (AppleAgxWddmHandover.c, modelled) ---------------------------- */
+typedef struct _AGXW_HANDOVER_RECORD { int Gpu; uint32_t HasDisplay; int Display; } AGXW_HANDOVER_RECORD;
+static enum { PLAN_NONE, PLAN_ACCEPTED, PLAN_HELD } plan; /* what the query agreed to */
+static AGXW_HANDOVER_RECORD record_left;
+static int record_there, record_saved, hold_refused, plan_has_display = 1;
+static BOOLEAN AgxwHandoverHold(PAGXW_ADAPTER a)
+{
+    (void)a;
+    if (plan == PLAN_ACCEPTED) {
+        plan = hold_refused ? PLAN_NONE : PLAN_HELD;
+        event(hold_refused ? "HANDOVER:hold-refused" : "HANDOVER:hold");
+    }
+    return plan == PLAN_HELD;
+}
+static void AgxwHandoverAbandon(PAGXW_ADAPTER a)
+{ (void)a; if (plan != PLAN_NONE) event("HANDOVER:abandon"); plan = PLAN_NONE; }
+/* Remove, after everything has stopped: the record for the next driver. */
+static void AgxwHandoverSave(PAGXW_ADAPTER a)
+{
+    if (plan != PLAN_HELD) return;
+    check(!a->Started && !a->DisplayStarted, "saved when the driver no longer uses anything");
+    record_left.HasDisplay = plan_has_display ? 1u : 0u;
+    record_saved++;
+    event("HANDOVER:save");
+}
+static void AgxwHandoverClaim(PAGXW_ADAPTER a)
+{ if (record_there) { record_there = 0; a->Handover = &record_left; event("HANDOVER:claim"); } }
+static NTSTATUS AgxwG17SessionAdopt(PAGXW_ADAPTER a, int *gpu)
+{
+    NTSTATUS s;
+    check(gpu == &record_left.Gpu, "the record's GPU half");
+    s = effect(4, "gpu-adopt");
+    if (NT_SUCCESS(s)) {
+        g17_plat.adapter = a, a->G17Session = &g17_plat;
+        a->G17IrqArmed = 1;
+    }
+    return s;
+}
+static NTSTATUS AgxwG17RenderHandoverAdopt(PAGXW_ADAPTER a, int *gpu)
+{ (void)a; check(gpu == &record_left.Gpu, "the record's GPU half"); return effect(9, "job-adopt"); }
+static void AppleDisplayLibraryHandoverAccept(int *display)
+{ check(display == &record_left.Display, "the record's display half"); event("HANDOVER:display"); }
+
 /* Forward declaration of extracted AgxwG17OnPowerState (called by agx3_boot_gpu_off). */
 static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn);
 
@@ -1007,8 +1053,10 @@ static BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER a)
 static void AgxwG17SessionStartPrewarm(PAGXW_ADAPTER a) { (void)a; event("prewarm"); }
 /* Stop: the unified transaction's and the G14 entry's internals. */
 static BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER a) { (void)a; event("STOP:fence-dependency-abort"); return TRUE; }
-static BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER a) { (void)a; event("STOP:queue-proof"); return TRUE; }
-static uint64_t clock100;
+static uint64_t clock100, work_until, report_owed_until, report_lost;
+static BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER a)
+{ (void)a; if (clock100 < work_until) return FALSE; event("STOP:queue-proof"); return TRUE; }
+static BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER a) { (void)a; return clock100 < report_owed_until; }
 static ULONGLONG KeQueryInterruptTime(void) { return clock100; }
 #define MODEL_BOOT_INSTANT 0x01DC5A0000000000ull /* SystemTime at InterruptTime 0 */
 static void KeQuerySystemTime(LARGE_INTEGER *t) { t->QuadPart = (int64_t)(MODEL_BOOT_INSTANT + clock100); }
@@ -1023,7 +1071,8 @@ static NTSTATUS AgxwQuiesceDisplayFlip(PAGXW_ADAPTER a)
     return s;
 }
 static BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER a) { (void)a; event("prewarm-quiesce"); return TRUE; }
-static BOOLEAN AgxwCompletionCloseDeferredForPnpSleep(PAGXW_ADAPTER a) { (void)a; event("STOP:workers-drain"); return TRUE; }
+static BOOLEAN AgxwCompletionCloseDeferredForPnpSleep(PAGXW_ADAPTER a)
+{ report_lost = AgxwG17RenderFencesOutstanding(a); event("STOP:workers-drain"); return TRUE; }
 static NTSTATUS AppleDisplayLibraryStopDevice(APPLE_DISPLAY_DEVICE *d) { display_stops++; event("STOP:display-stop"); d->Started = 0; return STATUS_SUCCESS; }
 static NTSTATUS AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(APPLE_DISPLAY_DEVICE *d, ULONG t, PDXGK_DISPLAY_INFORMATION p)
 { (void)t; NTSTATUS s = AppleDisplayLibraryStopDevice(d); p->Width = 2560, p->Height = 1664, p->Pitch = 10240, p->PhysicAddress.QuadPart = 0x100000; return s; }
@@ -1234,6 +1283,7 @@ static void reset_world(void)
     pmgr_gfx_reg = pmgr_gpx_reg = 0;
     final_rx[0] = final_rx[1] = rx_low[0] = rx_low[1] = 0;
     sync_busy = sync_closed = sync_attempts = in_sync = 0;
+    plan = PLAN_NONE, record_there = record_saved = hold_refused = thermal_stuck = 0, plan_has_display = 1;
     pmgr_writes = irq_syncs = irq_hw_drains[0] = irq_hw_drains[1] = irq_cold_disarms = 0;
     thermal_stops = display_off_calls = pmc_restores = render_poll_pauses = render_resumes = 0;
     memset(&g17_plat, 0, sizeof(g17_plat));
@@ -1242,7 +1292,7 @@ static void reset_world(void)
     memset(&freed_adapter, 0, sizeof(freed_adapter));
     memset(&J813sIrq, 0, sizeof(J813sIrq));
     gfx1_halt_delay_us = 0;
-    vticks = 0, clock100 = 1000000u;
+    vticks = 0, clock100 = 1000000u, work_until = 0, report_owed_until = 0, report_lost = 0;
     J813sOwner = NULL;
     memset(&remove_record, 0, sizeof(remove_record));
     AgxwUnifiedImagePinned = 0, driver_object_refs = pdo_refs = other_refs = 0;
@@ -2009,6 +2059,159 @@ static void kept_set_power_state(const char *dir)
     save(dir, "kept_set_power_state", NULL);
 }
 
+/* ---- a driver update without a restart (FAILURE-MODES-live-update.md) --------------- */
+/* The next driver's image: its own statics, and the arms its INF wrote. The registry
+ * marker of the firmware's start stays. */
+static PAGXW_ADAPTER next_driver(void)
+{
+    AppleDisplayDirectEmbeddedDevice = NULL, AppleDisplayDirectEmbeddedClaimed = 0;
+    AgxwUnifiedImagePinned = 0, AgxwRunningPdo = NULL, J813sOwner = NULL;
+    reg_unified_arm = J813_UNIFIED_ARM_VALUE, reg_dcp_session_arm = J813_DCP_SESSION_ARM_VALUE;
+    memset(&freed_adapter, 0, sizeof(freed_adapter));
+    record_there = record_saved, record_saved = 0;
+    plan = PLAN_NONE;
+    plan_has_display = 1;
+    clear_trace();
+    return add_device();
+}
+static NTSTATUS leave(PAGXW_ADAPTER a)
+{
+    DXGKARG_COMMITVIDPN args = { 0 };
+    NTSTATUS st;
+    check(AgxwCommitVidPn(a, &args) == STATUS_SUCCESS, "the desktop was shown");
+    cpu_writes = display_stops = 0;
+    clear_trace();
+    plan = PLAN_ACCEPTED;
+    st = AgxwStopDevice(a);
+    check(AgxwRemoveDevice(a) == STATUS_SUCCESS && !freed_adapter.freed && hw_touches == 0,
+          "Remove keeps the old context and touches nothing");
+    return st;
+}
+
+static void handover_twice(const char *dir)
+{
+    PAGXW_ADAPTER a, b;
+    int i;
+    reset_world();
+    a = started_owner();
+    for (i = 0; i < 2; i++) {
+        check(leave(a) == STATUS_SUCCESS && plan == PLAN_HELD && has("HANDOVER:hold") && record_saved == 1,
+              "stopped, held, and one record left");
+        check(cpu_writes == 0 && g17_plat.boot.running && a->G17IrqArmed == 1 && !pmgr_gfx_off,
+              "the GPU firmware runs on and its interrupts stay");
+        check(display_stops == 1, "the display was stopped once");
+        b = next_driver();
+        check(b->Handover == &record_left, "the next driver finds the record");
+        check(start_device(b) == STATUS_SUCCESS && b->Started && b->DisplayStarted, "it starts");
+        check(has("gpu-adopt") && has("job-adopt") && has("HANDOVER:display") && !has("gpu-boot"),
+              "from what it was given: no second start of the firmware");
+        check(cpu_writes == 0 && hw_touches == 0 && g17_plat.boot.running, "nothing was restarted");
+        b->Handover = NULL; /* AgxwHandoverStarted */
+        a = b;
+    }
+    save(dir, "handover_twice", NULL);
+}
+
+static void handover_not_possible(const char *dir)
+{
+    static const char *names[] = { "handover_worker_stuck", "handover_hold_refused", "handover_flip_busy" };
+    unsigned i;
+    for (i = 0; i < 3; i++) {
+        PAGXW_ADAPTER a;
+        reset_world();
+        a = started_owner();
+        thermal_stuck = i == 0, hold_refused = i == 1, fail_stage = i == 2 ? 10 : 0;
+        check(leave(a) == STATUS_SUCCESS && plan == PLAN_NONE && record_saved == 0,
+              "nothing is left for the next driver");
+        if (i < 2)
+            check(cpu_writes > 0 && !has("HANDOVER:hold ") && display_stops == 1,
+                  "the driver stops the firmware as without an update");
+        else
+            check(has("HANDOVER:abandon") && a->J813UnifiedKept, "kept, as without an update");
+        fail_stage = 0, start_marker_claimed = 1;
+        a = next_driver();
+        check(start_device(a) == STATUS_PNP_REBOOT_REQUIRED && !has("gpu-boot") && !has("gpu-adopt"),
+              "the next driver asks for a restart and does not start the firmware again");
+        save(dir, names[i], NULL);
+    }
+}
+
+/* U24: a finished frame is not reported yet when the stop comes; soon, or never. Times in ms:
+ * the GPU's work ends, its report is out, the stop goes on. */
+static void handover_report_owed(const char *dir)
+{
+    static const struct { const char *name; unsigned work, report, stop; } at[] = {
+        { "handover_report_owed", 0, 40, 40 },
+        { "handover_report_never", 0, UINT32_MAX, 1000 },
+        { "handover_report_after_long_work", 2000, 2040, 2040 },
+        { "handover_report_never_at_the_limit", 9900, UINT32_MAX, 10900 } };
+    unsigned i;
+    for (i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+        int never = at[i].report == UINT32_MAX;
+        PAGXW_ADAPTER a;
+        uint64_t start, took;
+        reset_world();
+        a = started_owner();
+        start = clock100;
+        work_until = start + at[i].work * 10000u;
+        report_owed_until = never ? UINT64_MAX : start + at[i].report * 10000u;
+        hold_refused = never; /* U9: the hold has its own limit */
+        check(leave(a) == STATUS_SUCCESS, "the driver stops");
+        took = (clock100 - start) / 10000u;
+        check(took >= at[i].stop && took < at[i].stop + 20u, "it waits as long as it has to");
+        if (!never)
+            check(!report_lost && plan == PLAN_HELD && record_saved == 1,
+                  "nothing goes unreported, and the next driver gets its record");
+        else
+            check(report_lost && plan == PLAN_NONE && record_saved == 0 && cpu_writes > 0 && display_stops == 1,
+                  "then the stop goes on as without an update");
+        save(dir, at[i].name, NULL);
+    }
+}
+
+static void handover_desktop_no_display(const char *dir)
+{
+    PAGXW_ADAPTER a, b;
+    reset_world();
+    a = started_owner();
+    plan_has_display = 0;
+    check(leave(a) == STATUS_SUCCESS && plan == PLAN_HELD && has("HANDOVER:hold") && record_saved == 1,
+          "desktop stopped, held, and one GPU-only record left");
+    check(record_left.HasDisplay == 0u, "HasDisplay=0 recorded for DisplayExt/desktop Mac");
+    b = next_driver();
+    check(b->Handover == &record_left && b->Handover->HasDisplay == 0u,
+          "next driver claims GPU-only handover record");
+    check(start_device(b) == STATUS_SUCCESS && b->Started && b->DisplayStarted,
+          "desktop start succeeds from GPU-only handover");
+    check(has("gpu-adopt") && has("job-adopt") && !has("HANDOVER:display") && !has("gpu-boot"),
+          "adopts GPU without Direct DCP accept and without second GPU boot");
+    check(cpu_writes == 0 && hw_touches == 0 && g17_plat.boot.running, "nothing restarted");
+    b->Handover = NULL;
+    save(dir, "handover_desktop_no_display", NULL);
+}
+
+static void handover_start_fails(const char *dir)
+{
+    static const struct { const char *name; int stage; } at[] = {
+        { "handover_start_refused", 0 }, { "handover_gpu_fails", 4 }, { "handover_queues_fail", 5 },
+        { "handover_job_fails", 9 }, { "handover_display_fails", 6 } };
+    unsigned i;
+    for (i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+        PAGXW_ADAPTER a, b;
+        reset_world();
+        a = started_owner();
+        check(leave(a) == STATUS_SUCCESS && plan == PLAN_HELD, "held");
+        b = next_driver();
+        fail_stage = at[i].stage;
+        if (at[i].stage == 0) reg_unified_arm = 0;
+        check(!NT_SUCCESS(start_device(b)) && !has("gpu-boot"), "the start fails and starts nothing");
+        check(AgxwStopDevice(b) == STATUS_SUCCESS && AgxwRemoveDevice(b) == STATUS_SUCCESS, "it leaves");
+        check(!freed_adapter.freed && cpu_writes == 0 && hw_touches == 0 && g17_plat.boot.running,
+              "and keeps what the interrupt routines still use");
+        save(dir, at[i].name, NULL);
+    }
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -2035,6 +2238,11 @@ int main(int argc, char **argv)
     kept_present_pending_d590(argv[1]);
     kept_vsync_worker_in_flight(argv[1]);
     kept_set_power_state(argv[1]);
+    handover_twice(argv[1]);
+    handover_desktop_no_display(argv[1]);
+    handover_not_possible(argv[1]);
+    handover_report_owed(argv[1]);
+    handover_start_fails(argv[1]);
     printf("{\"result\":\"%s\",\"checks\":%u,\"failures\":%u}\n", failures ? "FAIL" : "PASS", checks,
            failures);
     return failures != 0;

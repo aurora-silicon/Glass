@@ -55,6 +55,18 @@ Cases:
 - `remove_after_success_unchanged`, `stop_stage1_busy_keeps_pin`, `a5_*`,
   `kept_*`: retained unified stop, A5 kept exits, post-remove dxgkrnl boundary,
   and `SetPowerState` on a kept context touching zero hardware.
+- `handover_*`: a driver update without a restart
+  (`drivers/AppleAgxWddm/FAILURE-MODES-live-update.md`). `handover_twice`: Stop
+  and Remove leave the GPU firmware running with its interrupts, the next
+  driver starts from the record, and the same again. `handover_worker_stuck`,
+  `handover_hold_refused`, `handover_flip_busy`: no record, the firmware is
+  stopped as without an update, and the next driver asks for a restart.
+  `handover_report_*`: finished work that is not reported to Windows yet is
+  waited for, 1 s at most, also after work that took long.
+  `handover_start_refused` and `handover_*_fail(s)`: the next driver cannot
+  start; it keeps what the interrupt routines still use. The record itself, the
+  sessions and the job have their own tests in `common/display` and
+  `drivers/AppleAgxWddm/tests`; here they are modelled.
 
 Results are not kept in the tree; the receipt (`result.json` sha256) goes in
 the note that cites the run.

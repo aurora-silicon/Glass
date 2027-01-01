@@ -11,6 +11,7 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "AppleAgxWddmHandover.h"
 #include "agxw_scheduler_notification.h"
 #include "agxw_tdr_policy.h"
 #if APPLE_DISPLAY_DIRECT_SESSION
@@ -1000,6 +1001,8 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     AgxwInitializeContext0(adapter);
     AgxwInitializeFirmwareHandoff(adapter);
     AgxwInitializeHardwareBackend(adapter);
+    /* Before the interrupts are connected, which is before StartDevice. */
+    AgxwHandoverClaim(adapter);
 
     /* Identity is fixed at compile time for this target; the measured values
      * replace the pinned ones once the identity registers have been read in
@@ -1700,7 +1703,9 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
              lift == AGXW_UNIFIED_FIRST_DRAW_LIFT) ? TRUE : FALSE;
         AgxwUnifiedRecordFirstDrawState(adapter);
     }
-    if (AgxwClaimStartDeviceMarker()) {
+    /* The marker forbids a second start of the firmware in one boot. Taking
+     * over from the last driver starts nothing. */
+    if (AgxwClaimStartDeviceMarker() && adapter->Handover == NULL) {
         (VOID)InterlockedIncrement(&AgxwLiveRestartRefusedCount);
         AgxwUnifiedStartFailedAfterArm(adapter, Unified);
         return STATUS_PNP_REBOOT_REQUIRED;
@@ -1808,7 +1813,8 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         }
 #endif
     }
-    status = AgxwG17BootSession(adapter, DxgkInterface);
+    status = adapter->Handover != NULL ? AgxwG17SessionAdopt(adapter, &adapter->Handover->Gpu)
+                                       : AgxwG17BootSession(adapter, DxgkInterface);
     if (!NT_SUCCESS(status)) {
         AgxwLifecycleRecordStartFailure(adapter, status);
         AgxwUnifiedStartFailedAfterArm(adapter, Unified);
@@ -1826,6 +1832,8 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     /* The dxgkrnl-facing half: VM/context backends, 42-bit root geometry,
      * allocation transaction pool, DDI journal. Nothing is rolled back. */
     status = AgxwG17RenderInitialize(adapter);
+    if (NT_SUCCESS(status) && adapter->Handover != NULL)
+        status = AgxwG17RenderHandoverAdopt(adapter, &adapter->Handover->Gpu);
     if (!NT_SUCCESS(status)) {
         AgxwLifecycleRecordStartFailure(adapter, status);
         AgxwUnifiedStartFailedAfterArm(adapter, Unified);
@@ -1868,6 +1876,8 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
          * grows A458 swap_submit from 0xff4 to 0x1144 bytes). */
         AppleDisplayDirectSetFirmwareProtoOverride(
             AgxwG17GetDetectedDcpProtoOverride(adapter));
+        if (adapter->Handover != NULL && adapter->Handover->HasDisplay != 0u)
+            AppleDisplayLibraryHandoverAccept(&adapter->Handover->Display);
 #endif
         /* Use the admitted embedded inventory. The independent DCP platform
          * consumes its own one-shot session arm; no G14 resource or IRQ path. */
@@ -1918,6 +1928,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      * handoff to runtime ISR->DPC->worker wakeups, draining any messages queued
      * during boot. */
     (VOID)InterlockedExchange(&adapter->G17IrqInBoot, 0);
+    (VOID)InterlockedExchange(&adapter->G17HandoverHold, 0);
 #if APPLE_DISPLAY_DIRECT_SESSION
     if (Unified && AgxwHasDcpInterrupt(adapter))
         AppleDisplayDirectIrqEnterRuntime();
@@ -1992,6 +2003,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         if (unified) return AgxwG17BackendStart(adapter, DxgkStartInfo, DxgkInterface,
             NumberOfVideoPresentSources, NumberOfChildren, TRUE);
     }
+    /* U16: only the start above can go on from another driver's hardware. */
+    if (adapter->Handover != NULL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     /* J813 G17 boot probe: entirely its own path, with its own one-shot arm
      * and once-per-boot marker, before any lifecycle or dxgkrnl state is
      * committed. It always fails the start (no adapter is published). */
@@ -2735,6 +2749,8 @@ static NTSTATUS AgxwRollbackPrePhysicalStop(
                 &Adapter->Lifecycle, (int32_t)FailureStatus);
             ExReleasePushLockExclusive(&Adapter->DeviceLock);
             KeLeaveCriticalRegion();
+            /* A flip or completion that came while Stopping was set woke nobody. */
+            AgxwQueueDisplayFlipWorker(Adapter);
             return FailureStatus;
         }
         Adapter->Stopping = TRUE;
@@ -3019,6 +3035,8 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
     return STATUS_SUCCESS;
 }
 
+#define AGXW_STOP_REPORT_100NS 10000000ull /* 1 s */
+
 /* Unified J813 owns a one-boot retained firmware epoch. This transaction has
  * no G14 sleep/finalize path and never frees firmware-visible memory. */
 static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
@@ -3027,6 +3045,7 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
     NTSTATUS status = STATUS_DEVICE_BUSY;
     int lifecycleResult;
     struct agxw_kmd_wait wait;
+    ULONGLONG reportStart = 0;
     if (!AgxwIsUnifiedOwner(Adapter) || Adapter->G17Session == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
         (ReleasePost && (DisplayInfo == NULL || TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID)))
@@ -3051,6 +3070,16 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
             KeEnterCriticalRegion();
             ExAcquirePushLockExclusive(&Adapter->DeviceLock);
             ready = AgxwG17RenderCpuAccessReadyLocked(Adapter);
+            /* U24: the thread that reports finished work ends in stage 2. Its
+             * second starts when the work is done and is not part of the 10 s. */
+            if (ready && AgxwG17RenderFencesOutstanding(Adapter)) {
+                ULONGLONG now = KeQueryInterruptTime();
+                if (reportStart == 0) {
+                    reportStart = now;
+                    wait.deadline_100ns += AGXW_STOP_REPORT_100NS;
+                }
+                ready = now - reportStart >= AGXW_STOP_REPORT_100NS;
+            }
             if (ready) {
                 lifecycleResult = agxw_lifecycle_begin_stop(&Adapter->Lifecycle);
                 ready = lifecycleResult == AGXW_LIFECYCLE_OK;
@@ -3095,7 +3124,8 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
     }
     if (Adapter->J813UnifiedStopStage == 2u) {
         AgxwG17SocSleepStop(Adapter);
-        (VOID)AgxwG17RenderStopThermal(Adapter);
+        if (!AgxwG17RenderStopThermal(Adapter))
+            AgxwHandoverAbandon(Adapter); /* U23: a worker may still use the session */
         if (!AgxwG17SessionPrewarmQuiesce(Adapter) ||
             !AgxwCompletionCloseDeferredForPnpSleep(Adapter)) {
             status = STATUS_DEVICE_BUSY; goto Failed;
@@ -3103,7 +3133,8 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
         Adapter->J813UnifiedStopStage = 3u;
     }
     if (Adapter->J813UnifiedStopStage == 3u) {
-        if (!NT_SUCCESS(AgxwG17SessionStopRetained(Adapter))) {
+        if (!AgxwHandoverHold(Adapter) &&
+            !NT_SUCCESS(AgxwG17SessionStopRetained(Adapter))) {
             status = STATUS_DEVICE_BUSY; goto Failed;
         }
         Adapter->J813UnifiedStopStage = 4u;
@@ -3133,6 +3164,7 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
     if (!NT_SUCCESS(status)) goto Failed;
     goto Done;
 Failed:
+    AgxwHandoverAbandon(Adapter);
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
     (VOID)agxw_lifecycle_stop_fail_closed(&Adapter->Lifecycle, (int32_t)status);
@@ -3149,10 +3181,11 @@ Done:
 /* M1 (rulings 4, 5): keep everything when the unified arm was consumed and
  * the adapter has shown nothing yet (no commit, no accepted present): a
  * failed start (epoch 0) or dxgkrnl failing the adapter after our successful
- * start (FAILURE-MODEL A5). Once kept, always kept (ruling 7). */
+ * start (FAILURE-MODEL A5). Once kept, always kept (ruling 7). Also a context
+ * that was given the last driver's hardware and did not start with it. */
 static BOOLEAN AgxwUnifiedKeepContext(const AGXW_ADAPTER *Adapter)
 {
-    return Adapter->J813UnifiedKept ||
+    return Adapter->J813UnifiedKept || Adapter->Handover != NULL ||
            (Adapter->J813UnifiedArmConsumed && !Adapter->J813UnifiedShown);
 }
 
@@ -3247,8 +3280,9 @@ static VOID AgxwUnifiedKeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN Wai
     }
 }
 
-/* The PDO of the adapter that runs, for AgxwPnpDispatch. */
+/* The adapter that runs and its PDO, for AgxwPnpDispatch. */
 static PDEVICE_OBJECT volatile AgxwRunningPdo;
+static PAGXW_ADAPTER volatile AgxwRunningAdapter;
 
 static VOID AgxwForgetRunningPdo(PAGXW_ADAPTER Adapter)
 {
@@ -3393,6 +3427,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
      * kept context gets the same software-only cancel. */
     if (AgxwIsUnifiedOwner(adapter) && adapter->G17Session != NULL) {
         AgxwUnifiedKeepAndCancelCallbacks(adapter, TRUE);
+        AgxwHandoverSave(adapter);
         return STATUS_SUCCESS;
     }
     {
@@ -3538,7 +3573,8 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     /* 0.45.0.0 Pillar 1: J813 G17 hardware GPU completion IRQ (AIC 1126 GFX /
      * AIC 1130 GFX1 -> GSIV 998/999). Never falls through to G14 MailboxRing
      * or G14 DCP IRQ forwarding (J813 DCP is polled). */
-    if (adapter->J813UnifiedResourcesReady || AgxwUsesAgx3Backend(adapter)) {
+    if (adapter->J813UnifiedResourcesReady || AgxwUsesAgx3Backend(adapter) ||
+        adapter->Handover != NULL) {
         claimed = AgxwG17InterruptRoutine(adapter, MessageNumber);
         if (claimed) {
             (VOID)InterlockedIncrement(&adapter->IsrClaims);
@@ -6160,10 +6196,11 @@ static VOID AgxwDriverEntryBreadcrumb(
 PDRIVER_OBJECT AgxwDriverObject = NULL;
 
 /* The firmware of a started adapter cannot be started a second time in this
- * boot (AgxwClaimStartDeviceMarker). A new driver package therefore must not
- * take the running device away: refusing the PnP manager's question keeps
- * this driver running, and Windows reports that a restart is needed
- * (FAILURE-MODES-live-install.md). */
+ * boot (AgxwClaimStartDeviceMarker). A new driver package therefore takes the
+ * running device only if it can go on where this driver stops
+ * (AgxwHandoverQuery, FAILURE-MODES-live-update.md). Otherwise, refusing the PnP
+ * manager's question keeps this driver running, and Windows reports that a
+ * restart is needed (FAILURE-MODES-live-install.md). */
 /* Declared in ntifs.h, which cannot be included beside ntddk.h. */
 NTKERNELAPI PDEVICE_OBJECT IoGetDeviceAttachmentBaseRef(
     _In_ PDEVICE_OBJECT DeviceObject);
@@ -6176,15 +6213,22 @@ static NTSTATUS AgxwStartDeviceDdi(const PVOID MiniportDeviceContext,
                                    PULONG NumberOfVideoPresentSources,
                                    PULONG NumberOfChildren)
 {
-    NTSTATUS status = AgxwStartDevice(MiniportDeviceContext, DxgkStartInfo,
-                                      DxgkInterface,
-                                      NumberOfVideoPresentSources,
-                                      NumberOfChildren);
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
+    NTSTATUS status = STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    if (NT_SUCCESS(status))
+    if (adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (AgxwHandoverUsable(adapter))
+        status = AgxwStartDevice(MiniportDeviceContext, DxgkStartInfo,
+                                 DxgkInterface, NumberOfVideoPresentSources,
+                                 NumberOfChildren);
+    status = AgxwHandoverStarted(adapter, status);
+    if (NT_SUCCESS(status)) {
         (VOID)InterlockedExchangePointer(
-            (PVOID volatile *)&AgxwRunningPdo,
-            ((PAGXW_ADAPTER)MiniportDeviceContext)->PhysicalDeviceObject);
+            (PVOID volatile *)&AgxwRunningAdapter, adapter);
+        (VOID)InterlockedExchangePointer(
+            (PVOID volatile *)&AgxwRunningPdo, adapter->PhysicalDeviceObject);
+    }
     return status;
 }
 
@@ -6195,7 +6239,9 @@ static NTSTATUS AgxwPnpDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     PDEVICE_OBJECT base;
     PVOID running;
 
-    if (minor != IRP_MN_QUERY_REMOVE_DEVICE && minor != IRP_MN_QUERY_STOP_DEVICE)
+    if (minor != IRP_MN_QUERY_REMOVE_DEVICE &&
+        minor != IRP_MN_CANCEL_REMOVE_DEVICE &&
+        minor != IRP_MN_QUERY_STOP_DEVICE)
         return AgxwDxgkPnpDispatch(DeviceObject, Irp);
     running = InterlockedCompareExchangePointer(
         (PVOID volatile *)&AgxwRunningPdo, NULL, NULL);
@@ -6207,6 +6253,18 @@ static NTSTATUS AgxwPnpDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     ObDereferenceObject(base);
     if (base != running)
         return AgxwDxgkPnpDispatch(DeviceObject, Irp);
+    if (minor == IRP_MN_CANCEL_REMOVE_DEVICE) {
+        AgxwHandoverCancel();
+        return AgxwDxgkPnpDispatch(DeviceObject, Irp);
+    }
+    /* The PnP manager sends nothing that removes the device meanwhile. */
+    if (minor == IRP_MN_QUERY_REMOVE_DEVICE) {
+        PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)InterlockedCompareExchangePointer(
+            (PVOID volatile *)&AgxwRunningAdapter, NULL, NULL);
+
+        if (adapter != NULL && AgxwHandoverQuery(adapter))
+            return AgxwDxgkPnpDispatch(DeviceObject, Irp);
+    }
     Irp->IoStatus.Status = STATUS_DEVICE_BUSY;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return STATUS_DEVICE_BUSY;
@@ -6246,6 +6304,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      */
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     AgxwDriverEntryBreadcrumb(RegistryPath, 2u, STATUS_SUCCESS);
+    AgxwHandoverDriverEntry(DriverObject, RegistryPath);
 
     /* Image base and size of this load (KASLR differs per boot), flushed:
      * the hypervisor reports a crash's exception address with no module

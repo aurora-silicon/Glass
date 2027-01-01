@@ -3412,6 +3412,13 @@ static VOID AppleDisplayDirectFillDmmSignalInfo(
  * limit, kept for the boot (item 65). NULL: gate 7's single buffer. */
 #define APPLE_DISPLAY_DIRECT_DART_PAGE 0x4000u
 static PUCHAR AppleDisplayDirectBackVa;
+/* The back buffer the display DART maps, flips or not. It outlives a driver
+ * update, and the next driver takes the same one: its mapping is a whole
+ * window of a small table. */
+static struct {
+    PUCHAR Va;
+    uint64_t Physical, Length;
+} AppleDisplayDirectBackMapped;
 
 /* Gate 7 and 8 attach (items 37, 61, 69, 70). Gate 8 first allocates the
  * back buffer, so both buffers are mapped before the DCP scans either. */
@@ -3419,7 +3426,7 @@ static VOID AppleDisplayDirectAttach(_In_ PAPPLE_DISPLAY_DEVICE Device)
 {
     PHYSICAL_ADDRESS Lowest, Highest, Boundary, Physical, Aligned;
     SIZE_T Length, Skip;
-    PUCHAR Raw = NULL;
+    PUCHAR Raw = NULL, Back = NULL;
     BOOLEAN Flips = FALSE, Mapped = FALSE;
 
     if (!AppleDisplayDirectOwnerActive())
@@ -3432,9 +3439,16 @@ static VOID AppleDisplayDirectAttach(_In_ PAPPLE_DISPLAY_DEVICE Device)
         Lowest.QuadPart = 0;
         Highest.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
         Boundary.QuadPart = 0;
-        Raw = MmAllocateContiguousMemorySpecifyCache(
-            Length + APPLE_DISPLAY_DIRECT_DART_PAGE - 1u, Lowest, Highest,
-            Boundary, MmWriteCombined);
+        Aligned.QuadPart = 0;
+        if (AppleDisplayDirectBackMapped.Va != NULL &&
+            AppleDisplayDirectBackMapped.Length == Length) {
+            Back = AppleDisplayDirectBackMapped.Va;
+            Aligned.QuadPart = (LONGLONG)AppleDisplayDirectBackMapped.Physical;
+        } else {
+            Raw = MmAllocateContiguousMemorySpecifyCache(
+                Length + APPLE_DISPLAY_DIRECT_DART_PAGE - 1u, Lowest, Highest,
+                Boundary, MmWriteCombined);
+        }
         if (Raw != NULL) {
             Physical = MmGetPhysicalAddress(Raw);
             Skip = (SIZE_T)((APPLE_DISPLAY_DIRECT_DART_PAGE -
@@ -3442,15 +3456,24 @@ static VOID AppleDisplayDirectAttach(_In_ PAPPLE_DISPLAY_DEVICE Device)
                               (APPLE_DISPLAY_DIRECT_DART_PAGE - 1u))) &
                             (APPLE_DISPLAY_DIRECT_DART_PAGE - 1u));
             Aligned.QuadPart = Physical.QuadPart + (LONGLONG)Skip;
+            Back = Raw + Skip;
+        }
+        if (Back != NULL) {
             (VOID)AppleDisplayDirectOwnerAttachSurfaces(
                 Device->PostDisplayInfo.PhysicAddress, Aligned,
                 (ULONG64)Length, Device->PostDisplayInfo.Width,
                 Device->PostDisplayInfo.Height, Device->PostDisplayInfo.Pitch,
                 &Flips, &Mapped);
             if (Flips)
-                AppleDisplayDirectBackVa = Raw + Skip; /* item 65: for the boot */
-            else if (!Mapped)
+                AppleDisplayDirectBackVa = Back; /* item 65: for the boot */
+            if (Mapped) {
+                AppleDisplayDirectBackMapped.Va = Back;
+                AppleDisplayDirectBackMapped.Physical =
+                    (uint64_t)Aligned.QuadPart;
+                AppleDisplayDirectBackMapped.Length = Length;
+            } else if (!Flips && Raw != NULL) {
                 MmFreeContiguousMemory(Raw); /* the DART never saw it */
+            }
             return;
         }
         DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
@@ -6251,6 +6274,37 @@ NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(
 {
     return AppleDisplayBeginScanoutQuiesce(Device);
 }
+
+#if APPLE_DISPLAY_DIRECT_SESSION
+NTSTATUS AppleDisplayLibraryHandoverRelease(
+    _Out_ PAPPLE_DISPLAY_DIRECT_HANDOVER Out)
+{
+    NTSTATUS Status = AppleDisplayDirectOwnerRelease(Out);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Out->Owner.kept[1].length != 0u) {
+        if (AppleDisplayDirectBackMapped.Physical !=
+                Out->Owner.kept[1].physical ||
+            AppleDisplayDirectBackMapped.Length != Out->Owner.kept[1].length)
+            RtlZeroMemory(&Out->Owner.kept[1], sizeof(Out->Owner.kept[1]));
+        else
+            Out->BackVa = AppleDisplayDirectBackMapped.Va;
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID AppleDisplayLibraryHandoverAccept(
+    _In_ const APPLE_DISPLAY_DIRECT_HANDOVER *In)
+{
+    if (In->BackVa != NULL) {
+        AppleDisplayDirectBackMapped.Va = In->BackVa;
+        AppleDisplayDirectBackMapped.Physical = In->Owner.kept[1].physical;
+        AppleDisplayDirectBackMapped.Length = In->Owner.kept[1].length;
+    }
+    AppleDisplayDirectPlatformAccept(In);
+}
+#endif
 
 NTSTATUS AppleDisplayLibrarySetDirectResourceInventory(
     PAPPLE_DISPLAY_DEVICE Device, const struct asi_direct_range *Memory, SIZE_T Count)

@@ -5,6 +5,7 @@
 #include <ntddk.h>
 
 #include "AppleDisplayDirectCore.h"
+#include "AppleDisplayDirectSessionCore.h"
 #include "AppleDisplayGpuInterface.h"
 #include "AppleDisplayModeCore.h"
 
@@ -234,6 +235,75 @@ NTSTATUS AppleDisplayDirectIrqPreparePhys(
     _In_opt_ PVOID SyncContext);
 VOID AppleDisplayDirectIrqEnterRuntime(VOID);
 VOID AppleDisplayDirectIrqSilence(VOID);
+
+/*
+ * A driver update without a restart (drivers/AppleAgxWddm/
+ * FAILURE-MODES-live-update.md). The DCP keeps running and talking while no
+ * driver is there, so the messages the leaving driver's ISR reads travel with
+ * the hand-over in a Carry, which outlives both images.
+ */
+#define APPLE_DISPLAY_DIRECT_CARRY_MESSAGES 120u
+typedef struct _APPLE_DISPLAY_DIRECT_CARRY {
+    volatile LONG Count;
+    volatile LONG Lost; /* messages that did not fit: no hand-over then */
+    struct {
+        uint64_t Low, High, RxTimeUs;
+    } Message[APPLE_DISPLAY_DIRECT_CARRY_MESSAGES];
+} APPLE_DISPLAY_DIRECT_CARRY, *PAPPLE_DISPLAY_DIRECT_CARRY;
+
+/* TRUE before a stop that will be handed over: silence requests are ignored.
+ * FALSE when the hand-over is off after all: silences at once. */
+VOID AppleDisplayDirectIrqKeep(_In_ BOOLEAN Keep);
+/* The next driver, before its device's interrupts are connected: the carried
+ * messages first in the ring, then the mailbox. The later IrqPrepare only adds
+ * the caller's synchronization. PASSIVE_LEVEL. */
+NTSTATUS AppleDisplayDirectIrqAdopt(
+    _In_ uint64_t MailboxPhys, _In_ SIZE_T MailboxLen, _In_ BOOLEAN PostOffice,
+    _In_ const APPLE_DISPLAY_DIRECT_CARRY *Carry);
+
+/* The panel owner as one driver leaves it to the next. Everything it points
+ * to is pool or contiguous memory that no driver frees. */
+typedef struct _APPLE_DISPLAY_DIRECT_HANDOVER {
+    ULONG BoardId;     /* enum of asi_dcp_board_config.board_id */
+    ULONG Arm;
+    ULONG S2rEnabled;  /* the session was started to be powered off */
+    ULONG PostOffice;
+    uint64_t MailboxPhys; /* 0: the mailbox is polled, no interrupt */
+    uint64_t MailboxLength;
+    uint64_t Roots[ASI_DIRECT_STREAM_COUNT]; /* physical */
+    struct asi_direct_session *Session;
+    struct asi_direct_probe_result *Probe;
+    PAPPLE_DISPLAY_DIRECT_CARRY Carry;
+    struct asi_direct_owner_state Owner;
+    uint64_t AllocatedBytes;
+    ULONG Allocations, Tables;
+    PVOID CursorRaw; /* NULL: no hardware cursor */
+    PVOID CursorShadow;
+    uint64_t CursorOffset;
+    uint64_t CursorIova;
+    PVOID BackVa;    /* Owner.kept[1]'s CPU address; AppleDisplay.c's */
+} APPLE_DISPLAY_DIRECT_HANDOVER, *PAPPLE_DISPLAY_DIRECT_HANDOVER;
+
+/* Before that stop: nothing is wrong with the running owner that would refuse
+ * the release after it. PASSIVE_LEVEL. */
+BOOLEAN AppleDisplayDirectOwnerHandoverReady(VOID);
+/* The structures Session and Probe point to, for the version check. */
+VOID AppleDisplayDirectHandoverSizes(_Out_ uint32_t *Session,
+                                     _Out_ uint32_t *Probe);
+/* After the adoption: what only the hand-over itself needed. */
+VOID AppleDisplayDirectHandoverFree(
+    _Inout_ PAPPLE_DISPLAY_DIRECT_HANDOVER In);
+
+/* After a successful stop under AppleDisplayDirectIrqKeep(TRUE). On success the
+ * session is Out's and this driver has no owner any more; on failure nothing
+ * is handed over and the mailbox is silenced as after any other stop. */
+NTSTATUS AppleDisplayDirectOwnerRelease(
+    _Out_ PAPPLE_DISPLAY_DIRECT_HANDOVER Out);
+/* In place of AppleDisplayDirectOwnerStartEx. Sends the DCP nothing. */
+NTSTATUS AppleDisplayDirectOwnerAdopt(
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject,
+    _In_ const struct asi_dcp_board_config *Board,
+    _In_ const APPLE_DISPLAY_DIRECT_HANDOVER *In);
 BOOLEAN AppleDisplayDirectIrqActive(VOID);
 /* Callable at DIRQL from AgxwG17InterruptRoutine. Always drains I2A when
  * armed (or discards in silence state) so level-high AIC 779 can never storm. */

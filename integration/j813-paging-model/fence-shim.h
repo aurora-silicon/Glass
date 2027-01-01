@@ -447,5 +447,11 @@ NTSTATUS AgxwVideoNodeSubmitVirtual(PAGXW_ADAPTER Adapter, CONST DXGKARG_SUBMITC
 UINT AgxwVideoNodeQueryCurrentFence(PAGXW_ADAPTER Adapter, UINT NodeOrdinal);
 NTSTATUS AgxwG17RenderBindsDroppedLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context, uint32_t VmId,
                                          UINT SubmissionFenceId);
+uint32_t agxw_boot_has_active_fans(int32_t smc_max_fan_rpm, int32_t smc_fan_rpm);
+int64_t agxw_boot_thermal_cool_delay_100ns(int32_t thermal_level, int32_t die_deci_c,
+                                           int32_t actual_pstate,
+                                           uint32_t thermal_pstate_cap_x100,
+                                           uint32_t is_m5_regionc_dvfs,
+                                           uint32_t active_fans);
 
 #endif
