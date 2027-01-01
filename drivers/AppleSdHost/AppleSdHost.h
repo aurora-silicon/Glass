@@ -25,12 +25,13 @@
 
 /* Explicit legacy J414s/T8110 dart-apcie1 physical base, used ONLY when
  * NtasiSdHostDartMode == 3 (explicit legacy fallback for J414s boots without
- * live Aura EL2 ADT). Default mode (0) discovers the SDXC DART physical base
- * from live ADT via AppleAdtQuerySdxcDart() and fails closed to PIO if no
- * verified dart,t8110 SDXC DART is present (Glass#272). */
+ * live Aura EL2 ADT). Default mode (0) discovers the SDXC DART physical base,
+ * generation (dart,t6000 or dart,t8110), and SID from live ADT and fails
+ * closed to PIO on unsupported/Gen3 DARTs (Glass#272 / P1-3). */
 #define APPLE_SDHOST_DART_LEGACY_J414S_BASE UINT64_C(0x0000000595000000)
-#define APPLE_SDHOST_DART_REGISTER_LENGTH 0x4000u
-#define APPLE_SDHOST_DART_SID 1u
+#define APPLE_SDHOST_DART_REGISTER_LENGTH   APPLE_DART_MIN_APERTURE_SIZE
+#define APPLE_SDHOST_DART_MAX_LENGTH        0x100000u
+#define APPLE_SDHOST_DART_LEGACY_SID        1u
 
 #define APPLE_SDHOST_DART_SOURCE_NONE 0u
 #define APPLE_SDHOST_DART_SOURCE_LIVE_ADT 1u
@@ -69,14 +70,6 @@
  * and the margin live in AppleSdHostCore.h, where the host tests exercise
  * them; see ntasi_sdhost_request_deadline.
  */
-
-/* A periodic KTIMER is quantized to the Windows clock tick on this target
- * (~15.6 ms), which caps 512-byte PIO at roughly 32 KiB/s.  Every request gets
- * an immediate DPC instead.  That DPC waits only long enough to cover the
- * controller's normal command/data latency; the periodic timer remains the
- * recovery path for genuinely slow operations. */
-#define APPLE_SDHOST_FAST_POLL_US 5u
-#define APPLE_SDHOST_FAST_POLL_COUNT 200u
 
 /* A periodic KTIMER is quantized to the Windows clock tick on this target
  * (~15.6 ms), which caps 512-byte PIO at roughly 32 KiB/s.  Every request gets
@@ -192,7 +185,11 @@ typedef struct _APPLE_SDHOST_SLOT {
     LONG DartProbeStatus;
     struct ntasi_sd_dart_snapshot DartSnapshot;
     ULONGLONG DartPhysicalBase;
+    ULONG DartRegisterLength;
     ULONG DartDiscoverySource;
+    enum apple_dart_gen DartGen;
+    ULONG DartSid;
+    ULONG DartSidSource;
     BOOLEAN DartIsT8110;
 
     /* Full bypass for the GL9755's own dart-apcie stream.  Until this

@@ -23,30 +23,42 @@ static const struct dp_admac_mmio_ops g_DpMmioOps = {
     DpMmioWrite32
 };
 
-/* ---- Shared 16 KiB aligned non-cached contiguous DMA allocator ---- */
+/* ---- Shared aligned non-cached contiguous DMA allocator ---- */
 
-PVOID DpAllocAligned16K(ULONG Bytes, PVOID *RawOut, PHYSICAL_ADDRESS *PaOut)
+PVOID DpAllocAligned(ULONG Bytes, ULONG AlignBytes, UINT64 MaxPa,
+                     PVOID *RawOut, PHYSICAL_ADDRESS *PaOut)
 {
     PHYSICAL_ADDRESS LowAddr, HighAddr, Boundary, RawPa;
     PVOID Raw;
     ULONG_PTR Misalign, Offset;
 
+    if (Bytes == 0u || AlignBytes == 0u || (AlignBytes & (AlignBytes - 1u)) != 0u ||
+        RawOut == NULL || PaOut == NULL) {
+        return NULL;
+    }
+
     LowAddr.QuadPart = 0;
-    HighAddr.QuadPart = DP_AUDIO_DART_MAX_PA;
+    HighAddr.QuadPart = (LONGLONG)((MaxPa != 0ULL) ? MaxPa : (UINT64)DP_AUDIO_DART_MAX_PA);
     Boundary.QuadPart = 0;
 
     Raw = MmAllocateContiguousMemorySpecifyCache(
-        Bytes + DP_AUDIO_DART_PAGE_SIZE, LowAddr, HighAddr, Boundary, MmNonCached);
+        (SIZE_T)Bytes + (SIZE_T)AlignBytes, LowAddr, HighAddr, Boundary, MmNonCached);
     if (Raw == NULL)
         return NULL;
 
     RawPa = MmGetPhysicalAddress(Raw);
-    Misalign = (ULONG_PTR)((UINT64)RawPa.QuadPart & (DP_AUDIO_DART_PAGE_SIZE - 1u));
-    Offset = (Misalign == 0u) ? 0u : (DP_AUDIO_DART_PAGE_SIZE - Misalign);
+    Misalign = (ULONG_PTR)((UINT64)RawPa.QuadPart & ((UINT64)AlignBytes - 1ULL));
+    Offset = (Misalign == 0u) ? 0u : ((ULONG_PTR)AlignBytes - Misalign);
 
     *RawOut = Raw;
     PaOut->QuadPart = RawPa.QuadPart + (LONGLONG)Offset;
     return (PUCHAR)Raw + Offset;
+}
+
+PVOID DpAllocAligned16K(ULONG Bytes, PVOID *RawOut, PHYSICAL_ADDRESS *PaOut)
+{
+    return DpAllocAligned(Bytes, DP_AUDIO_DART_PAGE_SIZE, (UINT64)DP_AUDIO_DART_MAX_PA,
+                          RawOut, PaOut);
 }
 
 /* ---- T8110 isoc-dart SID 30 mapper (ADMAC backend) ---- */
@@ -261,7 +273,18 @@ NTSTATUS DpAudioPortConfigureRing(PDP_AUDIO_PORT Port, ULONG PeriodBytes)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     IsAdmac = (Port->Device->Backend == DP_AUDIO_BACKEND_ADMAC);
-    Port->Ring.RingVa = DpAllocAligned16K(TotalBytes, &Port->Ring.RingRawVa, &Port->Ring.RingPa);
+    {
+        UINT64 MaxPa = (UINT64)DP_AUDIO_DART_MAX_PA;
+        if (!IsAdmac && Port->Device->Sio.Dart.initialized &&
+            Port->Device->Sio.Dart.hw.pa_width >= 32u &&
+            Port->Device->Sio.Dart.hw.pa_width < 64u) {
+            MaxPa = (UINT64_C(1) << Port->Device->Sio.Dart.hw.pa_width) - UINT64_C(1);
+        } else if (!IsAdmac && Port->Device->Sio.DartAdt.gen == APPLE_DART_GEN_T8020) {
+            MaxPa = (UINT64_C(1) << 36) - UINT64_C(1);
+        }
+        Port->Ring.RingVa = DpAllocAligned(TotalBytes, DP_AUDIO_DART_PAGE_SIZE, MaxPa,
+                                           &Port->Ring.RingRawVa, &Port->Ring.RingPa);
+    }
     if (IsAdmac) {
         Port->Ring.L1Va = DpAllocAligned16K(DP_AUDIO_DART_PAGE_SIZE, &Port->Ring.L1RawVa, &Port->Ring.L1Pa);
         Port->Ring.L2Va = DpAllocAligned16K(DP_AUDIO_DART_PAGE_SIZE, &Port->Ring.L2RawVa, &Port->Ring.L2Pa);

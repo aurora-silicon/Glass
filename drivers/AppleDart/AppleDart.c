@@ -51,6 +51,13 @@
 #include "AppleDartAdtDiscovery.h"
 #include "../../common/adt/AppleAdtWin.h"
 
+/*
+ * Pull in common/dart/AppleDartCommon.c directly in AppleDart.c so both
+ * tools/internal/driver/build-apple-dart-macos.sh and AppleDart.vcxproj link
+ * the shared multi-gen DART core without duplicating register logic.
+ */
+#include "../../common/dart/AppleDartCommon.c"
+
 #include <acpiioct.h>
 #if defined(_M_ARM64) || defined(__aarch64__)
 #include <intrin.h>
@@ -271,6 +278,7 @@ AppleDartRead32(
         (PAPPLE_DART_DEVICE_CONTEXT)Context;
 
     if (context == NULL || Value == NULL || context->Dart.Base == NULL ||
+        (Offset & 3u) != 0u || context->Dart.Length < sizeof(ULONG) ||
         Offset > context->Dart.Length - sizeof(ULONG))
         return -1;
     *Value = READ_REGISTER_ULONG((PULONG)(context->Dart.Base + Offset));
@@ -288,6 +296,7 @@ AppleDartWrite32(
         (PAPPLE_DART_DEVICE_CONTEXT)Context;
 
     if (context == NULL || context->Dart.Base == NULL ||
+        (Offset & 3u) != 0u || context->Dart.Length < sizeof(ULONG) ||
         Offset > context->Dart.Length - sizeof(ULONG))
         return -1;
     WRITE_REGISTER_ULONG((PULONG)(context->Dart.Base + Offset), Value);
@@ -319,6 +328,112 @@ AppleDartResumeT8110WriteIsPermitted(
     if (Offset == NTASI_DART_T8110_STREAM_ENABLE_OFFSET)
         return Value == NTASI_DART_T8110_STREAM_SID1_MASK;
     return 0;
+}
+
+static int
+AppleDartResumeT8110V2WriteIsPermitted(
+    uint32_t Offset,
+    uint32_t Value
+    )
+{
+    if (Offset == NTASI_DART_T8110_TLB_COMMAND_OFFSET)
+        return Value == (NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1 |
+                         NTASI_DART_T8110_TLB_COMMAND_V2);
+    if (Offset == NTASI_DART_T8110_TTBR_SID1_OFFSET)
+        return (Value & ~NTASI_DART_T8110_TTBR_ADDRESS_MASK) == NTASI_DART_T8110_TTBR_VALID;
+    if (Offset == NTASI_DART_T8110_TCR_SID1_OFFSET)
+        return Value == NTASI_DART_T8110_TCR_TRANSLATE_ENABLE;
+    if (Offset == NTASI_DART_T8110_STREAM_ENABLE_OFFSET)
+        return Value == NTASI_DART_T8110_STREAM_SID1_MASK;
+    return 0;
+}
+
+static int
+AppleDartResumeT8020WriteIsPermitted(
+    uint32_t Offset,
+    uint32_t Value
+    )
+{
+    if (Offset == NTASI_DART_T8020_TTBR_SID1_OFFSET)
+        return (Value & NTASI_DART_T8020_TTBR_VALID) != 0u;
+    if (Offset == NTASI_DART_T8020_TCR_SID1_OFFSET)
+        return Value == NTASI_DART_T8020_TCR_TRANSLATE_ENABLE;
+    if (Offset == NTASI_DART_T8020_ENABLED_STREAMS_OFFSET)
+        return (Value & (1u << NTASI_DART_WIRELESS_SID)) != 0u;
+    if (Offset == NTASI_DART_T8020_STREAM_SELECT_OFFSET)
+        return Value == (1u << NTASI_DART_WIRELESS_SID);
+    if (Offset == NTASI_DART_T8020_STREAM_COMMAND_OFFSET)
+        return Value == NTASI_DART_T8020_STREAM_COMMAND_INVALIDATE;
+    return 0;
+}
+
+static const struct ntasi_dart_params *
+AppleDartParamsForGen(
+    enum apple_dart_gen Gen
+    )
+{
+    switch (Gen) {
+    case APPLE_DART_GEN_T8020:
+        return &ntasi_dart_params_t8020;
+    case APPLE_DART_GEN_T6000:
+        return &ntasi_dart_params_t6000;
+    case APPLE_DART_GEN_T8110:
+        return &ntasi_dart_params_t8110;
+    case APPLE_DART_GEN_GEN3:
+        return &ntasi_dart_params_gen3;
+    default:
+        return NULL;
+    }
+}
+
+static int
+AppleDartValidateInheritedT8020Domain(
+    const struct apple_dart_hw_info *HwInfo,
+    struct ntasi_dart_t8110_domain_snapshot *Snapshot,
+    PAPPLE_DART_DEVICE_CONTEXT Context,
+    uint32_t Sid,
+    uint64_t L1Physical
+    )
+{
+    uint32_t config = 0u;
+    uint32_t tcr = 0u;
+    uint32_t ttbr = 0u;
+    uint32_t cmd = 0u;
+    uint32_t expectedTtbr = 0u;
+    int rc;
+
+    RtlZeroMemory(Snapshot, sizeof(*Snapshot));
+    if (HwInfo == NULL || Context == NULL || Sid >= HwInfo->sid_count)
+        return NTASI_DART_T8110_DOMAIN_ERR_ARGUMENT;
+
+    rc = apple_dart_encode_ttbr(HwInfo, L1Physical, &expectedTtbr);
+    if (rc != APPLE_DART_OK)
+        return rc == APPLE_DART_ERR_ALIGN ? NTASI_DART_T8110_DOMAIN_ERR_ALIGN
+                                          : NTASI_DART_T8110_DOMAIN_ERR_RANGE;
+
+    if (AppleDartRead32(Context, APPLE_DART_T8020_REG_CONFIG, &config) != 0 ||
+        AppleDartRead32(Context, apple_dart_tcr_offset(HwInfo->gen, Sid), &tcr) != 0 ||
+        AppleDartRead32(Context, apple_dart_ttbr_offset(HwInfo->gen, Sid, 0u), &ttbr) != 0 ||
+        AppleDartRead32(Context, APPLE_DART_T8020_REG_STREAM_COMMAND, &cmd) != 0)
+        return NTASI_DART_T8110_DOMAIN_ERR_IO;
+
+    Snapshot->params1 = HwInfo->params1;
+    Snapshot->params2 = HwInfo->params2;
+    Snapshot->protect = config;
+    Snapshot->tcr_sid1 = tcr;
+    Snapshot->ttbr_sid1 = ttbr;
+    Snapshot->tlb_command = cmd;
+    Snapshot->valid = 1;
+
+    if ((config & APPLE_DART_T8020_CONFIG_LOCK) != 0u)
+        return NTASI_DART_T8110_DOMAIN_ERR_PROTECTED;
+    if ((cmd & APPLE_DART_T8020_CMD_BUSY) != 0u)
+        return NTASI_DART_T8110_DOMAIN_ERR_BUSY;
+    if ((tcr & APPLE_DART_T8020_TCR_TRANSLATE_ENABLE) == 0u ||
+        ttbr != expectedTtbr)
+        return NTASI_DART_T8110_DOMAIN_ERR_READBACK;
+
+    return NTASI_DART_T8110_DOMAIN_OK;
 }
 
 /*
@@ -674,14 +789,22 @@ AppleDartEvaluateAcpiMethod(
     return STATUS_SUCCESS;
 }
 
+#define APPLE_DART_ADT_POOL_TAG 'traD'
+
+typedef struct _APPLE_DART_ADT_SCRATCH {
+    APPLE_DART_ADT_INVENTORY Inventory;
+    APPLE_DART_ADT_WALK_CTX  WalkCtx;
+    uint64_t                 Bases[APPLE_DART_ADT_MAX_INSTANCES];
+} APPLE_DART_ADT_SCRATCH;
+
 static BOOLEAN
 AppleDartDiscoverAdtDartBases(
-    APPLE_DART_ADT_INVENTORY *Inventory
+    APPLE_DART_ADT_SCRATCH *Scratch
     )
 {
-    if (Inventory == NULL)
+    if (Scratch == NULL)
         return FALSE;
-    RtlZeroMemory(Inventory, sizeof(*Inventory));
+    RtlZeroMemory(&Scratch->Inventory, sizeof(Scratch->Inventory));
 #if defined(_M_ARM64) || defined(__aarch64__)
     {
         APPLE_ADT_WIN_MAP adt;
@@ -689,7 +812,8 @@ AppleDartDiscoverAdtDartBases(
 
         if (!AppleAdtWinMapLive(&adt))
             return FALSE;
-        found = AppleDartAdtDiscoverAll(adt.Bytes, adt.Size, Inventory);
+        found = AppleDartAdtDiscoverAllWithCtx(
+            adt.Bytes, adt.Size, &Scratch->Inventory, &Scratch->WalkCtx);
         AppleAdtWinUnmap(&adt);
         return found != 0 ? TRUE : FALSE;
     }
@@ -795,7 +919,7 @@ AppleDartDiscoverAcpiPlan(
 
     coreStatus = ntasi_dart_acpi_plan_validate(
         &Context->AcpiPlan, UINT64_C(0),
-        APPLE_DART_J414S_PCIE0_LENGTH, APPLE_DART_J414S_PT_CARVEOUT_LENGTH);
+        APPLE_DART_MIN_REGISTER_LENGTH, APPLE_DART_J414S_PT_CARVEOUT_LENGTH);
     if (coreStatus != NTASI_DART_ACPI_OK) {
         PCSTR reason = ntasi_dart_acpi_status_text(coreStatus);
 
@@ -831,32 +955,54 @@ AppleDartDiscoverAcpiPlan(
     }
 
     /*
-     * Cross-check DRTB against the running SoC's live ADT /arm-io/dart-*
+     * Cross-check DRTB against the running SoC's live ADT /arm-io* / dart-*
      * inventory so any valid Apple Silicon SoC DART aperture is accepted
      * while a spoofed, stale, or wrong-board PA fails closed before mapping.
+     * Record the matched ADT compatible generation (never collapsing Gen3 into
+     * T8110). Pool-allocate the inventory/walk scratch to keep kernel stack
+     * usage minimal.
      */
     {
-        APPLE_DART_ADT_INVENTORY adtInventory;
-        uint64_t adtBases[APPLE_DART_ADT_MAX_INSTANCES];
+        APPLE_DART_ADT_SCRATCH *adtScratch;
+        APPLE_DART_ADT_INSTANCE matchedAdt;
         size_t adtBaseCount = 0u;
+        uint32_t adtChipId = 0u;
         uint32_t idx;
 
-        if (AppleDartDiscoverAdtDartBases(&adtInventory)) {
+        RtlZeroMemory(&matchedAdt, sizeof(matchedAdt));
+        Context->AdtDartGen = APPLE_DART_GEN_UNKNOWN;
+
+        adtScratch = (APPLE_DART_ADT_SCRATCH *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*adtScratch), APPLE_DART_ADT_POOL_TAG);
+        if (adtScratch == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        if (AppleDartDiscoverAdtDartBases(adtScratch)) {
+            adtChipId = adtScratch->Inventory.ChipId;
             for (idx = 0u;
-                 idx < adtInventory.Count && idx < APPLE_DART_ADT_MAX_INSTANCES;
+                 idx < adtScratch->Inventory.Count &&
+                 idx < APPLE_DART_ADT_MAX_INSTANCES;
                  ++idx) {
-                if (adtInventory.Entries[idx].Size >=
+                if (adtScratch->Inventory.Entries[idx].Size >=
                     Context->AcpiPlan.dart_length) {
-                    adtBases[adtBaseCount++] =
-                        adtInventory.Entries[idx].PhysBase;
+                    adtScratch->Bases[adtBaseCount++] =
+                        adtScratch->Inventory.Entries[idx].PhysBase;
                 }
+            }
+            if (AppleDartAdtFindBase(&adtScratch->Inventory,
+                                     Context->AcpiPlan.dart_base,
+                                     Context->AcpiPlan.dart_length,
+                                     &matchedAdt)) {
+                Context->AdtDartGen = (enum apple_dart_gen)matchedAdt.Gen;
             }
         }
 
         coreStatus = ntasi_dart_acpi_plan_validate_adt(
-            &Context->AcpiPlan, adtBaseCount > 0u ? adtBases : NULL,
-            adtBaseCount, APPLE_DART_J414S_PCIE0_LENGTH,
+            &Context->AcpiPlan, adtBaseCount > 0u ? adtScratch->Bases : NULL,
+            adtBaseCount, APPLE_DART_MIN_REGISTER_LENGTH,
             APPLE_DART_J414S_PT_CARVEOUT_LENGTH);
+        ExFreePoolWithTag(adtScratch, APPLE_DART_ADT_POOL_TAG);
+
         if (coreStatus != NTASI_DART_ACPI_OK) {
             PCSTR reason = ntasi_dart_acpi_status_text(coreStatus);
 
@@ -867,15 +1013,28 @@ AppleDartDiscoverAcpiPlan(
                      reason, coreStatus,
                      (unsigned long long)Context->AcpiPlan.dart_base,
                      (unsigned long long)Context->AcpiPlan.dart_length,
-                     (ULONG)adtInventory.ChipId, (ULONG)adtBaseCount);
+                     (ULONG)adtChipId, (ULONG)adtBaseCount);
             Context->StartTelemetry.acpi_core_status = (int32_t)coreStatus;
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
+        if (Context->AdtDartGen == APPLE_DART_GEN_GEN3 ||
+            Context->AdtDartGen == APPLE_DART_GEN_CONFLICT ||
+            Context->AdtDartGen == APPLE_DART_GEN_UNKNOWN) {
+            DART_LOG(DPFLTR_ERROR_LEVEL,
+                     "DRT0 aperture 0x%llx has unsupported/conflicting ADT "
+                     "DART compatible '%s'; failing closed\n",
+                     (unsigned long long)Context->AcpiPlan.dart_base,
+                     apple_dart_gen_name(Context->AdtDartGen));
+            return STATUS_NOT_SUPPORTED;
+        }
         DART_LOG(DPFLTR_INFO_LEVEL,
                  "stage=prepare-hardware adt-verified: chip=0x%04lx "
-                 "dart=0x%llx matched among %lu /arm-io/dart-* ADT instances\n",
-                 (ULONG)adtInventory.ChipId,
+                 "dart=0x%llx/+0x%llx compat=%s matched among %lu "
+                 "/arm-io*/dart-* ADT instances\n",
+                 (ULONG)adtChipId,
                  (unsigned long long)Context->AcpiPlan.dart_base,
+                 (unsigned long long)Context->AcpiPlan.dart_length,
+                 apple_dart_gen_name(Context->AdtDartGen),
                  (ULONG)adtBaseCount);
     }
 
@@ -1050,6 +1209,8 @@ AppleDartEvtPrepareHardware(
                   sizeof(context->InheritedDomain));
     RtlZeroMemory(&context->WirelessHandoffDescriptor,
                   sizeof(context->WirelessHandoffDescriptor));
+    RtlZeroMemory(&context->DartHwInfo, sizeof(context->DartHwInfo));
+    context->AdtDartGen = APPLE_DART_GEN_UNKNOWN;
     context->DartParams = NULL;
     context->MemoryResourceCount = 0;
     context->InterruptResourceCount = 0;
@@ -1235,26 +1396,73 @@ AppleDartEvtPrepareHardware(
     AppleDartSetStage(context, APPLE_DART_STAGE_HANDOFF_VALIDATED);
 
     {
+        struct apple_dart_io commonIo;
         struct ntasi_dart_t8110_io io = {0};
+        int probeStatus;
         int domainStatus;
         int tableStatus;
         uint64_t discoveredCarveoutBase =
             (uint64_t)context->PageTables.PhysicalBase.QuadPart;
 
+        RtlZeroMemory(&commonIo, sizeof(commonIo));
+        commonIo.ctx = context;
+        commonIo.read32 = AppleDartRead32;
+        commonIo.write32 = AppleDartWrite32;
+        commonIo.barrier = AppleDartBarrier;
+
+        probeStatus = apple_dart_probe_hw(&commonIo, context->AdtDartGen,
+                                          context->Dart.Length,
+                                          &context->DartHwInfo);
+        if (probeStatus != APPLE_DART_OK ||
+            context->DartHwInfo.page_shift != NTASI_DART_PTE_OFFSET_SHIFT) {
+            DART_LOG(DPFLTR_ERROR_LEVEL,
+                     "DART hardware PARAMS probe failed compat=%s rc=%d "
+                     "page_shift=%u version=0x%04x\n",
+                     apple_dart_gen_name(context->AdtDartGen), probeStatus,
+                     context->DartHwInfo.page_shift,
+                     context->DartHwInfo.version);
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            context->StartTelemetry.domain_core_status =
+                (int32_t)NTASI_DART_T8110_DOMAIN_ERR_PARAMS;
+            goto Exit;
+        }
+
+        context->DartParams = AppleDartParamsForGen(context->DartHwInfo.gen);
+        if (context->DartParams == NULL ||
+            context->DartHwInfo.gen == APPLE_DART_GEN_GEN3) {
+            DART_LOG(DPFLTR_ERROR_LEVEL,
+                     "unsupported DART generation '%s' (version=0x%04x); "
+                     "failing closed\n",
+                     apple_dart_gen_name(context->DartHwInfo.gen),
+                     context->DartHwInfo.version);
+            status = STATUS_NOT_SUPPORTED;
+            goto Exit;
+        }
+
         io.context = context;
         io.read32 = AppleDartRead32;
-        domainStatus = ntasi_dart_t8110_domain_validate_inherited(
-            &context->InheritedDomain,
-            &io,
-            discoveredCarveoutBase);
-        tableStatus = ntasi_dart_runtime_validate_inherited_deny_all(
+        if (context->DartHwInfo.gen == APPLE_DART_GEN_T8020 ||
+            context->DartHwInfo.gen == APPLE_DART_GEN_T6000) {
+            domainStatus = AppleDartValidateInheritedT8020Domain(
+                &context->DartHwInfo, &context->InheritedDomain, context,
+                NTASI_DART_WIRELESS_SID, discoveredCarveoutBase);
+        } else {
+            domainStatus = ntasi_dart_t8110_domain_validate_inherited(
+                &context->InheritedDomain,
+                &io,
+                discoveredCarveoutBase);
+        }
+        tableStatus = ntasi_dart_runtime_validate_inherited_deny_all_for_params(
+            context->DartParams,
             (const uint64_t *)context->PageTables.Base,
             (size_t)NTASI_DART_PAGE_SIZE * 3u,
             discoveredCarveoutBase);
         if (domainStatus != NTASI_DART_T8110_DOMAIN_OK ||
             tableStatus != NTASI_DART_RUNTIME_OK) {
             DART_LOG(DPFLTR_ERROR_LEVEL,
-                     "inherited SID-1 validation failed domain=%d tables=%d\n",
+                     "inherited SID-1 validation failed gen=%s domain=%d "
+                     "tables=%d\n",
+                     apple_dart_gen_name(context->DartHwInfo.gen),
                      domainStatus, tableStatus);
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             context->StartTelemetry.domain_core_status = (int32_t)domainStatus;
@@ -1266,14 +1474,15 @@ AppleDartEvtPrepareHardware(
     }
     AppleDartSetStage(context, APPLE_DART_STAGE_INHERITED_DOMAIN);
 
-    context->DartParams = &ntasi_dart_params_t8110;
     context->InventoryReady = TRUE;
     context->InheritedDomainReady = TRUE;
     DART_LOG(DPFLTR_INFO_LEVEL,
-             "%s",
-             "stage=prepare-hardware inventory-ready: J414s PCIe0 T8110 "
-             "DART and exact inherited SID-1 deny-all domain validated "
-             "read-only\n");
+             "stage=prepare-hardware inventory-ready: %s (ver=0x%04x, "
+             "pa=%u-bit, sids=%u) inherited SID-%u deny-all domain validated "
+             "read-only\n",
+             apple_dart_gen_name(context->DartHwInfo.gen),
+             context->DartHwInfo.version, context->DartHwInfo.pa_width,
+             context->DartHwInfo.sid_count, NTASI_DART_WIRELESS_SID);
 
     /*
      * Only now -- after the descriptor, both page CRCs, the deny-all table
@@ -1285,7 +1494,8 @@ AppleDartEvtPrepareHardware(
      */
     status = AppleDartClientServerStart(
         &context->ClientServer, (volatile ULONG *)context->Dart.Base,
-        context->Dart.Length, context->PageTables.Base,
+        context->Dart.Length, &context->DartHwInfo, context->DartParams,
+        NTASI_DART_WIRELESS_SID, context->PageTables.Base,
         context->PageTables.Length,
         (uint64_t)context->PageTables.PhysicalBase.QuadPart);
     if (!NT_SUCCESS(status)) {
@@ -1368,13 +1578,25 @@ AppleDartEnsureHardwareRestored(PVOID Context)
         return;
     }
 
-    variant = (context->DartParams == &ntasi_dart_params_t8020 ||
-               context->DartParams == &ntasi_dart_params_t6000)
-                  ? NTASI_DART_VARIANT_T8020
-                  : NTASI_DART_VARIANT_T8110;
-    permit = (variant == NTASI_DART_VARIANT_T8110)
-                 ? AppleDartResumeT8110WriteIsPermitted
-                 : NULL;
+    if (context->DartHwInfo.gen == APPLE_DART_GEN_GEN3 ||
+        context->DartHwInfo.gen == APPLE_DART_GEN_UNKNOWN ||
+        context->DartHwInfo.gen == APPLE_DART_GEN_CONFLICT) {
+        return;
+    }
+
+    if (context->DartHwInfo.gen == APPLE_DART_GEN_T8020) {
+        variant = NTASI_DART_VARIANT_T8020;
+        permit = AppleDartResumeT8020WriteIsPermitted;
+    } else if (context->DartHwInfo.gen == APPLE_DART_GEN_T6000) {
+        variant = NTASI_DART_VARIANT_T6000;
+        permit = AppleDartResumeT8020WriteIsPermitted;
+    } else if (context->DartHwInfo.has_v2_tlbi) {
+        variant = NTASI_DART_VARIANT_T8110_V2;
+        permit = AppleDartResumeT8110V2WriteIsPermitted;
+    } else {
+        variant = NTASI_DART_VARIANT_T8110;
+        permit = AppleDartResumeT8110WriteIsPermitted;
+    }
 
     io.context = context;
     io.read32 = AppleDartRead32;

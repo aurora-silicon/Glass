@@ -287,6 +287,21 @@ must_match(
 )
 print("AppleSdHost: DART address resolves via live ADT and fails closed (Glass#272)")
 
+# P1-3: S4 resume must recompute slot->DmaEnabled from slot->DartBypassEnabled
+# before configuring ADMA2, and AppleSdHostIssueRequest must reject requests
+# while slot->Suspended is TRUE.
+must_match(
+    sdhost_c,
+    r"AppleSdHostRestoreContext.*AppleSdHostEnableDartBypass\(slot, slot->Miniport\);.*slot->DmaEnabled = \(slot->DartBypassEnabled &&.*ntasi_sdhost_set_adma2_select\(&slot->Bus, slot->DmaEnabled",
+    "AppleSdHostRestoreContext does not gate ADMA2 on post-S4 DartBypassEnabled (P1-3)",
+)
+must_match(
+    sdhost_c,
+    r"AppleSdHostIssueRequest.*slot->Suspended",
+    "AppleSdHostIssueRequest does not check slot->Suspended (P1-3)",
+)
+print("AppleSdHost: S4 resume ADMA2 gate + Suspended check verified (P1-3)")
+
 # Glass#273 + #189: DisableRuntimePower must be 0 (not 1, which crashes sdport.sys
 # with 0xD1 when a card is inserted), and AppleSdHostFilter must reject
 # GUID_D3COLD_SUPPORT_INTERFACE to keep sdport out of runtime D3 on S4->S0.

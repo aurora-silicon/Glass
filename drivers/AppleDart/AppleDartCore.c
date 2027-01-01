@@ -12,7 +12,7 @@
 #define NTASI_DART_SP_END_MAX (0xfffull << 40)
 
 const struct ntasi_dart_params ntasi_dart_params_t8020 = {
-    .offset_mask = NTASI_DART_GENMASK(39, 14),
+    .offset_mask = NTASI_DART_GENMASK(35, 14),
     .pte_flags = NTASI_DART_SP_END_MAX | NTASI_DART_PTE_DISABLE_SP | NTASI_DART_PTE_VALID,
 };
 

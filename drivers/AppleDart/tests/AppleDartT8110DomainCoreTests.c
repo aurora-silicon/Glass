@@ -596,6 +596,34 @@ static int test_t8110_write_permitted(uint32_t offset, uint32_t value)
     return 0;
 }
 
+static int test_t8110_v2_write_permitted(uint32_t offset, uint32_t value)
+{
+    if (offset == NTASI_DART_T8110_TLB_COMMAND_OFFSET)
+        return value == (NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1 | 0x8000u);
+    if (offset == NTASI_DART_T8110_TTBR_SID1_OFFSET)
+        return (value & ~NTASI_DART_T8110_TTBR_ADDRESS_MASK) == NTASI_DART_T8110_TTBR_VALID;
+    if (offset == NTASI_DART_T8110_TCR_SID1_OFFSET)
+        return value == NTASI_DART_T8110_TCR_TRANSLATE_ENABLE;
+    if (offset == NTASI_DART_T8110_STREAM_ENABLE_OFFSET)
+        return value == NTASI_DART_T8110_STREAM_SID1_MASK;
+    return 0;
+}
+
+static int test_t8020_write_permitted(uint32_t offset, uint32_t value)
+{
+    if (offset == NTASI_DART_T8020_TTBR_SID1_OFFSET)
+        return (value & NTASI_DART_T8020_TTBR_VALID) != 0u;
+    if (offset == NTASI_DART_T8020_TCR_SID1_OFFSET)
+        return value == NTASI_DART_T8020_TCR_TRANSLATE_ENABLE;
+    if (offset == NTASI_DART_T8020_ENABLED_STREAMS_OFFSET)
+        return (value & (1u << 1u)) != 0u;
+    if (offset == NTASI_DART_T8020_STREAM_SELECT_OFFSET)
+        return value == (1u << 1u);
+    if (offset == NTASI_DART_T8020_STREAM_COMMAND_OFFSET)
+        return value == NTASI_DART_T8020_STREAM_COMMAND_INVALIDATE;
+    return 0;
+}
+
 static void test_resume_restore_t8110_and_t8020(void)
 {
     struct fixture fixture;
@@ -673,42 +701,127 @@ static void test_resume_restore_t8110_and_t8020(void)
               NTASI_DART_T8110_DOMAIN_ERR_TIMEOUT,
           "FM-DART-4: TLB busy timeout returns ERR_TIMEOUT");
 
-    /* FM-DART-5: T8020 warm S0ix (BIT(7) == 0x80 at 0x100 + sid*4) -> zero writes */
+    /* FM-DART-5: T8020 warm S0ix (TCR + TTBR + ENABLED_STREAMS all intact) -> zero writes */
     fixture_init(&fixture);
-    fixture.registers[register_index(NTASI_DART_T8020_TCR_BASE_OFFSET + 4u)] =
+    fixture.registers[register_index(NTASI_DART_T8020_TCR_SID1_OFFSET)] =
         NTASI_DART_T8020_TCR_TRANSLATE_ENABLE;
+    fixture.registers[register_index(NTASI_DART_T8020_TTBR_SID1_OFFSET)] =
+        ((uint32_t)(TEST_L1_PHYSICAL >> 12) | NTASI_DART_T8020_TTBR_VALID);
+    fixture.registers[register_index(NTASI_DART_T8020_ENABLED_STREAMS_OFFSET)] =
+        (1u << 1u) | (1u << 2u);
     io = fixture_io(&fixture);
     restored = -1;
     check(ntasi_dart_resume_restore(
               NTASI_DART_VARIANT_T8020, &io, 1u,
-              TEST_L1_PHYSICAL, 64u, NULL, &restored) ==
+              TEST_L1_PHYSICAL, 64u, test_t8020_write_permitted, &restored) ==
               NTASI_DART_T8110_DOMAIN_OK,
           "FM-DART-5: T8020 warm S0ix succeeds");
     check(restored == 0 && write_count(&fixture) == 0u,
           "FM-DART-5: T8020 warm S0ix performs zero writes");
 
-    /* FM-DART-5: T8020 cold S4 (TCR == 0) -> programs TTBR, TCR=0x80, flushes SID 1 */
+    /* FM-DART-5b: T8020 TCR=0x80 with mismatched TTBR -> MUST restore */
     fixture_init(&fixture);
+    fixture.registers[register_index(NTASI_DART_T8020_TCR_SID1_OFFSET)] =
+        NTASI_DART_T8020_TCR_TRANSLATE_ENABLE;
+    fixture.registers[register_index(NTASI_DART_T8020_TTBR_SID1_OFFSET)] =
+        (((uint32_t)(TEST_L1_PHYSICAL >> 12) ^ 0x10u) | NTASI_DART_T8020_TTBR_VALID);
+    fixture.registers[register_index(NTASI_DART_T8020_ENABLED_STREAMS_OFFSET)] =
+        (1u << 1u) | (1u << 2u);
     io = fixture_io(&fixture);
     restored = -1;
     check(ntasi_dart_resume_restore(
               NTASI_DART_VARIANT_T8020, &io, 1u,
-              TEST_L1_PHYSICAL, 64u, NULL, &restored) ==
+              TEST_L1_PHYSICAL, 64u, test_t8020_write_permitted, &restored) ==
+              NTASI_DART_T8110_DOMAIN_OK &&
+              restored == 1 &&
+              fixture.registers[register_index(NTASI_DART_T8020_TTBR_SID1_OFFSET)] ==
+                  ((uint32_t)(TEST_L1_PHYSICAL >> 12) | NTASI_DART_T8020_TTBR_VALID),
+          "FM-DART-5b: T8020 mismatched TTBR restores TTBR and flushes");
+
+    /* FM-DART-5c: T8020 CONFIG.LOCK set -> refuses with ERR_PROTECTED and zero writes */
+    fixture_init(&fixture);
+    fixture.registers[register_index(NTASI_DART_T8020_CONFIG_OFFSET)] =
+        NTASI_DART_T8020_CONFIG_LOCK;
+    io = fixture_io(&fixture);
+    restored = -1;
+    check(ntasi_dart_resume_restore(
+              NTASI_DART_VARIANT_T8020, &io, 1u,
+              TEST_L1_PHYSICAL, 64u, test_t8020_write_permitted, &restored) ==
+              NTASI_DART_T8110_DOMAIN_ERR_PROTECTED &&
+              restored == 0 && write_count(&fixture) == 0u,
+          "FM-DART-5c: T8020 CONFIG.LOCK refuses writes");
+
+    /* FM-DART-5d: T8020 cold S4 -> programs TTBR, TCR=0x80, RMW ENABLED_STREAMS
+     * preserving sibling bit 2, and flushes SID 1 */
+    fixture_init(&fixture);
+    fixture.registers[register_index(NTASI_DART_T8020_ENABLED_STREAMS_OFFSET)] =
+        (1u << 2u); /* sibling stream */
+    io = fixture_io(&fixture);
+    restored = -1;
+    check(ntasi_dart_resume_restore(
+              NTASI_DART_VARIANT_T8020, &io, 1u,
+              TEST_L1_PHYSICAL, 64u, test_t8020_write_permitted, &restored) ==
               NTASI_DART_T8110_DOMAIN_OK,
-          "FM-DART-5: T8020 cold S4 restore succeeds");
-    check(restored == 1, "FM-DART-5: T8020 cold S4 sets restored=1");
-    check(fixture.registers[register_index(NTASI_DART_T8020_TCR_BASE_OFFSET + 4u)] ==
+          "FM-DART-5d: T8020 cold S4 restore succeeds");
+    check(restored == 1, "FM-DART-5d: T8020 cold S4 sets restored=1");
+    check(fixture.registers[register_index(NTASI_DART_T8020_TCR_SID1_OFFSET)] ==
               NTASI_DART_T8020_TCR_TRANSLATE_ENABLE,
-          "FM-DART-5: T8020 TCR set to 0x80");
-    check(fixture.registers[register_index(NTASI_DART_T8020_TTBR_BASE_OFFSET + 16u)] ==
+          "FM-DART-5d: T8020 TCR set to 0x80");
+    check(fixture.registers[register_index(NTASI_DART_T8020_TTBR_SID1_OFFSET)] ==
               ((uint32_t)(TEST_L1_PHYSICAL >> 12) | NTASI_DART_T8020_TTBR_VALID),
-          "FM-DART-5: T8020 TTBR set with bit 31 valid");
+          "FM-DART-5d: T8020 TTBR set with bit 31 valid");
+    check(fixture.registers[register_index(NTASI_DART_T8020_ENABLED_STREAMS_OFFSET)] ==
+              ((1u << 2u) | (1u << 1u)),
+          "FM-DART-5d: T8020 RMW ENABLED_STREAMS enables SID 1 and preserves sibling SID 2");
     check(fixture.registers[register_index(NTASI_DART_T8020_STREAM_SELECT_OFFSET)] ==
               (1u << 1u),
-          "FM-DART-5: T8020 STREAM_SELECT selects SID 1");
+          "FM-DART-5d: T8020 STREAM_SELECT selects SID 1");
     check(fixture.registers[register_index(NTASI_DART_T8020_STREAM_COMMAND_OFFSET)] ==
               NTASI_DART_T8020_STREAM_COMMAND_INVALIDATE,
-          "FM-DART-5: T8020 STREAM_COMMAND issued INVALIDATE");
+          "FM-DART-5d: T8020 STREAM_COMMAND issued INVALIDATE");
+
+    /* FM-DART-5e: T8020 rejects 42-bit PA (>= 2^36) while T6000 accepts 42-bit PA */
+    fixture_init(&fixture);
+    io = fixture_io(&fixture);
+    check(ntasi_dart_resume_restore(
+              NTASI_DART_VARIANT_T8020, &io, 1u,
+              UINT64_C(0x103ffff0000), 64u, test_t8020_write_permitted, &restored) ==
+              NTASI_DART_T8110_DOMAIN_ERR_RANGE &&
+              write_count(&fixture) == 0u,
+          "FM-DART-5e: T8020 rejects 42-bit L1 PA");
+
+    fixture_init(&fixture);
+    fixture.registers[register_index(NTASI_DART_T8020_ENABLED_STREAMS_OFFSET)] =
+        (1u << 3u); /* sibling stream */
+    io = fixture_io(&fixture);
+    restored = -1;
+    check(ntasi_dart_resume_restore(
+              NTASI_DART_VARIANT_T6000, &io, 1u,
+              UINT64_C(0x103ffff0000), 64u, test_t8020_write_permitted, &restored) ==
+              NTASI_DART_T8110_DOMAIN_OK &&
+              restored == 1 &&
+              fixture.registers[register_index(NTASI_DART_T8020_TTBR_SID1_OFFSET)] ==
+                  ((uint32_t)(UINT64_C(0x103ffff0000) >> 12) | NTASI_DART_T8020_TTBR_VALID) &&
+              fixture.registers[register_index(NTASI_DART_T8020_ENABLED_STREAMS_OFFSET)] ==
+                  ((1u << 3u) | (1u << 1u)),
+          "FM-DART-5e: T6000 cold S4 accepts 42-bit PA and preserves sibling SID 3");
+    /* T6000 warm S0ix return performs zero writes */
+    restored = -1;
+    {
+        size_t writes_before = write_count(&fixture);
+        check(ntasi_dart_resume_restore(
+                  NTASI_DART_VARIANT_T6000, &io, 1u,
+                  UINT64_C(0x103ffff0000), 64u, test_t8020_write_permitted, &restored) ==
+                  NTASI_DART_T8110_DOMAIN_OK &&
+                  restored == 0 && write_count(&fixture) == writes_before,
+              "FM-DART-5e: T6000 warm S0ix performs zero writes");
+    }
+    /* T6000 rejects PA >= 2^42 */
+    check(ntasi_dart_resume_restore(
+              NTASI_DART_VARIANT_T6000, &io, 1u,
+              UINT64_C(1) << 42, 64u, test_t8020_write_permitted, &restored) ==
+              NTASI_DART_T8110_DOMAIN_ERR_RANGE,
+          "FM-DART-5e: T6000 rejects PA >= 2^42");
 
     /* FM-DART-6: T8110 TCR=1 with mismatched TTBR -> must still restore TTBR & flush */
     fixture_init(&fixture);
@@ -727,6 +840,21 @@ static void test_resume_restore_t8110_and_t8020(void)
               fixture.registers[register_index(NTASI_DART_T8110_TTBR_SID1_OFFSET)] ==
                   TEST_TTBR_ENCODED,
           "FM-DART-6: T8110 mismatched TTBR restored to expected L1");
+
+    /* FM-DART-7: T8110 v2.2+/v2.4 cold S4 restore uses bit-15 flush 0x8101 */
+    fixture_init(&fixture);
+    fixture.busy_reads_remaining = 1u;
+    io = fixture_io(&fixture);
+    restored = -1;
+    check(ntasi_dart_resume_restore(
+              NTASI_DART_VARIANT_T8110_V2, &io, NTASI_DART_T8110_SID,
+              TEST_L1_PHYSICAL, 64u, test_t8110_v2_write_permitted, &restored) ==
+              NTASI_DART_T8110_DOMAIN_OK,
+          "FM-DART-7: T8110 v2.2+ cold S4 restore succeeds");
+    check(restored == 1 &&
+              fixture.registers[register_index(NTASI_DART_T8110_TLB_COMMAND_OFFSET)] ==
+                  (NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1 | 0x8000u),
+          "FM-DART-7: T8110 v2.2+ emits bit-15 FLUSH_SID (0x8101)");
 }
 
 int main(void)
