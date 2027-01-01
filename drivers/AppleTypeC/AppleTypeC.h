@@ -44,6 +44,10 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
 
     uint32_t        ActivePhyMode;
     BOOLEAN         ActiveFlipped;
+    BOOLEAN         ActiveDpTwoLane;
+    BOOLEAN         ActiveUsb2Host;
+    BOOLEAN         PlugWasPresent;
+    ULONGLONG       PlugAttachQpc;
     uint32_t        PipeState;
     uint32_t        LastAceStatus;
     uint32_t        LastAceDataStatus;
@@ -194,7 +198,10 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     APPLE_TYPEC_MAGSAFE_STATUS MagSafeStatus;
 
     volatile LONG   InterruptCount;
+    volatile LONG   ForceFullPoll;
     uint32_t        PollTicks;
+    uint32_t        FastPollTicks;
+    PCALLBACK_OBJECT DpCallbackObj;
 } APPLE_TYPEC_DEVICE_CONTEXT, *PAPPLE_TYPEC_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_TYPEC_DEVICE_CONTEXT,
