@@ -8131,12 +8131,12 @@ static NTSTATUS AgxwStandardCddLocked(PAGXW_ADAPTER Adapter,
 
 BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE Handle)
 {
-    BOOLEAN result;
-    if (Adapter == NULL) return FALSE;
-    AgxwMemoryLock(Adapter);
-    result = AgxwStandardPrimary(AgxwAllocationFromDriverHandle(Handle, Adapter));
-    AgxwMemoryUnlock(Adapter);
-    return result;
+    /* MPO flips can arrive at DISPATCH_LEVEL. The caller holds a display
+     * reference and only the immutable allocation plan and adapter contract
+     * decide snapshot eligibility. Never wait for DeviceLock here. */
+    if (Adapter == NULL)
+        return FALSE;
+    return AgxwStandardPrimary(AgxwAllocationFromDriverHandle(Handle, Adapter));
 }
 
 
