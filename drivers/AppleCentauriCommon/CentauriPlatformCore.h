@@ -215,6 +215,21 @@ AppleCentauriValidateCrsWindows(
     return 0;
 }
 
+/* Validate a live ADT /chosen/board-id for N1 firmware admission (fail closed
+ * when missing/0 or out of the 8-bit board-id range instead of guessing). */
+static __inline int
+AppleCentauriResolveLiveBoardId(uint32_t adtBoardId, uint32_t *outBoardId)
+{
+    if (outBoardId == NULL)
+        return 0;
+    if (adtBoardId == 0u || adtBoardId > 0xffu) {
+        *outBoardId = 0u;
+        return 0;
+    }
+    *outBoardId = adtBoardId;
+    return 1;
+}
+
 #endif /* APPLE_CENTAURI_COMMON_ADT_HELPERS_DEFINED */
 
 enum cen_result {

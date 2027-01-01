@@ -42,7 +42,7 @@ typedef struct {
     void *Children[2], *Mapped[5], *Lock, *Firmware;
     UINT64 WindowBases[6];
     ULONG FirmwareLength, ChipId, BoardId;
-    int InitialDrain, ColdAdmitted, Suspended, WarmSuspended, StandbyClamped;
+    int InitialDrain, ColdAdmitted, Suspended, WarmSuspended, StandbyClamped, ColdHandoffPreserved;
     ULONG ResetStep, ResetStatus, RomRead, RomStage;
     volatile long RecoveryRequested, ResumeRequested;
     struct cen_pcie Pcie;

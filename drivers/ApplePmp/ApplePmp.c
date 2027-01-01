@@ -1102,6 +1102,12 @@ ApplePmpEvtPrepareHardware(
     MmUnmapIoSpace(mapped, sz);
     ctx->Handoff = (AURA_PMP_HANDOFF_HEADER *)ctx->HandoffCopy;
     ctx->Profile = apple_pmp_lookup_profile(ctx->Handoff->ChipId);
+    if (ctx->Profile == NULL) {
+        PMP_LOG(DPFLTR_ERROR_LEVEL, "unsupported PMP chip_id=0x%x\n",
+                ctx->Handoff->ChipId);
+        status = STATUS_NOT_SUPPORTED;
+        goto Fail;
+    }
 
     status = MapMmioWindow(ctx->Handoff->AscBase, ctx->Handoff->AscSize, &ctx->Asc);
     if (!NT_SUCCESS(status))
