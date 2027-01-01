@@ -3818,7 +3818,8 @@ NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
     PAGXW_ADAPTER Adapter,
     const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
     const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES],
-    PAGXW_KERNEL_ALLOCATION Backing)
+    PAGXW_KERNEL_ALLOCATION Backing,
+    _Out_writes_opt_(2) uint64_t OutDigest[2])
 {
     PVOID source_mapping;
 
@@ -3844,8 +3845,14 @@ NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
         __dmb(_ARM64_BARRIER_ISH);
     else
         __dsb(_ARM64_BARRIER_SY);
-    AgxwShadowCopy16K(
-        (PUCHAR)Backing->CpuAddress, (const UCHAR *)source_mapping);
+    if (OutDigest != NULL) {
+        AgxwShadowCopyAndDigest16K(
+            (PUCHAR)Backing->CpuAddress, (const UCHAR *)source_mapping,
+            OutDigest);
+    } else {
+        AgxwShadowCopy16K(
+            (PUCHAR)Backing->CpuAddress, (const UCHAR *)source_mapping);
+    }
     AgxwMemorySourceAliasUnmapLocked(
         Adapter, Alias, source_mapping, 0u);
     if (Backing->CacheType == MmCached) {
@@ -3864,8 +3871,14 @@ NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
         Adapter, Alias, 0u);
     if (source_mapping == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    RtlCopyMemory(
-        Backing->CpuAddress, source_mapping, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    if (OutDigest != NULL) {
+        AgxwShadowCopyAndDigest16K(
+            (PUCHAR)Backing->CpuAddress, (const UCHAR *)source_mapping,
+            OutDigest);
+    } else {
+        RtlCopyMemory(
+            Backing->CpuAddress, source_mapping, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    }
     KeMemoryBarrier();
     AgxwMemorySourceAliasUnmapLocked(
         Adapter, Alias, source_mapping, 0u);
@@ -3938,11 +3951,21 @@ NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(
         (VOID)InterlockedIncrement64(
             &Adapter->AllocationShadowCopyInCandidatePages);
     }
-    status = AgxwMemoryCopySourceIntoShadowLocked(
-        Adapter, &record->Alias, page->source_pa,
-        AgxwMemoryShadowBackingAt(Allocation, PageIndex));
-    if (!NT_SUCCESS(status)) {
-        return status;
+    {
+        PAGXW_KERNEL_ALLOCATION live_backing =
+            AgxwMemoryShadowBackingAt(Allocation, PageIndex);
+        BOOLEAN compute_digest =
+            (Allocation->Plan.shareable == 0u &&
+             live_backing != NULL &&
+             live_backing->Size >= NTASI_AGX_BO_UAT_PAGE_SIZE);
+        status = AgxwMemoryCopySourceIntoShadowLocked(
+            Adapter, &record->Alias, page->source_pa, live_backing,
+            compute_digest ? record->ShadowDigest : NULL);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        record->ShadowDigestValid = compute_digest;
+        record->ShadowSourceDiverged = FALSE;
     }
     if (Adapter->AllocationShadowActiveCopyEpoch != 0u) {
         record->LastCopyInSyncEpoch =
@@ -4081,12 +4104,17 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
     alias = &record->Alias;
     if (alias->Mdl == NULL ||
         !AgxwMemorySourceAliasMatches(alias, page->source_pa)) {
+        record->ShadowDigestValid = FALSE;
+        record->ShadowSourceDiverged = TRUE;
         return STATUS_NOT_FOUND;
     }
     source_mapping = AgxwMemorySourceAliasMapLocked(
         Adapter, alias, 0u);
-    if (source_mapping == NULL)
+    if (source_mapping == NULL) {
+        record->ShadowDigestValid = FALSE;
+        record->ShadowSourceDiverged = TRUE;
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
     if (backing->CacheType == MmCached) {
         if (!AgxwSkipDirectFlush(Adapter))
             AgxwCleanInvalDcachePoc(
@@ -4113,6 +4141,8 @@ NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
     KeMemoryBarrier();
     AgxwMemorySourceAliasUnmapLocked(
         Adapter, alias, source_mapping, 0u);
+    record->ShadowDigestValid = FALSE;
+    record->ShadowSourceDiverged = FALSE;
     (VOID)InterlockedExchangeAdd64(
         &Adapter->AllocationShadowCopyOutBytes,
         (LONG64)NTASI_AGX_BO_UAT_PAGE_SIZE);
@@ -4126,6 +4156,7 @@ NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
     SIZE_T limit;
     SIZE_T index;
     BOOLEAN batch_usable = TRUE;
+    NTSTATUS first_error = STATUS_SUCCESS;
 
     if (Adapter == NULL || Allocation == NULL || PageCount == 0u ||
         FirstPage >= Allocation->ShadowPageCount ||
@@ -4166,6 +4197,10 @@ NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
             }
             KeMemoryBarrier();
             AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+            for (SIZE_T p = 0u; p < run; p++) {
+                Allocation->FallbackRecords[index + p].ShadowDigestValid = FALSE;
+                Allocation->FallbackRecords[index + p].ShadowSourceDiverged = FALSE;
+            }
             (VOID)InterlockedExchangeAdd64(
                 &Adapter->AllocationShadowCopyOutBytes, (LONG64)bytes);
             index += run;
@@ -4173,11 +4208,23 @@ NTSTATUS AgxwMemoryCopyShadowRunToSourceLocked(
         }
         if (run != 0u)
             AgxwMemorySourceAliasBatchUnmapLocked(&batch);
-        (VOID)AgxwMemoryCopyShadowBytesToSourcePageLocked(
-            Adapter, Allocation, index);
+        {
+            NTSTATUS page_status = AgxwMemoryCopyShadowBytesToSourcePageLocked(
+                Adapter, Allocation, index);
+            if (!NT_SUCCESS(page_status)) {
+                PAGXW_ALLOCATION_FALLBACK_RECORD fr =
+                    AgxwMemoryFallbackAtLocked(Allocation, index);
+                if (fr != NULL) {
+                    fr->ShadowDigestValid = FALSE;
+                    fr->ShadowSourceDiverged = TRUE;
+                }
+                if (NT_SUCCESS(first_error))
+                    first_error = page_status;
+            }
+        }
         index++;
     }
-    return STATUS_SUCCESS;
+    return first_error;
 }
 
 NTSTATUS AgxwMemoryCopyShadowToSourcePageLocked(
