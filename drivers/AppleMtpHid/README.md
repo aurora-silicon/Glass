@@ -44,6 +44,23 @@ The package depends on Windows' inbox VHF/HID components (`vhf.sys` and
 detects an otherwise unconfigured child, writes the same minimal service/class
 binding, and re-reports it once; an already bound child is never changed.
 
+### Method 2 without an MTP GPIO connection
+
+On J704 the trackpad can stop at `WaitReady` after a successful firmware
+upload. Mu describes the AFE reset pin in `SMCG._DSD` but omits the MTP
+`GpioIo` connection. With a working AppleSmcGpio driver, set the DWORD
+`SmcAfeReset` to `1` under
+`HKLM\SYSTEM\CurrentControlSet\Services\AppleMtpHid\Parameters` and cold boot
+to allow the existing method-2 reset sequence to use the SMC in this case.
+AppleSmcGpio rejects a request without a valid board-provided AFE pin.
+The setting does not override a working GPIO connection.
+
+Check `Parameters\MtDiag` for successful `GpioSmcWrites`, `ReadyObserved`
+and `VhfCreated`. If SMC is unavailable during bootstrap, the trackpad
+can still fail to start. Keep another input device available when testing
+because the keyboard shares this driver. Delete the value and cold boot
+to restore the default behavior.
+
 ## Architecture
 
 - `AppleMtpHidDriver.c`, `.h`, `.inx`: KMDF resources, VHF children, power,

@@ -91,6 +91,7 @@ AppleMtpLoadSettings(
      * (seen on J613).  MiniNT is the key that marks a running WinPE. */
     Context->TrackpadMouseMode = NT_SUCCESS(RtlCheckRegistryKey(
         RTL_REGISTRY_CONTROL, (PWSTR)L"MiniNT"));
+    Context->SmcAfeReset = FALSE;
     Context->TapToClickFallback = TRUE;
     Context->ButtonDisabled = FALSE;
     Context->TapMaxTime100us =
@@ -131,6 +132,8 @@ AppleMtpLoadSettings(
             Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
         return;
 
+    Context->SmcAfeReset = AppleMtpReadParameterUlong(
+        key, L"SmcAfeReset", 0U) == 1U;
     Context->TapToClickFallback = AppleMtpReadParameterUlong(
         key, L"TapToClickFallback", 1U) != 0U;
     Context->ButtonDisabled = AppleMtpReadParameterUlong(
@@ -825,9 +828,8 @@ AppleMtpSendBootstrapCommand(
     }
 
     /*
-     * On power-method-2 machines with an ACPI afe-reset GpioIo connection
-     * (e.g. J815 macOS 27.x MTP firmware, SMC GPIO 28 / gP1c active-low),
-     * match Linux dockchannel-hid: hold AFE reset asserted across firmware
+     * On power-method-2 machines with an AFE reset line, match Linux
+     * dockchannel-hid: hold AFE reset asserted across firmware
      * upload and WillChange(OFF)->HasChanged(OFF), then release it and settle
      * 50 ms between WillChange(ON) and HasChanged(ON).
      */
@@ -838,10 +840,11 @@ AppleMtpSendBootstrapCommand(
         UCHAR gpioLevel = 1U;
         BOOLEAN doDelay = FALSE;
 
-        /* The board declares an AFE reset line: drive it, through GpioClx
-         * when that connection works and through the SMC owner otherwise. */
-        BOOLEAN haveAfe = context->GpioConnections[
-            APPLE_MTP_GPIO_CONNECTION_AFE_RESET].Present;
+        /* On J704, SMCG._DSD describes the pin but MTP lacks GpioIo.
+         * Opt in to the existing SMC fallback even without an MTP GpioIo
+         * connection. AppleSmcGpio still chooses and validates the pin. */
+        BOOLEAN haveAfe = context->SmcAfeReset ||
+            context->GpioConnections[APPLE_MTP_GPIO_CONNECTION_AFE_RESET].Present;
 
         if (Command == AppleMtpBootstrapCommandFirmware && haveAfe) {
             doGpio = TRUE;
