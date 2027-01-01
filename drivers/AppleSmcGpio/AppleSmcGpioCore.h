@@ -608,6 +608,22 @@ struct ntasi_smc_thermal_cadence {
 /* T1..T4; NULL: today's cadence. */
 struct ntasi_smc_thermal_cadence ntasi_smc_thermal_cadence(const struct ntasi_smc_thermal_poll *p);
 
+/*
+ * The SMC's request to cool down (AppleSmcSessionCore.h H1..H6) holds for 30 s, as in Linux, and
+ * from the last one when it asks again.  The CPU and GPU drivers ask for what is left of it
+ * (GET_COOLDOWN).  @now_ms: interrupt time, which goes on through a sleep.
+ */
+#define NTASI_SMC_COOLDOWN_HOLD_MS 30000u
+
+struct ntasi_smc_cooldown {
+    uint64_t until_ms; /* 0: no request yet */
+    uint32_t requests;
+};
+
+/* True when no earlier request was still holding. */
+bool ntasi_smc_cooldown_request(struct ntasi_smc_cooldown *c, uint64_t now_ms);
+uint32_t ntasi_smc_cooldown_ms_left(const struct ntasi_smc_cooldown *c, uint64_t now_ms);
+
 /* -- _CRS MMIO window classification (ASCWrap-v4 vs ASCWrap-v8) ----------- *
  *
  * Classifies translated ACPI memory descriptors by shape:
