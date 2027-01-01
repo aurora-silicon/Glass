@@ -618,6 +618,37 @@ static VOID RecordStart(WDFDEVICE Device,BUS_CONTEXT *b,ULONG Phase,NTSTATUS Sta
     }
     WdfRegistryClose(key);
 }
+/* Power saving on the idle N1 link (BUS.md L1-L7): DWORD
+ * AppleCentauriBusLinkPower=1 on this device's key, read at every start.
+ * Absent or 0 leaves the link as it was. AppleCentauriBusLinkPowerV1 =
+ * {CBL1, requested, result (0 on, 1 not offered, -1 failed), CEN_LINK_ bits in
+ * force, four capability registers, link control of the root port and of the
+ * three functions, L1 substate control 1 and 2 of the root port, then of the
+ * endpoint}. A link without power saving is no reason to stop. */
+static VOID BusLinkPower(BUS_CONTEXT *b) {
+    DECLARE_CONST_UNICODE_STRING(name,L"AppleCentauriBusLinkPower");
+    DECLARE_CONST_UNICODE_STRING(recordName,L"AppleCentauriBusLinkPowerV1");
+    WDFKEY key;ULONG wanted=0,i;uint32_t rec[16];
+    if(!NT_SUCCESS(WdfDeviceOpenRegistryKey(b->Device,PLUGPLAY_REGKEY_DEVICE,KEY_READ|KEY_WRITE,
+        WDF_NO_OBJECT_ATTRIBUTES,&key)))return;
+    if(!NT_SUCCESS(WdfRegistryQueryULong(key,&name,&wanted)) || wanted!=1)
+        (void)WdfRegistryRemoveValue(key,&recordName);
+    else {
+        for(i=0;i<16;i++)rec[i]=MAXULONG;
+        rec[0]=0x314c4243u;rec[1]=wanted;rec[2]=(uint32_t)cen_pcie_link_power(&b->Pcie,1);rec[3]=b->Pcie.link_power;
+        for(i=0;i<4;i++)rec[4+i]=b->Pcie.link_caps[i];
+        for(i=0;i<4;i++) {
+            ULONG f=(i+3)&3;
+            if(b->Pcie.link_exp[f])(void)ReadPcie(b,CEN_ECAM,f,b->Pcie.link_exp[f]+0x10u,2,&rec[8+i]);
+        }
+        for(i=0;i<4;i++) {
+            ULONG root=i<2,at=b->Pcie.link_l1ss[root];
+            if(at)(void)ReadPcie(b,CEN_ECAM,root?3:0,at+8u+4u*(i&1),4,&rec[12+i]);
+        }
+        (void)WdfRegistryAssignValue(key,&recordName,REG_BINARY,sizeof(rec),rec);
+    }
+    WdfRegistryClose(key);
+}
 /* Teardown trail, written and flushed at every step so the last step before a
  * refused stop/remove or a crash survives it: AppleCentauriBusStopV1 = {CBT1,
  * steps, config references, provider references, core phase, core error,
@@ -1029,7 +1060,8 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
             b->Provider.Interrupt=BusInterruptRegister;b->Provider.InterruptContext=b;
             if(NT_SUCCESS(status)){phase=5;status=CenPlatformProviderBoot(&b->Provider,b->Firmware,b->FirmwareLength);}
             if(NT_SUCCESS(status)){phase=6;status=MakeChildren(b);}
-            if(NT_SUCCESS(status)){phase=0;BusStandbyOpen(b);}
+            /* The firmware runs and no radio uses the link yet (BUS.md L1). */
+            if(NT_SUCCESS(status)){phase=0;BusLinkPower(b);BusStandbyOpen(b);}
         }
     }
     RecordStart(Device,b,phase,status);

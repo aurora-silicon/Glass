@@ -130,6 +130,7 @@ static void BusStandbyRegister(void *c, ULONG f, BOOLEAN (*q)(void *, BOOLEAN), 
     (void)c; (void)f; (void)q; (void)qc; abort();
 }
 static void BusStandbyOpen(BUS_CONTEXT *b) { (void)b; abort(); }
+static void BusLinkPower(BUS_CONTEXT *b) { (void)b; abort(); }
 static void RecordStart(WDFDEVICE d, BUS_CONTEXT *b, ULONG p, NTSTATUS s) {
     (void)d; (void)b; (void)p; (void)s; abort();
 }
