@@ -448,7 +448,7 @@ KblGet(UINT32 *OutVal, UINT32 *OutMax)
 static BOOL
 KblSet(UINT32 Val)
 {
-    APPLE_KBL_BRIGHTNESS b = { Val, 0u };
+    APPLE_KBL_BRIGHTNESS b = { Val, 255u };
     DWORD ret = 0;
     HANDLE h = KblOpenTransient(GENERIC_READ | GENERIC_WRITE);
     BOOL ok;
@@ -1450,15 +1450,15 @@ PaintWindow(HWND hwnd, HDC hdc)
         DrawTextW(hdc, buf, -1, &rs, DT_LEFT | DT_SINGLELINE);
     }
 
-    /* Card 1: Keyboard Backlight (y = 62, h = 160) */
-    DrawCard(hdc, pad, 62, cw, 160, L"KEYBOARD BACKLIGHT (FPWM0)");
+    /* Card 1: Keyboard Backlight (y = 62, h = 124) */
+    DrawCard(hdc, pad, 62, cw, 124, L"KEYBOARD BACKLIGHT (FPWM0)");
     {
         RECT rv = { pad + 16, 90, pad + cw - 16, 112 };
-        RECT ra = { pad + 240, 184, pad + cw - 16, 212 };
+        RECT ra = { pad + 220, 92, pad + cw - 16, 112 };
         SelectObject(hdc, gFontBody);
         if (gSnap.KblOk) {
             UINT32 pct = (gSnap.KblVal * 100u + (gSnap.KblMax / 2u)) / gSnap.KblMax;
-            swprintf(buf, 160, L"Brightness: %u%%  (%u / %u)  \x2014  also synced with Fn+F5 / Fn+F6",
+            swprintf(buf, 160, L"Brightness: %u%%  (%u / %u)",
                      pct, gSnap.KblVal, gSnap.KblMax);
             SetTextColor(hdc, CLR_TEXT);
         } else {
@@ -1476,7 +1476,7 @@ PaintWindow(HWND hwnd, HDC hdc)
                 modeClr = CLR_MUTED;
                 break;
             case KBD_AUTO_MODE_WAITING_ALS:
-                modeStr = L"Waiting for ALS";
+                modeStr = L"Waiting for the light sensor";
                 modeClr = CLR_WARN;
                 break;
             case KBD_AUTO_MODE_AUTO:
@@ -1501,23 +1501,23 @@ PaintWindow(HWND hwnd, HDC hdc)
                 break;
             }
             if (gKblAlsValid)
-                swprintf(buf, 160, L"ALS %.0f lx  |  %ls", gKblAlsLux, modeStr);
+                swprintf(buf, 160, L"Room light %.0f lx  |  %ls", gKblAlsLux, modeStr);
             else
-                swprintf(buf, 160, L"ALS \x2014  |  %ls", modeStr);
+                wcscpy(buf, modeStr);
             SelectObject(hdc, gFontMono);
             SetTextColor(hdc, modeClr);
             DrawTextW(hdc, buf, -1, &ra, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
         }
     }
 
-    /* Card 2: Thermals & Power (y = 232, h = 172) */
-    DrawCard(hdc, pad, 232, cw, 172,
+    /* Card 2: Thermals & Power (y = 196, h = 172) */
+    DrawCard(hdc, pad, 196, cw, 172,
              gSnap.HasFan ? L"SMC THERMALS & POWER" : L"SMC THERMALS & POWER (FANLESS)");
     if (gSnap.SmcOk) {
         int colW = (cw - 48) / 2;
         int x1 = pad + 16;
         int x2 = x1 + colW + 16;
-        int y = 264;
+        int y = 228;
         float maxSkin = (gSnap.TSkinL > gSnap.TSkinR) ? gSnap.TSkinL : gSnap.TSkinR;
 
         swprintf(buf, 160, L"%.1f \x00B0C", gSnap.TDie);
@@ -1549,18 +1549,18 @@ PaintWindow(HWND hwnd, HDC hdc)
         swprintf(buf, 160, L"%.1f W", gSnap.PowerDcW);
         DrawMetricRow(hdc, x2, y, colW, L"DC Rail (PDTR)", buf, CLR_TEXT);
     } else {
-        RECT rm = { pad + 16, 272, pad + cw - 16, 300 };
+        RECT rm = { pad + 16, 236, pad + cw - 16, 264 };
         SelectObject(hdc, gFontBody);
         SetTextColor(hdc, CLR_WARN);
         DrawTextW(hdc, L"AppleSmcGpio sensor interface unavailable", -1, &rm, DT_LEFT | DT_SINGLELINE);
     }
 
-    /* Card 3: Fan Control & Battery Health on J804/J516c, or CPU DVFS PEP on J813 (y = 414, h = 136) */
+    /* Card 3: Fan Control & Battery Health on J804/J516c, or CPU DVFS PEP on J813 (y = 378, h = 136) */
     if (gSnap.HasFan || !gSnap.CpuOk) {
-        DrawCard(hdc, pad, 414, cw, 136, L"COOLING FAN & BATTERY HEALTH (SMC)");
+        DrawCard(hdc, pad, 378, cw, 136, L"COOLING FAN & BATTERY HEALTH (SMC)");
         {
-            RECT r1 = { pad + 16, 444, pad + cw - 16, 466 };
-            RECT r2 = { pad + 16, 508, pad + 320, 536 };
+            RECT r1 = { pad + 16, 408, pad + cw - 16, 430 };
+            RECT r2 = { pad + 16, 472, pad + 320, 500 };
             SelectObject(hdc, gFontBody);
             if (gSnap.HasFan) {
                 const wchar_t *modeStr = (gSnap.FanMode == 1u) ? L"Manual/Curve" : L"SMC Auto";
@@ -1594,7 +1594,7 @@ PaintWindow(HWND hwnd, HDC hdc)
             DrawTextW(hdc, buf, -1, &r2, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         }
     } else {
-        DrawCard(hdc, pad, 414, cw, 136, L"CPU DVFS & THERMAL PROTECTION (PEP)");
+        DrawCard(hdc, pad, 378, cw, 136, L"CPU DVFS & THERMAL PROTECTION (PEP)");
         {
             static const wchar_t *kLevels[4] = {
                 L"NORMAL (Full Boost)",
@@ -1614,7 +1614,7 @@ PaintWindow(HWND hwnd, HDC hdc)
                      gSnap.Cpu.Domain[0].CurrentMhz,
                      gSnap.Cpu.Domain[0].CurrentState,
                      gSnap.Cpu.Domain[0].ThermalMaxState);
-            DrawMetricRow(hdc, x, 448, w, lbl, buf, CLR_TEXT);
+            DrawMetricRow(hdc, x, 412, w, lbl, buf, CLR_TEXT);
 
             if (gSnap.Cpu.Domains >= 3u) {
                 ULONG pMhz = gSnap.Cpu.Domain[1].CurrentMhz;
@@ -1636,20 +1636,20 @@ PaintWindow(HWND hwnd, HDC hdc)
                          gSnap.Cpu.Domain[1].CurrentState,
                          gSnap.Cpu.Domain[1].ThermalMaxState);
             }
-            DrawMetricRow(hdc, x, 478, w, lbl, buf, CLR_TEXT);
+            DrawMetricRow(hdc, x, 442, w, lbl, buf, CLR_TEXT);
 
             swprintf(buf, 160, L"%ls  (SMC polls: %lu)",
                      kLevels[lvl], gSnap.Cpu.SmcPolls);
-            DrawMetricRow(hdc, x, 508, w, L"Thermal Governor", buf, kLevelClr[lvl]);
+            DrawMetricRow(hdc, x, 472, w, L"Thermal Governor", buf, kLevelClr[lvl]);
         }
     }
 
-    /* Card 4: Force Touch Trackpad & Haptics (y = 560, h = 216) */
-    DrawCard(hdc, pad, 560, cw, 216, L"FORCE TOUCH TRACKPAD & HAPTICS (APPLE MTP)");
+    /* Card 4: Force Touch Trackpad & Haptics (y = 524, h = 216) */
+    DrawCard(hdc, pad, 524, cw, 216, L"FORCE TOUCH TRACKPAD & HAPTICS (APPLE MTP)");
     {
-        RECT rTop = { pad + 16, 590, pad + cw - 16, 610 };
-        RECT rTel1 = { pad + 16, 724, pad + cw - 16, 744 };
-        RECT rTel2 = { pad + 16, 744, pad + cw - 16, 764 };
+        RECT rTop = { pad + 16, 554, pad + cw - 16, 574 };
+        RECT rTel1 = { pad + 16, 688, pad + cw - 16, 708 };
+        RECT rTel2 = { pad + 16, 708, pad + cw - 16, 728 };
         SelectObject(hdc, gFontBody);
         if (gSnap.MtpOk) {
             const wchar_t *lvlName = L"Medium";
@@ -1812,14 +1812,14 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         gKblAutoBtn = CreateWindowExW(
             0, L"BUTTON", L"Auto: On",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx, 184, 104, 28,
+            pad + cw - 208, 66, 92, 24,
             hwnd, (HMENU)(INT_PTR)ID_BTN_KBL_AUTO, NULL, NULL);
         SendMessageW(gKblAutoBtn, WM_SETFONT, (WPARAM)gFontBody, TRUE);
 
         gKblIdleBtn = CreateWindowExW(
             0, L"BUTTON", L"Idle: 30s",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx + 112, 184, 104, 28,
+            pad + cw - 108, 66, 92, 24,
             hwnd, (HMENU)(INT_PTR)ID_BTN_KBL_IDLE, NULL, NULL);
         SendMessageW(gKblIdleBtn, WM_SETFONT, (WPARAM)gFontBody, TRUE);
 
@@ -1827,7 +1827,7 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         gMtpSlider = CreateWindowExW(
             0, TRACKBAR_CLASSW, L"",
             WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_AUTOTICKS,
-            pad + 14, 614, cw - 134, 28,
+            pad + 14, 578, cw - 134, 28,
             hwnd, (HMENU)(INT_PTR)ID_SLIDER_MTP, NULL, NULL);
         SendMessageW(gMtpSlider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
         SendMessageW(gMtpSlider, TBM_SETTICFREQ, 10, 0);
@@ -1835,53 +1835,53 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         gMtpBtns[0] = CreateWindowExW(
             0, L"BUTTON", L"Test Click",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            pad + cw - 110, 614, 94, 28,
+            pad + cw - 110, 578, 94, 28,
             hwnd, (HMENU)(INT_PTR)ID_BTN_MTP_TEST, NULL, NULL);
         gMtpBtns[1] = CreateWindowExW(
             0, L"BUTTON", L"Light",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx, 650, 72, 28,
+            bx, 614, 72, 28,
             hwnd, (HMENU)(INT_PTR)ID_BTN_MTP_LIGHT, NULL, NULL);
         gMtpBtns[2] = CreateWindowExW(
             0, L"BUTTON", L"Medium",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx + 80, 650, 80, 28,
+            bx + 80, 614, 80, 28,
             hwnd, (HMENU)(INT_PTR)ID_BTN_MTP_MED, NULL, NULL);
         gMtpBtns[3] = CreateWindowExW(
             0, L"BUTTON", L"Firm",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx + 168, 650, 72, 28,
+            bx + 168, 614, 72, 28,
             hwnd, (HMENU)(INT_PTR)ID_BTN_MTP_FIRM, NULL, NULL);
         gMtpBtns[4] = CreateWindowExW(
             0, L"BUTTON", L"Quiet: Off",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx + 248, 650, 122, 28,
+            bx + 248, 614, 122, 28,
             hwnd, (HMENU)(INT_PTR)ID_BTN_MTP_QUIET, NULL, NULL);
         gMtpBtns[5] = CreateWindowExW(
             0, L"BUTTON", L"Force Click: On",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx + 378, 650, 138, 28,
+            bx + 378, 614, 138, 28,
             hwnd, (HMENU)(INT_PTR)ID_BTN_MTP_FORCE, NULL, NULL);
 
         gMtpBtns[6] = CreateWindowExW(
             0, L"BUTTON", L"Tap: On",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx, 686, 110, 28,
+            bx, 650, 110, 28,
             hwnd, (HMENU)(INT_PTR)ID_BTN_MTP_TAP, NULL, NULL);
         gMtpBtns[7] = CreateWindowExW(
             0, L"BUTTON", L"Palm: On",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx + 118, 686, 114, 28,
+            bx + 118, 650, 114, 28,
             hwnd, (HMENU)(INT_PTR)ID_BTN_MTP_PALM, NULL, NULL);
         gMtpBtns[8] = CreateWindowExW(
             0, L"BUTTON", L"DWT: 300ms",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx + 240, 686, 132, 28,
+            bx + 240, 650, 132, 28,
             hwnd, (HMENU)(INT_PTR)ID_BTN_MTP_DWT, NULL, NULL);
         gMtpBtns[9] = CreateWindowExW(
             0, L"BUTTON", L"Fn: Media",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            bx + 380, 686, 136, 28,
+            bx + 380, 650, 136, 28,
             hwnd, (HMENU)(INT_PTR)ID_BTN_MTP_FN, NULL, NULL);
 
         for (i = 0; i < 10; i++) {
@@ -1922,7 +1922,7 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 HWND btn = CreateWindowExW(
                     0, L"BUTTON", kFanLabels[i],
                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    bx + i * (btnW + gap), 470, btnW, 28,
+                    bx + i * (btnW + gap), 434, btnW, 28,
                     hwnd, (HMENU)(INT_PTR)(ID_BTN_FAN_AUTO + i), NULL, NULL);
                 SendMessageW(btn, WM_SETFONT, (WPARAM)gFontBody, TRUE);
                 if (!gSnap.HasFan) EnableWindow(btn, FALSE);
@@ -1931,12 +1931,12 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 HWND b80 = CreateWindowExW(
                     0, L"BUTTON", L"80% Limit",
                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    pad + cw - 208, 508, 92, 28,
+                    pad + cw - 208, 472, 92, 28,
                     hwnd, (HMENU)(INT_PTR)ID_BTN_CHG_80, NULL, NULL);
                 HWND b100 = CreateWindowExW(
                     0, L"BUTTON", L"100% Full",
                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    pad + cw - 108, 508, 92, 28,
+                    pad + cw - 108, 472, 92, 28,
                     hwnd, (HMENU)(INT_PTR)ID_BTN_CHG_100, NULL, NULL);
                 SendMessageW(b80, WM_SETFONT, (WPARAM)gFontBody, TRUE);
                 SendMessageW(b100, WM_SETFONT, (WPARAM)gFontBody, TRUE);
@@ -2219,7 +2219,7 @@ int WINAPI
 wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdShow)
 {
     WNDCLASSEXW wc;
-    RECT wr = { 0, 0, 580, 792 };
+    RECT wr = { 0, 0, 580, 756 };
     BOOL darkMode = TRUE;
     BOOL startMinimized = FALSE;
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES };
