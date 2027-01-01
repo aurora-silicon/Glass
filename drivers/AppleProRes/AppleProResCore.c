@@ -50,17 +50,25 @@ static void PutBe16(uint8_t *p, uint32_t Value)
 PRORES_RESULT ProResTableParse(const uint8_t *File, uint32_t Bytes, uint32_t ChipId,
                                const uint32_t Limit[ProResBlocks], PRORES_TABLE *Table)
 {
-    uint32_t At = 16u, Block, i, j;
+    uint32_t At = 16u, ExpectedBlocks = 0u, Block, i, j;
 
     memset(Table, 0, sizeof(*Table));
-    if (Bytes < At || memcmp(File, "APRI", 4) != 0 || Le32(File + 4) != 1u || Le32(File + 8) != ChipId ||
-        Le32(File + 12) != ProResBlocks) {
+    for (Block = 0u; Block < ProResBlocks; Block++) {
+        if (Limit[Block] != 0u) {
+            ExpectedBlocks++;
+        }
+    }
+    if (ExpectedBlocks == 0u || Bytes < At || memcmp(File, "APRI", 4) != 0 || Le32(File + 4) != 1u ||
+        Le32(File + 8) != ChipId || Le32(File + 12) != ExpectedBlocks) {
         return ProResBadStream;
     }
-    for (Block = 0; Block < ProResBlocks; Block++) {
+    for (Block = 0u; Block < ProResBlocks; Block++) {
         PRORES_ROW *Row = Table->Row[Block];
         uint32_t Count;
 
+        if (Limit[Block] == 0u) {
+            continue;
+        }
         if (Bytes - At < 8u || Le32(File + At) != Block + 1u) {
             return ProResBadStream;
         }
@@ -69,7 +77,7 @@ PRORES_RESULT ProResTableParse(const uint8_t *File, uint32_t Bytes, uint32_t Chi
         if (Count == 0u || Count > PRORES_TABLE_ROWS || Bytes - At < Count * 12u) {
             return ProResBadStream;
         }
-        for (i = 0; i < Count; i++, At += 12u) {
+        for (i = 0u; i < Count; i++, At += 12u) {
             Row[i].Offset = Le32(File + At);
             Row[i].Mask = Le32(File + At + 4u);
             Row[i].Value = Le32(File + At + 8u);
@@ -77,7 +85,7 @@ PRORES_RESULT ProResTableParse(const uint8_t *File, uint32_t Bytes, uint32_t Chi
                 (Row[i].Value & ~Row[i].Mask) != 0u) {
                 return ProResBadStream;
             }
-            for (j = 0; j < i; j++) {
+            for (j = 0u; j < i; j++) {
                 if (Row[j].Offset == Row[i].Offset) {
                     return ProResBadStream;
                 }

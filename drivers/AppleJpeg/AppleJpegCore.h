@@ -15,9 +15,11 @@
 
 #define JPEG_REG_BYTES          0x4000u
 
-/* Engine revision (+0x1c4) this code programs; the stepping is ignored. */
+/* Engine revision (+0x1c4) this code programs; the stepping is ignored.
+ * M5 family (T8142, T6050, T6051) shares 0x00110010. */
 #define JPEG_REV_MASK           0xffff0fffu
-#define JPEG_REV_T8142          0x00110010u
+#define JPEG_REV_M5             0x00110010u
+#define JPEG_REV_T8142          JPEG_REV_M5
 
 /* Registers the driver itself reads or writes. */
 #define JPEG_RUN                0x0000u

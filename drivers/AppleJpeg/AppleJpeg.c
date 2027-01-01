@@ -1,20 +1,27 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * AppleJpeg.sys - the JPEG engines of Apple Silicon Macs (T8142 for now).
+ * AppleJpeg.sys - KMDF 1.33 ACPI/ROOT PnP driver for Apple Silicon JPEG engines.
  *
- * Programs open \\.\AppleJpeg and send whole pictures (AppleJpegIoctl.h).
- * The driver copies them into its own memory and out again, so the engines
- * only ever see pages that belong to this driver, and a program cannot change
- * a JPEG after its headers were checked. Two engines run side by side; they
- * share one DART and one power domain, which is on only while a job runs.
+ * Binds to ACPI\AURAJPG0 / ROOT\AURAJPG0 and exposes \\.\AppleJpeg
+ * (AppleJpegIoctl.h). Hardware discovery is driven by the live Apple Device
+ * Tree (/arm-io/jpeg* + /arm-io/dart-jpeg*) across SoCs, failing closed on
+ * unsupported hardware revisions or Gen3 DARTs.
+ *
+ * Programs send whole pictures via METHOD_BUFFERED IOCTLs with embedded user
+ * addresses, handled in caller context (EvtIoInCallerContext). The driver
+ * copies pictures into and out of its own DART-mapped pages so the engines
+ * never touch user pages directly, and power is on only while a job runs.
  */
 
 #include "AppleCodec.h"
+
+#include <wdmsec.h>
+#include <wdf.h>
+
 #include "AppleJpegCore.h"
 #include "ApplePmgrCore.h"
 
-#define JPEG_ENGINES            2u
-#define JPEG_STREAMS            ((1u << JPEG_ENGINES) - 1u)
+#define JPEG_MAX_ENGINES        2u
 
 /* Limits of one job. */
 #define JPEG_MAX_BYTES          CODEC_MAX_BYTES
@@ -23,19 +30,21 @@
 #define JPEG_RUN_MICROSECONDS   2000000u
 #define JPEG_RESET_MICROSECONDS 10000u
 
-typedef struct _JPEG_SOC {
-    uint32_t ChipId;
+typedef struct _JPEG_REV_SPEC {
     uint32_t Revision;
-    const char *Dart;
-    const char *Engine[JPEG_ENGINES];   /* nodes of the device tree */
-} JPEG_SOC;
+    const char *Name;
+} JPEG_REV_SPEC;
 
-static const JPEG_SOC g_T8142 = {
-    .ChipId = 0x8142u,
-    .Revision = JPEG_REV_T8142,
-    .Dart = "dart-jpeg",
-    .Engine = { "jpeg0", "jpeg1" },
+/* Verified engine register layouts (JPEG_REVISION & JPEG_REV_MASK). */
+static const JPEG_REV_SPEC g_JpegSupportedRevisions[] = {
+    { JPEG_REV_M5, "M5-family (T8142/T6050/T6051)" },
 };
+
+typedef struct _JPEG_FILE_CTX {
+    uint64_t Owner;
+} JPEG_FILE_CTX;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(JPEG_FILE_CTX, JpegGetFileCtx)
 
 typedef struct _JPEG_ENGINE {
     uint64_t Address;
@@ -51,19 +60,23 @@ typedef struct _JPEG_ENGINE {
 } JPEG_ENGINE;
 
 typedef struct _JPEG_DRIVER {
-    PDEVICE_OBJECT Device;
-    const JPEG_SOC *Soc;
+    WDFDEVICE WdfDevice;
+    uint32_t ChipId;
+    uint32_t EngineCount;
+    uint32_t StreamMask;
     CODEC_PLACE Place;
     CODEC_BLOCK Block;
-    JPEG_ENGINE Engines[JPEG_ENGINES];
+    JPEG_ENGINE Engines[JPEG_MAX_ENGINES];
 
     /* Lock guards the counts, the power domain and the engines' flags. */
     FAST_MUTEX Lock;
     KEVENT Freed;               /* an engine or a decision to wait no longer */
     uint32_t Users;
+    BOOLEAN HardwarePrepared;
     BOOLEAN Suspended;
+    EX_RUNDOWN_REF HwRundown;
+    BOOLEAN RundownActive;
 
-    CODEC_SLEEP Sleep;
     volatile LONG64 Handles;    /* ever opened */
     volatile LONG Open;
     JPEG_INFO Info;
@@ -73,11 +86,23 @@ static JPEG_DRIVER g_Jpeg;
 
 /* -------------------------------------------------------------- engine */
 
+static const JPEG_REV_SPEC *FindSupportedRevision(uint32_t Revision)
+{
+    uint32_t i;
+
+    for (i = 0u; i < ARRAYSIZE(g_JpegSupportedRevisions); i++) {
+        if ((Revision & JPEG_REV_MASK) == g_JpegSupportedRevisions[i].Revision) {
+            return &g_JpegSupportedRevisions[i];
+        }
+    }
+    return NULL;
+}
+
 static void Play(JPEG_ENGINE *Engine)
 {
     uint32_t i;
 
-    for (i = 0; i < Engine->List.Count; i++) {
+    for (i = 0u; i < Engine->List.Count; i++) {
         if (Engine->List.Writes[i].Offset == JPEG_START) {
             __dsb(_ARM64_BARRIER_SY);           /* the picture is in memory before the engine looks */
         }
@@ -92,7 +117,7 @@ static BOOLEAN EngineReset(JPEG_ENGINE *Engine)
 
     JpegListReset(&Engine->List);
     Play(Engine);
-    for (i = 0; CodecRead(Engine->Registers, JPEG_START) != 0u; i++) {
+    for (i = 0u; CodecRead(Engine->Registers, JPEG_START) != 0u; i++) {
         if (i == JPEG_RESET_MICROSECONDS) {
             return FALSE;
         }
@@ -187,9 +212,9 @@ static void EnginesOff(void)
 {
     uint32_t i;
 
-    CodecDartStop(&g_Jpeg.Block, JPEG_STREAMS);
+    CodecDartStop(&g_Jpeg.Block, g_Jpeg.StreamMask);
     if (NT_SUCCESS(CodecPowerSet(&g_Jpeg.Block, APPLE_PMGR_PS_PWRGATE))) {
-        for (i = 0; i < JPEG_ENGINES; i++) {
+        for (i = 0u; i < g_Jpeg.EngineCount; i++) {
             g_Jpeg.Engines[i].Dead = FALSE;
         }
     }
@@ -204,12 +229,12 @@ static NTSTATUS EnginesOn(void)
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
-    Status = CodecDartStart(&g_Jpeg.Block, JPEG_STREAMS);
+    Status = CodecDartStart(&g_Jpeg.Block, g_Jpeg.StreamMask);
     if (!NT_SUCCESS(Status)) {
         (void)CodecPowerSet(&g_Jpeg.Block, APPLE_PMGR_PS_PWRGATE);
         return Status;
     }
-    for (i = 0; i < JPEG_ENGINES; i++) {
+    for (i = 0u; i < g_Jpeg.EngineCount; i++) {
         if (!g_Jpeg.Engines[i].Dead) {
             CodecStreamLoad(&g_Jpeg.Engines[i].Stream);
             Streams |= 1u << i;
@@ -223,7 +248,7 @@ static uint32_t EnginesAlive(void)
 {
     uint32_t i, Alive = 0u;
 
-    for (i = 0; i < JPEG_ENGINES; i++) {
+    for (i = 0u; i < g_Jpeg.EngineCount; i++) {
         Alive += g_Jpeg.Engines[i].Dead ? 0u : 1u;
     }
     return Alive;
@@ -235,7 +260,7 @@ static JPEG_ENGINE *EngineFind(uint64_t Owner)
     JPEG_ENGINE *Free = NULL;
     uint32_t i;
 
-    for (i = 0; i < JPEG_ENGINES; i++) {
+    for (i = 0u; i < g_Jpeg.EngineCount; i++) {
         JPEG_ENGINE *Engine = &g_Jpeg.Engines[i];
 
         if (!Engine->Busy && !Engine->Dead && (Free == NULL || Engine->Output.Owner == Owner)) {
@@ -263,7 +288,7 @@ static NTSTATUS EngineTake(uint64_t Owner, JPEG_ENGINE **Taken)
         ULONGLONG Now;
 
         ExAcquireFastMutex(&g_Jpeg.Lock);
-        if (g_Jpeg.Suspended) {
+        if (!g_Jpeg.HardwarePrepared || g_Jpeg.Suspended) {
             Status = STATUS_DEVICE_NOT_READY;
         } else if (EnginesAlive() == 0u) {
             Status = STATUS_DEVICE_HARDWARE_ERROR;
@@ -527,169 +552,230 @@ static NTSTATUS Job(const JPEG_REQUEST *Request, BOOLEAN Encoding, uint64_t Owne
     return Status;
 }
 
-/* ------------------------------------------------------------ requests */
+/* ----------------------------------------------------- KMDF file / IOCTL */
 
-static NTSTATUS Complete(PIRP Irp, NTSTATUS Status, ULONG_PTR Bytes)
+static VOID
+JpegEvtDeviceFileCreate(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request, _In_ WDFFILEOBJECT FileObject)
 {
-    Irp->IoStatus.Status = Status;
-    Irp->IoStatus.Information = Bytes;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return Status;
-}
-
-static NTSTATUS DispatchCreate(PDEVICE_OBJECT Device, PIRP Irp)
-{
-    PFILE_OBJECT File = IoGetCurrentIrpStackLocation(Irp)->FileObject;
-
     UNREFERENCED_PARAMETER(Device);
-    /* A number per handle tells the engines whose picture their memory holds. */
-    File->FsContext2 = (PVOID)(ULONG_PTR)InterlockedIncrement64(&g_Jpeg.Handles);
+    if (FileObject != NULL) {
+        JpegGetFileCtx(FileObject)->Owner = (uint64_t)InterlockedIncrement64(&g_Jpeg.Handles);
+    }
     InterlockedIncrement(&g_Jpeg.Open);
-    return Complete(Irp, STATUS_SUCCESS, 0u);
+    WdfRequestComplete(Request, STATUS_SUCCESS);
 }
 
 /* The last program gives the buffers back to Windows. Without users the power is off. */
-static NTSTATUS DispatchClose(PDEVICE_OBJECT Device, PIRP Irp)
+static VOID
+JpegEvtFileClose(_In_ WDFFILEOBJECT FileObject)
 {
     uint32_t i;
 
-    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(FileObject);
     if (InterlockedDecrement(&g_Jpeg.Open) == 0) {
-        ExAcquireFastMutex(&g_Jpeg.Lock);
-        for (i = 0; g_Jpeg.Users == 0u && i < JPEG_ENGINES; i++) {
-            if (!g_Jpeg.Engines[i].Dead) {
-                CodecMemoryFree(&g_Jpeg.Engines[i].Input, FALSE);
-                CodecMemoryFree(&g_Jpeg.Engines[i].Output, FALSE);
+        if (ExAcquireRundownProtection(&g_Jpeg.HwRundown)) {
+            ExAcquireFastMutex(&g_Jpeg.Lock);
+            for (i = 0u; g_Jpeg.HardwarePrepared && g_Jpeg.Users == 0u && i < g_Jpeg.EngineCount; i++) {
+                if (!g_Jpeg.Engines[i].Dead) {
+                    CodecMemoryFree(&g_Jpeg.Engines[i].Input, FALSE);
+                    CodecMemoryFree(&g_Jpeg.Engines[i].Output, FALSE);
+                }
             }
+            ExReleaseFastMutex(&g_Jpeg.Lock);
+            ExReleaseRundownProtection(&g_Jpeg.HwRundown);
         }
-        ExReleaseFastMutex(&g_Jpeg.Lock);
     }
-    return Complete(Irp, STATUS_SUCCESS, 0u);
 }
 
-static NTSTATUS DispatchControl(PDEVICE_OBJECT Device, PIRP Irp)
+/*
+ * DECODE and ENCODE carry embedded user-mode buffer addresses, so they run in
+ * the calling thread's process context. All other requests go to the parallel
+ * default queue.
+ */
+static VOID
+JpegEvtIoInCallerContext(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request)
 {
-    const PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
-    const ULONG Code = Stack->Parameters.DeviceIoControl.IoControlCode;
-    const ULONG InBytes = Stack->Parameters.DeviceIoControl.InputBufferLength;
-    const ULONG OutBytes = Stack->Parameters.DeviceIoControl.OutputBufferLength;
-    PVOID Buffer = Irp->AssociatedIrp.SystemBuffer;
-    JPEG_REQUEST Request;
+    WDF_REQUEST_PARAMETERS Params;
+    ULONG Code;
+    PVOID InBuf = NULL, OutBuf = NULL;
+    size_t InLen = 0u, OutLen = 0u;
+    WDFFILEOBJECT FileObject;
+    uint64_t Owner;
+    JPEG_REQUEST JpegReq;
     JPEG_REPLY Reply;
     NTSTATUS Status;
 
-    UNREFERENCED_PARAMETER(Device);
-    if (Code == IOCTL_JPEG_INFO) {
-        JPEG_INFO *Info = (JPEG_INFO *)Buffer;
-
-        if (OutBytes < sizeof(*Info)) {
-            return Complete(Irp, STATUS_BUFFER_TOO_SMALL, 0u);
+    WDF_REQUEST_PARAMETERS_INIT(&Params);
+    WdfRequestGetParameters(Request, &Params);
+    if (Params.Type != WdfRequestTypeDeviceControl) {
+        Status = WdfDeviceEnqueueRequest(Device, Request);
+        if (!NT_SUCCESS(Status)) {
+            WdfRequestComplete(Request, Status);
         }
-        ExAcquireFastMutex(&g_Jpeg.Lock);
-        *Info = g_Jpeg.Info;
-        Info->Engines = EnginesAlive();
-        ExReleaseFastMutex(&g_Jpeg.Lock);
-        return Complete(Irp, STATUS_SUCCESS, sizeof(*Info));
-    }
-    if (Code != IOCTL_JPEG_DECODE && Code != IOCTL_JPEG_ENCODE) {
-        return Complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0u);
-    }
-    if (InBytes != sizeof(Request) || OutBytes < sizeof(Reply)) {
-        return Complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0u);
-    }
-    if (Irp->RequestorMode != UserMode) {
-        return Complete(Irp, STATUS_ACCESS_DENIED, 0u); /* the addresses are a program's */
-    }
-    Request = *(const JPEG_REQUEST *)Buffer;
-    RtlZeroMemory(&Reply, sizeof(Reply));
-    Status = Job(&Request, Code == IOCTL_JPEG_ENCODE, (uint64_t)(ULONG_PTR)Stack->FileObject->FsContext2, &Reply);
-    if (!NT_SUCCESS(Status)) {
-        return Complete(Irp, Status, 0u);               /* IOCTL_JPEG_INFO tells more */
-    }
-    *(JPEG_REPLY *)Buffer = Reply;
-    return Complete(Irp, STATUS_SUCCESS, sizeof(Reply));
-}
-
-/* --------------------------------------------------- sleep and loading */
-
-/* No new jobs before sleep, and the running ones finish first. */
-static void SleepChanged(BOOLEAN Sleeping)
-{
-    LARGE_INTEGER Freq, Start;
-    LONGLONG Limit;
-    uint32_t Users;
-
-    ExAcquireFastMutex(&g_Jpeg.Lock);
-    g_Jpeg.Suspended = Sleeping;
-    Users = g_Jpeg.Users;
-    ExReleaseFastMutex(&g_Jpeg.Lock);
-    KeSetEvent(&g_Jpeg.Freed, IO_NO_INCREMENT, FALSE);
-    if (!Sleeping || Users == 0u) {
         return;
     }
-    Start = KeQueryPerformanceCounter(&Freq);
-    Limit = Freq.QuadPart * JPEG_WAIT_SECONDS;
-    while (Users != 0u && (KeQueryPerformanceCounter(NULL).QuadPart - Start.QuadPart) < Limit) {
-        CodecSleep(1000u);
-        ExAcquireFastMutex(&g_Jpeg.Lock);
-        Users = g_Jpeg.Users;
-        ExReleaseFastMutex(&g_Jpeg.Lock);
+
+    Code = Params.Parameters.DeviceIoControl.IoControlCode;
+    if (Code != IOCTL_JPEG_DECODE && Code != IOCTL_JPEG_ENCODE) {
+        Status = WdfDeviceEnqueueRequest(Device, Request);
+        if (!NT_SUCCESS(Status)) {
+            WdfRequestComplete(Request, Status);
+        }
+        return;
     }
+
+    if (Params.Parameters.DeviceIoControl.InputBufferLength != sizeof(JpegReq) ||
+        Params.Parameters.DeviceIoControl.OutputBufferLength < sizeof(Reply)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_INFO_LENGTH_MISMATCH, 0u);
+        return;
+    }
+    if (WdfRequestGetRequestorMode(Request) != UserMode) {
+        WdfRequestCompleteWithInformation(Request, STATUS_ACCESS_DENIED, 0u);
+        return;
+    }
+    if (!NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(JpegReq), &InBuf, &InLen)) ||
+        !NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(Reply), &OutBuf, &OutLen))) {
+        WdfRequestCompleteWithInformation(Request, STATUS_INFO_LENGTH_MISMATCH, 0u);
+        return;
+    }
+
+    if (!ExAcquireRundownProtection(&g_Jpeg.HwRundown)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0u);
+        return;
+    }
+
+    FileObject = WdfRequestGetFileObject(Request);
+    Owner = FileObject != NULL ? JpegGetFileCtx(FileObject)->Owner : 0ull;
+    JpegReq = *(const JPEG_REQUEST *)InBuf;
+    RtlZeroMemory(&Reply, sizeof(Reply));
+
+    Status = Job(&JpegReq, Code == IOCTL_JPEG_ENCODE, Owner, &Reply);
+    ExReleaseRundownProtection(&g_Jpeg.HwRundown);
+
+    if (!NT_SUCCESS(Status)) {
+        WdfRequestCompleteWithInformation(Request, Status, 0u);
+        return;
+    }
+    *(JPEG_REPLY *)OutBuf = Reply;
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(Reply));
 }
 
-/* The engines of this Mac. They share one DART and one power switch, or this is not the block this driver knows. */
+static VOID
+JpegEvtIoDeviceControl(_In_ WDFQUEUE Queue,
+                       _In_ WDFREQUEST Request,
+                       _In_ size_t OutputBufferLength,
+                       _In_ size_t InputBufferLength,
+                       _In_ ULONG IoControlCode)
+{
+    NTSTATUS Status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR Bytes = 0u;
+
+    UNREFERENCED_PARAMETER(Queue);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    if (!ExAcquireRundownProtection(&g_Jpeg.HwRundown)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0u);
+        return;
+    }
+
+    if (IoControlCode == IOCTL_JPEG_INFO) {
+        PVOID OutBuf = NULL;
+
+        if (OutputBufferLength < sizeof(JPEG_INFO) ||
+            !NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(JPEG_INFO), &OutBuf, NULL))) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            JPEG_INFO *Info = (JPEG_INFO *)OutBuf;
+
+            ExAcquireFastMutex(&g_Jpeg.Lock);
+            *Info = g_Jpeg.Info;
+            Info->Engines = g_Jpeg.HardwarePrepared ? EnginesAlive() : 0u;
+            ExReleaseFastMutex(&g_Jpeg.Lock);
+            Status = STATUS_SUCCESS;
+            Bytes = sizeof(*Info);
+        }
+    }
+
+    ExReleaseRundownProtection(&g_Jpeg.HwRundown);
+    WdfRequestCompleteWithInformation(Request, Status, Bytes);
+}
+
+/* ------------------------------------------- ADT discovery & lifecycle */
+
 static NTSTATUS EnginesFind(void)
 {
-    CODEC_TREE_NODE Node;
-    CODEC_PLACE Place;
+    static const char *const kEng0Names[] = { "jpeg0", "jpeg0-h17a", "jpeg0-h17p" };
+    static const char *const kDart0Names[] = { "dart-jpeg", "dart-jpeg0", "dart-jpeg-h17a", "dart-jpeg0-h17p" };
+    static const char *const kEng1Names[] = { "jpeg1", "jpeg1-h17a", "jpeg1-h17p" };
+    static const char *const kDart1Names[] = { "dart-jpeg", "dart-jpeg1", "dart-jpeg0", "dart-jpeg-h17a", "dart-jpeg1-h17p" };
+    CODEC_TREE_NODE Node0, Node1;
+    CODEC_PLACE Place1;
     NTSTATUS Status;
-    uint32_t i;
 
-    for (i = 0; i < JPEG_ENGINES; i++) {
-        Status = CodecPlaceFind(g_Jpeg.Soc->Engine[i], g_Jpeg.Soc->Dart, &Node, &Place);
-        if (!NT_SUCCESS(Status)) {
-            return Status;
-        }
-        if (i == 0u) {
-            g_Jpeg.Place = Place;
-        }
-        g_Jpeg.Engines[i].Number = i;
-        g_Jpeg.Engines[i].Address = CodecTreeWindow(&Node, 0u, JPEG_REG_BYTES);
-        if (g_Jpeg.Engines[i].Address == 0ull || Place.Power != g_Jpeg.Place.Power ||
-            Place.PowerOffset != g_Jpeg.Place.PowerOffset) {
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    Status = CodecPlaceFindFirst(kEng0Names, ARRAYSIZE(kEng0Names),
+                                 kDart0Names, ARRAYSIZE(kDart0Names),
+                                 &Node0, &g_Jpeg.Place, &g_Jpeg.ChipId);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    g_Jpeg.Engines[0].Number = 0u;
+    g_Jpeg.Engines[0].Address = CodecTreeWindow(&Node0, 0u, JPEG_REG_BYTES);
+    if (g_Jpeg.Engines[0].Address == 0ull) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    g_Jpeg.EngineCount = 1u;
+    g_Jpeg.StreamMask = 1u;
+
+    /* Attach jpeg1 when it shares the same DART and power domain (M5 / M5 Pro / M5 Max). */
+    if (NT_SUCCESS(CodecPlaceFindFirst(kEng1Names, ARRAYSIZE(kEng1Names),
+                                       kDart1Names, ARRAYSIZE(kDart1Names),
+                                       &Node1, &Place1, NULL))) {
+        const uint64_t Addr1 = CodecTreeWindow(&Node1, 0u, JPEG_REG_BYTES);
+
+        if (Addr1 != 0ull && Place1.Dart == g_Jpeg.Place.Dart && Place1.Power == g_Jpeg.Place.Power) {
+            g_Jpeg.Engines[1].Number = 1u;
+            g_Jpeg.Engines[1].Address = Addr1;
+            g_Jpeg.EngineCount = 2u;
+            g_Jpeg.StreamMask = 3u;
         }
     }
     return STATUS_SUCCESS;
 }
 
-/* Power is on. Checks that this is an engine we know. */
+/* Power is on. Checks that this is an engine revision we support. */
 static NTSTATUS EngineCreate(uint32_t Number)
 {
     JPEG_ENGINE *Engine = &g_Jpeg.Engines[Number];
+    uint32_t Rev;
 
     Engine->Input.Stream = &Engine->Stream;
-    Engine->Input.Device = CODEC_DEVICE_ADDRESS(0u);
+    Engine->Input.Device = CodecDeviceAddress(&g_Jpeg.Block, 0u);
     Engine->Output.Stream = &Engine->Stream;
-    Engine->Output.Device = CODEC_DEVICE_ADDRESS(1u);
+    Engine->Output.Device = CodecDeviceAddress(&g_Jpeg.Block, 1u);
     Engine->Registers = CodecMap(Engine->Address, JPEG_REG_BYTES);
     if (Engine->Registers == NULL || !NT_SUCCESS(CodecClockCreate(&Engine->Clock))) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     CodecWrite(Engine->Registers, JPEG_PHASE, JPEG_PHASE_IDENTIFY);
-    g_Jpeg.Info.Revision = CodecRead(Engine->Registers, JPEG_REVISION);
-    if ((g_Jpeg.Info.Revision & JPEG_REV_MASK) != g_Jpeg.Soc->Revision) {
+    Rev = CodecRead(Engine->Registers, JPEG_REVISION);
+    g_Jpeg.Info.Revision = Rev;
+    if (FindSupportedRevision(Rev) == NULL) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleJpeg: chip=0x%04x unsupported engine%u revision 0x%08x (DART %s v%x); failing closed\n",
+                   g_Jpeg.ChipId, Number, Rev,
+                   apple_dart_gen_name((enum apple_dart_gen)g_Jpeg.Place.DartGen),
+                   g_Jpeg.Block.DartVersion);
         return STATUS_NOT_SUPPORTED;
     }
     return CodecStreamCreate(&Engine->Stream, &g_Jpeg.Block, Number);
 }
 
 /* Power is off, or never came on, and no job can start any more. */
-static void Destroy(void)
+static void DestroyHardware(void)
 {
     uint32_t i;
 
-    for (i = 0; i < JPEG_ENGINES; i++) {
+    for (i = 0u; i < JPEG_MAX_ENGINES; i++) {
         JPEG_ENGINE *Engine = &g_Jpeg.Engines[i];
 
         if (!Engine->Dead) {                            /* else it may still write: its memory is lost */
@@ -702,71 +788,238 @@ static void Destroy(void)
             MmUnmapIoSpace(Engine->Registers, JPEG_REG_BYTES);
             Engine->Registers = NULL;
         }
+        Engine->Address = 0ull;
+        Engine->Busy = FALSE;
+        Engine->Dead = FALSE;
     }
     CodecBlockClose(&g_Jpeg.Block);
+    g_Jpeg.EngineCount = 0u;
+    g_Jpeg.StreamMask = 0u;
 }
 
-static VOID Unload(PDRIVER_OBJECT Driver)
+static NTSTATUS
+JpegEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
+                             _In_ WDFCMRESLIST ResourcesRaw,
+                             _In_ WDFCMRESLIST ResourcesTranslated)
 {
-    UNREFERENCED_PARAMETER(Driver);
-    CodecSleepUnregister(&g_Jpeg.Sleep);
-    CodecDeviceDelete(APPLE_JPEG_LINK_NAME, g_Jpeg.Device);
-    Destroy();
-}
-
-NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
-{
-    static const GUID Class = {
-        0x0e5d4c1b, 0x7a36, 0x4f7e, { 0x9b, 0x52, 0x31, 0xc8, 0x60, 0xaf, 0x1d, 0x94 }
-    };
     NTSTATUS Status;
     uint32_t i;
 
-    UNREFERENCED_PARAMETER(RegistryPath);
-    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
-    RtlZeroMemory(&g_Jpeg, sizeof(g_Jpeg));
-    ExInitializeFastMutex(&g_Jpeg.Lock);
-    KeInitializeEvent(&g_Jpeg.Freed, SynchronizationEvent, FALSE);
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    if (CodecChipId() != g_T8142.ChipId) {
-        return STATUS_NOT_SUPPORTED;
-    }
-    g_Jpeg.Soc = &g_T8142;
+    CodecApplyLpacDeviceDacl(WdfDeviceWdmGetDeviceObject(Device));
+    CodecApplyLpacDeviceDacl(WdfDeviceWdmGetPhysicalDevice(Device));
+
+    RtlZeroMemory(&g_Jpeg.Place, sizeof(g_Jpeg.Place));
+    RtlZeroMemory(&g_Jpeg.Block, sizeof(g_Jpeg.Block));
+    RtlZeroMemory(g_Jpeg.Engines, sizeof(g_Jpeg.Engines));
+    RtlZeroMemory(&g_Jpeg.Info, sizeof(g_Jpeg.Info));
+    g_Jpeg.ChipId = 0u;
+    g_Jpeg.EngineCount = 0u;
+    g_Jpeg.StreamMask = 0u;
+    g_Jpeg.Users = 0u;
+
     Status = EnginesFind();
     if (NT_SUCCESS(Status)) {
-        Status = CodecBlockOpen(&g_Jpeg.Block, &g_Jpeg.Place, JPEG_ENGINES);
+        Status = CodecBlockOpen(&g_Jpeg.Block, &g_Jpeg.Place, g_Jpeg.EngineCount);
     }
     if (NT_SUCCESS(Status)) {
-        for (i = 0; NT_SUCCESS(Status) && i < JPEG_ENGINES; i++) {
+        for (i = 0u; NT_SUCCESS(Status) && i < g_Jpeg.EngineCount; i++) {
             Status = EngineCreate(i);
         }
         (void)CodecPowerSet(&g_Jpeg.Block, APPLE_PMGR_PS_PWRGATE);
     }
     if (!NT_SUCCESS(Status)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "AppleJpeg: not started, %08x (revision %08x, DART %x)\n",
-                   (unsigned)Status, g_Jpeg.Info.Revision, g_Jpeg.Block.DartVersion);
-        Destroy();
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleJpeg: PrepareHardware failed %08x (chip=0x%04x rev=%08x DART %s v%x)\n",
+                   (unsigned)Status, g_Jpeg.ChipId, g_Jpeg.Info.Revision,
+                   apple_dart_gen_name((enum apple_dart_gen)g_Jpeg.Place.DartGen),
+                   g_Jpeg.Block.DartVersion);
+        DestroyHardware();
         return Status;
     }
+
     g_Jpeg.Info.Abi = APPLE_JPEG_ABI;
     g_Jpeg.Info.DartVersion = g_Jpeg.Block.DartVersion;
     g_Jpeg.Info.MaxBytes = JPEG_MAX_BYTES;
 
-    Driver->MajorFunction[IRP_MJ_CREATE] = DispatchCreate;
-    Driver->MajorFunction[IRP_MJ_CLOSE] = DispatchClose;
-    Driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DispatchControl;
-    Driver->DriverUnload = Unload;
+    ExAcquireFastMutex(&g_Jpeg.Lock);
+    g_Jpeg.HardwarePrepared = TRUE;
+    g_Jpeg.Suspended = FALSE;
+    ExReleaseFastMutex(&g_Jpeg.Lock);
 
-    /* Without the callback a job could be running when the Mac goes to sleep. */
-    Status = CodecSleepRegister(&g_Jpeg.Sleep, SleepChanged);
-    if (NT_SUCCESS(Status)) {
-        Status = CodecDeviceCreate(Driver, APPLE_JPEG_DEVICE_NAME, APPLE_JPEG_LINK_NAME, FILE_DEVICE_APPLE_JPEG,
-                                   &Class, &g_Jpeg.Device);
+    ExReInitializeRundownProtection(&g_Jpeg.HwRundown);
+    g_Jpeg.RundownActive = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+JpegEvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    ExAcquireFastMutex(&g_Jpeg.Lock);
+    g_Jpeg.Suspended = FALSE;
+    ExReleaseFastMutex(&g_Jpeg.Lock);
+    KeSetEvent(&g_Jpeg.Freed, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+JpegEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    LARGE_INTEGER Freq, Start;
+    LONGLONG Limit;
+    uint32_t Users;
+
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(TargetState);
+
+    ExAcquireFastMutex(&g_Jpeg.Lock);
+    g_Jpeg.Suspended = TRUE;
+    Users = g_Jpeg.Users;
+    ExReleaseFastMutex(&g_Jpeg.Lock);
+    KeSetEvent(&g_Jpeg.Freed, IO_NO_INCREMENT, FALSE);
+
+    if (Users == 0u) {
+        return STATUS_SUCCESS;
     }
+    Start = KeQueryPerformanceCounter(&Freq);
+    Limit = Freq.QuadPart * JPEG_WAIT_SECONDS;
+    while (Users != 0u && (KeQueryPerformanceCounter(NULL).QuadPart - Start.QuadPart) < Limit) {
+        CodecSleep(1000u);
+        ExAcquireFastMutex(&g_Jpeg.Lock);
+        Users = g_Jpeg.Users;
+        ExReleaseFastMutex(&g_Jpeg.Lock);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+JpegEvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    ExAcquireFastMutex(&g_Jpeg.Lock);
+    g_Jpeg.HardwarePrepared = FALSE;
+    g_Jpeg.Suspended = TRUE;
+    ExReleaseFastMutex(&g_Jpeg.Lock);
+    KeSetEvent(&g_Jpeg.Freed, IO_NO_INCREMENT, FALSE);
+
+    if (g_Jpeg.RundownActive) {
+        ExWaitForRundownProtectionRelease(&g_Jpeg.HwRundown);
+        g_Jpeg.RundownActive = FALSE;
+    }
+
+    DestroyHardware();
+    return STATUS_SUCCESS;
+}
+
+static VOID
+JpegEvtDeviceCleanup(_In_ WDFOBJECT Object)
+{
+    if (g_Jpeg.WdfDevice == (WDFDEVICE)Object) {
+        g_Jpeg.WdfDevice = NULL;
+    }
+}
+
+static NTSTATUS
+JpegEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
+{
+    static const GUID ClassGuid = {
+        0x0e5d4c1b, 0x7a36, 0x4f7e, { 0x9b, 0x52, 0x31, 0xc8, 0x60, 0xaf, 0x1d, 0x94 }
+    };
+    DECLARE_CONST_UNICODE_STRING(DevName, APPLE_JPEG_DEVICE_NAME);
+    DECLARE_CONST_UNICODE_STRING(SymLink, APPLE_JPEG_LINK_NAME);
+    DECLARE_CONST_UNICODE_STRING(Sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)");
+    WDF_PNPPOWER_EVENT_CALLBACKS PnpCallbacks;
+    WDF_FILEOBJECT_CONFIG FileCfg;
+    WDF_OBJECT_ATTRIBUTES FileAttrs;
+    WDF_OBJECT_ATTRIBUTES DevAttrs;
+    WDF_IO_QUEUE_CONFIG QueueCfg;
+    WDF_OBJECT_ATTRIBUTES QueueAttrs;
+    WDFDEVICE Device = NULL;
+    NTSTATUS Status;
+
+    UNREFERENCED_PARAMETER(Driver);
+
+    if (g_Jpeg.WdfDevice != NULL) {
+        return STATUS_DEVICE_ALREADY_ATTACHED;
+    }
+
+    Status = WdfDeviceInitAssignName(DeviceInit, &DevName);
     if (!NT_SUCCESS(Status)) {
-        Unload(Driver);
         return Status;
     }
-    g_Jpeg.Device->Flags &= ~DO_DEVICE_INITIALIZING;
-    return STATUS_SUCCESS;
+
+    WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_APPLE_JPEG);
+    WdfDeviceInitSetDeviceClass(DeviceInit, &ClassGuid);
+    WdfDeviceInitSetCharacteristics(DeviceInit, FILE_DEVICE_SECURE_OPEN, FALSE);
+    WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
+
+    Status = WdfDeviceInitAssignSDDLString(DeviceInit, &Sddl);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&PnpCallbacks);
+    PnpCallbacks.EvtDevicePrepareHardware = JpegEvtDevicePrepareHardware;
+    PnpCallbacks.EvtDeviceReleaseHardware = JpegEvtDeviceReleaseHardware;
+    PnpCallbacks.EvtDeviceD0Entry = JpegEvtDeviceD0Entry;
+    PnpCallbacks.EvtDeviceD0Exit = JpegEvtDeviceD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &PnpCallbacks);
+
+    WDF_FILEOBJECT_CONFIG_INIT(&FileCfg, JpegEvtDeviceFileCreate, JpegEvtFileClose, WDF_NO_EVENT_CALLBACK);
+    FileCfg.FileObjectClass = WdfFileObjectWdfCanUseFsContext2;
+    FileCfg.AutoForwardCleanupClose = WdfFalse;
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&FileAttrs, JPEG_FILE_CTX);
+    WdfDeviceInitSetFileObjectConfig(DeviceInit, &FileCfg, &FileAttrs);
+
+    WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, JpegEvtIoInCallerContext);
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&DevAttrs);
+    DevAttrs.EvtCleanupCallback = JpegEvtDeviceCleanup;
+
+    Status = WdfDeviceCreate(&DeviceInit, &DevAttrs, &Device);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    g_Jpeg.WdfDevice = Device;
+    CodecApplyLpacDeviceDacl(WdfDeviceWdmGetDeviceObject(Device));
+    CodecApplyLpacDeviceDacl(WdfDeviceWdmGetPhysicalDevice(Device));
+
+    Status = WdfDeviceCreateSymbolicLink(Device, &SymLink);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&QueueCfg, WdfIoQueueDispatchParallel);
+    QueueCfg.PowerManaged = WdfTrue;
+    QueueCfg.EvtIoDeviceControl = JpegEvtIoDeviceControl;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&QueueAttrs);
+    QueueAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+
+    return WdfIoQueueCreate(Device, &QueueCfg, &QueueAttrs, WDF_NO_HANDLE);
+}
+
+NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
+{
+    WDF_DRIVER_CONFIG Config;
+
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+
+    RtlZeroMemory(&g_Jpeg, sizeof(g_Jpeg));
+    ExInitializeFastMutex(&g_Jpeg.Lock);
+    KeInitializeEvent(&g_Jpeg.Freed, SynchronizationEvent, FALSE);
+    ExInitializeRundownProtection(&g_Jpeg.HwRundown);
+    ExWaitForRundownProtectionRelease(&g_Jpeg.HwRundown);
+
+    WDF_DRIVER_CONFIG_INIT(&Config, JpegEvtDeviceAdd);
+    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
 }

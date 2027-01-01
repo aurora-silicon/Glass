@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 01/01/2027,0.3.0.0
+CatalogFile = AppleJpeg.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleJpeg.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleJpeg.DeviceDesc% = AppleJpeg_Install, ACPI\AURAJPG0
+%AppleJpeg.DeviceDesc% = AppleJpeg_Install, ROOT\AURAJPG0
+
+[AppleJpeg_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleJpeg.sys
+
+[AppleJpeg_Install.NT.HW]
+AddReg = AppleJpeg_Security_AddReg
+
+[AppleJpeg_Security_AddReg]
+; Base PDO security (driver also applies LPAC S-1-15-2-2 DACL to FDO and PDO at runtime).
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)"
+
+[AppleJpeg_Install.NT.Services]
+AddService = AppleJpeg, %SPSVCINST_ASSOCSERVICE%, AppleJpeg_Service
+
+[AppleJpeg_Service]
+DisplayName   = %AppleJpeg.ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\AppleJpeg.sys
+
+[AppleJpeg_Install.NT.Wdf]
+KmdfService = AppleJpeg, AppleJpeg_Wdf
+
+[AppleJpeg_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName           = "Aurora Silicon"
+ManufacturerName       = "Aurora Silicon"
+DiskName               = "Aurora Silicon Apple JPEG Driver Disk"
+AppleJpeg.DeviceDesc   = "Apple Hardware JPEG Engine"
+AppleJpeg.ServiceDesc  = "Apple Hardware JPEG Engine Driver"
