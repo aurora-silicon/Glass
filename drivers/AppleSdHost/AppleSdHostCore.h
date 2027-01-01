@@ -627,4 +627,56 @@ uint64_t ntasi_sdhost_request_deadline(uint64_t now,
                                        uint32_t command_index,
                                        uint32_t argument);
 
+/* ------------------------------------------------------------------------ */
+/* S4 cold-reset restore serialization and IRQL-bounded settle budgets      */
+/* ------------------------------------------------------------------------ */
+
+enum ntasi_sdhost_s4_restore_state {
+    NtasiSdhostS4RestoreIdle = 0,
+    NtasiSdhostS4RestoreNeeded = 1,
+    NtasiSdhostS4RestoreInProgress = 2
+};
+
+enum ntasi_sdhost_s4_restore_action {
+    /* Hardware is already restored; caller may access hardware directly. */
+    NtasiSdhostS4ActionReady = 0,
+    /* Caller claimed NEEDED -> IN_PROGRESS and owns running the restore. */
+    NtasiSdhostS4ActionRun = 1,
+    /* Another thread is currently restoring hardware (IN_PROGRESS). */
+    NtasiSdhostS4ActionWait = 2,
+    /* Restore cannot run right now (stopping, unmapped, or IRQL/interface
+     * deferred to a PASSIVE_LEVEL caller). */
+    NtasiSdhostS4ActionDefer = 3
+};
+
+struct ntasi_sdhost_s4_restore {
+    uint32_t state;
+    bool rearm_pending;
+};
+
+void ntasi_sdhost_s4_restore_init(struct ntasi_sdhost_s4_restore *s4);
+bool ntasi_sdhost_s4_restore_arm(struct ntasi_sdhost_s4_restore *s4,
+                                 bool stopping);
+enum ntasi_sdhost_s4_restore_action
+ntasi_sdhost_s4_restore_try_begin(struct ntasi_sdhost_s4_restore *s4,
+                                  bool stopping,
+                                  bool register_mapped,
+                                  bool allow_run);
+bool ntasi_sdhost_s4_restore_finish(struct ntasi_sdhost_s4_restore *s4,
+                                    bool stopping,
+                                    bool succeeded);
+void ntasi_sdhost_s4_restore_cancel(struct ntasi_sdhost_s4_restore *s4);
+bool ntasi_sdhost_s4_restore_is_in_progress(
+    const struct ntasi_sdhost_s4_restore *s4);
+
+/* Card-detect settle budget after GL9755 INVERT_CD changes polarity.
+ * PASSIVE/APC callers sleep in 5 ms steps up to 250 ms; DISPATCH_LEVEL callers
+ * never busy-stall for 250 ms and are capped to 5 ms total (200 us steps). */
+#define NTASI_SDHOST_CD_SETTLE_PASSIVE_MAX_MS   250u
+#define NTASI_SDHOST_CD_SETTLE_PASSIVE_STEP_MS  5u
+#define NTASI_SDHOST_CD_SETTLE_DISPATCH_MAX_MS  5u
+#define NTASI_SDHOST_CD_SETTLE_DISPATCH_STEP_US 200u
+
+uint32_t ntasi_sdhost_cd_settle_budget_ms(bool at_dispatch_level);
+
 #endif /* AURORA_APPLE_SDHOST_CORE_H */

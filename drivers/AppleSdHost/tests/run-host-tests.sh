@@ -186,12 +186,12 @@ must_match(
 )
 must_match(
     sdhost_c,
-    r"static VOID AppleSdHostEnableDartBypass.*Slot->DartProbeStatus != NTASI_SD_DART_OK.*return;.*PARAMS4_FULL_BYPASS.*return;.*AppleSdHostSetBusMaster\(Miniport, FALSE.*ntasi_sd_dart_enable_bypass",
+    r"static VOID AppleSdHostEnableDartBypass.*Slot->DartProbeStatus != NTASI_SD_DART_OK.*return;.*PARAMS4_FULL_BYPASS.*return;.*AppleSdHostSetBusMaster\(Slot, Miniport, FALSE.*ntasi_sd_dart_enable_bypass",
     "AppleSdHost DART bypass is not fail-closed behind probe and bus master",
 )
 must_match(
     sdhost_c,
-    r"ntasi_sd_dart_enable_bypass.*AppleSdHostSetBusMaster\(Miniport, TRUE",
+    r"ntasi_sd_dart_enable_bypass.*AppleSdHostSetBusMaster\(Slot, Miniport, TRUE",
     "AppleSdHost leaves PCI bus mastering disabled after the DART transition",
 )
 must_match(
@@ -287,18 +287,18 @@ must_match(
 )
 print("AppleSdHost: DART address resolves via live ADT and fails closed (Glass#272)")
 
-# P1-3: S4 resume must recompute slot->DmaEnabled from slot->DartBypassEnabled
-# before configuring ADMA2, and AppleSdHostIssueRequest must reject requests
-# while slot->Suspended is TRUE.
+# P1-3: S4 resume must recompute DmaEnabled from DartBypassEnabled before
+# configuring ADMA2, and AppleSdHostIssueRequest must reject requests while
+# slot->Suspended is TRUE or an S4 restore is in progress.
 must_match(
     sdhost_c,
-    r"AppleSdHostRestoreContext.*AppleSdHostEnableDartBypass\(slot, slot->Miniport\);.*slot->DmaEnabled = \(slot->DartBypassEnabled &&.*ntasi_sdhost_set_adma2_select\(&slot->Bus, slot->DmaEnabled",
-    "AppleSdHostRestoreContext does not gate ADMA2 on post-S4 DartBypassEnabled (P1-3)",
+    r"AppleSdHostRunS4Restore.*AppleSdHostEnableDartBypass\(Slot, Slot->Miniport\);.*Slot->DmaEnabled = \(Slot->DartBypassEnabled &&.*ntasi_sdhost_set_adma2_select\(&Slot->Bus, Slot->DmaEnabled",
+    "AppleSdHostRunS4Restore does not gate ADMA2 on post-S4 DartBypassEnabled (P1-3)",
 )
 must_match(
     sdhost_c,
-    r"AppleSdHostIssueRequest.*slot->Suspended",
-    "AppleSdHostIssueRequest does not check slot->Suspended (P1-3)",
+    r"AppleSdHostIssueRequest.*slot->Suspended.*ntasi_sdhost_s4_restore_is_in_progress",
+    "AppleSdHostIssueRequest does not check slot->Suspended and S4 restore state (P1-3)",
 )
 print("AppleSdHost: S4 resume ADMA2 gate + Suspended check verified (P1-3)")
 
@@ -408,18 +408,60 @@ must_match(
 )
 must_match(
     sdhost_c,
-    r"AppleSdHostPowerStateCallback.*PO_CB_SYSTEM_STATE_LOCK.*NeedsS4Restore.*AppleSdHostRestoreContext",
-    "AppleSdHost power state callback does not arm/run S4 hardware restore",
+    r"AppleSdHostPowerStateCallback.*PO_CB_SYSTEM_STATE_LOCK.*ntasi_sdhost_s4_restore_arm.*AppleSdHostEnsureS4RestoredRundownHeld",
+    "AppleSdHost power state callback does not arm/run serialized S4 hardware restore",
 )
 must_match(
     sdhost_c,
     r"case SdResetHw:.*AppleSdHostEnsureS4Restored\(slot\);.*status = STATUS_SUCCESS;",
     "AppleSdHost does not restore GL9755/DART on SdResetHw after S4",
 )
+# Cleanup must clear RegisterBase & TelemetryStopping BEFORE ExUnregisterCallback
+# and ExWaitForRundownProtectionRelease so sleeping telemetry workers and DPCs
+# cannot fault with 0x50 on BAR0 already unmapped by sdport!SdhostFdoStopDevice.
 must_match(
     sdhost_c,
-    r"static VOID AppleSdHostCleanup.*ExUnregisterCallback.*ExWaitForRundownProtectionRelease.*slot->RegisterBase = NULL;",
-    "AppleSdHostCleanup does not unregister power callback and clear RegisterBase",
+    r"static VOID AppleSdHostCleanup.*InterlockedExchange\(&slot->TelemetryStopping, 1\).*WritePointerRelease\(&slot->RegisterBase, NULL\).*ExUnregisterCallback.*ExWaitForRundownProtectionRelease",
+    "AppleSdHostCleanup does not clear RegisterBase and TelemetryStopping before callback unregister and rundown wait",
+)
+must_match(
+    sdhost_c,
+    r"static VOID AppleSdHostTelemetryWorker.*KeDelayExecutionThread.*TelemetryStopping.*AppleSdHostPublishTelemetry",
+    "AppleSdHostTelemetryWorker does not re-check TelemetryStopping after sleep before publishing telemetry",
+)
+must_match(
+    sdhost_c,
+    r"static VOID AppleSdHostPublishTelemetry.*TelemetryStopping.*ReadPointerAcquire\(&Slot->RegisterBase\).*NTASI_SDHOST_REG_ADMA_ERROR",
+    "AppleSdHostPublishTelemetry does not guard BAR0 ADMA_ERROR read against Cleanup/unmap",
+)
+must_match(
+    sdhost_c,
+    r"static VOID AppleSdHostBootstrapRoutine.*ReadPointerAcquire\(&slot->RegisterBase\) != NULL",
+    "AppleSdHostBootstrapRoutine does not guard against NULL RegisterBase",
+)
+# S4 restore state machine & IRQL safety:
+# - PCI Bus Master config accesses prefer PciBusInterface (<= DISPATCH_LEVEL)
+#   and gate SdPort{Get,Set}PciConfigSpace strictly on PASSIVE_LEVEL.
+# - Card-detect settle never busy-stalls 250 ms at DISPATCH_LEVEL.
+must_match(
+    sdhost_c,
+    r"static NTSTATUS AppleSdHostReadPciConfigUshort.*PciBusInterfaceValid.*GetBusData.*KeGetCurrentIrql\(\) == PASSIVE_LEVEL.*SdPortGetPciConfigSpace",
+    "AppleSdHostReadPciConfigUshort does not prefer PciBusInterface and gate SdPortGetPciConfigSpace on PASSIVE_LEVEL",
+)
+must_match(
+    sdhost_c,
+    r"static NTSTATUS AppleSdHostWritePciConfigUshort.*PciBusInterfaceValid.*SetBusData.*KeGetCurrentIrql\(\) == PASSIVE_LEVEL.*SdPortSetPciConfigSpace",
+    "AppleSdHostWritePciConfigUshort does not prefer PciBusInterface and gate SdPortSetPciConfigSpace on PASSIVE_LEVEL",
+)
+must_match(
+    sdhost_c,
+    r"static VOID AppleSdHostSettleCardDetect.*ntasi_sdhost_cd_settle_budget_ms.*NTASI_SDHOST_CD_SETTLE_DISPATCH_STEP_US",
+    "AppleSdHostSettleCardDetect does not enforce IRQL-bounded settle budget",
+)
+must_match(
+    sdhost_c,
+    r"AppleSdHostEnsureS4RestoredRundownHeld.*ntasi_sdhost_s4_restore_try_begin.*Slot->Suspended = TRUE;.*KeClearEvent\(&Slot->S4RestoreDoneEvent\).*AppleSdHostRunS4Restore\(Slot\).*ntasi_sdhost_s4_restore_finish.*KeSetEvent\(&Slot->S4RestoreDoneEvent",
+    "S4 restore does not serialize NEEDED -> IN_PROGRESS -> IDLE around AppleSdHostRunS4Restore",
 )
 cleanup_body = sdhost_c.split("static VOID AppleSdHostCleanup(", 1)[1].split("NTSTATUS DriverEntry(", 1)[0]
 must_not_match(
