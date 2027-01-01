@@ -3233,6 +3233,13 @@ const struct agxw_boot_backend_ops *agxw_boot_ops(const struct agxw_g17_boot *b)
     return agxw_boot_backend_for_config(&b->config);
 }
 
+int agxw_agx3_boot_retains_mailbox_on_reset(const struct agxw_g17_boot *b)
+{
+    return b != NULL && agxw_boot_ops(b) == &g_agx3_boot_ops &&
+           PS_ACTUAL(b->trace.power_before[0]) == PS_ACTIVE &&
+           PS_ACTUAL(b->trace.power_before[1]) == PS_PWRGATE;
+}
+
 int agxw_agx3_boot_stop_for_reset(struct agxw_g17_boot *b)
 {
     if (b == NULL || b->powered_off || agxw_boot_ops(b) != &g_agx3_boot_ops)

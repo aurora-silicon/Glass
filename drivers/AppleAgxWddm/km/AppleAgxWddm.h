@@ -5676,6 +5676,9 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 /* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmUnifiedGpu.c). */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
+/* TRUE when the booted AGX3 session observed a hardware-pinned GPX domain
+ * (GPX ACTIVE, GFX PWRGATE) whose mailbox must stay powered on reset. */
+BOOLEAN AgxwG17SessionRetainsMailboxOnReset(PAGXW_ADAPTER Adapter);
 /* DeviceLock held, PASSIVE, render idle. Select the firmware stop and
  * mailbox lifetime for the requested system power transition. */
 NTSTATUS AgxwG17SessionSuspendLocked(PAGXW_ADAPTER Adapter, POWER_ACTION ActionType);

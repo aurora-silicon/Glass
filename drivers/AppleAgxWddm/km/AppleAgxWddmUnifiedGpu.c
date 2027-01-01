@@ -3166,6 +3166,12 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
     return STATUS_SUCCESS;
 }
 
+BOOLEAN AgxwG17SessionRetainsMailboxOnReset(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    return p != NULL && agxw_agx3_boot_retains_mailbox_on_reset(&p->boot) ? TRUE : FALSE;
+}
+
 /* DeviceLock held, PASSIVE. Warm runtime D3 leaves firmware running.
  * A full power cut records suspended_off for the D0 cold restart. */
 NTSTATUS AgxwG17SessionSuspendLocked(PAGXW_ADAPTER Adapter, POWER_ACTION ActionType)
@@ -3187,14 +3193,15 @@ NTSTATUS AgxwG17SessionSuspendLocked(PAGXW_ADAPTER Adapter, POWER_ACTION ActionT
             p->boot.suspended_off = 1u;
         return STATUS_SUCCESS;
     }
-    /* On T8142 the mailbox level can remain asserted while GPX is
-     * pinned on and GFX is being gated. A Windows restart can then stall
-     * before SYSTEM_RESET with no ISR left to clear the line. After idle
-     * and confirmed halt of both ASCs, retain the powered mailbox in
-     * discard mode until reset, just as for a retained device stop.
-     * A late halt must leave the same discard consumer as an early one. */
+    /* When GPX is hardware-pinned ACTIVE while GFX is PWRGATE at boot, the
+     * mailbox level can remain asserted while GPX stays on and GFX is gated.
+     * A Windows restart can then stall before SYSTEM_RESET with no ISR left to
+     * clear the line. After idle and confirmed halt of both ASCs, retain the
+     * powered mailbox in discard mode until reset, just as for a retained
+     * device stop. A late halt must leave the same discard consumer as an
+     * early one. */
     if (ActionType == PowerActionShutdownReset &&
-        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u)
+        agxw_agx3_boot_retains_mailbox_on_reset(&p->boot))
     {
         if (agxw_agx3_boot_stop_for_reset(&p->boot) != 0)
             return STATUS_DEVICE_HARDWARE_ERROR;

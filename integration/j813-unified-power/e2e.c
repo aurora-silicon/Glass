@@ -1371,13 +1371,15 @@ static void shutdown_d3(const char *dir)
         POWER_ACTION action;
         const char *name;
         uint32_t profile;
+        uint32_t gpx_before;
+        uint32_t gfx_before;
         int retain;
     } cases[] = {
-        { PowerActionShutdown, "shutdown", AGXW_PROFILE_J813, 0 },
-        { PowerActionShutdownReset, "shutdown_reset", AGXW_PROFILE_J813, 1 },
-        { PowerActionShutdownOff, "shutdown_off", AGXW_PROFILE_J813, 0 },
-        { PowerActionShutdownReset, "reset_j704", AGXW_PROFILE_J704, 1 },
-        { PowerActionShutdownReset, "reset_t6050", AGXW_PROFILE_T6050_C, 0 },
+        { PowerActionShutdown, "shutdown", AGXW_PROFILE_J813, 0x1f0023ffu, 0x0f002300u, 0 },
+        { PowerActionShutdownReset, "shutdown_reset", AGXW_PROFILE_J813, 0x1f0023ffu, 0x0f002300u, 1 },
+        { PowerActionShutdownOff, "shutdown_off", AGXW_PROFILE_J813, 0x1f0023ffu, 0x0f002300u, 0 },
+        { PowerActionShutdownReset, "reset_j704", AGXW_PROFILE_J704, 0x1f0023ffu, 0x0f002300u, 1 },
+        { PowerActionShutdownReset, "reset_t6050", AGXW_PROFILE_T6050_C, 0x0f002300u, 0x0f002300u, 0 },
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         PAGXW_ADAPTER a;
@@ -1388,10 +1390,13 @@ static void shutdown_d3(const char *dir)
 
         reset_world();
         a = started_owner();
-        /* Exercise policy selection on the live owner after the shared start. */
+        /* Drive retained-mailbox vs full GPU-off selection via hardware-observed
+         * boot power_before (GPX ACTIVE + GFX PWRGATE vs GPX PWRGATE). */
         a->UnifiedProfileId = cases[i].profile;
         a->HardwareProfile = agxw_profile_lookup(a->UnifiedProfileId);
         check(AgxwIsUnifiedOwner(a), "shutdown profile owns the unified adapter");
+        g17_plat.boot.trace.power_before[0] = cases[i].gpx_before;
+        g17_plat.boot.trace.power_before[1] = cases[i].gfx_before;
         if (cases[i].retain)
             pmgr_gpx_pinned_on = 1;
         swaps = ext_swaps = 0;

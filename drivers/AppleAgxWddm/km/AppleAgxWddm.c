@@ -5031,7 +5031,7 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                 NTSTATUS suspendStatus =
                     AgxwG17RenderSuspend(adapter, ActionType);
                 if (!NT_SUCCESS(suspendStatus)) {
-                    AgxwG17RenderStopThermal(adapter);
+                    (VOID)AgxwG17RenderStopThermal(adapter);
                     if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
                         KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
                                      (ULONG_PTR)DevicePowerState,
@@ -5044,14 +5044,15 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                     /* The final DMA fail-stop below still runs if the
                      * bounded render drain times out. */
                     (VOID)AgxwG17RenderSuspend(adapter, ActionType);
-                    AgxwG17RenderStopThermal(adapter);
-                    /* A busy queue or an unconfirmed halt can leave the
-                     * T8142 receiver live. Completion is about to close
-                     * permanently. Keep acknowledging late interrupts
-                     * without feeding it new work. This grants no right
-                     * to stop a busy ASC, read its FIFO here or gate GFX. */
+                    (VOID)AgxwG17RenderStopThermal(adapter);
+                    /* A busy queue or an unconfirmed halt can leave a
+                     * hardware-pinned mailbox receiver live. Completion is
+                     * about to close permanently. Keep acknowledging late
+                     * interrupts without feeding it new work. This grants no
+                     * right to stop a busy ASC, read its FIFO here or gate
+                     * GFX. */
                     if (ActionType == PowerActionShutdownReset &&
-                        agxw_profile_chip_id(adapter->HardwareProfile) == 0x8142u &&
+                        AgxwG17SessionRetainsMailboxOnReset(adapter) &&
                         InterlockedCompareExchange(&adapter->G17IrqArmed, 0, 0) == 1) {
                         AgxwG17IrqSilence(adapter);
                         AgxwCompletionPausePollForSuspend(adapter);

@@ -883,6 +883,10 @@ uint32_t agxw_g17_boot_soc_release(struct agxw_g17_boot *boot, uint32_t slept);
  * firmware-visible mapping. This is not permission to free DMA memory. */
 int agxw_g17_boot_stop_retained(struct agxw_g17_boot *boot);
 
+/* Nonzero when the AGX3 boot observed GPX already ACTIVE while GFX was
+ * PWRGATE, meaning the mailbox domain stays powered across reset. */
+int agxw_agx3_boot_retains_mailbox_on_reset(const struct agxw_g17_boot *boot);
+
 /* Terminal AGX3 reset only. Same ownership rules as the retained stop.
  * Retry the readback as for GPU-off, but keep the mailbox powered. */
 int agxw_agx3_boot_stop_for_reset(struct agxw_g17_boot *boot);

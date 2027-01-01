@@ -12,20 +12,20 @@ Cases:
 
 - `shutdown_d3_*` sends monitor D3 followed by adapter D3 through
   `AgxwSetPowerState`, `AgxwG17RenderSuspend` and `AgxwG17SessionSuspendLocked`.
-  For a T8142 restart (J813 and J704 profiles), both firmware CPUs must
-  confirm halt. The mailbox must remain powered with the interrupt handler
-  in discard mode until platform reset. A final receive on a disarmed
-  level interrupt can otherwise stall restart. The T6050 restart case
-  still requires a full power cut. Profile selection in this workflow
-  exercises the power decision on the shared J813 harness.
+  When boot observed a hardware-pinned GPX domain (`PMGR_GPX` ACTIVE while
+  `PMGR_GFX` was PWRGATE, as on J813 and J704), a restart must confirm halt
+  of both firmware CPUs and keep the mailbox powered with the interrupt
+  handler in discard mode until platform reset. A final receive on a disarmed
+  level interrupt can otherwise stall restart. When boot observed `PMGR_GPX`
+  gated (the T6050 restart case), restart still requires a full power cut.
 - The restart readback cases delay GFX1 beyond the first deadline, inject
   a prior fault that already issued STOP, and hold GFX1 running past both
   deadlines. They verify one STOP sequence per CPU, the bounded readback,
   synchronous reads only after confirmed halt, and final DMA quiescence.
-  If halt remains unconfirmed or the render queue stays busy, the terminal
-  T8142 restart still stops polling and keeps a live receiver in discard
-  mode. It leaves power and firmware memory alone. A previously disarmed
-  receiver on a lost GPU stays disarmed.
+  If halt remains unconfirmed or the render queue stays busy, a terminal
+  restart on a retained-mailbox session still stops polling and keeps a live
+  receiver in discard mode. It leaves power and firmware memory alone. A
+  previously disarmed receiver on a lost GPU stays disarmed.
 - The restart receive cases leave messages in both hardware FIFOs with no
   further interrupts. They run the driver's synchronized drain against
   modeled registers, including two busy responses and a closed callback

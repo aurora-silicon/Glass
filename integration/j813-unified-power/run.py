@@ -192,13 +192,13 @@ MUTANTS = {
     "m2_hard_shutdown_skips_gpu_off": (
         "AppleAgxWddm.c",
         "                    (VOID)AgxwG17RenderSuspend(adapter, ActionType);\n"
-        "                    AgxwG17RenderStopThermal(adapter);",
+        "                    (VOID)AgxwG17RenderStopThermal(adapter);",
         "                    (VOID)AgxwG17RenderSuspend(adapter, PowerActionNone);\n"
-        "                    AgxwG17RenderStopThermal(adapter);",
+        "                    (VOID)AgxwG17RenderStopThermal(adapter);",
         HARD_SHUTDOWN),
     "m2_reset_disarms_live_mailbox": (
         "AppleAgxWddmUnifiedGpu.c",
-        "        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u)",
+        "        agxw_agx3_boot_retains_mailbox_on_reset(&p->boot))",
         "        FALSE)",
         ["shutdown_d3_shutdown_reset", "shutdown_d3_reset_j704"]),
     "m2_reset_skips_fifo_drain": (
@@ -208,7 +208,7 @@ MUTANTS = {
         ["restart_pending_rx", "restart_busy_rx"]),
     "m2_reset_leaves_work_armed": (
         "AppleAgxWddm.c",
-        "                        agxw_profile_chip_id(adapter->HardwareProfile) == 0x8142u &&",
+        "                        AgxwG17SessionRetainsMailboxOnReset(adapter) &&",
         "                        FALSE &&",
         ["restart_still_running", "shutdown_d3_render_busy"]),
     "m2_reset_skips_second_proof": (
@@ -218,7 +218,7 @@ MUTANTS = {
         ["restart_late_idle", "restart_already_faulted"]),
     "m2_reset_retains_other_soc": (
         "AppleAgxWddmUnifiedGpu.c",
-        "        agxw_profile_chip_id(Adapter->HardwareProfile) == 0x8142u)",
+        "        agxw_agx3_boot_retains_mailbox_on_reset(&p->boot))",
         "        TRUE)",
         ["shutdown_d3_reset_t6050"]),
     # M2: agx3_boot_gpu_off skips on_power_state(0) before cutting PMGR_GFX,
@@ -323,6 +323,7 @@ static const struct agxw_boot_backend_ops g_g15_boot_ops, g_g14_v27_2_boot_ops,
 """)
     parts.extend(fn(bt, name) for name in (
         "agxw_boot_backend_for_config", "agxw_boot_ops",
+        "agxw_agx3_boot_retains_mailbox_on_reset",
         "agxw_g17_boot_stop_retained", "agxw_agx3_boot_stop_for_reset", "agxw_g17_boot_gpu_off",
     ))
     return parts
@@ -382,6 +383,7 @@ def extract(src):
               fn(g, "AgxwG17DrainHaltedMailboxes"),
               fn(g, "AgxwG17OnPowerState"),
               fn(g, "AgxwG17SessionStopRetained"),
+              fn(g, "AgxwG17SessionRetainsMailboxOnReset"),
               fn(g, "AgxwG17SessionSuspendLocked")]
     if "static volatile LONG AgxwUnifiedImagePinned;" in g:
         parts += ["static volatile LONG AgxwUnifiedImagePinned;",
