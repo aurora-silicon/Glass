@@ -4,6 +4,7 @@
 #include "../AppleWifiCommon/WifiCountry.h"
 #include <netadaptercx.h>
 #include <net/virtualaddress.h>
+#include "CentauriAwdl.h"
 #include "CentauriWifiIoctl.h"
 #include "CentauriWifiPowerSave.h"
 #include "CentauriWifiScan.h"
@@ -29,6 +30,26 @@ extern "C" {
 #define WIFI_TX_DATA     0xd00000u
 #define WIFI_EAPOL_DATA  0xd80000u
 #define WIFI_RX_DATA     0xe00000u
+/* With WIFI_TUNE.Awdl and a 32-MiB window (W->Large): the rings of the second
+ * interface, and the receive buffers in the second half of the window. The
+ * buffers are shared by both interfaces, so there are more of them. */
+#define WIFI_WINDOW_LARGE   0x2000000u
+#define WIFI_RX_SLOTS_LARGE 2048u
+#define WIFI_RX_DATA_LARGE  0x1000000u
+#define WIFI_AWDL_SLOTS     1024u /* rings 78 and 79 */
+#define WIFI_CR210          0x260000u
+#define WIFI_CR194          0x280000u
+#define WIFI_CR195          0x2a0000u
+#define WIFI_TR31           0x560000u /* its broadcasts; open while it runs */
+#define WIFI_TR31_SLOTS     256u
+/* The firmware's second interface shares the control rings, the event numbers
+ * and the receive buffers with the station. Byte 13 of a control message and
+ * bits 10:8 of a receive footer name the interface. */
+#define WIFI_IF_AWDL     1u
+#define WIFI_AWDL_NOTES  4u  /* first frames of each sort in the record */
+#define WIFI_AWDL_HEADER 96u /* in front of a management frame, unless it says otherwise */
+#define WIFI_AWDL_ACTION 40u /* the shortest action frame of the protocol */
+#define WIFI_RX_INTERFACE(Footer) (((Footer) >> 8) & 7u)
 
 /* Pending WiFiCx command messages (M1). WiFiCx serializes tasks, but property
  * requests may arrive while a task is outstanding. */
@@ -72,8 +93,9 @@ typedef struct _WIFI_TUNE {
     ULONG PhyExtended;      /* WifiPhyExtended 1: advertise HE/EHT and 160 MHz to WiFiCx (falls back to HT/VHT if refused) */
     ULONG FirmwareHandshake; /* WifiFirmwareHandshake 0: 1 lets the firmware run SAE and the 4-way handshake (WPA3); needs the helper service, turns Enterprise off */
     ULONG PowerSave;        /* WifiPowerSave 0: 1 lets the firmware doze while the link is idle (CentauriWifiPowerSave.h) */
+    ULONG Awdl;             /* WifiAwdl 0: 1 prepares memory and rings for the firmware's second interface, 2 also starts it and turns PowerSave off */
 } WIFI_TUNE;
-#define WIFI_TUNE_RECORD 17u
+#define WIFI_TUNE_RECORD 18u
 #define WIFI_BUSY_FRAMES 25u /* per 500 ms: 50 frames/s, well above idle ARP/mDNS chatter */
 
 /* 802.1X controlled port (spec 4.3). Closed: nothing passes. EapolOnly:
@@ -304,6 +326,28 @@ typedef struct _WIFI_DEVICE {
     USHORT TxLength[WIFI_TX_SLOTS];
     BOOLEAN TxBusy[WIFI_TX_SLOTS];
     BOOLEAN Ready, Connected, ConnectDone, DisconnectDone, DataReady;
+    /* Set by WifiDataStart before DataReady. Large: the 32-MiB layout is in use;
+     * AwdlRings: the firmware took the messages that open 18, 78 and 79; it
+     * does not say whether it uses them. Counts under DataLock. */
+    BOOLEAN Large, AwdlRings;
+    UCHAR AwdlAnswer, AwdlPeers; /* to the question before the rings: WifiAwdl..., and the peer limit */
+    ULONG AwdlRx, AwdlRxBad, AwdlTxDone, AwdlEvents, AwdlBadIndex;
+    /* The second interface itself (Bus.Lock). AwdlTouched: the firmware got a
+     * command to start it, so a fault from then on may be its doing. */
+    CEN_AWDL Awdl;
+    UCHAR AwdlState, AwdlStation; /* WifiAwdlOff...; the station channel last followed */
+    BOOLEAN AwdlTr31Open, AwdlTouched;
+    ULONG AwdlStarts, AwdlRounds, AwdlRefused;
+    /* What the firmware says about it, and frames of its neighbours. */
+    ULONG AwdlSyncs, AwdlElections, AwdlPeerEvents, AwdlOtherEvents, AwdlFrames;
+    /* Of these frames: sent by this Mac (the firmware hands them up too), by others;
+     * the rest cannot be read. The first ones that are not foreign, that are. */
+    ULONG AwdlOwn, AwdlForeign, AwdlNoted[2], AwdlNotes[2][WIFI_AWDL_NOTES];
+    UCHAR AwdlSync; /* the last state it named */
+    NTSTATUS AwdlStatus; /* the last one that was not a success */
+    UINT64 AwdlNext;     /* the next refresh is due */
+    UINT64 AwdlRecordNext;
+    UCHAR AwdlRecorded;  /* the last AwdlState in the registry that was not WifiAwdlOff */
     BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession, WarmSuspended, FaultBeforeStop;
     volatile LONG Stopping, TxNotify, RxNotify, TxActive, RxActive;
     volatile LONG DisplayOff;
@@ -418,6 +462,20 @@ VOID WifiPowerSaveRun(WIFI_DEVICE *W);
 /* AppleCentauriWifiPowerSaveV1 snapshot (Bus.Lock held). */
 #define WIFI_POWER_SAVE_RECORD 9u
 ULONG WifiPowerSaveSnapshot(WIFI_DEVICE *W, ULONG *R);
+/* Receive ring and buffers of the layout in use. */
+static __inline ULONG WifiRxSlots(const WIFI_DEVICE *W) { return W->Large ? WIFI_RX_SLOTS_LARGE : WIFI_RX_SLOTS; }
+static __inline ULONG WifiRxData(const WIFI_DEVICE *W) { return W->Large ? WIFI_RX_DATA_LARGE : WIFI_RX_DATA; }
+/* AppleCentauriWifiAwdlV1 snapshot (Bus.Lock held). */
+#define WIFI_AWDL_RECORD (21u + 2u * WIFI_AWDL_NOTES)
+enum { WifiAwdlNotAsked, WifiAwdlAnswered, WifiAwdlRefused, WifiAwdlSilent };
+enum { WifiAwdlOff, WifiAwdlRuns, WifiAwdlGivenUp };
+ULONG WifiAwdlSnapshot(WIFI_DEVICE *W, ULONG *R);
+/* Starts the second interface, or does what is due while it runs. Bus.Lock held,
+ * not during a scan, a join or a handshake. */
+VOID WifiAwdlRun(WIFI_DEVICE *W);
+/* Stops it before the driver stops talking to the firmware; the next
+ * WifiAwdlRun starts it again. Bus.Lock held. */
+VOID WifiAwdlStop(WIFI_DEVICE *W);
 BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasRx(WIFI_DEVICE *W);
 BOOLEAN WifiDataHasTxDone(WIFI_DEVICE *W);

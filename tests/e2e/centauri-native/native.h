@@ -10,6 +10,7 @@ extern "C" {
 /* ------------------------------------------------------------ reporting */
 VOID ReplayPrint(const char *Text);
 VOID ReplayPrintHex32(ULONG Value);
+ULONG ReplayPart(void); /* the part run.py wants from this machine, 0 = all */
 VOID ReplayHex(const char *Name, const UCHAR *Data, ULONG Size);
 /* Id is the FAILURE-MODES.md entry list ("B1,C1") or "infra". */
 VOID ReplayCheck(const char *Id, BOOLEAN Condition, const char *Name);
@@ -29,6 +30,15 @@ SIZE_T PoolUsed(void);
 
 /* ----------------------------------------------------- firmware model */
 #define FW_NONE (-1)
+#define FW_AWDL_PEERS 7u /* the peer limit in the answer to command 8 */
+#define FW_ON_SECOND 0x40000000u /* with FwSetReply: this command on the second interface */
+typedef struct _FW_SECOND {
+    BOOLEAN Addressed, On, Ring; /* now */
+    UCHAR Address[6];
+    ULONG Starts, Stops;
+    ULONG Wrong; /* commands and ring messages out of order or with wrong entries */
+    ULONG Scans, Joins; /* of the station, spoiled because the interface was running */
+} FW_SECOND;
 typedef struct _FW_EVENT {
     ULONG AtMs;          /* after the 131072 command is seen */
     ULONG Id;            /* 0x80000000 complete, 0x80000001 association, 0x80000003/4 disconnect */
@@ -61,6 +71,8 @@ typedef struct _FW_RING_OPEN {
     USHORT Id;
     ULONG Offset;
     USHORT Length;
+    ULONG Commands;      /* the firmware had this many commands by then */
+    UCHAR Bytes[0x34 + 10];
 } FW_RING_OPEN;
 typedef struct _FW_AP {
     UCHAR Bssid[6];
@@ -73,6 +85,7 @@ typedef struct _FW_AP {
     UCHAR Akms;          /* FW_AP_*; 0 = PSK */
     BOOLEAN RsnTail;     /* PMKID count 0 and a BIP group management cipher behind the capabilities */
     BOOLEAN Vendor;      /* a vendor element behind the RSN element */
+    UCHAR Interface;     /* 0 station, 1 the second interface */
 } FW_AP;
 #define FW_AP_PSK 1u
 #define FW_AP_SAE 2u
@@ -93,7 +106,10 @@ VOID FwSetAps(const FW_AP *Aps, ULONG Count);
 VOID FwSetConnectScript(const FW_CONNECT_SCRIPT *Script);
 VOID FwSetReply(ULONG Command, LONG Status);
 VOID FwSetReplyPayload(ULONG Command, const UCHAR *Payload, ULONG Size);
+VOID FwAnswerLate(ULONG Command);
 VOID FwQueueRxBad(ULONG DelayMs);
+/* The interface of the events and frames queued from now on: 0 is the station. */
+VOID FwSetInterface(UCHAR Interface);
 VOID FwSetDisconnect(LONG ReplyStatus, ULONG EventId);
 VOID FwQueueEvent(ULONG DelayMs, ULONG Id, USHORT Status);
 VOID FwQueueRx(ULONG DelayMs, const UCHAR *Frame, ULONG Length, ULONG Padding, BOOLEAN Bit24);
@@ -109,13 +125,48 @@ ULONG FwTxCount(void);
 const FW_TX *FwTx(ULONG Index);
 ULONG FwRingOpenCount(void);
 const FW_RING_OPEN *FwRingOpen(ULONG Index);
+VOID FwSetWindow(ULONG Length); /* of the next boots */
+VOID FwSetIndex(ULONG Array, USHORT Ring, USHORT Value);
+USHORT FwIndex(ULONG Array, USHORT Ring);
+const FW_SECOND *FwSecond(void);
+#define FW_AWDL_RECORD 29
+VOID FwAwdlRecord(ULONG Record[FW_AWDL_RECORD]); /* AppleCentauriWifiAwdlV1 as it is now */
+/* An event of the second interface; State is the fifth byte behind the header. */
+VOID FwSecondEvent(ULONG Id, UCHAR State);
+/* A management frame it received, with the header in front of it. */
+VOID FwSecondFrame(const UCHAR *Payload, ULONG Size);
+VOID FwSetCountry(const char *Alpha2); /* the station's from now on; NULL: not known */
+/* The bus asks the driver for quiet, or ends it (native-wifi.c). */
+BOOLEAN FwStandby(BOOLEAN Enter);
+VOID FwForeignBuffer(USHORT Cookie);
+ULONG FwOtherEvents(USHORT Id, ULONG Count);
+ULONG FwRxPool(ULONG *First, ULONG *Last);
+/* CenPrepareWindow on a platform that refuses the first Refuse requests for
+ * shared memory of the function's own: what it asked for and what it got. */
+typedef struct _FW_PREPARE {
+    NTSTATUS Status;
+    ULONG Requests, Freed, Released;
+    SIZE_T Asked[4], Length;
+} FW_PREPARE;
+VOID FwPrepare(ULONG Function, SIZE_T Wanted, ULONG Refuse, FW_PREPARE *P);
+/* The driver's own CenMessage, Count messages in a row. Wrong: doorbells or
+ * messages that are not as they should be; Stale: messages after the first whose
+ * index [3][8] did not follow [3][0], and the first of them. */
+typedef struct _FW_MESSAGES {
+    NTSTATUS Status;
+    ULONG Doorbells, Wrong, Stale, FirstStale;
+    USHORT FirstMirror;
+} FW_MESSAGES;
+VOID FwMessages(ULONG Count, FW_MESSAGES *M);
 ULONG FwRecoveryRequests(void);
 BOOLEAN FwRecoveryCapture(void);
 ULONG FwQuiesceCalls(void);
 ULONG FwModelErrors(void);
 ULONG FwRxNoBuffer(void);
+ULONG FwRxDropped(void); /* by the driver's own count */
 ULONG FwPendingItems(void);
 BOOLEAN FwScanActiveInFirmware(void);
+VOID FwSetScanTime(ULONG Ms); /* of the scans in this boot; 2 without it */
 ULONG FwScanStartTime(void);
 const UCHAR *FwWindow(void);
 SIZE_T FwWindowSize(void);
@@ -204,6 +255,7 @@ ULONG OsRunRecordViolations(char *FirstName, ULONG Size);
 ULONG OsTxReturnCount(void);
 const OS_TX_RETURN *OsTxReturn(ULONG Index);
 ULONG OsRxCount(void);
+VOID OsForgetRx(void); /* the frames recorded so far */
 const OS_RX *OsRx(ULONG Index);
 VOID OsSetRxPosting(BOOLEAN Post);
 VOID OsStopQueues(void);
@@ -223,6 +275,12 @@ ULONG OsOpenKeys(void);
  * indication is logged; lets a scenario act exactly when Windows learns of
  * the association. */
 extern VOID (*OsIndicationHook)(USHORT Id, const UCHAR *Message, ULONG Length);
+/* One-shot hook fired inside WdfWaitLockAcquire(Bus.Lock) right before
+ * granting the lock, modeling a competing thread holding and releasing
+ * Bus.Lock (e.g. WifiStandbyQuiet during WifiAwdlStop) while the caller was
+ * blocked on the lock. */
+extern VOID (*OsWaitLockHook)(void);
+VOID OsRunTimer(void);
 NTSTATUS OsIoctl(ULONG Code, PVOID In, ULONG InLength, PVOID Out, ULONG OutLength, ULONG_PTR *Information);
 /* The same without waiting: the driver may keep the request. The buffers must
  * live until it is completed. */
@@ -234,8 +292,13 @@ typedef struct _OS_IO {
 const OS_IO *OsIoctlStart(ULONG Code, PVOID In, ULONG InLength, PVOID Out, ULONG OutLength);
 ULONG OsPendingIo(void);
 BOOLEAN OsManualQueuePowerManaged(void);
-/* One DWORD in the device's registry key, read by the next OsBoot; NULL: none. */
+/* DWORDs in the device's registry key, read by the next OsBoot. Set leaves this
+ * one only (NULL: none), Add keeps the others. The driver may change them. */
 VOID OsSetRegistryValue(const char *Name, ULONG Value);
+VOID OsAddRegistryValue(const char *Name, ULONG Value);
+LONG OsRegistryValue(const char *Name); /* -1: there is none */
+/* The system's random numbers: made from Seed; 0: there are none. */
+VOID OsSetRandom(ULONG Seed);
 ULONG OsWorkerRuns(void);
 
 #ifdef __cplusplus

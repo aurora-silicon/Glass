@@ -55,7 +55,7 @@ if WiFiCx refuses them.
 
 Every change has a REG_DWORD under the device's `Device Parameters` key (the
 key holding `WifiAddress`), read at device start; the values in effect are
-written back as `AppleCentauriWifiTuneV1` = {CWU2, the 15 values below in
+written back as `AppleCentauriWifiTuneV1` = {CWU2, the 16 values below in
 order, mask of values taken from the registry}.
 
 | Value | Default | Meaning |
@@ -75,6 +75,7 @@ order, mask of values taken from the registry}.
 | `WifiPhyExtended` | 1 | advertise HE/EHT and 160 MHz to WiFiCx |
 | `WifiFirmwareHandshake` | 0 | 1: the firmware runs the handshake (WPA3, see below); turns `WifiEnterprise` off |
 | `WifiPowerSave` | 0 | 1: the firmware may doze while the link is idle (see below); 0 = the radio stays awake |
+| `WifiAwdl` | 0 | 1: memory and rings for the firmware's second interface (see below); 2: also starts it, and turns `WifiPowerSave` off |
 
 `AppleCentauriWifiPerfV1` (24 DWORDs, every 10 s while connected): CWP2; RX
 delivered, dropped, bad, bad skipped, footer-24 delivered, footer-24 dropped;
@@ -115,6 +116,80 @@ radio started.
 `tests/run-host-tests.sh` checks the rules and their limits, then compares random
 traffic, link changes and slow or failing commands with a second implementation,
 ms by ms. Section M of the rig's `FAILURE-MODES.md` covers the driver around it.
+
+## The firmware's second interface
+
+The firmware can run a second interface, AWDL, next to the station. The driver can
+start it and keep it running, as a master without peers; it does not exchange data
+over it yet, and Windows does not see it. The station ignores the second interface's
+events, management frames and data frames.
+
+With `WifiAwdl` = 1 the driver prepares what the interface needs. It asks the bus for 32 MiB of
+shared memory instead of 16, moves the receive buffers to the second half and has
+2047 of them instead of 511 (both interfaces share them). Then it asks the
+firmware for the interface's start values (command 8). If the answer names a
+number of peers, the driver opens three more completion rings: 18 (receive), 78
+(transmit) and 79 (other events). Entries on them are taken and counted, and the
+buffers go back. A bad index on one of these rings is counted and the ring left
+alone; it does not disturb Wi-Fi.
+
+**Off by default and not run on hardware yet.** Without the value the firmware
+sees the same memory, rings and buffers as before. If the bus cannot give 32 MiB,
+the driver starts as it does without the value. Each of the three rings adds
+100 ms to the start; a firmware that does not answer the question adds 1.5 s and
+gets no rings.
+
+With `WifiAwdl` = 2 the driver also starts the interface. **Nearby devices can see
+it on the air.** Its address is random and local, a new one at each start of the
+device. The driver sends the address (command 1) and the start values (2), opens
+transmit ring 31, and sends the channel sequence, a constant and the templates of
+the frames that the firmware sends by itself (12). Every 3.15 s it sends the
+election, periods, templates and constant again. `CentauriAwdl.c` builds the bytes;
+it is portable C without locks or commands of its own.
+
+- **Channels:** the interface has 16 time slots. A station in the 2.4 GHz band gives
+  them its channel. One on the lower channel of a 5 GHz pair gives them that channel,
+  except one slot on channel 6. Otherwise they are on 6 and 149, with four left free.
+- **The station comes first:** while the interface runs a scan does not complete and
+  misses channels 1 and 11, and a join on a 2.4 GHz channel outside the sequence is
+  refused. So the driver stops it before a scan and before a join on 2.4 GHz, and
+  starts it again afterwards. During a join on 5 GHz and a handshake nothing is sent.
+  A command that the firmware refuses is counted and does no harm. After one that it
+  does not answer, or a refused address or start, the interface is stopped and left
+  alone until the next start of the device.
+- **Sleep:** the interface is stopped before a sleep that keeps the firmware running
+  and before the bus goes quiet, and started again afterwards.
+- **A firmware fault** after the driver began to start the interface sets `WifiAwdl`
+  to 1, so the restart comes up without it. Set it to 2 again to go on.
+- **Known limit:** the sequence does not follow a channel switch by the access point
+  until the next join.
+
+`AppleCentauriWifiAwdlV1` (29 DWORDs, written at the start and with the records
+above when the value is not 0; with 2 also without a link, at the first start of the
+interface, every 10 s while it runs and when it is given up): CWA2; window in MiB |
+rings open << 8; receive buffers; entries of ring 18; malformed ones of it; entries
+of ring 78; of ring 79; looks at one of these rings that found an index outside it;
+peers the firmware can have | its answer (0 not asked, 1 answered, 2 refused, 3 none)
+<< 8; the interface (0 off, 1 runs, 2 given up) | its master channel << 8 | its
+starts << 16; rounds of the refresh; commands refused; status of the last command
+that failed; events of the interface: synchronization, the state in the last of
+them, election, peers, all others; management frames it received; how many of these
+this Mac sent itself; how many others sent (the rest could not be read); the first
+four frames that are not from others; the first four that are. Such a frame is noted
+as size | kind << 16 (0 synchronization, 3 master indication) | flags << 24: 1
+readable, 2 from the interface's own address, 4 from the station's, 8 not where its
+header says. The kind of an unreadable one is the first byte behind its header, 0xff
+if there is none. No address is recorded.
+
+Rounds without refusals only show that the firmware takes the commands. When the
+interface works, the synchronization events go up all the time, also without a peer,
+and the frames of others when another device nearby uses AWDL. The first run on the
+chip (2026-12-28) received about 11 management frames a second with no such device
+known, so the firmware probably hands up this Mac's own frames as well: that is why
+the two are counted apart, and why code that reads these frames has to drop its own
+address first. Whether this Mac's own frames go out only another device can tell.
+
+Section N of the rig's `FAILURE-MODES.md` covers all of this.
 
 ## WPA3: the firmware runs the handshake
 

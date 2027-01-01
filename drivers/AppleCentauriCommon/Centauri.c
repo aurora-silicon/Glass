@@ -180,11 +180,12 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
     PCI_COMMON_CONFIG pci;
     WDF_OBJECT_ATTRIBUTES attributes;
     ULONG count;
+    SIZE_T wanted = C->WindowWanted;
     NTSTATUS status;
     PAGED_CODE();
     if (Function != CEN_ALPHA && Function != CEN_BETA) return STATUS_INVALID_PARAMETER;
     if (C->Lease || C->Bar) return STATUS_DEVICE_BUSY;
-    RtlZeroMemory(C, sizeof(*C)); C->Device = Device; C->Function = Function;
+    RtlZeroMemory(C, sizeof(*C)); C->Device = Device; C->Function = Function; C->WindowWanted = wanted;
     RtlZeroMemory(&bus, sizeof(bus)); RtlZeroMemory(&pci, sizeof(pci));
     C->Step = 2;
     status = WdfFdoQueryForInterface(Device, &CenBusInterfaceGuid,
@@ -245,11 +246,15 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
         Function == CEN_BETA ? 0x100000 : 0x10000, 0x4000, &C->Context);
     if (!NT_SUCCESS(status)) goto fail;
     if (Function == CEN_BETA) C->Window = C->Context;
-    else { C->Step = 12; status = C->Platform.Allocate(C->Lease, 0x1000000, 0x4000, &C->Window); }
+    else {
+        C->Step = 12; status = STATUS_INSUFFICIENT_RESOURCES;
+        if (wanted > CEN_ALPHA_WINDOW) status = C->Platform.Allocate(C->Lease, wanted, 0x4000, &C->Window);
+        if (!NT_SUCCESS(status)) status = C->Platform.Allocate(C->Lease, CEN_ALPHA_WINDOW, 0x4000, &C->Window);
+    }
     if (!NT_SUCCESS(status)) goto fail;
     C->Step = 13;
     if (!CenDmaValid(&C->Context, 0x10000) || !CenDmaValid(&C->Window,
-        Function == CEN_ALPHA ? 0x1000000 : 0x100000)) {
+        Function == CEN_ALPHA ? CEN_ALPHA_WINDOW : 0x100000)) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto fail;
     }
     C->Step = 14;
@@ -305,8 +310,8 @@ NTSTATUS CenStart(CEN_DEVICE *C) {
 }
 
 /* Alpha follows Linux alpha_message() (centauri_wifi.c @ 78828af3): publish the
- * main TR head at index[3][0] and, after the first message, mirror it at
- * index[3][8] (MTR_VEC); complete when the TR tail index[1][0] reaches it
+ * main TR head at index[3][0] and, for every message but the very first, mirror
+ * it at index[3][8] (MTR_VEC), also in slot 0 of a later round; complete when the TR tail index[1][0] reaches it
  * (2 s); then ack completion vector 0 by copying its head. Linux never reads
  * the main completion record or requires the CR head to match. */
 NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length) {
@@ -330,7 +335,7 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length) {
     CenPut64(d + 4, C->Context.DeviceAddress + C->Messages + slot * 512);
     CenPut16(d + 12, tag);
     CenPublish(C, 3, 0, next);
-    if (alpha && slot) CenPublish(C, 3, 8, next);
+    if (alpha && C->MainMirror) CenPublish(C, 3, 8, next);
     CenDoorbell(C, C->Doorbell, C->Function == CEN_BETA ? next : 1);
     deadline = CenNow() + (alpha ? 2000 : 1500);
     while (CenIndex(C, 1, 0) != next || (!alpha && CenIndex(C, 0, 0) != next)) {
@@ -341,7 +346,7 @@ NTSTATUS CenMessage(CEN_DEVICE *C, const VOID *Message, USHORT Length) {
     KeMemoryBarrier();
     if (!alpha && (CenGet16(r + 4) != tag || CenGet16(r + 6) != Length || CenGet32(r + 8)))
         return CenFault(C, STATUS_DEVICE_PROTOCOL_ERROR);
-    C->MainHead = next; C->MainTag = tag;
+    C->MainHead = next; C->MainTag = tag; C->MainMirror = TRUE;
     CenPublish(C, 2, 0, alpha ? CenIndex(C, 0, 0) : next);
     return STATUS_SUCCESS;
 }
