@@ -2155,11 +2155,11 @@ static void ScenarioRecordShapes(void) {
     Teardown();
 }
 
-#include "native-interrupts.inc"
 #include "native-keyed.inc"
 #include "native-power-save.inc"
 #include "native-interface.inc"
 #include "native-awdl.inc"
+#include "native-interrupts.inc"
 #include "native-profile.inc"
 
 /* The run in parts that do not depend on each other, so that run.py can give each

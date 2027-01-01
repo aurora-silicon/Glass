@@ -479,6 +479,8 @@ VOID WifiInterruptStart(WIFI_DEVICE *W);
 BOOLEAN WifiControlPending(WIFI_DEVICE *W);
 /* The poll, not WifiAdvanceRx, has to take received frames in this state. */
 BOOLEAN WifiDataPollOwnsRx(WIFI_DEVICE *W);
+/* One of the second interface's rings (210, 194, 195) has valid pending entries. */
+BOOLEAN WifiDataHasAwdl(WIFI_DEVICE *W);
 /* AppleCentauriWifiInterruptV1 snapshot (Bus.Lock held). */
 #define WIFI_INTERRUPT_RECORD 7u
 ULONG WifiInterruptSnapshot(WIFI_DEVICE *W, ULONG *R);

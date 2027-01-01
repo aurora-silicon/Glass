@@ -7,42 +7,6 @@ static FW_IRQ Irq(void) {
     FwIrq(&i);
     return i;
 }
-static BOOLEAN PortOpened(const char *Ids) {
-    if (!Associate(Ids)) return FALSE;
-    ProbePort();
-    KeySpec pw = Pairwise();
-    KeyOutcome o = SendKeys(&pw, 1, Port);
-    BOOLEAN open = o.Completed && NT_SUCCESS(o.Status) && GateState() == 2;
-    ReplayCheck(Ids, open, "precondition: associated, keyed, port open");
-    OsPump(20);
-    return open;
-}
-static VOID SetTune(const char *Name, ULONG Value) { OsSetRegistryValue(Name, Value); }
-/* Rounds frames at 30 different places between two safety passes. */
-static BOOLEAN RxPrompt(ULONG Rounds) {
-    UCHAR f[256];
-    BOOLEAN ok = TRUE;
-    for (ULONG k = 0; k < Rounds; ++k) {
-        ULONG n = Ipv4(f, TRUE, (UCHAR)(0x80 + k)), from = OsRxCount();
-        OsPump(7);
-        FwQueueRx(1, f, n, 0, FALSE);
-        OsPump(1);
-        ok = ok && RxDelivered(f, n, from) >= 0;
-    }
-    return ok;
-}
-static BOOLEAN TxPrompt(ULONG Rounds) {
-    UCHAR f[256];
-    BOOLEAN ok = TRUE;
-    for (ULONG k = 0; k < Rounds; ++k) {
-        ULONG n = Ipv4(f, FALSE, (UCHAR)(0x80 + k)), from = FwTxCount();
-        OsPump(7);
-        ULONG token = OsTxSubmit(f, n);
-        OsPump(2);
-        ok = ok && TxReturned(token) && !TxIgnored(token) && TxOnRing(25, f, n, from);
-    }
-    return ok;
-}
 static VOID RatesNote(const char *Text, const FW_IRQ &A, const FW_IRQ &B) {
     ReplayPrint("NOTE ");
     ReplayPrint(Text);

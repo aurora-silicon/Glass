@@ -644,6 +644,13 @@ static BOOLEAN WifiAwdlIndices(WIFI_DEVICE *W, USHORT Vector, USHORT *Head, USHO
     *Head = CenRawIndex(&W->Bus, 0, Vector); *Tail = CenRawIndex(&W->Bus, 2, Vector);
     return *Head < slots && *Tail < slots;
 }
+BOOLEAN WifiDataHasAwdl(WIFI_DEVICE *W) {
+    USHORT h, t;
+    if (!W->DataReady || !W->AwdlRings || W->Bus.Faulted || !W->Bus.Context.Va) return FALSE;
+    return (WifiAwdlIndices(W, 210, &h, &t) && h != t) ||
+           (WifiAwdlIndices(W, 194, &h, &t) && h != t) ||
+           (WifiAwdlIndices(W, 195, &h, &t) && h != t);
+}
 /* DataLock held. Nothing uses the second interface yet, so its rings are only
  * emptied: the buffers of ring 18 go back to TR12, which the station shares. */
 static NTSTATUS WifiAwdlDrain(WIFI_DEVICE *W) {

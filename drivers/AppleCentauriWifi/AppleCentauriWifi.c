@@ -71,7 +71,7 @@ static const GUID kWifiGuidConsoleDisplayState = {
 static BOOLEAN WifiPollBusy(WIFI_DEVICE *W) {
     return W->Cx.ScanTask || W->Cx.ScanCompletePending || W->Cx.ConnectPending || W->Cx.DisconnectNotify ||
         W->JoinPending || W->Port == CenPortEapolOnly || W->Tx.Read != W->Tx.Write ||
-        WifiControlPending(W) || (WifiDataPollOwnsRx(W) && WifiDataHasRx(W));
+        WifiControlPending(W) || (WifiDataPollOwnsRx(W) && WifiDataHasRx(W)) || WifiDataHasAwdl(W);
 }
 static ULONG WifiPollMs(WIFI_DEVICE *W) {
     if (InterlockedCompareExchange(&W->IrqLive, 0, 0) && !WifiPollBusy(W)) return WIFI_IRQ_POLL_MS;
@@ -385,7 +385,7 @@ static VOID WifiInterrupt(PVOID Context) {
     InterlockedExchange(&w->IrqLive, 1);
     if (WifiDataService(w)) InterlockedExchange64(&w->LastDataActivity, (LONG64)CenNow());
     if (w->DoorbellPending[0] || w->DoorbellPending[1]) WifiDataTimerStart(w);
-    if (WifiControlPending(w) || (WifiDataHasRx(w) && WifiDataPollOwnsRx(w))) WifiPollKick(w);
+    if (WifiControlPending(w) || (WifiDataHasRx(w) && WifiDataPollOwnsRx(w)) || WifiDataHasAwdl(w)) WifiPollKick(w);
 }
 /* A line that never works costs nothing but this call: IrqLive needs one. */
 VOID WifiInterruptStart(WIFI_DEVICE *W) {
@@ -401,7 +401,7 @@ static VOID WifiInterruptCheck(WIFI_DEVICE *W, BOOLEAN Kicked) {
     LONG count = InterlockedCompareExchange(&W->IrqCount, 0, 0);
     if (count != W->IrqSeen) W->IrqMissed = 0;
     if (W->PollSlow && !Kicked && InterlockedCompareExchange(&W->IrqLive, 0, 0) &&
-        (WifiControlPending(W) || (W->DataReady && WifiDataHasTxDone(W)) ||
+        (WifiControlPending(W) || (W->DataReady && WifiDataHasTxDone(W)) || WifiDataHasAwdl(W) ||
          (WifiDataHasRx(W) && (WifiDataPollOwnsRx(W) || (InterlockedCompareExchange(&W->RxNotify, 0, 0) &&
                                                          !InterlockedCompareExchange(&W->RxStarved, 0, 0)))))) {
         ++W->IrqLate;

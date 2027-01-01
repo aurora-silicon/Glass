@@ -786,6 +786,7 @@ VOID FwForeignBuffer(USHORT Cookie) {
     RtlZeroMemory(c, 32);
     CenPut32(c, 12u << 16); CenPut16(c + 4, Cookie); CenPut16(c + 6, 64);
     Indices[0][210] = (USHORT)((Indices[0][210] + 1u) % RxSlots);
+    IrqRaise = TRUE;
 }
 /* Entries on ring 78 or 79, as many as fit now: a full ring stops the firmware. */
 ULONG FwOtherEvents(USHORT Id, ULONG Count) {
@@ -796,6 +797,7 @@ ULONG FwOtherEvents(USHORT Id, ULONG Count) {
         RtlFillMemory(c, 32, 0xa5);
         Indices[0][v] = (USHORT)((Indices[0][v] + 1u) % FW_EVENT_SLOTS);
     }
+    if (n) IrqRaise = TRUE;
     return n;
 }
 /* The receive buffers the firmware has now: how many different ones, and where. */

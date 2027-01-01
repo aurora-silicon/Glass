@@ -155,10 +155,6 @@ static NTSTATUS CenPlatformProviderInitialize(STUB_PROVIDER *p, WDFDEVICE d, voi
 }
 static NTSTATUS CenPlatformProviderBoot(STUB_PROVIDER *p, void *f, ULONG n) { (void)p; (void)f; (void)n; abort(); }
 static NTSTATUS MakeChildren(BUS_CONTEXT *b) { (void)b; abort(); }
-static void BusStandbyRegister(void *c, ULONG f, int (*q)(void *, int), void *x) {
-    (void)c; (void)f; (void)q; (void)x; abort();
-}
-static void BusStandbyOpen(BUS_CONTEXT *b) { (void)b; abort(); }
 /* The object is made after the firmware is loaded, never at admission. */
 static NTSTATUS BusInterruptCreate(BUS_CONTEXT *b, PCM_PARTIAL_RESOURCE_DESCRIPTOR r,
                                    PCM_PARTIAL_RESOURCE_DESCRIPTOR t) {
