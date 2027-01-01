@@ -113,15 +113,69 @@ AppleWifiReverseMac6(const uint8_t In[6], uint8_t Out[6])
     }
 }
 
+static __inline int
+AppleWifiAdtWifiMacCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_WIFI_MAC_QUERY *q = (APPLE_ADT_WIFI_MAC_QUERY *)userCtx;
+    unsigned i;
+
+    if (propSize != 6u || (propRawSize & 0x80000000u) != 0u ||
+        !AppleWifiMacIsValidUnicast(propVal)) {
+        return 1;
+    }
+
+    if (AppleAdtStrEq(propName, 32u, "local-mac-address") &&
+        depth >= 2u && AppleAdtIsArmIoNodeName(path[1], pathLen[1])) {
+        int isWlanNode = 0;
+
+        if (depth == 2u && AppleAdtStrEq(path[2], pathLen[2], "wlan")) {
+            isWlanNode = 1;
+        } else if (depth == 4u &&
+                   AppleAdtHasPrefix(path[2], pathLen[2], "apcie") &&
+                   AppleAdtHasPrefix(path[3], pathLen[3], "pci-bridge") &&
+                   (AppleAdtStrEq(path[4], pathLen[4], "centauri-alpha") ||
+                    AppleAdtStrEq(path[4], pathLen[4], "wlan"))) {
+            isWlanNode = 1;
+        }
+        if (isWlanNode) {
+            for (i = 0u; i < 6u; ++i) {
+                q->ArmIoWlanMac[i] = propVal[i];
+            }
+            q->ArmIoWlanValid = 1;
+        }
+    } else if (depth == 1u &&
+               AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
+               AppleAdtStrEq(propName, 32u, "mac-address-wifi0")) {
+        for (i = 0u; i < 6u; ++i) {
+            q->ChosenWifiMac[i] = propVal[i];
+        }
+        q->ChosenWifiValid = 1;
+    }
+    return 1;
+}
+
 /*
- * Resolve factory Wi-Fi MAC from an ADT buffer: prefers /arm-io/wlan
- * local-mac-address, falls back to /chosen mac-address-wifi0, and validates
- * with AppleWifiMacIsValidUnicast(). Zeroes OutMac on failure.
+ * Resolve factory Wi-Fi MAC from an ADT buffer: prefers /arm-io* /wlan or
+ * /arm-io* /apcie* /pci-bridge* /{centauri-alpha,wlan} local-mac-address,
+ * falls back to /chosen mac-address-wifi0, and validates with
+ * AppleWifiMacIsValidUnicast() (so template, multicast, zero, or Broadcom
+ * dummy values in a device node still fall back cleanly to /chosen).
+ * Zeroes OutMac on failure.
  */
 static __inline int
 AppleWifiAdtQueryWifiMac(const uint8_t *AdtBuf, uint32_t AdtSize,
                          uint8_t OutMac[6])
 {
+    APPLE_ADT_WIFI_MAC_QUERY q;
+    uint8_t *z = (uint8_t *)&q;
     unsigned i;
 
     if (OutMac == NULL) {
@@ -130,16 +184,27 @@ AppleWifiAdtQueryWifiMac(const uint8_t *AdtBuf, uint32_t AdtSize,
     for (i = 0u; i < 6u; ++i) {
         OutMac[i] = 0u;
     }
-    if (!AppleAdtQueryWifiMac(AdtBuf, AdtSize, OutMac)) {
+    if (AdtBuf == NULL || AdtSize < 64u) {
         return 0;
     }
-    if (!AppleWifiMacIsValidUnicast(OutMac)) {
+    for (size_t k = 0u; k < sizeof(q); ++k) {
+        z[k] = 0u;
+    }
+
+    (void)AppleAdtWalkProps(AdtBuf, AdtSize, AppleWifiAdtWifiMacCallback, &q);
+    if (q.ArmIoWlanValid) {
         for (i = 0u; i < 6u; ++i) {
-            OutMac[i] = 0u;
+            OutMac[i] = q.ArmIoWlanMac[i];
         }
-        return 0;
+        return 1;
     }
-    return 1;
+    if (q.ChosenWifiValid) {
+        for (i = 0u; i < 6u; ++i) {
+            OutMac[i] = q.ChosenWifiMac[i];
+        }
+        return 1;
+    }
+    return 0;
 }
 
 typedef struct _APPLE_WIFI_ADT_BT_MAC_QUERY {
@@ -161,28 +226,57 @@ AppleWifiAdtBtMacCallback(
     void *userCtx)
 {
     APPLE_WIFI_ADT_BT_MAC_QUERY *q = (APPLE_WIFI_ADT_BT_MAC_QUERY *)userCtx;
+    uint8_t candidate[6];
     unsigned i;
 
-    if (propSize != 6u || (propRawSize & 0x80000000u) != 0u ||
-        !AppleWifiBtAddrIsValid(propVal)) {
+    if (propSize != 6u || (propRawSize & 0x80000000u) != 0u) {
         return 1;
     }
 
-    if (depth == 2u &&
-        AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
-        AppleAdtStrEq(path[2], pathLen[2], "bluetooth") &&
-        AppleAdtStrEq(propName, 32u, "local-mac-address")) {
-        for (i = 0u; i < 6u; ++i) {
-            q->ArmIoBtMac[i] = propVal[i];
+    if (depth >= 2u && AppleAdtIsArmIoNodeName(path[1], pathLen[1])) {
+        int isBtNode = 0;
+
+        if (depth == 2u &&
+            (AppleAdtStrEq(path[2], pathLen[2], "bluetooth") ||
+             AppleAdtStrEq(path[2], pathLen[2], "bluetooth-pcie") ||
+             AppleAdtStrEq(path[2], pathLen[2], "bluetooth0"))) {
+            isBtNode = 1;
+        } else if (depth == 4u &&
+                   AppleAdtHasPrefix(path[2], pathLen[2], "apcie") &&
+                   AppleAdtHasPrefix(path[3], pathLen[3], "pci-bridge") &&
+                   (AppleAdtStrEq(path[4], pathLen[4], "bluetooth") ||
+                    AppleAdtStrEq(path[4], pathLen[4], "bluetooth-pcie") ||
+                    AppleAdtStrEq(path[4], pathLen[4], "centauri-beta"))) {
+            isBtNode = 1;
         }
-        q->ArmIoBtValid = 1;
+        if (isBtNode) {
+            if (AppleAdtStrEq(propName, 32u, "local-mac-address")) {
+                if (AppleWifiBtAddrIsValid(propVal)) {
+                    for (i = 0u; i < 6u; ++i) {
+                        q->ArmIoBtMac[i] = propVal[i];
+                    }
+                    q->ArmIoBtValid = 1;
+                }
+            } else if (AppleAdtStrEq(propName, 32u, "local-bd-address")) {
+                /* DT/ADT local-bd-address is LSB-first; normalize to display/network order. */
+                AppleWifiReverseMac6(propVal, candidate);
+                if (AppleWifiBtAddrIsValid(candidate)) {
+                    for (i = 0u; i < 6u; ++i) {
+                        q->ArmIoBtMac[i] = candidate[i];
+                    }
+                    q->ArmIoBtValid = 1;
+                }
+            }
+        }
     } else if (depth == 1u &&
                AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
                AppleAdtStrEq(propName, 32u, "mac-address-bluetooth0")) {
-        for (i = 0u; i < 6u; ++i) {
-            q->ChosenBtMac[i] = propVal[i];
+        if (AppleWifiBtAddrIsValid(propVal)) {
+            for (i = 0u; i < 6u; ++i) {
+                q->ChosenBtMac[i] = propVal[i];
+            }
+            q->ChosenBtValid = 1;
         }
-        q->ChosenBtValid = 1;
     }
     return 1;
 }

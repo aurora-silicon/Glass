@@ -5384,7 +5384,7 @@ AppleBcmBtRunHciInit(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                                                    : APPLE_BCM_BT_CHIP_ID) ||
                       AppleWifiMacIsBroadcomDummy(
                           (const uint8_t *)Context->BdAddr));
-        if (Context->BdAddrIsPlaceholder && Context->PhysicalDevice) {
+        if (Context->PhysicalDevice) {
             DECLARE_CONST_UNICODE_STRING(btAddrName, L"BluetoothAddress");
             UCHAR displayAddr[6] = { 0 };
             APPLE_WIFI_MAC_SOURCE addrSource = APPLE_WIFI_MAC_SRC_NONE;
@@ -5401,59 +5401,74 @@ AppleBcmBtRunHciInit(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
             if (devKey != NULL)
                 WdfRegistryClose(devKey);
 
-            if (NT_SUCCESS(addrStatus)) {
+            if (addrStatus == STATUS_INVALID_PARAMETER) {
+                BT_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                       "stage=hci-bdaddr explicit registry BluetoothAddress "
+                       "is invalid or multicast; refusing to fall back\n");
+                if (Context->BdAddrIsPlaceholder)
+                    return STATUS_INVALID_PARAMETER;
+            } else if (NT_SUCCESS(addrStatus)) {
                 UCHAR hciAddr[6];
-                UCHAR setBdAddr[9];
-                UCHAR setEvent[APPLE_BCM_BT_MAX_EVENT_SIZE];
-                ULONG setEventLen = 0;
-                NTSTATUS setStatus;
+                BOOLEAN needProgram;
 
                 /* Registry/ADT store BD_ADDR in display/network byte order;
                  * Broadcom HCI 0xFC01 takes little-endian bdaddr_t order. */
                 AppleWifiReverseMac6(displayAddr, hciAddr);
-                setBdAddr[0] =
-                    (UCHAR)(APPLE_BCM_BT_HCI_OP_SET_BD_ADDR & 0xffu);
-                setBdAddr[1] =
-                    (UCHAR)(APPLE_BCM_BT_HCI_OP_SET_BD_ADDR >> 8);
-                setBdAddr[2] = 6u;
-                AppleBcmBtBuildSetBdAddrPayload(hciAddr, &setBdAddr[3]);
+                needProgram = (BOOLEAN)(
+                    Context->BdAddrIsPlaceholder ||
+                    (addrSource == APPLE_WIFI_MAC_SRC_REGISTRY &&
+                     !RtlEqualMemory(Context->BdAddr, hciAddr, 6)));
+                if (needProgram) {
+                    UCHAR setBdAddr[9];
+                    UCHAR setEvent[APPLE_BCM_BT_MAX_EVENT_SIZE];
+                    ULONG setEventLen = 0;
+                    NTSTATUS setStatus;
 
-                setStatus = AppleBcmBtSendHciCommand(
-                    Context, setBdAddr, sizeof(setBdAddr), setEvent,
-                    &setEventLen, TRUE);
-                if (NT_SUCCESS(setStatus) && setEventLen >= 6 &&
-                    setEvent[0] == 0x0e && setEvent[5] == 0x00) {
-                    UCHAR verifyEvent[APPLE_BCM_BT_MAX_EVENT_SIZE];
-                    ULONG verifyLen = 0;
-                    NTSTATUS verifyStatus = AppleBcmBtSendHciCommand(
-                        Context, readBdAddr, sizeof(readBdAddr), verifyEvent,
-                        &verifyLen, TRUE);
-                    if (NT_SUCCESS(verifyStatus) && verifyLen >= 12 &&
-                        verifyEvent[0] == 0x0e && verifyEvent[5] == 0x00 &&
-                        RtlEqualMemory(&verifyEvent[6], hciAddr, 6)) {
-                        RtlCopyMemory(Context->BdAddr, &verifyEvent[6], 6);
-                        Context->BdAddrIsPlaceholder = FALSE;
-                        BT_LOG(DPFLTR_INFO_LEVEL,
-                               "stage=hci-bdaddr programmed %s BD_ADDR "
-                               "%02x:%02x:%02x:%02x:%02x:%02x via 0xFC01\n",
-                               addrSource == APPLE_WIFI_MAC_SRC_REGISTRY
-                                   ? "registry"
-                                   : "live-ADT",
-                               Context->BdAddr[5], Context->BdAddr[4],
-                               Context->BdAddr[3], Context->BdAddr[2],
-                               Context->BdAddr[1], Context->BdAddr[0]);
+                    setBdAddr[0] =
+                        (UCHAR)(APPLE_BCM_BT_HCI_OP_SET_BD_ADDR & 0xffu);
+                    setBdAddr[1] =
+                        (UCHAR)(APPLE_BCM_BT_HCI_OP_SET_BD_ADDR >> 8);
+                    setBdAddr[2] = 6u;
+                    AppleBcmBtBuildSetBdAddrPayload(hciAddr, &setBdAddr[3]);
+
+                    setStatus = AppleBcmBtSendHciCommand(
+                        Context, setBdAddr, sizeof(setBdAddr), setEvent,
+                        &setEventLen, TRUE);
+                    if (NT_SUCCESS(setStatus) && setEventLen >= 6 &&
+                        setEvent[0] == 0x0e && setEvent[5] == 0x00) {
+                        UCHAR verifyEvent[APPLE_BCM_BT_MAX_EVENT_SIZE];
+                        ULONG verifyLen = 0;
+                        NTSTATUS verifyStatus = AppleBcmBtSendHciCommand(
+                            Context, readBdAddr, sizeof(readBdAddr),
+                            verifyEvent, &verifyLen, TRUE);
+                        if (NT_SUCCESS(verifyStatus) && verifyLen >= 12 &&
+                            verifyEvent[0] == 0x0e && verifyEvent[5] == 0x00 &&
+                            RtlEqualMemory(&verifyEvent[6], hciAddr, 6)) {
+                            RtlCopyMemory(Context->BdAddr, &verifyEvent[6], 6);
+                            Context->BdAddrIsPlaceholder = FALSE;
+                            BT_LOG(DPFLTR_INFO_LEVEL,
+                                   "stage=hci-bdaddr programmed %s BD_ADDR "
+                                   "%02x:%02x:%02x:%02x:%02x:%02x via 0xFC01\n",
+                                   addrSource == APPLE_WIFI_MAC_SRC_REGISTRY
+                                       ? "registry"
+                                       : "live-ADT",
+                                   Context->BdAddr[5], Context->BdAddr[4],
+                                   Context->BdAddr[3], Context->BdAddr[2],
+                                   Context->BdAddr[1], Context->BdAddr[0]);
+                        } else {
+                            BT_LOG(DPFLTR_WARNING_LEVEL,
+                                   "stage=hci-bdaddr 0xFC01 readback "
+                                   "verification failed (status=0x%x "
+                                   "len=%lu)\n",
+                                   verifyStatus, verifyLen);
+                        }
                     } else {
                         BT_LOG(DPFLTR_WARNING_LEVEL,
-                               "stage=hci-bdaddr 0xFC01 readback verification "
-                               "failed (status=0x%x len=%lu)\n",
-                               verifyStatus, verifyLen);
+                               "stage=hci-bdaddr 0xFC01 Set BD_ADDR failed "
+                               "(status=0x%x hci=0x%02x)\n",
+                               setStatus,
+                               setEventLen >= 6 ? setEvent[5] : 0xffu);
                     }
-                } else {
-                    BT_LOG(DPFLTR_WARNING_LEVEL,
-                           "stage=hci-bdaddr 0xFC01 Set BD_ADDR failed "
-                           "(status=0x%x hci=0x%02x)\n",
-                           setStatus,
-                           setEventLen >= 6 ? setEvent[5] : 0xffu);
                 }
             }
         }

@@ -593,6 +593,16 @@ AppleAdtIsValidUnicastMac(const uint8_t mac[6])
     return anyNonZero && anyNonFF;
 }
 
+static __inline int
+AppleAdtIsArmIoNodeName(const char *name, uint32_t len)
+{
+    uint32_t idx = 0u;
+
+    if (AppleAdtStrEq(name, len, "arm-io"))
+        return 1;
+    return AppleAdtMatchIndexedNode(name, len, "arm-io", 8u, &idx);
+}
+
 typedef struct _APPLE_ADT_WIFI_MAC_QUERY {
     int ArmIoWlanValid;
     uint8_t ArmIoWlanMac[6];
@@ -612,18 +622,29 @@ AppleAdtWifiMacCallback(
     void *userCtx)
 {
     APPLE_ADT_WIFI_MAC_QUERY *q = (APPLE_ADT_WIFI_MAC_QUERY *)userCtx;
-    (void)propRawSize;
 
-    if (propSize != 6u || !AppleAdtIsValidUnicastMac(propVal))
+    if (propSize != 6u || (propRawSize & 0x80000000u) != 0u ||
+        !AppleAdtIsValidUnicastMac(propVal))
         return 1;
 
-    if (depth == 2u &&
-        AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
-        AppleAdtStrEq(path[2], pathLen[2], "wlan") &&
-        AppleAdtStrEq(propName, 32u, "local-mac-address")) {
-        for (unsigned i = 0u; i < 6u; ++i)
-            q->ArmIoWlanMac[i] = propVal[i];
-        q->ArmIoWlanValid = 1;
+    if (AppleAdtStrEq(propName, 32u, "local-mac-address") &&
+        depth >= 2u && AppleAdtIsArmIoNodeName(path[1], pathLen[1])) {
+        int isWlanNode = 0;
+
+        if (depth == 2u && AppleAdtStrEq(path[2], pathLen[2], "wlan")) {
+            isWlanNode = 1;
+        } else if (depth == 4u &&
+                   AppleAdtHasPrefix(path[2], pathLen[2], "apcie") &&
+                   AppleAdtHasPrefix(path[3], pathLen[3], "pci-bridge") &&
+                   (AppleAdtStrEq(path[4], pathLen[4], "centauri-alpha") ||
+                    AppleAdtStrEq(path[4], pathLen[4], "wlan"))) {
+            isWlanNode = 1;
+        }
+        if (isWlanNode) {
+            for (unsigned i = 0u; i < 6u; ++i)
+                q->ArmIoWlanMac[i] = propVal[i];
+            q->ArmIoWlanValid = 1;
+        }
     } else if (depth == 1u &&
                AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
                AppleAdtStrEq(propName, 32u, "mac-address-wifi0")) {
@@ -636,8 +657,9 @@ AppleAdtWifiMacCallback(
 
 /*
  * Resolve the factory Wi-Fi MAC address from the live ADT.
- * Prefers /arm-io/wlan local-mac-address and falls back to /chosen
- * mac-address-wifi0, rejecting multicast, all-zero, and broadcast values.
+ * Prefers /arm-io* /wlan or /arm-io* /apcie* /pci-bridge* /{centauri-alpha,wlan}
+ * local-mac-address and falls back to /chosen mac-address-wifi0, rejecting
+ * template-flagged, multicast, all-zero, and broadcast values.
  */
 static __inline int
 AppleAdtQueryWifiMac(const uint8_t *buf, uint32_t size, uint8_t outMac[6])
