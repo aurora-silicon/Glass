@@ -323,6 +323,35 @@ static void test_present(void)
           "more planes than were offered");
 }
 
+/* Immediate flip merge and recycle protection: an MPO3 slot that carries a
+ * video op, Video.PresentId, Video.View.Allocation, or DesktopKept must never
+ * inherit FlipImmediate or be recycled/dropped by immediate coalescing. */
+static void test_immediate_guard(void)
+{
+    uint32_t op, kept, alloc;
+    uint64_t pid;
+
+    for (op = AGXW_VIDEO_KEEP; op <= AGXW_VIDEO_HIDE; op++) {
+        for (kept = 0; kept < 2; kept++) {
+            for (alloc = 0; alloc < 2; alloc++) {
+                for (pid = 0; pid <= 1; pid++) {
+                    const int clears = (op != AGXW_VIDEO_KEEP || pid != 0u || alloc != 0u);
+                    const int blocks = (kept != 0u || clears);
+
+                    check(agxw_video_merge_clears_immediate(op, pid, (int)alloc) == clears,
+                          "merge clears FlipImmediate iff video state is carried");
+                    check(agxw_video_slot_blocks_immediate_drop(kept, op, pid, (int)alloc) == blocks,
+                          "immediate recycle/drop blocked whenever video or DesktopKept is carried");
+                }
+            }
+        }
+    }
+    check(!agxw_video_slot_blocks_immediate_drop(0u, AGXW_VIDEO_KEEP, 0u, 0),
+          "plain desktop-only MPO3 slot stays eligible for immediate drop/recycle");
+    check(!agxw_video_merge_clears_immediate(AGXW_VIDEO_KEEP, 0u, 0),
+          "plain desktop-only merge preserves immediate flag");
+}
+
 /* P24: the reader on the other side knows the layout by its size. */
 static void test_record(void)
 {
@@ -341,6 +370,7 @@ int main(void)
     test_share();
     test_pair();
     test_present();
+    test_immediate_guard();
     test_record();
     printf("agxw-video-plane: %d checks passed\n", g_checks);
     return 0;

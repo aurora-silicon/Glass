@@ -132,6 +132,24 @@ enum agxw_video_fold agxw_video_fold(const struct agxw_video_flip *older,
     return AGXW_VIDEO_FOLD_NONE;
 }
 
+int agxw_video_merge_clears_immediate(uint32_t video_op,
+                                      uint64_t video_present_id,
+                                      int has_video_allocation)
+{
+    return video_op != AGXW_VIDEO_KEEP || video_present_id != 0u ||
+           has_video_allocation != 0;
+}
+
+int agxw_video_slot_blocks_immediate_drop(uint32_t desktop_kept,
+                                          uint32_t video_op,
+                                          uint64_t video_present_id,
+                                          int has_video_allocation)
+{
+    return desktop_kept != 0u ||
+           agxw_video_merge_clears_immediate(video_op, video_present_id,
+                                             has_video_allocation);
+}
+
 uint32_t agxw_video_done(uint64_t desktop_id, uint64_t video_id,
                          struct agxw_video_done out[AGXW_VIDEO_LAYERS])
 {

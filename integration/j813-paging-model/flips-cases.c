@@ -1428,6 +1428,119 @@ static void case_video_reference(void)
     AgxwDisplayApplyVideo(A, newer, 0u, 2u);
     FCHECK(FA[5].refs == 0 && A->VideoPlane.Surface == NULL, "the planes are off: the picture goes back (refs %ld)",
            (long)FA[5].refs);
+
+    /* Merging a desktop flip into a deferred-occluded DesktopKept video flip
+     * must dereference Newer's existing desktop allocation and strip
+     * FlipImmediate so Video.PresentId / Video.View.Allocation are never
+     * dropped or leaked. */
+    fbegin("video_merge_releases_deferred_desktop_and_clears_immediate");
+    A->VideoPlane.Enabled = TRUE;
+    older = &A->DisplayFlipSlots[0];
+    older->Busy = 1;
+    older->Ready = 1;
+    older->Generation = 10u;
+    (void)AgxwReferenceDisplayAllocation(A, falloc(4), &older->View);
+    A->DisplayFlipSlotSetAddressFlags[0] = AGXW_DISPLAY_FLIP_FLAG_IMMEDIATE | AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS;
+    memset(AgxwDisplayMpoStateForSlot(A, older), 0, sizeof(AGXW_DISPLAY_MPO_STATE));
+
+    newer = video_slot(1, falloc(5), 0x77u);
+    newer->Generation = 11u;
+    /* Model AgxwDisplayDeferOccludedFlip having acquired a retry ref on Newer->View.Allocation. */
+    (void)AgxwReferenceDisplayAllocation(A, falloc(3), &newer->View);
+    state = AgxwDisplayMpoStateForSlot(A, newer);
+    AgxwDisplayMergeFlip(A, older, newer);
+    AgxwDisplayReleaseFlipSlot(A, older);
+    FCHECK(FA[3].refs == 0 && FA[4].refs == 1 && newer->View.Allocation == falloc(4) &&
+               FA[5].refs == 1 && state->Video.View.Allocation == falloc(5) &&
+               state->Video.PresentId == 0x77u && state->DesktopKept == 0u,
+           "merge dereferences replaced deferred desktop and preserves video (refs %ld/%ld/%ld, pid %llu)",
+           (long)FA[3].refs, (long)FA[4].refs, (long)FA[5].refs, (unsigned long long)state->Video.PresentId);
+    FCHECK((A->DisplayFlipSlotSetAddressFlags[1] & AGXW_DISPLAY_FLIP_FLAG_IMMEDIATE) == 0u &&
+               state->FlipImmediate == 0u,
+           "merge strips FlipImmediate from MPO3 video flip (flags 0x%lx imm %u)",
+           (unsigned long)A->DisplayFlipSlotSetAddressFlags[1], (unsigned)state->FlipImmediate);
+    {
+        HANDLE held_desktop = newer->View.Allocation;
+
+        AgxwDisplayReleaseFlipSlot(A, newer);
+        if (held_desktop != NULL)
+            AgxwDereferenceDisplayAllocation(A, held_desktop);
+    }
+    FCHECK(FA[3].refs == 0 && FA[4].refs == 0 && FA[5].refs == 0,
+           "all allocation refs clean after release (%ld/%ld/%ld)",
+           (long)FA[3].refs, (long)FA[4].refs, (long)FA[5].refs);
+
+    /* Reverse direction: older carries video SHOW and newer is an immediate
+     * desktop-only MPO3 flip (Video.Op == KEEP); merging video into newer
+     * must also clear FlipImmediate on newer so the worker never drops the
+     * merged video flip. */
+    older = video_slot(0, falloc(5), 0x79u);
+    newer = &A->DisplayFlipSlots[1];
+    memset(newer, 0, sizeof(*newer));
+    newer->Busy = 1;
+    newer->Ready = AGXW_DISPLAY_FLIP_READY;
+    newer->Generation = 2u;
+    newer->View.Allocation = falloc(4);
+    FA[4].refs++;
+    A->DisplayFlipSlotSetAddressFlags[1] =
+        AGXW_DISPLAY_FLIP_FLAG_IMMEDIATE | AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS;
+    state = AgxwDisplayMpoStateForSlot(A, newer);
+    memset(state, 0, sizeof(*state));
+    state->Kind = AGXW_DISPLAY_MPO3;
+    state->Enabled = 1u;
+    state->FlipImmediate = 1u;
+    state->Video.Op = AGXW_VIDEO_KEEP;
+    AgxwDisplayMergeFlip(A, older, newer);
+    AgxwDisplayReleaseFlipSlot(A, older);
+    FCHECK(state->Video.Op == AGXW_VIDEO_SHOW && state->Video.PresentId == 0x79u &&
+               state->Video.View.Allocation == falloc(5) &&
+               (A->DisplayFlipSlotSetAddressFlags[1] & AGXW_DISPLAY_FLIP_FLAG_IMMEDIATE) == 0u &&
+               state->FlipImmediate == 0u,
+           "merging older video into newer immediate desktop flip strips FlipImmediate (flags 0x%lx imm %u)",
+           (unsigned long)A->DisplayFlipSlotSetAddressFlags[1], (unsigned)state->FlipImmediate);
+    {
+        HANDLE held_desktop = newer->View.Allocation;
+
+        AgxwDisplayReleaseFlipSlot(A, newer);
+        if (held_desktop != NULL)
+            AgxwDereferenceDisplayAllocation(A, held_desktop);
+    }
+    FCHECK(FA[4].refs == 0 && FA[5].refs == 0,
+           "reverse merge refs clean after release (%ld/%ld)",
+           (long)FA[4].refs, (long)FA[5].refs);
+
+    /* Recycling an immediate flip slot must never steal an MPO3 slot that
+     * carries a video op, Video.PresentId, Video.View.Allocation, or DesktopKept,
+     * while still recycling a plain desktop-only immediate MPO3 slot. */
+    fbegin("video_immediate_recycle_protected");
+    A->VideoPlane.Enabled = TRUE;
+    newer = video_slot(1, falloc(5), 0x88u);
+    state = AgxwDisplayMpoStateForSlot(A, newer);
+    state->DesktopKept = 0u;
+    state->FlipImmediate = 1u;
+    A->DisplayFlipSlotSetAddressFlags[1] = AGXW_DISPLAY_FLIP_FLAG_IMMEDIATE;
+    FCHECK(AgxwDisplayRecycleImmediateFlipSlot(A) == NULL,
+           "MPO3 slot with Video.Op=SHOW is never recycled as immediate");
+    state->Video.Op = AGXW_VIDEO_HIDE;
+    AgxwDereferenceDisplayAllocation(A, state->Video.View.Allocation);
+    state->Video.View.Allocation = NULL;
+    FCHECK(AgxwDisplayRecycleImmediateFlipSlot(A) == NULL,
+           "MPO3 slot with Video.Op=HIDE is never recycled as immediate");
+    state->Video.Op = AGXW_VIDEO_KEEP;
+    FCHECK(AgxwDisplayRecycleImmediateFlipSlot(A) == NULL,
+           "MPO3 slot with Video.PresentId!=0 is never recycled as immediate");
+    state->Video.PresentId = 0u;
+    state->DesktopKept = 1u;
+    FCHECK(AgxwDisplayRecycleImmediateFlipSlot(A) == NULL,
+           "MPO3 slot with DesktopKept=1 is never recycled as immediate");
+    state->DesktopKept = 0u;
+    {
+        PAGXW_DISPLAY_FLIP_SLOT recycled = AgxwDisplayRecycleImmediateFlipSlot(A);
+
+        FCHECK(recycled == newer,
+               "desktop-only MPO3 immediate slot is still eligible for recycle");
+    }
+    AgxwDisplayReleaseFlipSlot(A, newer);
 }
 
 /* Video plane P6: Windows hands over any 32-bit rectangle (UBSan is on). */

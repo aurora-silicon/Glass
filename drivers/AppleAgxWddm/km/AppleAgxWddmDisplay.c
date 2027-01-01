@@ -3163,7 +3163,8 @@ static BOOLEAN AgxwDisplayHasNewerReadyEnabledFlip(
             slot->Generation <= Generation) {
             continue;
         }
-        if (mpo->Kind == AGXW_DISPLAY_MPO_NONE || mpo->Enabled)
+        if (mpo->Kind == AGXW_DISPLAY_MPO_NONE ||
+            (mpo->Enabled && !(mpo->Kind == AGXW_DISPLAY_MPO3 && mpo->DesktopKept)))
             return TRUE;
     }
     return FALSE;
@@ -3202,6 +3203,12 @@ static PAGXW_DISPLAY_FLIP_SLOT AgxwDisplayRecycleImmediateFlipSlot(
             }
             if (mpo->Kind != AGXW_DISPLAY_MPO_NONE && !mpo->Enabled)
                 continue;
+            if (mpo->Kind == AGXW_DISPLAY_MPO3 &&
+                agxw_video_slot_blocks_immediate_drop(
+                    mpo->DesktopKept, mpo->Video.Op, mpo->Video.PresentId,
+                    mpo->Video.View.Allocation != NULL)) {
+                continue;
+            }
             if (oldest == NULL || slot->Generation < oldest->Generation) {
                 oldest = slot;
             }
@@ -5243,17 +5250,22 @@ static VOID AgxwDisplayMergeFlip(
     PAGXW_DISPLAY_MPO_STATE older = AgxwDisplayMpoStateForSlot(Adapter, Older);
     PAGXW_DISPLAY_MPO_STATE newer = AgxwDisplayMpoStateForSlot(Adapter, Newer);
     const BOOLEAN older_planes = older->Kind == AGXW_DISPLAY_MPO3;
+    const ULONG newer_index = (ULONG)(Newer - &Adapter->DisplayFlipSlots[0]);
+    const ULONG older_index = (ULONG)(Older - &Adapter->DisplayFlipSlots[0]);
+    HANDLE replaced_desktop = NULL;
 
     if (newer->Kind != AGXW_DISPLAY_MPO3)
         return; /* sets both: its desktop, and no video */
     if (newer->DesktopKept && !(older_planes && older->DesktopKept)) {
+        /* A deferred-occluded DesktopKept slot can hold a retry desktop
+         * allocation reference in Newer->View.Allocation; release it once the
+         * replacement desktop view is installed. */
+        replaced_desktop = Newer->View.Allocation;
         Newer->View = Older->View;
         RtlZeroMemory(&Older->View, sizeof(Older->View));
         Newer->PrimaryAddress = Older->PrimaryAddress;
-        Adapter->DisplayFlipSlotSetAddressFlags[
-            Newer - &Adapter->DisplayFlipSlots[0]] =
-            Adapter->DisplayFlipSlotSetAddressFlags[
-                Older - &Adapter->DisplayFlipSlots[0]];
+        Adapter->DisplayFlipSlotSetAddressFlags[newer_index] =
+            Adapter->DisplayFlipSlotSetAddressFlags[older_index];
         newer->Enabled =
             older->Kind == AGXW_DISPLAY_MPO_NONE || older->Enabled;
         newer->ColorSpaceTag = older->ColorSpaceTag;
@@ -5274,6 +5286,15 @@ static VOID AgxwDisplayMergeFlip(
         if (present_id != 0u)
             newer->Video.PresentId = present_id;
     }
+    if (agxw_video_merge_clears_immediate(
+            newer->Video.Op, newer->Video.PresentId,
+            newer->Video.View.Allocation != NULL)) {
+        Adapter->DisplayFlipSlotSetAddressFlags[newer_index] &=
+            ~AGXW_DISPLAY_FLIP_FLAG_IMMEDIATE;
+        newer->FlipImmediate = 0u;
+    }
+    if (replaced_desktop != NULL)
+        AgxwDereferenceDisplayAllocation(Adapter, replaced_desktop);
 }
 
 /* The desktop and the video of one refresh can come as two flips. Two swaps
@@ -5461,6 +5482,11 @@ static VOID AgxwDisplayFlipWorkerRun(
          * frame to DCP and advance straight to the newest frame. */
         if (((set_address_flags & AGXW_DISPLAY_FLIP_FLAG_IMMEDIATE) != 0u) &&
             (mpo_state.Kind == AGXW_DISPLAY_MPO_NONE || mpo_state.Enabled) &&
+            !(mpo_state.Kind == AGXW_DISPLAY_MPO3 &&
+              agxw_video_slot_blocks_immediate_drop(
+                  mpo_state.DesktopKept, mpo_state.Video.Op,
+                  mpo_state.Video.PresentId,
+                  mpo_state.Video.View.Allocation != NULL)) &&
             AgxwDisplayHasNewerReadyEnabledFlip(adapter, generation)) {
             AgxwDisplayAdvanceCompletedGeneration(adapter, generation);
             if (AgxwDisplayFlipHasCookie(adapter, set_address_flags)) {

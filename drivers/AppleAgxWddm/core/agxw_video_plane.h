@@ -123,6 +123,20 @@ enum agxw_video_fold {
 enum agxw_video_fold agxw_video_fold(const struct agxw_video_flip *older,
                                      const struct agxw_video_flip *newer);
 
+/* Immediate flip protection for MPO3 video-plane slots:
+ * - agxw_video_merge_clears_immediate: non-zero when a merged MPO3 slot carries
+ *   video state and must not keep AGXW_DISPLAY_FLIP_FLAG_IMMEDIATE.
+ * - agxw_video_slot_blocks_immediate_drop: non-zero when an MPO3 slot carries
+ *   video state or DesktopKept and must never be recycled or dropped by
+ *   immediate latest-wins coalescing. */
+int agxw_video_merge_clears_immediate(uint32_t video_op,
+                                      uint64_t video_present_id,
+                                      int has_video_allocation);
+int agxw_video_slot_blocks_immediate_drop(uint32_t desktop_kept,
+                                          uint32_t video_op,
+                                          uint64_t video_present_id,
+                                          int has_video_allocation);
+
 /* The layers a finished swap is reported for, 0 to 2 of them (P17, P18). */
 struct agxw_video_done {
     uint32_t layer;
