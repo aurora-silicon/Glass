@@ -460,9 +460,20 @@ class CrossRepoContractsTests(unittest.TestCase):
                     self.assertNotEqual(strict_run.returncode, 0)
                     payload = json.loads(strict_run.stdout)
                     self.assertFalse(payload["ok"])
+                    self.assertEqual(payload["skipped"], [], payload)
                     msgs = "\n".join(f["message"] for f in payload["findings"])
                     self.assertIn("MU_ROOT", msgs)
                     self.assertIn("AURA_ROOT", msgs)
+
+                    # Text mode under --strict-repos must not print [SKIP] alongside [ERROR].
+                    strict_txt = subprocess.run(
+                        [sys.executable, str(CHECKER_PATH), "--repo-root", str(glass), flag],
+                        env=clean_env,
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertNotEqual(strict_txt.returncode, 0)
+                    self.assertNotIn("[SKIP]", strict_txt.stdout + strict_txt.stderr)
 
             # When only Mu is present and Aura is missing, --strict-repos still fails for Aura.
             mu = base / "mu"
@@ -491,6 +502,7 @@ class CrossRepoContractsTests(unittest.TestCase):
             )
             self.assertNotEqual(partial.returncode, 0)
             partial_payload = json.loads(partial.stdout)
+            self.assertEqual(partial_payload["skipped"], [], partial_payload)
             msgs = "\n".join(f["message"] for f in partial_payload["findings"])
             self.assertIn("AURA_ROOT", msgs)
             self.assertNotIn("MU_ROOT", msgs)

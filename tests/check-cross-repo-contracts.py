@@ -1195,14 +1195,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     if mu_err:
         discovery_errors.append(mu_err)
-    elif args.strict_repos and mu_root is None:
-        discovery_errors.append(
-            Finding(
-                "cross-repo-discovery",
-                "error",
-                "MU_ROOT / sibling ../mu not present (required by --strict-repos / --require-sibling-repos)",
-            )
-        )
     aura_root, aura_err = resolve_optional_repo(
         args.aura_root,
         "AURA_ROOT",
@@ -1212,21 +1204,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     if aura_err:
         discovery_errors.append(aura_err)
-    elif args.strict_repos and aura_root is None:
-        discovery_errors.append(
-            Finding(
-                "cross-repo-discovery",
-                "error",
-                "AURA_ROOT / sibling ../aura not present (required by --strict-repos / --require-sibling-repos)",
-            )
-        )
 
     report = run_all_checks(
         repo_root,
         mu_root=mu_root,
         aura_root=aura_root,
         strict_cross_repo=args.strict_cross_repo,
-        require_sibling_repos=False,
+        require_sibling_repos=args.strict_repos,
     )
     if discovery_errors:
         all_findings = [asdict(e) for e in discovery_errors] + list(report["findings"])

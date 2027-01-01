@@ -1146,6 +1146,19 @@ def main() -> int:
             and "AppleCpuFreqPep" in ps1_text
             and "AppleCpuFreq.+Pep" in ps1_text
             and "StandbyWakeDisable" in ps1_text
+            and "FastDieEnable" in ps1_text
+            and "VerboseTrace" in ps1_text
+            and "MemFloorMode" in ps1_text
+            and "MemFloorRest" in ps1_text
+            and "LowPowerTargetMw" not in ps1_text
+        ),
+        "FM-PEP-PKG: Install helper respects PnpLockdown=1, pnputil exit 259, and active-first legacy sort": (
+            "$pnpInstalled" in ps1_text
+            and "259" in ps1_text
+            and "if (-not $pnpInstalled)" in ps1_text
+            and "Get-FileHash" in ps1_text
+            and "if (-not ($pnpInstalled -and $unifiedExisted))" in ps1_text
+            and "[int]$p.Start -eq 4" in ps1_text
         ),
     })
     failed = [k for k, ok in platform_rules.items() if not ok]

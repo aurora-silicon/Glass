@@ -9,12 +9,18 @@
     and configures the unified boot-start service "AppleCpuFreqPep"
     (StartType = 0, ErrorControl = 1, LoadOrderGroup = Base).
 
+    When a signed AppleCpuFreqPep.inf + AppleCpuFreqPep.cat pair is present,
+    installs via pnputil (respecting PnpLockdown = 1 and treating exit codes 0,
+    3010, and idempotent 259 cleanly without attempting to overwrite the
+    PnP-locked binary in System32\drivers).
+
     When migrating from legacy per-board PEP service keys (e.g.
-    AppleCpuFreqJ813Pep, AppleCpuFreqJ516cPep), preserves operator-configured
-    DWORD overrides (StandbyWakeDisable, FastDieEnable, VerboseTrace,
-    LowPowerTargetMw) into AppleCpuFreqPep without clobbering existing values,
-    and disables legacy keys (Start = 4) ONLY after the unified service and
-    binary are verified in place.
+    AppleCpuFreqJ813Pep, AppleCpuFreqJ516cPep), prefers active keys (Start != 4)
+    ahead of disabled keys, preserves operator-configured DWORD overrides
+    (StandbyWakeDisable, FastDieEnable, VerboseTrace, MemFloorMode,
+    MemFloorRest) into AppleCpuFreqPep without clobbering existing values, and
+    disables legacy keys (Start = 4) ONLY after the unified service and binary
+    are verified in place.
 
     AppleCpuFreqPep.sys reads its RegistryPath dynamically in DriverEntry and
     remains compatible with both unified AppleCpuFreqPep and legacy service keys.
@@ -35,7 +41,8 @@ $PreservedDwordValues = @(
     'StandbyWakeDisable',
     'FastDieEnable',
     'VerboseTrace',
-    'LowPowerTargetMw'
+    'MemFloorMode',
+    'MemFloorRest'
 )
 
 $resolvedPkg = (Resolve-Path -LiteralPath $PackageDir).Path
@@ -53,27 +60,52 @@ $svcRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
 $unifiedKey = Join-Path $svcRoot $UnifiedServiceName
 
 # 1. Stage via pnputil when signed INF + catalog are present (unless skipped).
+$pnpInstalled = $false
 if (-not $SkipPnpUtil -and (Test-Path -LiteralPath $srcInf -PathType Leaf) -and (Test-Path -LiteralPath $srcCat -PathType Leaf)) {
     if ($PSCmdlet.ShouldProcess($srcInf, 'pnputil /add-driver /install')) {
         $pnpOut = & pnputil.exe /add-driver $srcInf /install 2>&1
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
-            throw "pnputil failed (exit $LASTEXITCODE): $($pnpOut -join [Environment]::NewLine)"
+        $pnpRc = $LASTEXITCODE
+        if ($pnpRc -eq 0 -or $pnpRc -eq 3010) {
+            $pnpInstalled = $true
+        } elseif ($pnpRc -eq 259) {
+            # ERROR_NO_MORE_ITEMS: identical or newer INF already installed.
+            if ((Test-Path -LiteralPath $dstSys -PathType Leaf) -and (Test-Path -LiteralPath $unifiedKey)) {
+                $pnpInstalled = $true
+            }
+        } else {
+            throw "pnputil failed (exit $pnpRc): $($pnpOut -join [Environment]::NewLine)"
         }
     }
 }
 
 # 2. Ensure %SystemRoot%\System32\drivers\AppleCpuFreqPep.sys matches PackageDir.
-if ($PSCmdlet.ShouldProcess($dstSys, "Copy $srcSys")) {
-    Copy-Item -LiteralPath $srcSys -Destination $dstSys -Force
+#    Skip direct Copy-Item when pnputil installed/staged the package because
+#    PnpLockdown = 1 removes Write ACLs on %12%\AppleCpuFreqPep.sys.
+if (-not $pnpInstalled) {
+    $needCopy = $true
+    if (Test-Path -LiteralPath $dstSys -PathType Leaf) {
+        $srcHash = (Get-FileHash -LiteralPath $srcSys -Algorithm SHA256).Hash
+        $dstHash = (Get-FileHash -LiteralPath $dstSys -Algorithm SHA256).Hash
+        if ($srcHash -eq $dstHash) {
+            $needCopy = $false
+        }
+    }
+    if ($needCopy -and $PSCmdlet.ShouldProcess($dstSys, "Copy $srcSys")) {
+        Copy-Item -LiteralPath $srcSys -Destination $dstSys -Force
+    }
 }
 
 # 3. Create or update the unified boot-start AppleCpuFreqPep service key.
+#    When pnputil already created the key, preserve SetupAPI's canonical ImagePath.
+$unifiedExisted = Test-Path -LiteralPath $unifiedKey
 if ($PSCmdlet.ShouldProcess($unifiedKey, 'Configure unified boot-start AppleCpuFreqPep service')) {
-    if (-not (Test-Path -LiteralPath $unifiedKey)) {
+    if (-not $unifiedExisted) {
         New-Item -Path $unifiedKey -Force | Out-Null
     }
-    New-ItemProperty -Path $unifiedKey -Name 'DisplayName' -Value $UnifiedDisplayName -PropertyType String -Force | Out-Null
-    New-ItemProperty -Path $unifiedKey -Name 'ImagePath' -Value '\SystemRoot\System32\drivers\AppleCpuFreqPep.sys' -PropertyType ExpandString -Force | Out-Null
+    if (-not ($pnpInstalled -and $unifiedExisted)) {
+        New-ItemProperty -Path $unifiedKey -Name 'DisplayName' -Value $UnifiedDisplayName -PropertyType String -Force | Out-Null
+        New-ItemProperty -Path $unifiedKey -Name 'ImagePath' -Value '\SystemRoot\System32\drivers\AppleCpuFreqPep.sys' -PropertyType ExpandString -Force | Out-Null
+    }
     New-ItemProperty -Path $unifiedKey -Name 'Group' -Value 'Base' -PropertyType String -Force | Out-Null
     New-ItemProperty -Path $unifiedKey -Name 'Type' -Value 1 -PropertyType DWord -Force | Out-Null
     New-ItemProperty -Path $unifiedKey -Name 'Start' -Value 0 -PropertyType DWord -Force | Out-Null
@@ -81,6 +113,8 @@ if ($PSCmdlet.ShouldProcess($unifiedKey, 'Configure unified boot-start AppleCpuF
 }
 
 # 4. Discover legacy per-board AppleCpuFreq*Pep service keys and migrate overrides.
+#    Sort active legacy keys (Start != 4) ahead of disabled keys (Start == 4) so
+#    stale values from disabled historical keys never shadow active overrides.
 $legacyKeys = @()
 if (Test-Path -LiteralPath $svcRoot) {
     $legacyKeys = @(
@@ -89,7 +123,16 @@ if (Test-Path -LiteralPath $svcRoot) {
                 $_.PSChildName -match $LegacyServiceRegex -and
                 $_.PSChildName -notlike $UnifiedServiceName
             } |
-            Sort-Object PSChildName
+            Sort-Object @{
+                Expression = {
+                    $p = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
+                    if ($null -ne $p -and ($p.PSObject.Properties.Name -contains 'Start') -and [int]$p.Start -eq 4) {
+                        1
+                    } else {
+                        0
+                    }
+                }
+            }, PSChildName
     )
 }
 
