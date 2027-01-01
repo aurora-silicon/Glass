@@ -445,3 +445,115 @@ uint32_t agxw_compute_g17_primary_pool_pages(
         rounded_pages = (uint64_t)AGXW_G17_PRIMARY_POOL_MAX_PAGES;
     return (uint32_t)rounded_pages;
 }
+
+int agxw_plan_g17_primary_pool_handover(
+    uint32_t desired_desktop_pages,
+    int video_enabled,
+    uint32_t handover_chunks,
+    uint32_t handover_slot_chunks,
+    uint32_t max_total_chunks,
+    uint32_t video_pages,
+    uint32_t expected_slot_chunks,
+    struct agxw_g17_primary_pool_plan *out_plan)
+{
+    const uint32_t min_desktop_chunks =
+        AGXW_G17_PRIMARY_POOL_MIN_PAGES / AGXW_G17_PRIMARY_POOL_CHUNK_PAGES;
+    const uint32_t max_desktop_chunks =
+        AGXW_G17_PRIMARY_POOL_MAX_PAGES / AGXW_G17_PRIMARY_POOL_CHUNK_PAGES;
+    uint32_t desktop_chunks;
+    uint32_t video_chunks;
+    uint32_t total_chunks;
+
+    if (out_plan == NULL)
+        return -1;
+    out_plan->desktop_chunks = 0u;
+    out_plan->video_chunks = 0u;
+    out_plan->total_chunks = 0u;
+    out_plan->given_count = 0u;
+    out_plan->adopt_handover = 0u;
+    out_plan->adopt_slots = 0u;
+
+    if (max_total_chunks < min_desktop_chunks ||
+        (desired_desktop_pages % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) != 0u ||
+        (video_pages % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) != 0u)
+        return -1;
+
+    desktop_chunks = desired_desktop_pages / AGXW_G17_PRIMARY_POOL_CHUNK_PAGES;
+    if (desktop_chunks < min_desktop_chunks)
+        desktop_chunks = min_desktop_chunks;
+    if (desktop_chunks > max_desktop_chunks)
+        desktop_chunks = max_desktop_chunks;
+
+    video_chunks = video_enabled ? (video_pages / AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) : 0u;
+    if (desktop_chunks > max_total_chunks ||
+        video_chunks > max_total_chunks - desktop_chunks)
+        return -1;
+    total_chunks = desktop_chunks + video_chunks;
+
+    out_plan->desktop_chunks = desktop_chunks;
+    out_plan->video_chunks = video_chunks;
+    out_plan->total_chunks = total_chunks;
+
+    if (handover_chunks > 0u && handover_chunks <= max_total_chunks) {
+        out_plan->adopt_handover = 1u;
+        out_plan->given_count = handover_chunks;
+        out_plan->adopt_slots =
+            (expected_slot_chunks != 0u && handover_slot_chunks == expected_slot_chunks)
+                ? 1u
+                : 0u;
+        if (handover_chunks > total_chunks) {
+            /* Never orphan handed-over chunks on shrink or downgrade. */
+            out_plan->total_chunks = handover_chunks;
+            if (video_chunks != 0u &&
+                handover_chunks >= min_desktop_chunks + video_chunks) {
+                out_plan->desktop_chunks = handover_chunks - video_chunks;
+                out_plan->video_chunks = video_chunks;
+            } else {
+                out_plan->desktop_chunks = handover_chunks;
+                out_plan->video_chunks = 0u;
+            }
+        }
+    }
+    return 0;
+}
+
+int agxw_g17_primary_pool_handle_alloc_oom(
+    uint32_t failed_chunk,
+    uint32_t desktop_chunks,
+    uint32_t given_count,
+    uint32_t *total_chunks,
+    uint32_t *video_chunks,
+    uint32_t *free_from_chunk)
+{
+    const uint32_t min_desktop_chunks =
+        AGXW_G17_PRIMARY_POOL_MIN_PAGES / AGXW_G17_PRIMARY_POOL_CHUNK_PAGES;
+
+    if (total_chunks == NULL || video_chunks == NULL || free_from_chunk == NULL)
+        return 0;
+    /* A NULL pointer inside the handed-over prefix is never recoverable. */
+    if (failed_chunk < given_count)
+        return 0;
+
+    if (failed_chunk >= desktop_chunks) {
+        /* Desktop already satisfied; drop only the video-share growth while
+         * preserving every handed-over chunk. */
+        uint32_t keep_chunks =
+            (given_count > desktop_chunks) ? given_count : desktop_chunks;
+        *free_from_chunk = keep_chunks;
+        *total_chunks = keep_chunks;
+        *video_chunks = 0u;
+        return 1;
+    }
+
+    if (given_count >= min_desktop_chunks) {
+        /* Growing past a valid handed-over pool OOM'd under fragmented RAM:
+         * keep all handed-over chunks as the desktop pool instead of failing
+         * StartDevice. */
+        *free_from_chunk = given_count;
+        *total_chunks = given_count;
+        *video_chunks = 0u;
+        return 1;
+    }
+
+    return 0;
+}

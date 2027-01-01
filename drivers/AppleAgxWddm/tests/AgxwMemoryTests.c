@@ -924,6 +924,149 @@ static void test_g17_primary_pool_sizing(void)
     }
 }
 
+static void test_g17_primary_pool_handover(void)
+{
+    const uint32_t max_chunks = 112u; /* (24576 + 4096) / 256 */
+    const uint32_t video_pages = 4096u;
+    const uint32_t slot_chunks = 16u; /* 2 * 8 own chunks */
+    struct agxw_g17_primary_pool_plan plan;
+    uint32_t total_chunks, video_chunks, free_from;
+
+    /* No handover (hc == 0): fresh allocation, no adoption. */
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 1, 0u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "no-handover plan succeeds");
+    check(plan.adopt_handover == 0u && plan.adopt_slots == 0u &&
+              plan.given_count == 0u && plan.desktop_chunks == 32u &&
+              plan.video_chunks == 16u && plan.total_chunks == 48u,
+          "no-handover plans fresh 32+16 chunks");
+
+    /* H1: Exact match (J813 16 GiB 0.1.994.0 -> 0.1.995.0, with and without video). */
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 0, 32u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H1: exact desktop match plan succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 32u && plan.desktop_chunks == 32u &&
+              plan.video_chunks == 0u && plan.total_chunks == 32u,
+          "H1: exact desktop match adopts all 32 chunks + slots");
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 1, 48u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H1: exact desktop+video match plan succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 48u && plan.desktop_chunks == 32u &&
+              plan.video_chunks == 16u && plan.total_chunks == 48u,
+          "H1: exact desktop+video match adopts all 48 chunks + slots");
+
+    /* H2: Growth on live update (0.1.994.0 hc=32 -> 0.1.995.0 48/64/96 desktop
+     * chunks on 24/32 GiB J813, J815, J704, T6050) adopts 100% of hc + slots
+     * and allocates only the delta [hc, total_chunks). */
+    check(agxw_plan_g17_primary_pool_handover(
+              12288u, 1, 32u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H2: 24 GiB J813/J815/J704 growth 32 -> 48+16 succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 32u && plan.desktop_chunks == 48u &&
+              plan.video_chunks == 16u && plan.total_chunks == 64u,
+          "H2: growth 32 -> 64 adopts all 32 handed-over chunks + slots");
+    check(agxw_plan_g17_primary_pool_handover(
+              24576u, 1, 32u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H2: T6050 16\" growth 32 -> 96+16 succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 32u && plan.desktop_chunks == 96u &&
+              plan.video_chunks == 16u && plan.total_chunks == 112u,
+          "H2: T6050 growth 32 -> 112 adopts all 32 handed-over chunks + slots");
+    check(agxw_plan_g17_primary_pool_handover(
+              12288u, 1, 48u, 0u, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H2: growth 48 -> 48+16 without slots succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 0u &&
+              plan.given_count == 48u && plan.desktop_chunks == 48u &&
+              plan.video_chunks == 16u && plan.total_chunks == 64u,
+          "H2: growth 48 -> 64 adopts all 48 chunks and leaves adopt_slots=0");
+
+    /* H3: Shrink / downgrade (hc > desired_total) adopts ALL hc chunks without leak. */
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 0, 96u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H3: shrink 96 -> 32 (video off) succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 96u && plan.total_chunks == 96u &&
+              plan.desktop_chunks == 96u && plan.video_chunks == 0u,
+          "H3: shrink adopts all 96 chunks into desktop with zero leak");
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 1, 96u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H3: shrink 96 -> 32+16 (video on) succeeds");
+    check(plan.adopt_handover == 1u && plan.adopt_slots == 1u &&
+              plan.given_count == 96u && plan.total_chunks == 96u &&
+              plan.desktop_chunks == 80u && plan.video_chunks == 16u,
+          "H3: shrink with video on splits 96 into 80 desktop + 16 video");
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 0, 112u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H3: max-ceiling shrink 112 -> 32 succeeds");
+    check(plan.adopt_handover == 1u && plan.given_count == 112u &&
+              plan.total_chunks == 112u && plan.desktop_chunks == 112u &&
+              plan.video_chunks == 0u,
+          "H3: max-ceiling 112 chunks adopted without exceeding AGXW_G17_PRIMARY_CHUNKS_MAX");
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 0, 48u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H3: video-disabled handover (hc=48, desired=32+0) succeeds");
+    check(plan.adopt_handover == 1u && plan.given_count == 48u &&
+              plan.total_chunks == 48u && plan.desktop_chunks == 48u &&
+              plan.video_chunks == 0u,
+          "H3: video-disabled handover keeps all 48 chunks without orphaning 16");
+
+    /* H4: Out-of-bounds handover count (> max_chunks) refused cleanly. */
+    check(agxw_plan_g17_primary_pool_handover(
+              8192u, 1, 113u, slot_chunks, max_chunks, video_pages, slot_chunks, &plan) == 0,
+          "H4: hc > max_chunks falls back to fresh allocation without overrun");
+    check(plan.adopt_handover == 0u && plan.adopt_slots == 0u &&
+              plan.given_count == 0u && plan.desktop_chunks == 32u &&
+              plan.video_chunks == 16u && plan.total_chunks == 48u,
+          "H4: hc == 113 rejected, fresh 32+16 planned");
+
+    /* H6: Growth OOM during desktop expansion gracefully falls back to given_count. */
+    total_chunks = 64u;
+    video_chunks = 16u;
+    free_from = 0u;
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              40u, 48u, 32u, &total_chunks, &video_chunks, &free_from) == 1,
+          "H6: desktop growth OOM at chunk 40 after hc=32 recovers gracefully");
+    check(free_from == 32u && total_chunks == 32u && video_chunks == 0u,
+          "H6: frees [32,40) only, keeps all 32 handed-over chunks, clears video share");
+
+    /* H5: Video-share OOM after desktop already grown keeps full desktop. */
+    total_chunks = 64u;
+    video_chunks = 16u;
+    free_from = 0u;
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              52u, 48u, 32u, &total_chunks, &video_chunks, &free_from) == 1,
+          "H5: video OOM at chunk 52 after desktop=48 recovers gracefully");
+    check(free_from == 48u && total_chunks == 48u && video_chunks == 0u,
+          "H5: frees [48,52) only, keeps full 48 desktop chunks, clears video share");
+
+    /* H5b: Video-share OOM when given_count > desktop_chunks never orphans handed-over chunks. */
+    total_chunks = 48u;
+    video_chunks = 16u;
+    free_from = 0u;
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              44u, 32u, 40u, &total_chunks, &video_chunks, &free_from) == 1,
+          "H5: video OOM with given_count > desktop_chunks preserves all given_count");
+    check(free_from == 40u && total_chunks == 40u && video_chunks == 0u,
+          "H5: frees [40,44) only, keeps all 40 handed-over chunks");
+
+    /* H7: Unrecoverable cases: no handover desktop OOM, tiny handover (< 16 chunks),
+     * or NULL handed-over slot (failed_chunk < given_count). */
+    total_chunks = 48u;
+    video_chunks = 16u;
+    free_from = 0u;
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              20u, 32u, 0u, &total_chunks, &video_chunks, &free_from) == 0,
+          "H7: fresh desktop OOM without handover is unrecoverable");
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              14u, 32u, 8u, &total_chunks, &video_chunks, &free_from) == 0,
+          "H7: OOM with undersized handover (< 16 chunks / 64 MiB) is unrecoverable");
+    check(agxw_g17_primary_pool_handle_alloc_oom(
+              10u, 32u, 32u, &total_chunks, &video_chunks, &free_from) == 0,
+          "H7: NULL handed-over pointer (failed_chunk < given_count) is unrecoverable");
+}
+
 int main(void)
 {
     test_native_page_span();
@@ -940,6 +1083,7 @@ int main(void)
     test_standard_readiness();
     test_g17_local_placement();
     test_g17_primary_pool_sizing();
+    test_g17_primary_pool_handover();
 
     printf("agxw-memory: OK (%d checks)\n", g_checks);
     return 0;

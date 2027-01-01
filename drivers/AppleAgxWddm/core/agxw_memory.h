@@ -213,6 +213,44 @@ uint32_t agxw_compute_g17_primary_pool_pages(
     uint32_t chip_id,
     uint64_t ram_bytes);
 
+/*
+ * U20 live-update handover reconciliation for G17PrimaryPool:
+ *   - Adopts any valid handed-over chunk count in [1, max_total_chunks] so
+ *     live updates that grow (e.g. 32 -> 48/64/96 chunks) reuse 100% of
+ *     handed-over chunks and allocate only the delta, while shrink/downgrade
+ *     updates adopt all handed-over chunks without leaking any.
+ *   - On allocation OOM while growing past a valid handed-over pool
+ *     (given_count >= min_desktop_chunks) or while allocating video chunks,
+ *     frees only newly allocated chunks and gracefully falls back instead of
+ *     failing StartDevice.
+ */
+struct agxw_g17_primary_pool_plan {
+    uint32_t desktop_chunks;
+    uint32_t video_chunks;
+    uint32_t total_chunks;
+    uint32_t given_count;
+    uint8_t adopt_handover;
+    uint8_t adopt_slots;
+};
+
+int agxw_plan_g17_primary_pool_handover(
+    uint32_t desired_desktop_pages,
+    int video_enabled,
+    uint32_t handover_chunks,
+    uint32_t handover_slot_chunks,
+    uint32_t max_total_chunks,
+    uint32_t video_pages,
+    uint32_t expected_slot_chunks,
+    struct agxw_g17_primary_pool_plan *out_plan);
+
+int agxw_g17_primary_pool_handle_alloc_oom(
+    uint32_t failed_chunk,
+    uint32_t desktop_chunks,
+    uint32_t given_count,
+    uint32_t *total_chunks,
+    uint32_t *video_chunks,
+    uint32_t *free_from_chunk);
+
 #if defined(__cplusplus)
 }
 #endif

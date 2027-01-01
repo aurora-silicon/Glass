@@ -1945,7 +1945,11 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     PVOID *given = NULL; /* U20: the last driver's chunks; never freed here */
     PVOID *givenSlots = NULL;
     ULONG desktopChunks;
+    ULONG videoChunks;
     ULONG givenCount = 0u;
+    ULONG handoverChunks = 0u;
+    ULONG handoverSlotChunks = 0u;
+    struct agxw_g17_primary_pool_plan plan;
     PHYSICAL_ADDRESS low, high, boundary;
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
     struct agxw_unified_snapshot_slot_v1 *record;
@@ -1955,6 +1959,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     uint32_t dispWidth = 0u;
     uint32_t dispHeight = 0u;
     uint32_t chipId;
+    uint32_t desiredDesktopPages;
     uint64_t ramBytes;
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !agxw_profile_is_unified(AgxwHardwareProfile(Adapter)) ||
@@ -1970,24 +1975,34 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
                  : agxw_profile_chip_id(profile);
     ramBytes = AgxwG17QueryPhysicalRamBytes();
     AgxwG17QueryDisplayDimensions(Adapter, &dispWidth, &dispHeight);
-    pool->TotalPages = agxw_compute_g17_primary_pool_pages(
+    desiredDesktopPages = agxw_compute_g17_primary_pool_pages(
         dispWidth, dispHeight, agxw_profile_gpu_generation(profile),
         chipId, ramBytes);
-    desktopChunks = pool->TotalPages / AGXW_G17_PRIMARY_CHUNK_PAGES;
-    pool->TotalChunks = desktopChunks;
-    if (Adapter->VideoPlane.Enabled) {
-        pool->VideoShare = AGXW_G17_PRIMARY_PAGES_VIDEO;
-        pool->TotalChunks += AGXW_G17_PRIMARY_PAGES_VIDEO / AGXW_G17_PRIMARY_CHUNK_PAGES;
-    }
     if (Adapter->Handover != NULL && Adapter->Handover->Gpu.PrimaryRaw != NULL) {
-        ULONG hc = Adapter->Handover->Gpu.PrimaryChunks;
-        if (hc == desktopChunks ||
-            hc == desktopChunks + (AGXW_G17_PRIMARY_PAGES_VIDEO / AGXW_G17_PRIMARY_CHUNK_PAGES)) {
-            given = Adapter->Handover->Gpu.PrimaryRaw;
-            givenCount = hc < pool->TotalChunks ? hc : pool->TotalChunks;
-            if (Adapter->Handover->Gpu.SlotChunks == 2u * AGXW_G17_OWN_CHUNKS_PER_SLOT)
-                givenSlots = given + hc;
-        }
+        handoverChunks = Adapter->Handover->Gpu.PrimaryChunks;
+        handoverSlotChunks = Adapter->Handover->Gpu.SlotChunks;
+    }
+    if (agxw_plan_g17_primary_pool_handover(
+            desiredDesktopPages,
+            Adapter->VideoPlane.Enabled ? 1 : 0,
+            handoverChunks,
+            handoverSlotChunks,
+            AGXW_G17_PRIMARY_CHUNKS_MAX,
+            AGXW_G17_PRIMARY_PAGES_VIDEO,
+            2u * AGXW_G17_OWN_CHUNKS_PER_SLOT,
+            &plan) != 0) {
+        ExFreePoolWithTag(pool, 'pPGA');
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    desktopChunks = plan.desktop_chunks;
+    videoChunks = plan.video_chunks;
+    pool->TotalChunks = plan.total_chunks;
+    pool->VideoShare = videoChunks * AGXW_G17_PRIMARY_CHUNK_PAGES;
+    if (plan.adopt_handover != 0u) {
+        given = Adapter->Handover->Gpu.PrimaryRaw;
+        givenCount = plan.given_count;
+        if (plan.adopt_slots != 0u)
+            givenSlots = given + handoverChunks;
     }
     low.QuadPart = 0;
     high.QuadPart = (LONGLONG)(paLimit - 1u);
@@ -1999,21 +2014,35 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
             : MmAllocateContiguousMemorySpecifyCacheNode(
                   AGXW_G17_PRIMARY_CHUNK_BYTES, low, high, boundary,
                   MmNonCached, MM_ANY_NODE_OK);
-        if (pool->Raw[chunk] == NULL && chunk >= desktopChunks) {
-            /* The desktop has its pages. Without its whole share the video
-             * goes without. Never free chunks handed over from the previous driver. */
-            while (chunk > desktopChunks) {
-                chunk--;
-                if (chunk >= givenCount && pool->Raw[chunk] != NULL)
-                    MmFreeContiguousMemorySpecifyCache(
-                        pool->Raw[chunk], AGXW_G17_PRIMARY_CHUNK_BYTES, MmNonCached);
-                pool->Raw[chunk] = NULL;
+        if (pool->Raw[chunk] == NULL) {
+            uint32_t nextTotal = pool->TotalChunks;
+            uint32_t nextVideo = videoChunks;
+            uint32_t freeFrom = 0u;
+            if (agxw_g17_primary_pool_handle_alloc_oom(
+                    chunk, desktopChunks, givenCount,
+                    &nextTotal, &nextVideo, &freeFrom)) {
+                /* Free only newly allocated chunks in [freeFrom, chunk), clear
+                 * their page maps, and never free handed-over chunks. */
+                while (chunk > freeFrom) {
+                    chunk--;
+                    if (chunk >= givenCount && pool->Raw[chunk] != NULL)
+                        MmFreeContiguousMemorySpecifyCache(
+                            pool->Raw[chunk], AGXW_G17_PRIMARY_CHUNK_BYTES, MmNonCached);
+                    pool->Raw[chunk] = NULL;
+                    RtlZeroMemory(
+                        &pool->Physical[chunk * AGXW_G17_PRIMARY_CHUNK_PAGES],
+                        AGXW_G17_PRIMARY_CHUNK_PAGES * sizeof(pool->Physical[0]));
+                    RtlZeroMemory(
+                        &pool->Cpu[chunk * AGXW_G17_PRIMARY_CHUNK_PAGES],
+                        AGXW_G17_PRIMARY_CHUNK_PAGES * sizeof(pool->Cpu[0]));
+                }
+                pool->TotalChunks = nextTotal;
+                videoChunks = nextVideo;
+                pool->VideoShare = videoChunks * AGXW_G17_PRIMARY_CHUNK_PAGES;
+                break;
             }
-            pool->TotalChunks = desktopChunks;
-            pool->VideoShare = 0u;
-            break;
+            goto Fail;
         }
-        if (pool->Raw[chunk] == NULL) goto Fail;
         raw = (uint64_t)MmGetPhysicalAddress(pool->Raw[chunk]).QuadPart;
         if (raw == 0 || raw > paLimit - AGXW_G17_PRIMARY_CHUNK_BYTES) {
             status = STATUS_INVALID_ADDRESS; goto Fail;
@@ -2027,7 +2056,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
                               (SIZE_T)page * NTASI_AGX_BO_UAT_PAGE_SIZE;
         }
     }
-    pool->TotalPages += pool->VideoShare;
+    pool->TotalPages = pool->TotalChunks * AGXW_G17_PRIMARY_CHUNK_PAGES;
     /* U1a (0.20.3.0): the slot parameter, read once here. 1 takes mode 1's own
      * write-combined chunks now, never at a reservation; a refusal keeps the
      * released pool slots (mode 0), recorded, and pool init still succeeds.

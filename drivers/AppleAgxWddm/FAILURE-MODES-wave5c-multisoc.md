@@ -33,6 +33,33 @@ host / integration tests.
 - **P9 — Non-monotonicity**: Larger display pixel area or larger system RAM
   producing a smaller primary pool for the same SoC tier and generation.
 
+### 1b. U20 Live-Update Primary Pool Handover (`agxw_plan_g17_primary_pool_handover`, `agxw_g17_primary_pool_handle_alloc_oom`)
+
+- **H1 — Exact-match handover regression**: Same-size handover (`hc == desktop`
+  or `hc == desktop + video`) failing to adopt all `hc` chunks and `givenSlots`.
+- **H2 — Live-update growth leak (`hc < desired_total`)**: Upgrading from a
+  smaller pool (`0.1.994.0` `hc = 32` or `48`) to a dynamically larger pool
+  (`48/64/96` desktop chunks on 24/32 GiB J813, J815, J704, or T6050)
+  rejecting handover on exact-equality mismatch and permanently leaking
+  128–192 MiB + own-slot WC chunks.
+- **H3 — Live-update shrink/downgrade orphan (`hc > desired_total`)**:
+  Downgrading or disabling VideoPlane when `hc > desired_total` dropping tail
+  handed-over chunks instead of adopting all `hc <= AGXW_G17_PRIMARY_CHUNKS_MAX`
+  chunks into `TotalChunks`/`TotalPages`.
+- **H4 — Out-of-bounds handover count**: `hc == 0` or `hc > max_total_chunks`
+  overflowing `pool->Raw[]` instead of refusing adoption.
+- **H5 — Video-share growth OOM**: OOM at `chunk >= desktop_chunks` freeing
+  handed-over chunks or orphaning handed-over chunks when `given_count > desktop_chunks`.
+- **H6 — Desktop growth OOM after handover**: OOM at `given_count <= chunk < desktop_chunks`
+  when `given_count >= min_desktop_chunks` failing `StartDevice` instead of
+  freeing only `[given_count, chunk)` and gracefully falling back to
+  `given_count` desktop chunks (`VideoShare = 0`).
+- **H7 — Undersized handover or NULL handed-over slot**: OOM when
+  `given_count < min_desktop_chunks` or `failed_chunk < given_count` falsely
+  falling back instead of failing closed.
+- **H8 — `TotalPages` / bitmap / `VideoShare` drift**: `TotalPages` diverging
+  from `TotalChunks * 256` after shrink-adopt or OOM fallback.
+
 ## 2. Zero-Initialized `adapter->Identity` (`agxw_adapter_identity_init_unprobed`)
 
 - **I1 — Bogus J414s/T6020 stamp on early failure**: `AddDevice` stamping
