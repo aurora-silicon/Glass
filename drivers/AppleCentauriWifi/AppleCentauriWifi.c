@@ -319,11 +319,13 @@ VOID WifiTimer(WDFTIMER Timer) {
     DECLARE_CONST_UNICODE_STRING(perfName, L"AppleCentauriWifiPerfV1");
     DECLARE_CONST_UNICODE_STRING(powerName, L"AppleCentauriWifiPowerSaveV1");
     DECLARE_CONST_UNICODE_STRING(awdlName, L"AppleCentauriWifiAwdlV1");
+    DECLARE_CONST_UNICODE_STRING(fillName, L"AppleCentauriWifiRxFillV1");
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     WIFI_DEVICE *w = WifiGet(device);
     BOOLEAN fault, capture = FALSE, late = FALSE, second = FALSE;
     ULONG record[72], count = 0, port[WIFI_PORT_RECORD], portCount = 0, perf[WIFI_PERF_RECORD], perfCount = 0;
     ULONG power[WIFI_POWER_SAVE_RECORD], awdl[WIFI_AWDL_RECORD];
+    ULONG fill[WIFI_RX_FILL_RECORD];
     if (InterlockedCompareExchange(&w->Stopping, 0, 0) ||
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) return;
     WdfWaitLockAcquire(w->Bus.Lock, NULL);
@@ -369,6 +371,7 @@ VOID WifiTimer(WDFTIMER Timer) {
     if (w->Connected && !fault && CenNow() >= w->PerfRecordNext) {
         w->PerfRecordNext = CenNow() + 10000;
         perfCount = WifiPerfSnapshot(w, perf); (void)WifiPowerSaveSnapshot(w, power);
+        (void)WifiRxFillSnapshot(w, fill);
         second = w->Tune.Awdl != 0;
     }
     /* The second interface also without a link: at its first start, every 10 s
@@ -383,6 +386,7 @@ VOID WifiTimer(WDFTIMER Timer) {
     WdfWaitLockRelease(w->Bus.Lock);
     if (perfCount) {
         WifiRecord(device, &perfName, perf, perfCount);
+        WifiRecord(device, &fillName, fill, WIFI_RX_FILL_RECORD);
         if (w->Tune.PowerSave) WifiRecord(device, &powerName, power, WIFI_POWER_SAVE_RECORD);
     }
     if (second) WifiRecord(device, &awdlName, awdl, WIFI_AWDL_RECORD);
@@ -803,6 +807,7 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
             USHORT slots = (USHORT)WifiRxSlots(w);
             if (head < slots && tail < slots && post < slots && consumed < slots) {
                 ULONG budget = slots - 1u;
+                WifiRxFill(w, head, tail);
                 while (pi != packets->EndIndex && fi != fragments->EndIndex && tail != head && budget--) {
                     UCHAR *d = w->Bus.Window.Va + WIFI_CR207 + (ULONG)tail * 32u;
                     USHORT cookie = CenGet16(d + 4), length = CenGet16(d + 6);
@@ -1206,11 +1211,11 @@ VOID WifiRecordValues(WDFDEVICE Device, PCUNICODE_STRING Name, ULONG *Values, UL
 }
 /* RTL_CONSTANT_STRING's type check trips clang's -Wsizeof-array-div on wide literals. */
 #define WIFI_TUNE_NAME(S) { (USHORT)(sizeof(S) - sizeof(WCHAR)), (USHORT)sizeof(S), (PWCH)(S) }
-C_ASSERT(sizeof(WIFI_TUNE) == 16u * sizeof(ULONG));
-C_ASSERT(WIFI_TUNE_RECORD == 18u);
+C_ASSERT(sizeof(WIFI_TUNE) == 17u * sizeof(ULONG));
+C_ASSERT(WIFI_TUNE_RECORD == 19u);
 /* Registry tunables (see WIFI_TUNE). A value that is absent, not a DWORD or
  * outside its range keeps the default. AppleCentauriWifiTuneV1 = {CWU2,
- * then the 16 effective values in WIFI_TUNE order, then a bit mask of the
+ * then the 17 effective values in WIFI_TUNE order, then a bit mask of the
  * values that came from the registry}. */
 VOID WifiTuneLoad(WIFI_DEVICE *W) {
     static const struct { UNICODE_STRING Name; ULONG Default, Min, Max; } table[] = {
@@ -1230,6 +1235,7 @@ VOID WifiTuneLoad(WIFI_DEVICE *W) {
         { WIFI_TUNE_NAME(L"WifiFirmwareHandshake"), 0, 0, 1 },
         { WIFI_TUNE_NAME(L"WifiPowerSave"), 0, 0, 1 },
         { WIFI_TUNE_NAME(L"WifiAwdl"), 0, 0, 2 },
+        { WIFI_TUNE_NAME(L"WifiRxLarge"), 0, 0, 1 },
     };
     DECLARE_CONST_UNICODE_STRING(tuneName, L"AppleCentauriWifiTuneV1");
     ULONG values[RTL_NUMBER_OF(table)], record[WIFI_TUNE_RECORD], i, fromRegistry = 0;
@@ -1286,6 +1292,16 @@ ULONG WifiPerfSnapshot(WIFI_DEVICE *W, ULONG *R) {
     return n;
 }
 C_ASSERT(WIFI_PERF_RECORD == 24);
+/* AppleCentauriWifiRxFillV1, ULONG[6], with the record above: CWB1; receive
+ * buffers the firmware has; window in MiB; since the start of the radio: the
+ * most buffers that waited for the driver at once, looks with half or more
+ * of them waiting, looks with all of them waiting. */
+ULONG WifiRxFillSnapshot(WIFI_DEVICE *W, ULONG *R) {
+    R[0] = 0x31425743u; R[1] = WifiRxSlots(W) - 1u; R[2] = (ULONG)(W->Bus.Window.Length >> 20);
+    R[3] = W->RxFillMost; R[4] = W->RxFillHalf; R[5] = W->RxFillFull;
+    return 6;
+}
+C_ASSERT(WIFI_RX_FILL_RECORD == 6);
 /* AppleCentauriWifiStopV1 = {CWT1, steps noted, Stopping | DatapathDown << 8, late
  * WiFiCx commands, late worker passes, late indications, late link changes |
  * suppressed calls << 16, then the last 16
@@ -1329,7 +1345,7 @@ NTSTATUS WifiPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated
     UNREFERENCED_PARAMETER(Raw);
     /* Tunables first: the shared memory and the capabilities below depend on them. */
     w->Bus.Device = Device; WifiTuneLoad(w);
-    w->Bus.WindowWanted = w->Tune.Awdl ? WIFI_WINDOW_LARGE : 0;
+    w->Bus.WindowWanted = w->Tune.Awdl || w->Tune.RxLarge ? WIFI_WINDOW_LARGE : 0;
     status = w->BarFromBus ? CenPrepareWindow(&w->Bus, Device, w->BarStart, w->BarLength, CEN_ALPHA)
                            : CenPrepare(&w->Bus, Device, Translated, CEN_ALPHA);
     record[0] = 0x31505743u; record[1] = w->Bus.Step; record[2] = (ULONG)status; record[3] = w->Bus.Identity; record[4] = 0;

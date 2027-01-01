@@ -33,7 +33,7 @@ def sha(p):
 
 def failure_mode_ids():
     text = (HERE / "FAILURE-MODES.md").read_text()
-    return re.findall(r"^- ([A-N]\d+)\.", text, re.M)
+    return re.findall(r"^- ([A-O]\d+)\.", text, re.M)
 
 
 def strip_comments(text):

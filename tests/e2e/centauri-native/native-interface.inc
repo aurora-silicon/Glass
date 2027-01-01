@@ -411,6 +411,62 @@ static void ScenarioAwdlPrepare(void) {
     FwPrepare(2, 0x2000000, 0, &p);
     ReplayCheck("N15", NT_SUCCESS(p.Status) && p.Requests == 1 && p.Asked[0] == 0x100000, "Bluetooth asks for its 1 MiB");
 }
+/* ------------------------------------------- more receive buffers (O1-O4) */
+#define FILL_FRAMES 700u
+/* Windows takes no frames while FILL_FRAMES arrive, more than 511 buffers and the
+ * driver's own queue hold, and takes frames again afterwards. */
+static void RxFillRun(ULONG On, ULONG Window, const char *Id, const char *Layout, const char *Burst, const char *Told) {
+    static UCHAR f[256];
+    ULONG first, last, big = On && Window == 0x2000000, buffers = big ? 2047 : 511;
+    SetTune(On ? "WifiRxLarge" : NULL, On); FwSetWindow(Window);
+    if (!PortOpened(Id)) { Teardown(); return; }
+    ReplayCheck(Id, FwRxPool(&first, &last) == buffers && first == (big ? 0x1000000u : 0xe00000u) &&
+                        last == first + (buffers - 1) * 4096 && last + 4096 <= Window && RingsApart(first, last) &&
+                        OpenedAs(15, 207, 0x240000, (USHORT)(buffers + 1), 12, 11, 8, 0) &&
+                        OpenedAs(76, 192, 0x200000, 2048, 0xffff, 18, 3, 0) &&
+                        Opened(1, 12) && OpenedSlots(Opened(1, 12)) == buffers + 1,
+                Layout);
+    ReplayCheck("O2", !Opened(2, 18) && !Opened(2, 78) && !Opened(2, 79) && !FwCountCommand(8) && !OsLastRecord(AwdlName),
+                "nothing of the second interface: no ring, no question, no record");
+    ULONG n = Ipv4(f, TRUE, 0x41), lost = FwRxNoBuffer();
+    OsForgetRx();
+    OsSetRxPosting(FALSE);
+    for (ULONG i = 0; i < FILL_FRAMES; ++i) {
+        f[n - 2] = (UCHAR)(i >> 8); f[n - 1] = (UCHAR)i;
+        FwQueueRx(1, f, n, 0, FALSE);
+        if (i % 50 == 49) OsPump(3);
+    }
+    lost = FwRxNoBuffer() - lost;
+    OsSetRxPosting(TRUE);
+    OsPump(100);
+    BOOLEAN order = OsRxCount() + lost == FILL_FRAMES;
+    for (ULONG i = 0; i < OsRxCount() && order; ++i) {
+        f[n - 2] = (UCHAR)(i >> 8); f[n - 1] = (UCHAR)i;
+        order = !OsRx(i)->Ignore && OsRx(i)->Length == n && !memcmp(OsRx(i)->Bytes, f, n);
+    }
+    ReplayCheck("O3", order && (big ? !lost : lost != 0) && FwRxPool(&first, &last) == buffers && !FwFaulted(), Burst);
+    OsForgetRx();
+    ReplayCheck("O3", StationReceives(0x42), "and the station still receives");
+    OsPump(11000);
+    const OS_RECORD *r = OsLastRecord("AppleCentauriWifiRxFillV1");
+    ReplayCheck("O4", r && r->Length == 24 && !memcmp(r->Bytes, "CWB1", 4) && Get32(r->Bytes + 4) == buffers &&
+                          Get32(r->Bytes + 8) == Window >> 20 &&
+                          (big ? Get32(r->Bytes + 12) >= 600 && Get32(r->Bytes + 12) < 1024 && !Get32(r->Bytes + 16) && !Get32(r->Bytes + 20)
+                               : Get32(r->Bytes + 12) == 511 && Get32(r->Bytes + 16) && Get32(r->Bytes + 20)),
+                Told);
+    Teardown();
+}
+static void ScenarioRxLarge(void) {
+    Scenario("more receive buffers for the station");
+    RxFillRun(0, 0x2000000, "O1", "not set: 511 buffers where they always were",
+              "a burst of 700 while Windows takes nothing: the firmware runs out, the rest arrives in order",
+              "the record says all 511 were waiting");
+    RxFillRun(1, 0x2000000, "O1", "set: 2047 buffers in the second 16 MiB, nothing overlaps",
+              "the same burst: none is lost, all arrive in order", "the record says fewer than half were waiting");
+    RxFillRun(1, 0x1000000, "O1", "set, but only 16 MiB to be had: 511 buffers as before",
+              "the same burst runs out again", "the record says 16 MiB and 511 buffers");
+    SetTune(NULL, 0); FwSetWindow(0x1000000);
+}
 static void ScenarioMessages(void) {
     Scenario("more messages than the message ring has places");
     FW_MESSAGES m;
@@ -428,4 +484,5 @@ static void InterfaceScenarios(void) {
     ScenarioAwdlDrain();
     ScenarioAwdlQuestion();
     ScenarioAwdlPrepare();
+    ScenarioRxLarge();
 }

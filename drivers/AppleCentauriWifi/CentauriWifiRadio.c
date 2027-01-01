@@ -105,7 +105,8 @@ static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
     USHORT i, slots; NTSTATUS s;
     /* The layout is fixed for this start. Without the larger window there is no
      * room for the second interface, and the station starts as it always did. */
-    W->Large = W->Tune.Awdl && W->Bus.Window.Length >= WIFI_WINDOW_LARGE;
+    W->Large = (W->Tune.Awdl || W->Tune.RxLarge) && W->Bus.Window.Length >= WIFI_WINDOW_LARGE;
+    W->RxFillMost = W->RxFillHalf = W->RxFillFull = 0;
     W->AwdlRings = FALSE; W->AwdlAnswer = WifiAwdlNotAsked; W->AwdlPeers = 0;
     W->AwdlState = WifiAwdlOff; W->AwdlTr31Open = FALSE;
     slots = (USHORT)WifiRxSlots(W);
@@ -121,7 +122,7 @@ static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
     for (i = 0; i < slots - 1u; ++i) WifiDataPostRxSlot(W, i, (USHORT)(i + 1u));
     CenPublish(&W->Bus, 3, 12, (USHORT)(slots - 1u)); CenDoorbell(&W->Bus, 0x1050, 1);
     CenDelay(100);
-    if (W->Large) {
+    if (W->Large && W->Tune.Awdl) {
         W->StartStep = 48; s = WifiAwdlAsk(W);
         if (!NT_SUCCESS(s)) return s;
     }
@@ -683,6 +684,7 @@ static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
             status = CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
             goto out;
         }
+        WifiRxFill(W, head, tail);
         budget = slots - 1u;
         while (tail != head && budget--) {
             UCHAR *d = W->Bus.Window.Va + WIFI_CR207 + tail * 32;
