@@ -86,7 +86,8 @@ Provider = %ProviderName%
 ;   AppleCpuFreqPep power budgets.
 ; 0.7.16.0: replaced while Windows runs, the driver goes on with the running SMC,
 ;   which says HELLO only once.
-DriverVer = 01/01/2027,0.7.16.0
+; 0.7.17.0: report SMC log cool-down requests via diagnostic function GET_COOLDOWN.
+DriverVer = 01/01/2027,0.7.17.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

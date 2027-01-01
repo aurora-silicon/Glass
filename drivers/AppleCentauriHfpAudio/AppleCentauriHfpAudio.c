@@ -6,10 +6,11 @@
  * hands-free device, also while it is switched off.  The PnP callback only
  * records arrivals and removals in a small table; a work item opens and closes
  * the interfaces to match.  Opening one tells the profile driver this side does
- * narrowband only (so the link comes up as CVSD, which the controller converts
- * to PCM), reads whether the service-level connection is up, and keeps a
- * connection-status request pending, which completes when that changes.  The
- * endpoints then go to a connected headset (hfp_pick_headset).
+ * 16 kHz as well (so a headset that has mSBC gets a wideband link, and others
+ * one with CVSD, which the controller converts to PCM), reads whether the
+ * service-level connection is up, and keeps a connection-status request
+ * pending, which completes when that changes.  The endpoints then go to a
+ * connected headset (hfp_pick_headset).
  *
  * Streaming.  A stream's prepare opens the voice link (STREAM_OPEN, counted
  * across the render and capture streams) and starts the pump; its release
@@ -173,6 +174,23 @@ static VOID HfpStatusTakeLocked(PHFP_HEADSET h)
 
 /* ------------------------------------------------------------ headsets -- */
 
+/* NarrowbandOnly = 1 in the service's Parameters key keeps every link at CVSD,
+ * to tell a fault of the wideband path from one of the link. */
+static BOOLEAN HfpNarrowbandOnly(VOID)
+{
+    DECLARE_CONST_UNICODE_STRING(name, L"NarrowbandOnly");
+    WDFKEY key;
+    ULONG value = 0;
+
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return FALSE;
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value)))
+        value = 0;
+    WdfRegistryClose(key);
+    return value != 0u ? TRUE : FALSE;
+}
+
 /* Lock held.  Opens the profile driver of one headset; the interface name is
  * already in OpenName. */
 static NTSTATUS HfpOpenLocked(PHFP_HEADSET h, ULONG Arrival, USHORT Length)
@@ -201,11 +219,11 @@ static NTSTATUS HfpOpenLocked(PHFP_HEADSET h, ULONG Arrival, USHORT Length)
     if (!NT_SUCCESS(status))
         goto fail;
 
-    /* Narrowband: the profile driver then sets the link up as CVSD, which the
-     * controller turns into the 8 kHz PCM this driver moves.  Older profile
-     * drivers do not know the IOCTL and assume narrowband anyway. */
+    /* The profile driver then offers the headset mSBC next to CVSD.  Which of
+     * the two a link got is in its air mode, so nothing here depends on it.
+     * Older profile drivers do not know the IOCTL and stay with CVSD. */
     BTHHFP_AUDIO_DEVICE_CAPABILTIES_INIT(&caps);
-    caps.Supports16kHzSampling = FALSE;
+    caps.Supports16kHzSampling = HfpNarrowbandOnly() ? FALSE : TRUE;
     status = HfpIoctl(target, FALSE, IOCTL_BTHHFP_DEVICE_INDICATE_AUDIO_DEVICE_CAPABILITIES,
                       &caps, sizeof(caps), NULL, 0, HFP_PROFILE_IOCTL_MS, NULL);
     if (!NT_SUCCESS(status))
@@ -665,6 +683,23 @@ static VOID HfpPumpTimer(PEX_TIMER Timer, PVOID Context)
     KeSetEvent(&a->Pump.Tick, IO_NO_INCREMENT, FALSE);
 }
 
+/* What the voice link carried, in the device key as VoiceLinkV1 (the words are
+ * at hfp_sco_session_record): how a call went can be told after it. */
+static VOID HfpPumpRecord(PHFP_ADAPTER a)
+{
+    DECLARE_CONST_UNICODE_STRING(name, L"VoiceLinkV1");
+    uint32_t record[HFP_RECORD_WORDS];
+    WDFKEY key;
+
+    hfp_sco_session_record(&a->Pump.Session, record);
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(a->Device, PLUGPLAY_REGKEY_DEVICE,
+                                             KEY_READ | KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES,
+                                             &key)))
+        return;
+    (VOID)WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(record), record);
+    WdfRegistryClose(key);
+}
+
 static VOID HfpPumpThread(PVOID Context)
 {
     PHFP_ADAPTER a = (PHFP_ADAPTER)Context;
@@ -698,6 +733,7 @@ static VOID HfpPumpThread(PVOID Context)
     }
 
     HfpTransportClose(a);
+    HfpPumpRecord(a);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 

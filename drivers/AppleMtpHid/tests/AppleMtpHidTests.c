@@ -1541,6 +1541,103 @@ TestForceTouchHapticsAndWaveforms(void)
     assert(st.ButtonDown == 0U);
 }
 
+/* One frame every 8 ms, like the trackpad; returns the events seen as a mask. */
+static unsigned
+HapticFrames(
+    APPLE_HAPTIC_STATE *State,
+    APPLE_HAPTIC_CONTACT *Contacts,
+    size_t Count,
+    int32_t StepX,
+    unsigned Frames,
+    uint64_t *NowMs
+    )
+{
+    unsigned seen = 0U;
+
+    while (Frames-- != 0U) {
+        Contacts[Count - 1U].X += StepX;
+        *NowMs += 8ULL;
+        seen |= 1U << AppleTrackpadHapticsStepForce(
+            State, Contacts, Count, 99U, 98U, *NowMs);
+    }
+    return seen;
+}
+
+/* No second click while something is dragged with the button down. */
+static void
+TestDragKeepsForceClickAway(void)
+{
+    const unsigned press = 1U << AppleHapticEventPress;
+    const unsigned deep = 1U << AppleHapticEventDeepPress;
+    const unsigned deepUp = 1U << AppleHapticEventDeepRelease;
+    const unsigned up = 1U << AppleHapticEventRelease;
+    APPLE_HAPTIC_STATE st;
+    APPLE_HAPTIC_CONTACT c[2];
+    uint64_t now = 1000ULL;
+
+    AppleTrackpadHapticsReset(&st);
+    memset(c, 0, sizeof(c));
+
+    /* Click, drag 4 mm, press hard: only the first click. */
+    c[0].Pressure = 200U;
+    assert((HapticFrames(&st, c, 1U, 0, 3U, &now) & press) != 0U);
+    (void)HapticFrames(&st, c, 1U, 40, 10U, &now);
+    assert(st.Dragging == 1U);
+    c[0].Pressure = 700U;
+    assert((HapticFrames(&st, c, 1U, 40, 20U, &now) & deep) == 0U);
+    /* Standing still again doesn't end the drag, and the button stays down. */
+    assert((HapticFrames(&st, c, 1U, 0, 200U, &now) & (deep | up)) == 0U);
+    assert(st.ButtonDown == 1U);
+
+    /* The next click is a new one: both stages work, 2 mm of roll is no drag. */
+    c[0].Pressure = 10U;
+    assert((HapticFrames(&st, c, 1U, 0, 5U, &now) & up) != 0U);
+    c[0].Pressure = 200U;
+    assert((HapticFrames(&st, c, 1U, 0, 5U, &now) & press) != 0U);
+    assert(st.Dragging == 0U);
+    c[0].Pressure = 700U;
+    assert((HapticFrames(&st, c, 1U, 20, 10U, &now) & deep) != 0U);
+
+    /* A hard click that came before the drag is kept, and not repeated. */
+    assert((HapticFrames(&st, c, 1U, 40, 20U, &now) & deepUp) == 0U);
+    assert(st.Dragging == 1U && st.DeepDown == 1U);
+    c[0].Pressure = 200U;
+    assert((HapticFrames(&st, c, 1U, 40, 5U, &now) & deepUp) != 0U);
+    c[0].Pressure = 700U;
+    assert((HapticFrames(&st, c, 1U, 0, 20U, &now) & deep) == 0U);
+
+    /* The thumb holds the button and another finger drags. */
+    AppleTrackpadHapticsResetForce(&st);
+    c[0] = (APPLE_HAPTIC_CONTACT){ 0U, 0, 6000, 300U };
+    assert((HapticFrames(&st, c, 1U, 0, 5U, &now) & press) != 0U);
+    c[1] = (APPLE_HAPTIC_CONTACT){ 1U, 5000, 2000, 40U };
+    (void)HapticFrames(&st, c, 2U, 0, 5U, &now);
+    assert(st.Dragging == 0U); /* it landed 50 mm away: no drag yet */
+    (void)HapticFrames(&st, c, 2U, 40, 10U, &now);
+    assert(st.Dragging == 1U);
+    c[0].Pressure = 700U;
+    assert((HapticFrames(&st, c, 2U, 0, 20U, &now) & deep) == 0U);
+
+    /* A finger that lifts and comes back elsewhere in the same slot. */
+    AppleTrackpadHapticsResetForce(&st);
+    c[0] = (APPLE_HAPTIC_CONTACT){ 0U, 0, 6000, 300U };
+    c[1] = (APPLE_HAPTIC_CONTACT){ 1U, 0, 2000, 40U };
+    assert((HapticFrames(&st, c, 2U, 0, 5U, &now) & press) != 0U);
+    (void)HapticFrames(&st, c, 1U, 0, 2U, &now);
+    c[1].X = 4000;
+    (void)HapticFrames(&st, c, 2U, 0, 2U, &now);
+    assert(st.Dragging == 0U);
+
+    /* A slot outside the table, or a pad without a resolution, is harmless. */
+    c[1].Slot = APPLE_HAPTIC_MAX_CONTACTS;
+    (void)HapticFrames(&st, c, 2U, 400, 2U, &now);
+    assert(st.Dragging == 0U);
+    c[0].X = 9000;
+    assert(AppleTrackpadHapticsStepForce(&st, c, 1U, 0U, 0U, now + 8ULL) ==
+           AppleHapticEventNone);
+    assert(st.Dragging == 0U);
+}
+
 static void
 TestBootstrapSendGateRaces(void)
 {
@@ -1634,6 +1731,7 @@ main(void)
     TestKeyboardFnTranslation();
     TestKeyboardNewKeyPressDetection();
     TestForceTouchHapticsAndWaveforms();
+    TestDragKeepsForceClickAway();
     puts("AppleMtpHid host tests passed");
     return 0;
 }

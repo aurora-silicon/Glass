@@ -59,6 +59,7 @@
 #define STATUS_TIMEOUT ((NTSTATUS)0x00000102)
 #define STATUS_UNSUCCESSFUL ((NTSTATUS)0xC0000001u)
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000Du)
+#define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xC0000010u)
 #define STATUS_INVALID_DEVICE_STATE ((NTSTATUS)0xC0000184u)
 #define STATUS_DELETE_PENDING ((NTSTATUS)0xC0000056u)
 #define STATUS_DEVICE_DOES_NOT_EXIST ((NTSTATUS)0xC00000C0u)
@@ -207,6 +208,7 @@ static size_t RtlCompareMemory(const void *a, const void *b, size_t n)
 }
 
 static KIRQL KeGetCurrentIrql(void) { return g_irql; }
+static uint64_t KeQueryInterruptTime(void) { return 0u; }
 static void KeRaiseIrql(KIRQL NewIrql, KIRQL *OldIrql)
 {
     *OldIrql = g_irql;

@@ -27,6 +27,9 @@
 
 #define SYSLOG_INIT 8u
 #define SYSLOG_LOG 5u
+#define SYSLOG_COUNT_MASK UINT64_C(0xff) /* INIT: entries; LOG: the entry */
+#define SYSLOG_TEXT_SIZE_SHIFT 24u
+#define SYSLOG_TEXT_SIZE_MASK UINT64_C(0xff)
 #define IOREPORT_ACK_A 8u
 #define IOREPORT_ACK_B 0x0cu
 
@@ -148,9 +151,50 @@ static int handle_buffer_request(struct ntasi_smc_session *session,
         session->crashlog_granted = true;
         session->crashlog_address = address;
     }
+    if (message->endpoint == NTASI_RTKIT_EP_SYSLOG) {
+        session->syslog_address = address;
+        session->syslog_size = (uint32_t)size; /* at most 255 pages */
+    }
 
     /* IOP-provided buffer: no reply is sent (rtkit.c:371-379). */
     return NTASI_SMC_SESSION_OK;
+}
+
+/* H3: the text may have no end. */
+static bool text_contains(const uint8_t *text, uint32_t length, const char *wanted)
+{
+    uint32_t wanted_length = (uint32_t)strlen(wanted);
+    uint32_t end = 0;
+    uint32_t at;
+
+    while (end < length && text[end] != 0)
+        end++;
+    for (at = 0; at + wanted_length <= end; at++) {
+        if (memcmp(text + at, wanted, wanted_length) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* The two lines of Linux's apple_smc_syslog_is_thermal_sleep (macsmc.c). */
+static void read_syslog_line(struct ntasi_smc_session *session, uint64_t payload)
+{
+    uint8_t text[NTASI_SMC_SYSLOG_TEXT_MAX];
+    uint32_t index = (uint32_t)(payload & SYSLOG_COUNT_MASK);
+    uint32_t entry = NTASI_SMC_SYSLOG_HEADER_SIZE + session->syslog_text_size;
+    uint32_t length = session->syslog_text_size;
+
+    /* H1, H2 */
+    if (session->syslog_size == 0 || length == 0 || index >= session->syslog_entries ||
+        index >= session->syslog_size / entry)
+        return;
+    if (length > sizeof(text))
+        length = sizeof(text);
+    session->shmem_ops.read(session->opaque, session->syslog_address,
+                            index * entry + NTASI_SMC_SYSLOG_HEADER_SIZE, text, length);
+    if (text_contains(text, length, "Thermal pressure initiated Sleep") ||
+        text_contains(text, length, "systemctl: sleep OS (1)"))
+        session->cooldown_requested = true;
 }
 
 /* smc_handle_msg (smc.c:44-58) with Linux's id check (macsmc.c:91-95). */
@@ -235,11 +279,17 @@ static int handle_message(struct ntasi_smc_session *session,
     case NTASI_RTKIT_EP_IOREPORT:
         if (type == BUFFER_REQUEST)
             return handle_buffer_request(session, message);
-        if (message->endpoint == NTASI_RTKIT_EP_SYSLOG && type == SYSLOG_INIT)
+        if (message->endpoint == NTASI_RTKIT_EP_SYSLOG && type == SYSLOG_INIT) {
+            session->syslog_entries = (uint32_t)(message->payload & SYSLOG_COUNT_MASK);
+            session->syslog_text_size =
+                (uint32_t)((message->payload >> SYSLOG_TEXT_SIZE_SHIFT) & SYSLOG_TEXT_SIZE_MASK);
             return NTASI_SMC_SESSION_OK;
-        if (message->endpoint == NTASI_RTKIT_EP_SYSLOG && type == SYSLOG_LOG)
+        }
+        if (message->endpoint == NTASI_RTKIT_EP_SYSLOG && type == SYSLOG_LOG) {
+            read_syslog_line(session, message->payload);
             return send_message(session, (uint8_t)message->endpoint,
-                               message->payload);
+                               message->payload); /* H5 */
+        }
         if (message->endpoint == NTASI_RTKIT_EP_IOREPORT &&
             (type == IOREPORT_ACK_A || type == IOREPORT_ACK_B))
             return send_message(session, (uint8_t)message->endpoint,
@@ -434,6 +484,11 @@ int ntasi_smc_session_boot(struct ntasi_smc_session *session)
     session->msgid = 0;
     memset(session->outstanding, 0, sizeof(session->outstanding));
     session->timed_out_ids = 0;
+    session->syslog_address = 0;
+    session->syslog_size = 0;
+    session->syslog_entries = 0;
+    session->syslog_text_size = 0;
+    session->cooldown_requested = false;
     session->adopted_ids = 0;
     session->address_due = false;
     session->adopted = ntasi_asc_cpu_running(session->asc); /* A7 */

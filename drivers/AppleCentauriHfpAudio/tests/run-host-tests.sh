@@ -9,6 +9,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=$(mktemp -d "${TMPDIR:-/tmp}/apple-centauri-hfp-audio-tests.XXXXXX")
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
+codec=$root/../AppleBcmBluetooth
 CFLAGS="-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror"
 
 build_and_run() {
@@ -16,9 +17,12 @@ build_and_run() {
     name=$2
     shift 2
 
+    # The mSBC codec has tests of its own, and warning flags of its own.
+    "$compiler" -std=c11 -Wall -Wextra "$@" -I"$codec" -c "$codec/AppleBcmBtHfpCore.c" \
+        -o "$out/$name-codec.o"
     # shellcheck disable=SC2086
-    "$compiler" $CFLAGS "$@" "$root/HfpScoCore.c" "$root/tests/HfpScoCoreTests.c" \
-        -o "$out/$name"
+    "$compiler" $CFLAGS "$@" -I"$codec" "$root/HfpScoCore.c" \
+        "$root/tests/HfpScoCoreTests.c" "$out/$name-codec.o" -lm -o "$out/$name"
     "$out/$name"
 }
 

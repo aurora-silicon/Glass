@@ -643,11 +643,153 @@ static void test_fail_closed_paths(void)
           "aperture smaller than the shmem window rejected");
 }
 
+/* -- the firmware's log: the SMC's request to cool down (H1..H6) ------------ */
+
+#define LOG_BUFFER (SRAM_BASE + 0xA000) /* prepare_successful_boot() grants one page here */
+#define LOG_TEXT 0x80u
+#define LOG_ENTRY (NTASI_SMC_SYSLOG_HEADER_SIZE + LOG_TEXT)
+
+static uint64_t syslog_init(uint32_t entries, uint32_t text_size)
+{
+    return typed(8) | (uint64_t)text_size << 24 | entries;
+}
+
+static void put_line(struct fake_smc *fake, uint32_t index, const char *where, const char *text)
+{
+    uint8_t *entry = &fake->sram[0xA000 + index * LOG_ENTRY];
+
+    memset(entry, 0, LOG_ENTRY);
+    memcpy(entry + 8, where, strlen(where));
+    memcpy(entry + NTASI_SMC_SYSLOG_HEADER_SIZE, text, strlen(text));
+}
+
+/* One log message: serviced, and always acknowledged with its own words (H5). */
+static bool log_asks(struct fake_smc *fake, struct ntasi_smc_session *session, uint32_t index)
+{
+    fake->incoming_count = 0;
+    fake->incoming_head = 0;
+    fake->outgoing_count = 0;
+    enqueue(fake, NTASI_RTKIT_EP_SYSLOG, typed(5) | index);
+    check(ntasi_smc_session_service(session) == NTASI_SMC_SESSION_OK, "log line serviced");
+    check(fake->outgoing_count == 1 && fake->outgoing[0].endpoint == NTASI_RTKIT_EP_SYSLOG &&
+              fake->outgoing[0].payload == (typed(5) | index),
+          "H5 log line acknowledged");
+    return ntasi_smc_session_take_cooldown_request(session);
+}
+
+static void log_init(struct fake_smc *fake, struct ntasi_smc_session *session, uint32_t entries,
+                     uint32_t text_size)
+{
+    fake->incoming_count = 0;
+    fake->incoming_head = 0;
+    enqueue(fake, NTASI_RTKIT_EP_SYSLOG, syslog_init(entries, text_size));
+    check(ntasi_smc_session_service(session) == NTASI_SMC_SESSION_OK, "log INIT accepted");
+}
+
+static void test_cooldown_request(void)
+{
+    static const char asks[] = "SMC Thermal pressure initiated Sleep";
+    struct fake_smc fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_smc_session session;
+    uint32_t index;
+
+    check(!ntasi_smc_session_take_cooldown_request(NULL), "no session, no request");
+
+    init_session(&fake, &asc, &session, 32);
+    prepare_successful_boot(&fake, SHMEM_ADDRESS);
+    check(ntasi_smc_session_boot(&session) == NTASI_SMC_SESSION_OK, "boot for the log");
+    check(session.syslog_address == LOG_BUFFER && session.syslog_size == 0x1000u,
+          "log buffer kept");
+    put_line(&fake, 0, "ermalPressureCC.cpp:102", asks);
+
+    /* H1: no INIT yet, so the size of an entry is not known */
+    check(!log_asks(&fake, &session, 0), "H1 no INIT");
+
+    log_init(&fake, &session, 8, LOG_TEXT);
+    check(log_asks(&fake, &session, 0), "the thermal line asks");
+    check(!ntasi_smc_session_take_cooldown_request(&session), "taken once");
+    put_line(&fake, 7, "systemctl.cpp:128", "systemctl: sleep OS (1)");
+    check(log_asks(&fake, &session, 7), "the sleep line asks, in the last entry");
+
+    /* other lines, and the words in the header only */
+    put_line(&fake, 1, "power.cpp:42", "charger connected");
+    check(!log_asks(&fake, &session, 1), "another line does not ask");
+    put_line(&fake, 1, "systemctl.cpp:128", "systemctl: sleep OS (0)");
+    check(!log_asks(&fake, &session, 1), "another sleep line does not ask");
+    put_line(&fake, 1, "x", "");
+    check(!log_asks(&fake, &session, 1), "an empty line does not ask");
+    put_line(&fake, 1, "x", "Thermal pressure initiated Slee");
+    check(!log_asks(&fake, &session, 1), "a cut line does not ask");
+
+    /* H2: an index the INIT or the buffer does not have */
+    check(!log_asks(&fake, &session, 8), "H2 past the entries");
+    log_init(&fake, &session, 0xff, LOG_TEXT);
+    for (index = 0x1000u / LOG_ENTRY; index <= 0xffu; index++)
+        check(!log_asks(&fake, &session, index), "H2 past the buffer");
+    check(log_asks(&fake, &session, 0), "H2 the first entry still asks");
+
+    /* H3: no end, neither inside what is read nor inside a shorter entry */
+    memset(&fake.sram[0xA000], 'a', LOG_ENTRY * 2u);
+    check(!log_asks(&fake, &session, 0), "H3 a text without an end");
+    memcpy(&fake.sram[0xA000 + NTASI_SMC_SYSLOG_HEADER_SIZE + NTASI_SMC_SYSLOG_TEXT_MAX -
+                      (sizeof(asks) - 1u)],
+           asks, sizeof(asks) - 1u);
+    check(log_asks(&fake, &session, 0), "H3 the words at the very end of what is read");
+    put_line(&fake, 0, "x", "Thermal pressure initiated Sleep");
+    log_init(&fake, &session, 8, 31); /* one letter short */
+    check(!log_asks(&fake, &session, 0), "H3 never read past a short text");
+    log_init(&fake, &session, 8, 32);
+    check(log_asks(&fake, &session, 0), "H3 a text that fills its entry");
+
+    /* H4: sizes of zero switch the reading off */
+    log_init(&fake, &session, 0, LOG_TEXT);
+    check(!log_asks(&fake, &session, 0), "H4 no entries");
+    log_init(&fake, &session, 8, 0);
+    check(!log_asks(&fake, &session, 0), "H4 no text");
+
+    /* H6: two requests before anyone looks are one */
+    log_init(&fake, &session, 8, LOG_TEXT);
+    fake.incoming_count = 0;
+    fake.incoming_head = 0;
+    enqueue(&fake, NTASI_RTKIT_EP_SYSLOG, typed(5));
+    enqueue(&fake, NTASI_RTKIT_EP_SYSLOG, typed(5));
+    check(ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_OK &&
+              ntasi_smc_session_service(&session) == NTASI_SMC_SESSION_OK,
+          "H6 two lines serviced");
+    check(ntasi_smc_session_take_cooldown_request(&session) &&
+              !ntasi_smc_session_take_cooldown_request(&session),
+          "H6 two lines, one request");
+
+    /* a request that arrives while a command waits for its answer */
+    fake.incoming_count = 0;
+    fake.incoming_head = 0;
+    enqueue(&fake, NTASI_RTKIT_EP_SYSLOG, typed(5));
+    enqueue(&fake, NTASI_SMC_ENDPOINT,
+            ntasi_smc_build_result(0, (uint8_t)session.msgid, 4, 1u));
+    check(ntasi_smc_session_read_u32(&session, ntasi_smc_key_encode("#KEY"), &index) ==
+              NTASI_SMC_SESSION_OK,
+          "key read with a log line before its answer");
+    check(ntasi_smc_session_take_cooldown_request(&session), "the key read brought the request");
+
+    /* H1, H4: a new boot forgets the old log and an untaken request */
+    session.cooldown_requested = true;
+    fake.incoming_count = 0;
+    fake.incoming_head = 0;
+    fake.outgoing_count = 0;
+    prepare_successful_boot(&fake, SHMEM_ADDRESS);
+    check(ntasi_smc_session_boot(&session) == NTASI_SMC_SESSION_OK, "second boot");
+    check(!ntasi_smc_session_take_cooldown_request(&session) && session.syslog_entries == 0,
+          "a boot starts without a request");
+    check(!log_asks(&fake, &session, 0), "H1 no INIT since the boot");
+}
+
 int main(void)
 {
     test_boot_and_commands(false);
     test_boot_and_commands(true);
     test_fail_closed_paths();
+    test_cooldown_request();
     printf("AppleSmcSessionCore: boot/SRAM/command contract passed\n");
     return 0;
 }
