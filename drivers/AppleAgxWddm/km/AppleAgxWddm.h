@@ -83,6 +83,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_barrier_elision.h"
 #include "agxw_backing_pool.h"
 #include "agxw_completion.h"
+#include "agxw_scheduler_notification.h"
 #include "agxw_clock.h"
 #include "agxw_unified_snapshot_copy.h"
 #include "agxw_scanout.h"
@@ -1228,9 +1229,11 @@ typedef struct _AGXW_VIDEO_NODE_STATE {
     BOOLEAN HasPreemptedFence;
     BOOLEAN Initialized;
     BOOLEAN Active;
-    UCHAR Reserved[2];
+    BOOLEAN NotifyRetryArmed;
+    UCHAR Reserved;
     volatile LONG NotifyWorkState;
     ULONG ReservedPad;
+    struct agxw_video_early_tags EarlyTags;
     KTIMER WatchdogTimer;
     KDPC WatchdogDpc;
     WORK_QUEUE_ITEM NotifyWorkItem;
