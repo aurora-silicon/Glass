@@ -177,6 +177,11 @@ bool AppleCpuFreqResolveProfileFromAdt(
  * role nodes (APPLE_SOC_ROLE_ADT_NAMES, including dcpext2/dcpext3). */
 uint64_t AppleCpuFreqScanSocGateRolesFromAdt(const uint8_t *AdtBuf, uint32_t AdtSize);
 
+/* Decode ADT /arm-io* /pmgr* /clpc pkg-lpm-power-target (8.24 fixed-point
+ * watts, e.g. 5u << 24 = 5000 mW, 0xFFu << 24 = none) into milliwatts.
+ * Returns 0 when absent or outside [1000, 100000] mW (1..100 W). */
+uint32_t AppleCpuFreqDecodeLpmPowerTargetMw(uint32_t Raw);
+
 /* Read CLPC Energy Saver ceiling (MHz) and package power target (mW) from
  * /arm-io* /pmgr* /clpc in the live ADT. */
 void AppleCpuFreqReadClpcLpmFromAdt(

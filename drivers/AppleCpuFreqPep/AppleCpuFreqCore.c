@@ -2252,6 +2252,14 @@ AppleCpuFreqScanSocGateRolesFromAdt(const uint8_t *AdtBuf, uint32_t AdtSize)
     return present;
 }
 
+uint32_t
+AppleCpuFreqDecodeLpmPowerTargetMw(uint32_t Raw)
+{
+    const uint32_t mw = (uint32_t)(((uint64_t)Raw * 1000u) >> 24);
+
+    return (mw >= 1000u && mw <= 100000u) ? mw : 0u;
+}
+
 typedef struct _APPLE_CPUFREQ_CLPC_QUERY {
     uint32_t Mhz;
     uint32_t TargetMw;
@@ -2284,8 +2292,8 @@ ClpcLpmAdtCallback(
                 q->FoundMhz = true;
             }
         } else if (!q->FoundTarget && AppleAdtStrEq(propName, 32u, "pkg-lpm-power-target")) {
-            uint32_t mw = AppleAdtRd32(propVal);
-            if (mw >= 1000u && mw <= 100000u) {
+            uint32_t mw = AppleCpuFreqDecodeLpmPowerTargetMw(AppleAdtRd32(propVal));
+            if (mw != 0u) {
                 q->TargetMw = mw;
                 q->FoundTarget = true;
             }
