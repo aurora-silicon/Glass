@@ -47,6 +47,7 @@ ULONGLONG __security_cookie = 0xfeedface12345678ULL;
 
 /* Production entry points that are not declared in a shared header. */
 EVT_WDF_TIMER WifiTimer;
+EVT_WDF_DEVICE_D0_ENTRY WifiEnter;
 EVT_WDF_DEVICE_D0_EXIT WifiExit;
 EVT_WDF_DEVICE_RELEASE_HARDWARE WifiRelease;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL WifiIoctl;
@@ -399,6 +400,7 @@ static BOOLEAN TimerStop(PWDF_DRIVER_GLOBALS, WDFTIMER T, BOOLEAN Wait) {
     o->Armed = FALSE;
     return was;
 }
+static POWER_ACTION SystemPowerAction(PWDF_DRIVER_GLOBALS, WDFDEVICE) { return PowerActionSleep; }
 static WDFOBJECT TimerParent(PWDF_DRIVER_GLOBALS, WDFTIMER T) {
     FakeObject *o = Obj(T, KTimer, "timer handle");
     return o ? (WDFOBJECT)o->Parent : NULL;
@@ -890,6 +892,7 @@ extern "C" VOID OsBoot(void) {
     INSTALL(WdfTable, WdfObjectDeleteTableIndex, PFN_WDFOBJECTDELETE, ObjectDelete);
     INSTALL(WdfTable, WdfWaitLockAcquireTableIndex, PFN_WDFWAITLOCKACQUIRE, WaitLockAcquire);
     INSTALL(WdfTable, WdfWaitLockReleaseTableIndex, PFN_WDFWAITLOCKRELEASE, WaitLockRelease);
+    INSTALL(WdfTable, WdfDeviceGetSystemPowerActionTableIndex, PFN_WDFDEVICEGETSYSTEMPOWERACTION, SystemPowerAction);
     INSTALL(WdfTable, WdfTimerStartTableIndex, PFN_WDFTIMERSTART, TimerStart);
     INSTALL(WdfTable, WdfTimerStopTableIndex, PFN_WDFTIMERSTOP, TimerStop);
     INSTALL(WdfTable, WdfTimerGetParentObjectTableIndex, PFN_WDFTIMERGETPARENTOBJECT, TimerParent);
@@ -1341,6 +1344,8 @@ extern "C" VOID OsAdapterDeleted(void) {
     if (TxQueue) TxQueue->Deleted = TRUE;
     if (RxQueue) RxQueue->Deleted = TRUE;
 }
+extern "C" BOOLEAN OsSleepWarm(void) { return NT_SUCCESS(WifiExit((WDFDEVICE)Device, WdfPowerDeviceD3)); }
+extern "C" BOOLEAN OsWakeWarm(void) { return NT_SUCCESS(WifiEnter((WDFDEVICE)Device, WdfPowerDeviceD3)); }
 extern "C" VOID OsTeardown(void) {
     OsStopQueues();
     WifiExit((WDFDEVICE)Device, WdfPowerDeviceD3Final);

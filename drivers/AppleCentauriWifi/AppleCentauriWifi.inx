@@ -68,7 +68,8 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 ; WifiRxExtendedPrefix, WifiRxBadSkip, WifiDataPollUs, WifiDataIdleUs,
 ; WifiDataHoldMs, WifiDoorbellMinUs, WifiTxInflightMax, WifiLinkStatsMs,
 ; WifiEnterprise, WifiEnterpriseFwAkm, WifiPhyExtended, WifiFirmwareHandshake
-; (WPA3; needs the CentauriWifiHelper service). None is set here, so an
+; (WPA3; needs the CentauriWifiHelper service), WifiPowerSave (1 lets the
+; firmware doze on an idle link). None is set here, so an
 ; update keeps whatever an administrator configured.
 
 [DriverFiles]

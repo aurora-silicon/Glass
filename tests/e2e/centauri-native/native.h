@@ -208,6 +208,9 @@ const OS_RX *OsRx(ULONG Index);
 VOID OsSetRxPosting(BOOLEAN Post);
 VOID OsStopQueues(void);
 VOID OsTeardown(void);
+/* Sleep and resume with the firmware kept alive (D3 and back, no restart). */
+BOOLEAN OsSleepWarm(void);
+BOOLEAN OsWakeWarm(void);
 VOID OsAdapterDeleted(void);
 ULONG OsLinkStates(ULONG *LastState);
 VOID OsLinkSpeeds(ULONG64 *Tx, ULONG64 *Rx);

@@ -31,7 +31,7 @@ def sha(p):
 
 def failure_mode_ids():
     text = (HERE / "FAILURE-MODES.md").read_text()
-    return re.findall(r"^- ([A-K]\d+)\.", text, re.M)
+    return re.findall(r"^- ([A-M]\d+)\.", text, re.M)
 
 
 def strip_comments(text):
@@ -170,13 +170,14 @@ def main():
     ]
     rig = [HERE / n for n in ("start.S", "native-radio.c", "native-common.c", "native-os.cpp", "native-replay.cpp")]
     production = [driver / "AppleCentauriWifi" / n for n in
-                  ("AppleCentauriWifi.c", "CentauriWifiCredential.c", "CentauriWifiProfile.c", "CentauriWifiCx.cpp",
+                  ("AppleCentauriWifi.c", "CentauriWifiCredential.c", "CentauriWifiPowerSave.c", "CentauriWifiProfile.c", "CentauriWifiCx.cpp",
                    "CentauriWifiWdi.cpp", "CentauriWifiScanTlv.cpp")] + [
                   driver / "AppleWifiCommon/WifiCountry.c"]
     included = [driver / "AppleCentauriWifi/CentauriWifiRadio.c", driver / "AppleCentauriCommon/Centauri.c"]
     wifi = driver / "AppleCentauriWifi"
     bound = (set(rig + production + included + [pathlib.Path(__file__).resolve(), HERE / "native.h",
-                                                HERE / "native-keyed.inc", HERE / "native-profile.inc",
+                                                HERE / "native-keyed.inc", HERE / "native-power-save.inc",
+                                                HERE / "native-profile.inc",
                                                 HERE / "FAILURE-MODES.md"])
              | set(wifi.glob("*.c")) | set(wifi.glob("*.h")) | set(wifi.glob("*.cpp"))
              | set((driver / "AppleCentauriCommon").glob("*.h"))

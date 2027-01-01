@@ -40,8 +40,10 @@
     <ClInclude Include="..\AppleWifiCommon\WifiCountryWin.h" />
     <ClCompile Include="CentauriWifiRadio.c" />
     <ClCompile Include="CentauriWifiCredential.c" />
+    <ClCompile Include="CentauriWifiPowerSave.c" />
     <ClInclude Include="CentauriWifi.h" />
     <ClInclude Include="CentauriWifiIoctl.h" />
+    <ClInclude Include="CentauriWifiPowerSave.h" />
     <Inf Include="AppleCentauriWifi.inx"><Architecture>$(InfArch)</Architecture><SpecifyArchitecture>true</SpecifyArchitecture></Inf>
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>

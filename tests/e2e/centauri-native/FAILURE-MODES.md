@@ -243,3 +243,35 @@ entries here are their counterparts for the value 1.
   removed.
 - K19. Windows does not accept a port the driver authorized for a WPA2
   network and disconnects, or waits for a handshake that never comes.
+
+## M. Firmware power save
+
+Written before the rig code, 2026-12-27. `WifiPowerSave` = 1 lets the firmware
+doze on an idle link. When it may do so is decided in `CentauriWifiPowerSave.c`,
+which has its own host test (`tests/run-host-tests.sh` next to the driver). These
+entries are about the driver around it.
+
+- M1. The mode is off and something changes all the same. Show: the radio is
+  told to stay awake after the start and after each port open, and nothing else,
+  whatever the traffic.
+- M2. The mode is on and the idle radio stays awake, or is told the same again
+  and again. Show: one command after the start and one after the port open.
+- M3. Traffic is not noticed in one direction, or only at the next slow pass, so
+  replies wait for the next beacon. Show: awake within two milliseconds of the
+  first exchange, and dozing again about 400 ms after the last one.
+- M4. Broadcasts, or a keepalive nobody answers, keep the radio awake. Show: no
+  command in seconds of either.
+- M5. The radio dozes in the middle of a transfer. Show: no command from the
+  first burst until two seconds after the last frame.
+- M6. A command gets in the way of a join, a handshake or a scan. Show: none
+  while one of them runs.
+- M7. The firmware refuses the command or does not answer it. The driver must not
+  end the session or send it for ever. Show: three attempts for a refusal, one
+  for silence, then none until the next link, and traffic flows.
+- M8. The hold of one link is carried into the next. Show: dozing after the link
+  is lost, and the mode is sent again for the new link.
+- M9. The computer sleeps while the radio is held awake. The timers are stopped,
+  so nobody would end the hold before the resume. Show: dozing before the driver
+  goes quiet, and awake again with the first exchange after the resume.
+- M10. The record or the answer to Windows says something else than what the
+  firmware was told. Show: both agree with the commands, on and off.
