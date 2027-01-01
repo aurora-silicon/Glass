@@ -33,6 +33,7 @@
 #include "AppleAneIoctl.h"
 #include "AppleAneHw.h"
 #include "AppleAnePeer.h"
+#include "AppleMemoryFloorInterface.h"
 
 #define ANE_POOL_TAG                  'enAA'
 
@@ -525,6 +526,7 @@ typedef struct _ANE_PROGRAM {
 typedef struct _ANE_DEVICE_STATE {
     PDEVICE_OBJECT DeviceObject;
     FAST_MUTEX Lock;
+    APPLE_MEMORY_FLOOR_INTERFACE *Floor;      /* AppleCpuFreqPep: who works on memory, or NULL */
     const ANE_SOC_PROFILE *Profile;
     BOOLEAN ProfilePinned;
     uint32_t DetectedSocId;
@@ -3460,6 +3462,28 @@ AneExecuteLocked(_Inout_ ANE_DEVICE_STATE *Dev,
     }
 }
 
+/*
+ * The same, with AppleCpuFreqPep told about it: it keeps the memory and the CPUs that feed the engine
+ * fast enough while it works. AneExecuteLocked waits for the end, so the engine is idle after it.
+ */
+static NTSTATUS
+AneExecuteReportedLocked(_Inout_ ANE_DEVICE_STATE *Dev,
+                         _In_ const ANE_EXECUTE_IN *In,
+                         _In_ uint32_t TotalInBytes,
+                         _Out_ ANE_EXECUTE_OUT *Out,
+                         _In_ uint32_t TotalOutBytes,
+                         _Out_ uint32_t *OutWritten)
+{
+    NTSTATUS status;
+
+    if (Dev->Floor != NULL)
+        Dev->Floor->Report(AppleMemoryFloorAne, true);
+    status = AneExecuteLocked(Dev, In, TotalInBytes, Out, TotalOutBytes, OutWritten);
+    if (Dev->Floor != NULL)
+        Dev->Floor->Report(AppleMemoryFloorAne, false);
+    return status;
+}
+
 /* --------------------------------------------------------- Hardware Init & Cleanup */
 
 static NTSTATUS
@@ -4224,6 +4248,31 @@ AneWakeLocked(_Inout_ ANE_DEVICE_STATE *Dev)
     return AneRestartLocked(Dev);
 }
 
+/*
+ * AppleCpuFreqPep starts with the boot drivers and never unloads, so what it hands out stays valid. Its
+ * answer to Attach is of no interest here: this driver never held a floor of its own.
+ */
+static APPLE_MEMORY_FLOOR_INTERFACE *
+AneFindFloor(VOID)
+{
+    APPLE_MEMORY_FLOOR_INTERFACE *floor = NULL;
+    PCALLBACK_OBJECT callback = NULL;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name;
+
+    RtlInitUnicodeString(&name, APPLE_MEMORY_FLOOR_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&callback, &oa, FALSE, TRUE)))
+        return NULL;
+    ExNotifyCallback(callback, APPLE_MEMORY_FLOOR_HELLO, &floor);
+    ObDereferenceObject(callback);
+    if (floor == NULL || floor->Version != APPLE_MEMORY_FLOOR_VERSION ||
+        floor->Size < FIELD_OFFSET(APPLE_MEMORY_FLOOR_INTERFACE, GpuPowerCapMw))
+        return NULL;
+    (VOID)floor->Attach(AppleMemoryFloorAne);
+    return floor;
+}
+
 NTSTATUS
 AneHwCreate(_Out_ ANE_HW_HANDLE *OutHandle)
 {
@@ -4237,6 +4286,7 @@ AneHwCreate(_Out_ ANE_HW_HANDLE *OutHandle)
         return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(dev, sizeof(*dev));
     ExInitializeFastMutex(&dev->Lock);
+    dev->Floor = AneFindFloor();
     *OutHandle = dev;
     return STATUS_SUCCESS;
 }
@@ -4459,8 +4509,8 @@ AneHwDispatch(
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
             (void)AneWakeLocked(dev);
-            status = AneExecuteLocked(dev, (const ANE_EXECUTE_IN *)InBuf, InLen,
-                                      (ANE_EXECUTE_OUT *)OutBuf, OutLen, &written);
+            status = AneExecuteReportedLocked(dev, (const ANE_EXECUTE_IN *)InBuf, InLen,
+                                              (ANE_EXECUTE_OUT *)OutBuf, OutLen, &written);
             AneIdleStartLocked(dev);
         }
         break;
@@ -4563,7 +4613,7 @@ AneHwExecuteExisting(
         }
         ANE_EXECUTE_OUT out;
         uint32_t written = 0u;
-        st = AneExecuteLocked(dev, &in, sizeof(in), &out, sizeof(out), &written);
+        st = AneExecuteReportedLocked(dev, &in, sizeof(in), &out, sizeof(out), &written);
         if (!NT_SUCCESS(st) || out.EventState != 1u)
             break;
     }
@@ -4989,8 +5039,8 @@ AneDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
             } else {
                 RtlCopyMemory(inCopy, buf, inLen);
                 uint32_t written = 0u;
-                status = AneExecuteLocked(dev, (const ANE_EXECUTE_IN *)inCopy, inLen,
-                                          (ANE_EXECUTE_OUT *)buf, outLen, &written);
+                status = AneExecuteReportedLocked(dev, (const ANE_EXECUTE_IN *)inCopy, inLen,
+                                                  (ANE_EXECUTE_OUT *)buf, outLen, &written);
                 ExFreePoolWithTag(inCopy, ANE_POOL_TAG);
                 info = written;
             }
