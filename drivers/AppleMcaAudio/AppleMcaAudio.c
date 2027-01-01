@@ -1106,7 +1106,7 @@ static VOID AppleMcaConnectOptionalAdmacInterrupt(PNTASI_MCA_ADAPTER Adapter,
     ULONG count;
     ULONG i;
 
-    if (Adapter == NULL || Adapter->AdmacInterrupt != NULL ||
+    if (Adapter == NULL || Adapter->AdmacIrqConnected ||
         ResourcesRaw == NULL || ResourcesTranslated == NULL) {
         return;
     }
@@ -1121,7 +1121,7 @@ static VOID AppleMcaConnectOptionalAdmacInterrupt(PNTASI_MCA_ADAPTER Adapter,
         PCM_PARTIAL_RESOURCE_DESCRIPTOR descTrans =
             WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
         WDF_INTERRUPT_CONFIG irqCfg;
-        WDF_OBJECT_ATTRIBUTES attrs;
+        WDFINTERRUPT interrupt;
         NTSTATUS st;
 
         if (descRaw == NULL || descTrans == NULL) {
@@ -1142,15 +1142,12 @@ static VOID AppleMcaConnectOptionalAdmacInterrupt(PNTASI_MCA_ADAPTER Adapter,
         irqCfg.InterruptTranslated = descTrans;
         irqCfg.AutomaticSerialization = FALSE;
 
-        WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
-        attrs.ParentObject = Adapter->Device;
-        st = WdfInterruptCreate(Adapter->Device, &irqCfg, &attrs, &Adapter->AdmacInterrupt);
-        if (NT_SUCCESS(st)) {
-            Adapter->AdmacIrqConnected = TRUE;
-        } else {
-            Adapter->AdmacInterrupt = NULL;
-            Adapter->AdmacIrqConnected = FALSE;
-        }
+        /* An explicit parent requires automatic serialization. Use the default
+         * device parent; the DPC and timer already share CaptureLock. KMDF
+         * releases this prepare-time interrupt after ReleaseHardware. */
+        st = WdfInterruptCreate(Adapter->Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES,
+                                &interrupt);
+        Adapter->AdmacIrqConnected = NT_SUCCESS(st);
         break;
     }
 }
@@ -1360,6 +1357,12 @@ static VOID AppleMcaStopCapture(PNTASI_MCA_ADAPTER Adapter)
     AppleMcaJackStop(Adapter);
     AppleMcaSenseStop(Adapter);
     AppleMcaDmaStop(Adapter);
+
+    /* A previous D0 interval cannot prove IRQ delivery after resume. */
+    InterlockedExchange(&Adapter->AdmacIrqCount, 0);
+    Adapter->LastTimerIrqCount = 0;
+    Adapter->LastTimerTotalPeriods = 0;
+    Adapter->CaptureTimerWatchdogMode = FALSE;
 }
 
 static NTSTATUS AppleMcaBringUpHardware(PNTASI_MCA_ADAPTER adapter);
@@ -1698,10 +1701,6 @@ NTSTATUS AppleMcaEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
 
     InterlockedExchange(&adapter->AdmacIrqEnabled, 0);
     adapter->AdmacIrqConnected = FALSE;
-    if (adapter->AdmacInterrupt != NULL) {
-        WdfObjectDelete(adapter->AdmacInterrupt);
-        adapter->AdmacInterrupt = NULL;
-    }
 
     AppleMcaUnmapResources(adapter);
     return STATUS_SUCCESS;

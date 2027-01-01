@@ -30,17 +30,24 @@ typedef struct {
 typedef struct {
     void (*Recover)(void *, ULONG, ULONG, int);
     void *RecoverContext;
+    void (*Standby)(void *, ULONG, int (*)(void *, int), void *);
+    void *StandbyContext;
 } STUB_PROVIDER;
 typedef struct {
-    int ResourcesHeld, Closing;
-    void *Mapped[5], *Lock, *Firmware;
+    int ResourcesHeld;
+    volatile long Closing;
+    void *Children[2], *Mapped[5], *Lock, *Firmware;
     UINT64 WindowBases[6];
     ULONG FirmwareLength, ChipId, BoardId;
-    volatile long RecoveryRequested;
+    int InitialDrain, ColdAdmitted, Suspended, WarmSuspended, StandbyClamped;
+    ULONG ResetStep, ResetStatus, RomRead, RomStage;
+    volatile long RecoveryRequested, ResumeRequested;
     struct cen_pcie Pcie;
     STUB_PROVIDER Provider;
 } BUS_CONTEXT, *WDFDEVICE;
 #define BusContext(d) (d)
+#define RtlZeroMemory(p, n) memset((p), 0, (n))
+#define RtlEqualMemory(a, b, n) (memcmp((a), (b), (n)) == 0)
 #define TRUE 1
 #define FALSE 0
 typedef int BOOLEAN;
@@ -68,6 +75,9 @@ static void event(const char *name) {
 static ULONG BusDetectAdtChipId(void) { return fake_adt_chip_id; }
 static void BusMark(BUS_CONTEXT *b, ULONG step, NTSTATUS status) {
     (void)b; (void)step; (void)status;
+}
+static inline long InterlockedCompareExchange(volatile long *target, long value, long comparand) {
+    long old = *target; if (old == comparand) *target = value; return old;
 }
 static long InterlockedExchange(volatile long *target, long value) {
     long old = *target; *target = value; return old;
@@ -102,6 +112,13 @@ static int WritePcie(void *c, enum cen_pcie_space s, unsigned f, uint32_t o, uns
 static void DelayUs(void *c, unsigned n) { (void)c; (void)n; abort(); }
 static uint64_t NowUs(void *c) { (void)c; abort(); }
 static int Relink(void *c, uint32_t i[4]) { (void)c; (void)i; abort(); }
+static int TryRelink(void *c, uint32_t i[4], BOOLEAN *u) { (void)c; (void)i; (void)u; abort(); }
+static int ResetHeld(void *c) { (void)c; abort(); }
+int cen_pcie_cold(struct cen_pcie *p) { (void)p; abort(); }
+static void BusStandbyRegister(void *c, ULONG f, BOOLEAN (*q)(void *, BOOLEAN), void *qc) {
+    (void)c; (void)f; (void)q; (void)qc; abort();
+}
+static void BusStandbyOpen(BUS_CONTEXT *b) { (void)b; abort(); }
 static void RecordStart(WDFDEVICE d, BUS_CONTEXT *b, ULONG p, NTSTATUS s) {
     (void)d; (void)b; (void)p; (void)s; abort();
 }
@@ -177,16 +194,24 @@ static void reject(const char *name) { run(name, STATUS_DEVICE_CONFIGURATION_ERR
 static void admit(const char *name) { run(name, STATUS_OBJECT_NAME_NOT_FOUND, 1); }
 
 int main(void) {
+    (void)InterlockedCompareExchange;
     char name[96];
     fresh(); admit("six-exact-memory-ranges");
     fresh(); bus.ResourcesHeld = 1; run("owner-already-held", STATUS_INVALID_DEVICE_STATE, 0);
     /* A completed stop (Closing=1, ResourcesHeld=0) clears Closing & RecoveryRequested
      * and admits cleanly on PnP restart; Closing=1 with ResourcesHeld=1 still refuses. */
     fresh(); bus.Closing = 1; bus.RecoveryRequested = 1;
+    bus.ResumeRequested = bus.StandbyClamped = bus.InitialDrain = bus.ColdAdmitted = 1;
+    bus.Pcie.link_up = bus.Pcie.ready = bus.Pcie.msi_multi = 1;
+    bus.Pcie.reset_held = ResetHeld;
     admit("owner-restart-after-stop");
-    assert(bus.Closing == 0 && bus.RecoveryRequested == 0);
+    assert(!bus.Closing && !bus.RecoveryRequested && !bus.ResumeRequested);
+    assert(!bus.StandbyClamped && !bus.InitialDrain && !bus.ColdAdmitted);
+    assert(!bus.Pcie.link_up && !bus.Pcie.ready && !bus.Pcie.msi_multi && !bus.Pcie.reset_held);
     fresh(); bus.ResourcesHeld = 1; bus.Closing = 1;
+    bus.Pcie.ready = 1; bus.Pcie.reset_held = ResetHeld;
     run("owner-held-and-closing", STATUS_INVALID_DEVICE_STATE, 0);
+    assert(bus.Pcie.ready && bus.Pcie.reset_held == ResetHeld);
     for (unsigned i = 0; i <= 6; ++i) {
         fresh(); insert_private(&raw, i, 0xa5); insert_private(&translated, i, 0x5a);
         snprintf(name, sizeof(name), "opaque-metadata-at-%u", i); admit(name);

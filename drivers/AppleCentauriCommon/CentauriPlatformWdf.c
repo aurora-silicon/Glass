@@ -113,6 +113,8 @@ NTSTATUS CenPlatformProviderInitialize(CEN_PLATFORM_PROVIDER *p,WDFOBJECT Owner,
     if(!p || !Owner || !Lock || p->Owner)
         return STATUS_INVALID_PARAMETER;
     /* Keep this context and the caller-owned transport alive even if boot fails. */
+    p->Closing=FALSE;p->AbandonedReferences=0;p->AbandonedLeases=0;
+    RtlZeroMemory(p->Leases,sizeof(p->Leases));RtlZeroMemory(&p->Core,sizeof(p->Core));
     p->Owner=Owner;p->Lock=Lock;p->OwnerHeld=TRUE;
     WdfObjectReference(Owner);
     for(i=0;i<2;i++){p->Leases[i].Provider=p;p->Leases[i].Function=i+1;}
@@ -169,9 +171,10 @@ NTSTATUS CenPlatformProviderStop(CEN_PLATFORM_PROVIDER *p) {
     else result=Status(cen_core_shutdown(&p->Core));
     p->LastStatus=result;owner=p->Owner;
     if(NT_SUCCESS(result)) {
-        if(p->RadioPdo[0])ObDereferenceObject(p->RadioPdo[0]);
-        if(p->RadioPdo[1])ObDereferenceObject(p->RadioPdo[1]);
+        if(p->RadioPdo[0]){ObDereferenceObject(p->RadioPdo[0]);p->RadioPdo[0]=NULL;}
+        if(p->RadioPdo[1]){ObDereferenceObject(p->RadioPdo[1]);p->RadioPdo[1]=NULL;}
         p->OwnerHeld=FALSE;
+        p->Owner=NULL;
     }
     WdfWaitLockRelease(p->Lock);
     if(NT_SUCCESS(result))WdfObjectDereference(owner);

@@ -35,6 +35,9 @@ struct cen_pcie {
     uint16_t pcie[3], msi[3], pm[3];
     uint32_t bar_size[3];
     unsigned lanes, ready, failed, clamped, link_up;
+    /* Optional board reset on initial acquisition of a clamped controller.
+     * Never applied during the firmware's own stage-4 PCIe cycle. */
+    int (*reset_held)(void *context);
     /* MSI as Linux programs it: data 0xa5a0 + 0x100 * function; one vector
      * before the port cycle (centauri_pci.c), Multiple Message Enable 5 (32
      * vectors) for every function after it (centauri_ipc.c). msi_flags keeps

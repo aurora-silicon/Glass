@@ -509,22 +509,21 @@ class AuroraService:
                 and boot.get("detail", {}).get("requested") == "SYSTEM_OFF"
             )
             if not clean_system_off:
+                if method in ("boot.start", "boot.run"):
+                    raise BusyError(
+                        "auroradbg source changed while a managed guest is live; "
+                        f"refusing to reload for {method} (state={boot.get('state')}, "
+                        f"pid={boot.get('pid')}). Finish the clean shutdown/recovery "
+                        "boundary first"
+                    )
                 # Editing this tool must not break somebody's running boot.
                 #
-                # This used to raise BusyError, which meant a one-character
-                # change to any file in the package locked out `boot.validate`,
-                # `mu.build`, `m1n1.build` and `windbg.start` until the guest
-                # was shut down -- and none of those launch a guest. The case
-                # the refusal actually protects against, launching a guest on
-                # stale source, cannot arise here: `boot.start`/`boot.run`
-                # already fail with "boot already active" while a guest is
-                # live, so they never reach this point with one running.
-                #
-                # So defer the reload to the next idle boundary and serve this
-                # call on the loaded revision. `abg status` keeps reporting
-                # service.reload_pending, and the reload still happens -- just
-                # at a boundary where retiring the daemon does not drop the
-                # proxy/vUART ownership out from under a live guest.
+                # Non-boot RPCs (`boot.prepare`, `mu.build`, `m1n1.build`,
+                # `windbg.start`) do not launch a guest, so defer the reload to
+                # the next idle boundary and serve the call on the loaded
+                # revision. `abg status` keeps reporting service.reload_pending,
+                # and the reload still happens once retiring the daemon will not
+                # drop proxy/vUART ownership out from under a live guest.
                 self.events.publish(
                     "service.reload.deferred",
                     {

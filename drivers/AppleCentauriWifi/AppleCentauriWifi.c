@@ -1210,10 +1210,11 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     DECLARE_CONST_UNICODE_STRING(faultName, L"AppleCentauriWifiFaultV1");
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG record[9], stage, fault[72], count = 0;
     if (w->WarmSuspended && Previous == WdfPowerDeviceD3) {
-        BOOLEAN alive;
+        BOOLEAN alive, faulted;
         w->WarmSuspended = FALSE;
         WdfWaitLockAcquire(w->Bus.Lock, NULL);
         alive = w->Ready && !w->Bus.Faulted && !InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) && CenHealthy(&w->Bus);
+        faulted = w->Bus.Faulted;
         WdfWaitLockRelease(w->Bus.Lock);
         if (alive) {
             InterlockedExchange(&w->Stopping, 0);
@@ -1224,7 +1225,7 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
                 WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_US(w->Tune.DataIdleUs));
             return STATUS_SUCCESS;
         }
-        CenRequestRecovery(&w->Bus, CEN_RECOVERY_RESUME, FALSE);
+        CenRequestRecovery(&w->Bus, faulted ? CEN_RECOVERY_FAULT : CEN_RECOVERY_RESUME, FALSE);
         return STATUS_DEVICE_NOT_READY;
     }
     if (w->DataReady) {
@@ -1232,8 +1233,12 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
          * the function again and the bus has clamped the N1, so touch nothing
          * (AppleCentauriCommon/BUS.md S2, S3). The bus restart reloads the
          * firmware and enumerates this radio again; ask for it in case only
-         * this radio was powered down (a no-op once the bus has queued it). */
-        if (Previous == WdfPowerDeviceD3) CenRequestRecovery(&w->Bus, CEN_RECOVERY_RESUME, FALSE);
+         * this radio was powered down (a no-op once the bus has queued it).
+         * A radio that had failed before the sleep stays under the bus's
+         * limit (B2). */
+        if (Previous == WdfPowerDeviceD3)
+            CenRequestRecovery(&w->Bus, (w->RecoveryRequested || w->FaultBeforeStop) ?
+                               CEN_RECOVERY_FAULT : CEN_RECOVERY_RESUME, FALSE);
         return STATUS_DEVICE_NOT_READY;
     }
     WdfWaitLockAcquire(w->Bus.Lock, NULL);
@@ -1295,18 +1300,24 @@ NTSTATUS WifiExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
      * the worker takes Bus.Lock itself, so this runs without it held. */
     if (w->Cx.Worker) WdfWorkItemFlush(w->Cx.Worker);
     WifiStopMark(w, 0x13);
+    WdfWaitLockAcquire(w->Bus.Lock, NULL);
     if (Target == WdfPowerDeviceD3 &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionShutdownOff &&
         w->Ready && !w->Bus.Faulted && !InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0)) {
         /* Warm S0ix: timers are stopped so DRIPS is clean, while N1 stays live. */
         w->WarmSuspended = TRUE;
+        w->FaultBeforeStop = FALSE;
+        WdfWaitLockRelease(w->Bus.Lock);
         WifiStopMark(w, 0x16);
         return STATUS_SUCCESS;
     }
     w->WarmSuspended = FALSE;
-    WdfWaitLockAcquire(w->Bus.Lock, NULL); w->Ready = FALSE; WifiLink(w, FALSE); WifiPortClose(w);
+    w->Ready = FALSE; WifiLink(w, FALSE); WifiPortClose(w);
     if (w->PortDirty) portCount = WifiPortSnapshot(w, port);
+    /* The stop itself can fault a healthy lease. Preserve only an earlier
+     * fault, including one the recovery worker has not reported yet. */
+    w->FaultBeforeStop = w->Bus.Faulted;
     status = CenStop(&w->Bus); WdfWaitLockRelease(w->Bus.Lock);
     if (portCount) WifiRecord(Device, &portName, port, portCount);
     WifiStopMark(w, NT_SUCCESS(status) ? 0x14 : 0x15);
