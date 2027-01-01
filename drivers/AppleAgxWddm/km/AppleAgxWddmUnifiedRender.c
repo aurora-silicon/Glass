@@ -11158,7 +11158,7 @@ VOID AgxwG17RenderSetDisplayOff(PAGXW_ADAPTER Adapter, BOOLEAN DisplayOff)
 }
 
 _Use_decl_annotations_
-NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter, BOOLEAN PowerOffGpu)
+NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter, POWER_ACTION ActionType)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
     ULONGLONG deadline;
@@ -11193,8 +11193,7 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter, BOOLEAN PowerOffGpu)
             }
             (VOID)InterlockedExchange(&st->PowerSuspended, 1);
             (VOID)AgxwG17rSocReleaseLocked(st);
-            if (PowerOffGpu)
-                offStatus = AgxwG17SessionSuspendGpuOffLocked(Adapter);
+            offStatus = AgxwG17SessionSuspendLocked(Adapter, ActionType);
         }
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
@@ -11224,8 +11223,8 @@ NTSTATUS AgxwG17RenderSuspend(PAGXW_ADAPTER Adapter, BOOLEAN PowerOffGpu)
         if (st->Boot != NULL && st->Boot->running && !st->Boot->faulted &&
             st->Boot->current_effort != 0u)
             (VOID)agxw_g17_boot_set_effort(st->Boot, 0u);
-        if (idle && PowerOffGpu)
-            offStatus = AgxwG17SessionSuspendGpuOffLocked(Adapter);
+        if (idle)
+            offStatus = AgxwG17SessionSuspendLocked(Adapter, ActionType);
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
         if (idle)

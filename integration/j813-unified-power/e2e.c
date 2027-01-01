@@ -409,6 +409,7 @@ typedef struct _AGXW_ADAPTER {
     ULONG J813SyncMessageNumber, J813SyncProbeIrqlMask;
     volatile LONG J813IsrIrqlMask, J813SyncProbed;
     volatile LONG G17IrqArmed, G17IrqInBoot, G17GpuOff;
+    PUCHAR G17IrqWindows[2];
     BOOLEAN DisplayInitialized, DisplayStarted, J813UnifiedResourcesReady, J813NoGpuProducer;
     BOOLEAN J813UnifiedArmConsumed, J813UnifiedShown, J813UnifiedKept;
     BOOLEAN J813FirstDrawLift, RuntimePmEnabled;
@@ -530,33 +531,64 @@ static void AgxwG17SyncAllMessages(PAGXW_ADAPTER a)
     else if (a->G17IrqArmed == 0) event("IRQ:disarm-0");
     else event("IRQ:sync");
 }
-static BOOLEAN AgxwG17SynchronizedDrainHwOnly(PVOID Context)
+/* Last deliveries can still be in the two hardware FIFOs when the power
+ * callback returns to dxgkrnl. Model the register side of the real drain,
+ * including that the high word consumes the message. */
+static uint64_t irq_window[2][0x8840u / 8u];
+static unsigned final_rx[2], rx_low[2], sync_busy, sync_closed, sync_attempts;
+static int in_sync;
+static unsigned rx_role(const volatile void *p, unsigned offset)
 {
-    AGXW_G17_SYNC_RX_CTX *ctx = (AGXW_G17_SYNC_RX_CTX *)Context;
-    if (pmgr_gfx_off) {
-        touch("g17-i2a-drain-after-pmgr-off");
-        return FALSE;
-    }
-    if (ctx->Role < 2u) {
-        irq_hw_drains[ctx->Role]++;
-        event(ctx->Role == 0u ? "IRQ:hw-drain-role0" : "IRQ:hw-drain-role1");
-    }
-    return TRUE;
+    for (unsigned r = 0; r < 2; ++r)
+        if (p == (const UCHAR *)irq_window[r] + offset) return r;
+    touch("wrong-i2a-register");
+    return 0;
 }
+static ULONG READ_REGISTER_ULONG(volatile ULONG *p)
+{
+    unsigned r = rx_role(p, 0x8114u);
+    if (pmgr_gfx_off || !in_sync || g17_plat.boot.retained_stop != 2u)
+        touch("illegal-i2a-status-read");
+    return final_rx[r] ? 0u : (1u << 17);
+}
+static ULONG64 READ_REGISTER_ULONG64(volatile ULONG64 *p)
+{
+    int high = p == &irq_window[0][0x8838 / 8] || p == &irq_window[1][0x8838 / 8];
+    unsigned r = rx_role(p, high ? 0x8838u : 0x8830u);
+    if (pmgr_gfx_off || !in_sync || !final_rx[r] || rx_low[r] != (unsigned)high)
+        touch("illegal-i2a-pop");
+    if (high && final_rx[r]) final_rx[r]--;
+    rx_low[r] = !high;
+    return high ? 0x20 : 0x0042000000000000ULL;
+}
+static BOOLEAN AgxwIsG18gAdapter(PAGXW_ADAPTER a) { (void)a; return FALSE; }
+static void AgxwG17RawRead128(PUCHAR base, uint64_t *low, uint64_t *high)
+{ (void)base; (void)low; (void)high; touch("unexpected-g18-read"); }
+static BOOLEAN AgxwG17SynchronizedDrainHwOnly(PVOID Context);
 static NTSTATUS AgxwSynchronizeDxgkInterrupt(PAGXW_ADAPTER a, BOOLEAN (*cb)(PVOID), PVOID ctx,
                                              ULONG msg, PBOOLEAN ret)
 {
-    (void)a, (void)msg;
+    if (cb == AgxwG17SynchronizedDrainHwOnly) {
+        AGXW_G17_SYNC_RX_CTX *rx = ctx;
+        sync_attempts++;
+        if (sync_closed) return STATUS_INVALID_DEVICE_STATE;
+        if (sync_busy) { sync_busy--; return STATUS_DEVICE_BUSY; }
+        if (rx->Adapter != a || rx->Role >= 2 || msg != a->J813SyncMessageNumber ||
+            a->G17IrqArmed != 2) {
+            touch("invalid-drain-context");
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        irq_hw_drains[rx->Role]++;
+        event(rx->Role == 0u ? "IRQ:hw-drain-role0" : "IRQ:hw-drain-role1");
+    }
+    in_sync = 1;
     *ret = cb(ctx);
+    in_sync = 0;
     return STATUS_SUCCESS;
 }
-static void AgxwG17IrqSilence(PAGXW_ADAPTER a)
-{
-    if (a != NULL && a->J813InterruptCount != 0u) {
-        (void)InterlockedCompareExchange(&a->G17IrqArmed, 2, 1);
-        AgxwG17SyncAllMessages(a);
-    }
-}
+static void AppleDisplayDirectIrqSilence(void) { event("DCP:silence"); }
+static LONG AgxwG17IrqArmedNow(PAGXW_ADAPTER a)
+{ (void)a; touch("unexpected-SoC-hold"); return 0; }
 
 /* What can call back into dxgkrnl after a kept exit, modelled as armed
  * producers: the 2 ms completion poll (armed by the start), the scheduler
@@ -741,6 +773,8 @@ static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a, PCWSTR name, ULONG expec
 static int fail_stage, start_marker_claimed, owner_external_on_flip;
 static int cpu_writes, display_stops;
 static uint32_t control[2], cpu_status[2];
+/* Delay only GFX1's RUNNING -> IDLE readback, never the STOP writes. */
+static uint32_t gfx1_halt_delay_us;
 static int effect(int n, const char *s) { event(s); return fail_stage == n ? STATUS_DEVICE_BUSY : STATUS_SUCCESS; }
 static NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER a)
 {
@@ -847,13 +881,22 @@ static void wr(void *c, uint32_t w, uint32_t off, uint32_t v)
     }
     unsigned r = w == AGXW_G17_WINDOW_GFX1 ? 1 : 0;
     control[r] = v;
-    cpu_status[r] = 0x22;
+    cpu_status[r] = r == 1 && gfx1_halt_delay_us ? 0x11 : 0x22;
     cpu_writes++;
     event("STOP:g17-asc-write");
 }
 static uint64_t vticks;
 static uint32_t model_tpu(void){static uint32_t v;if(!v){const char*e=getenv("J813_MODEL_TICKS_PER_US");v=e?(uint32_t)strtoul(e,NULL,10):1000u;if(!v)v=1000u;}return v;}
-static void sl(void *c, uint32_t us) { (void)c; vticks += (uint64_t)us * model_tpu(); }
+static void sl(void *c, uint32_t us)
+{
+    (void)c;
+    vticks += (uint64_t)us * model_tpu();
+    if (gfx1_halt_delay_us && g17_plat.boot.retained_stop == 1u) {
+        gfx1_halt_delay_us = gfx1_halt_delay_us > us ? gfx1_halt_delay_us - us : 0;
+        if (gfx1_halt_delay_us == 0)
+            cpu_status[1] = 0x20;
+    }
+}
 static uint64_t ctr(void *c) { (void)c; return vticks; }
 static NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER a, DXGKRNL_INTERFACE *d)
 {
@@ -886,8 +929,10 @@ static NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER a, DXGKRNL_INTERFACE *d)
         control[r] = 0x30;
         cpu_status[r] = 0x11;
     }
-    if (NT_SUCCESS(s) && a->J813InterruptCount != 0u)
+    if (NT_SUCCESS(s) && a->J813InterruptCount != 0u) {
         a->G17IrqArmed = 1;
+        for (unsigned r = 0; r < 2; ++r) a->G17IrqWindows[r] = (PUCHAR)irq_window[r];
+    }
     return s;
 }
 static void AgxwG17PublishParams(PAGXW_ADAPTER a) { (void)a; event("params"); }
@@ -1171,12 +1216,15 @@ static void reset_world(void)
     stall_us = 0, wake_promote = -1;
     pmgr_gfx_off = pmgr_gpx_off = pmgr_gpx_pinned_on = pmgr_gfx_refuse_off = 0;
     pmgr_gfx_reg = pmgr_gpx_reg = 0;
+    final_rx[0] = final_rx[1] = rx_low[0] = rx_low[1] = 0;
+    sync_busy = sync_closed = sync_attempts = in_sync = 0;
     pmgr_writes = irq_syncs = irq_hw_drains[0] = irq_hw_drains[1] = irq_cold_disarms = 0;
     thermal_stops = display_off_calls = pmc_restores = render_poll_pauses = render_resumes = 0;
     memset(&g17_plat, 0, sizeof(g17_plat));
     memset(&g17_render, 0, sizeof(g17_render));
     memset(&freed_adapter, 0, sizeof(freed_adapter));
     memset(&J813sIrq, 0, sizeof(J813sIrq));
+    gfx1_halt_delay_us = 0;
     vticks = 0, clock100 = 1000000u;
     J813sOwner = NULL;
     memset(&remove_record, 0, sizeof(remove_record));
@@ -1216,28 +1264,146 @@ static PAGXW_ADAPTER started_owner(void)
     return a;
 }
 
+/* Exercise the full restart path when the first retained halt cannot
+ * prove idle. The normal GPU-off fallback also gets a readback attempt. */
+static void restart_halt_readback(const char *dir)
+{
+    static const struct {
+        const char *name;
+        uint32_t delay_us;
+        int faulted;
+        int confirmed;
+    } cases[] = {
+        { "restart_late_idle", STOP_WAIT_US + STOP_STEP_US, 0, 1 },
+        { "restart_already_faulted", 0, 1, 1 },
+        { "restart_still_running", 3u * STOP_WAIT_US, 0, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_world();
+        PAGXW_ADAPTER a = started_owner();
+        pmgr_gpx_pinned_on = 1;
+        clear_trace();
+        NTSTATUS child = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3,
+                                           PowerActionShutdownReset);
+        gfx1_halt_delay_us = cases[i].delay_us;
+        if (cases[i].faulted) {
+            /* The fault path already issued STOP before adapter D3. */
+            g17_plat.boot.faulted = 1;
+            cpu_stop_all(&g17_plat.boot);
+        }
+        uint64_t start = vticks;
+        NTSTATUS adapter = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
+                                             PowerActionShutdownReset);
+        uint64_t elapsed = (vticks - start) / model_tpu();
+        check(child == STATUS_SUCCESS && adapter == STATUS_SUCCESS && !bugchecks &&
+                  !hw_touches && !lock_depth, "shutdown completes without illegal hardware access");
+        check(cpu_writes == 4 && !g17_plat.boot.running && g17_render.PowerSuspended,
+              "each firmware CPU receives exactly one STOP sequence");
+        check(!pmgr_writes && !g17_plat.boot.powered_off && !g17_plat.boot.suspended_off,
+              "restart keeps the mailbox powered across the second proof");
+        if (cases[i].confirmed) {
+            check(g17_plat.boot.retained_stop == 2 && a->G17IrqArmed == 2 &&
+                      irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
+                  "only a proven halt permits the synchronous hardware drain");
+            check(elapsed == cases[i].delay_us, "the retry stops waiting at the late idle response");
+        } else {
+            check(g17_plat.boot.retained_stop == 1 && a->G17IrqArmed == 2 && !sync_attempts &&
+                      ordered("IRQ:silence-2", "mailbox-close") &&
+                      elapsed == 2u * STOP_WAIT_US,
+                  "a failed halt keeps the ISR discarding without a synchronous read");
+        }
+        check(thermal_stops == 1 && a->PagingPoisoned && a->CompletionPoisoned &&
+                  a->MailboxPoisoned && a->TdrDmaQuiesced,
+              "restart retains the final DMA and thermal safeguards");
+        char detail[192];
+        snprintf(detail, sizeof(detail), "\"elapsed_us\":%llu,\"halt\":%u,\"armed\":%d,\"power_writes\":%d",
+                 (unsigned long long)elapsed, g17_plat.boot.retained_stop, (int)a->G17IrqArmed, pmgr_writes);
+        save(dir, cases[i].name, detail);
+    }
+}
+
+/* A final level can be asserted before Windows disconnects its ISR.
+ * A software consumer alone cannot clear it if no other ISR runs. */
+static void restart_pending_receive(const char *dir)
+{
+    static const char *names[] = {"restart_pending_rx", "restart_busy_rx", "restart_closed_rx"};
+    for (unsigned i = 0; i < 3; ++i) {
+        reset_world();
+        PAGXW_ADAPTER a = started_owner();
+        pmgr_gpx_pinned_on = 1;
+        clear_trace();
+        check(AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3,
+                                PowerActionShutdownReset) == STATUS_SUCCESS, "blank child");
+        a->J813SyncMessageNumber = 1u;
+        final_rx[0] = 3;
+        final_rx[1] = 2;
+        sync_busy = i == 1 ? 2u : 0u;
+        sync_closed = i == 2;
+        check(AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
+                                PowerActionShutdownReset) == STATUS_SUCCESS,
+              "terminal restart reaches final DMA quiescence");
+        check(!pmgr_writes && !hw_touches && !bugchecks && !lock_depth &&
+                  g17_plat.boot.retained_stop == 2 && a->G17IrqArmed == 2 &&
+                  a->TdrDmaQuiesced && a->MailboxPoisoned,
+              "keep a powered late receiver without touching unavailable registers");
+        if (sync_closed) {
+            check(!irq_hw_drains[0] && !irq_hw_drains[1] && sync_attempts <= 2 &&
+                      final_rx[0] == 3 && final_rx[1] == 2,
+                  "closed callback boundary never authorizes a direct register read");
+        } else {
+            check(!final_rx[0] && !final_rx[1] && !rx_low[0] && !rx_low[1] &&
+                      ordered("IRQ:silence-2", "IRQ:hw-drain-role0") &&
+                      ordered("IRQ:hw-drain-role1", "mailbox-close"),
+                  "no final receive left to assert either line after the ISR goes away");
+            check(!sync_busy && sync_attempts == (i == 1 ? 4u : 2u),
+                  "a busy callback is retried without repeating a completed drain");
+        }
+        char detail[160];
+        snprintf(detail, sizeof(detail), "\"pending\":[%u,%u],\"attempts\":%u,\"armed\":%d",
+                 final_rx[0], final_rx[1], sync_attempts, (int)a->G17IrqArmed);
+        save(dir, names[i], detail);
+    }
+}
+
 static void shutdown_d3(const char *dir)
 {
-    static const POWER_ACTION actions[] = { PowerActionShutdown, PowerActionShutdownReset,
-                                            PowerActionShutdownOff };
-    static const char *names[] = { "shutdown", "shutdown_reset", "shutdown_off" };
-    for (unsigned i = 0; i < 3; i++) {
+    static const struct {
+        POWER_ACTION action;
+        const char *name;
+        uint32_t profile;
+        uint32_t gpx_before;
+        uint32_t gfx_before;
+        int retain;
+    } cases[] = {
+        { PowerActionShutdown, "shutdown", AGXW_PROFILE_J813, 0x1f0023ffu, 0x0f002300u, 0 },
+        { PowerActionShutdownReset, "shutdown_reset", AGXW_PROFILE_J813, 0x1f0023ffu, 0x0f002300u, 1 },
+        { PowerActionShutdownOff, "shutdown_off", AGXW_PROFILE_J813, 0x1f0023ffu, 0x0f002300u, 0 },
+        { PowerActionShutdownReset, "reset_j704", AGXW_PROFILE_J704, 0x1f0023ffu, 0x0f002300u, 1 },
+        { PowerActionShutdownReset, "reset_t6050", AGXW_PROFILE_T6050_C, 0x0f002300u, 0x0f002300u, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         PAGXW_ADAPTER a;
         NTSTATUS child, adapter;
         char name[64], extra[768];
-        int is_hard = (actions[i] == PowerActionShutdown ||
-                       actions[i] == PowerActionShutdownReset);
+        int is_hard = (cases[i].action == PowerActionShutdown ||
+                       cases[i].action == PowerActionShutdownReset);
 
         reset_world();
         a = started_owner();
-        /* Model T8142 M5 hardware-pinned always-on PMGR_GPX on ShutdownReset (FM-P3). */
-        if (actions[i] == PowerActionShutdownReset)
+        /* Drive retained-mailbox vs full GPU-off selection via hardware-observed
+         * boot power_before (GPX ACTIVE + GFX PWRGATE vs GPX PWRGATE). */
+        a->UnifiedProfileId = cases[i].profile;
+        a->HardwareProfile = agxw_profile_lookup(a->UnifiedProfileId);
+        check(AgxwIsUnifiedOwner(a), "shutdown profile owns the unified adapter");
+        g17_plat.boot.trace.power_before[0] = cases[i].gpx_before;
+        g17_plat.boot.trace.power_before[1] = cases[i].gfx_before;
+        if (cases[i].retain)
             pmgr_gpx_pinned_on = 1;
         swaps = ext_swaps = 0;
         clear_trace();
         /* dxgkrnl at shutdown: the monitor (child) to D3, then the adapter. */
-        child = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3, actions[i]);
-        adapter = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, actions[i]);
+        child = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3, cases[i].action);
+        adapter = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, cases[i].action);
         check(child == STATUS_SUCCESS && adapter == STATUS_SUCCESS, "both D3 requests succeed");
         check(bugchecks == 0, "no VIDEO_TDR_FAILURE bugcheck");
         check(hw_touches == 0,
@@ -1245,21 +1411,33 @@ static void shutdown_d3(const char *dir)
         check(ext_swaps == 1 && swaps == 0 && owner_run.External.active &&
                   !owner_run.Owner.panel_on && owner_run.Suspended,
               "child D3 blanks via external direct owner and adapter D3 suspends direct owner");
-        /* FM-P1 & FM-P2: ALL three shutdown actions stop both G17 ASCs, silence/drain
-         * both hardware I2A FIFOs and disarm G17IrqArmed BEFORE cutting PMGR_GFX power! */
-        check(cpu_writes >= 2 && !g17_plat.boot.running && g17_plat.boot.powered_off &&
-                  g17_plat.boot.suspended_off && g17_render.PowerSuspended == 1,
-              "G17 firmware halted, powered_off and suspended_off recorded");
-        check(a->G17IrqArmed == 0 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
-              "both hardware I2A FIFOs drained and G17IrqArmed disarmed before PMGR_GFX off");
-        check(pmgr_gfx_off == 1 && (pmgr_gpx_pinned_on ? pmgr_gpx_off == 0 : pmgr_gpx_off == 1),
-              "PMGR_GFX powered off (and pinned T8142 PMGR_GPX tolerated on ShutdownReset)");
-        check(ordered("STOP:g17-asc-write", "IRQ:silence-2") &&
-                  ordered("IRQ:silence-2", "IRQ:hw-drain-role0") &&
-                  ordered("IRQ:hw-drain-role0", "IRQ:hw-drain-role1") &&
-                  ordered("IRQ:hw-drain-role1", "IRQ:disarm-0") &&
-                  ordered("IRQ:disarm-0", "PMGR:gfx-off"),
-              "strict SError-safe order: ASC halt -> IRQ silence -> HW FIFO drain -> disarm -> PMGR_GFX off");
+        if (cases[i].retain) {
+            /* A final receive after disarm left GSIV 998 asserted on J813.
+             * A pending level must still have a powered discard consumer. */
+            check(cpu_writes >= 2 && g17_plat.boot.retained_stop == 2 &&
+                      !g17_plat.boot.running && g17_render.PowerSuspended == 1,
+                  "reset waits for both firmware CPUs to halt");
+            check(!g17_plat.boot.powered_off && !g17_plat.boot.suspended_off &&
+                      !pmgr_writes && !pmgr_gfx_off && !pmgr_gpx_off,
+                  "reset leaves mailbox MMIO live until platform reset");
+            check(a->G17IrqArmed == 2 && ordered("STOP:g17-asc-write", "IRQ:silence-2") &&
+                      irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
+                  "late receive still has a discard consumer after halt");
+        } else {
+            check(cpu_writes >= 2 && !g17_plat.boot.running && g17_plat.boot.powered_off &&
+                      g17_plat.boot.suspended_off && g17_render.PowerSuspended == 1,
+                  "G17 firmware halted, powered_off and suspended_off recorded");
+            check(a->G17IrqArmed == 0 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1,
+                  "both hardware I2A FIFOs drained and G17IrqArmed disarmed before PMGR_GFX off");
+            check(pmgr_gfx_off == 1 && (pmgr_gpx_pinned_on ? pmgr_gpx_off == 0 : pmgr_gpx_off == 1),
+                  "PMGR_GFX and PMGR_GPX powered off");
+            check(ordered("STOP:g17-asc-write", "IRQ:silence-2") &&
+                      ordered("IRQ:silence-2", "IRQ:hw-drain-role0") &&
+                      ordered("IRQ:hw-drain-role0", "IRQ:hw-drain-role1") &&
+                      ordered("IRQ:hw-drain-role1", "IRQ:disarm-0") &&
+                      ordered("IRQ:disarm-0", "PMGR:gfx-off"),
+                  "strict SError-safe order: ASC halt -> IRQ silence -> HW FIFO drain -> disarm -> PMGR_GFX off");
+        }
         if (is_hard) {
             /* FM-P1 / FM-P5: hard shutdown also stops thermal and runs fail-stop poison. */
             check(thermal_stops == 1 &&
@@ -1275,21 +1453,23 @@ static void shutdown_d3(const char *dir)
                       a->FirmwareBooted && a->TdrDmaQuiesced == 0,
                   "Fast Startup powers off GPU without poisoning the adapter");
         }
-        /* Cold re-invocation of on_power_state(0) after powered_off must NOT touch HW I2A MMIO (FM-P2). */
-        AgxwG17OnPowerState(&g17_plat, AGXW_G17_POWER_HOOK_OFF);
-        check(irq_cold_disarms == 1 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1 && hw_touches == 0,
-              "cold on_power_state(0) after powered_off skips HW FIFO MMIO");
+        if (!cases[i].retain) {
+            /* Cold re-invocation of on_power_state(0) after powered_off must NOT touch HW I2A MMIO (FM-P2). */
+            AgxwG17OnPowerState(&g17_plat, AGXW_G17_POWER_HOOK_OFF);
+            check(irq_cold_disarms == 1 && irq_hw_drains[0] == 1 && irq_hw_drains[1] == 1 && hw_touches == 0,
+                  "cold on_power_state(0) after powered_off skips HW FIFO MMIO");
+        }
         check(a->Display.AdapterPowerState == PowerDeviceD3 && a->Started && a->DisplayStarted,
               "display adapter D3 recorded; nothing unpublished");
         check(lock_depth == 0, "no lock held on return");
-        snprintf(name, sizeof(name), "shutdown_d3_%s", names[i]);
+        snprintf(name, sizeof(name), "shutdown_d3_%s", cases[i].name);
         snprintf(extra, sizeof(extra),
                  "\"action\":%d,\"child_status\":%d,\"adapter_status\":%d,\"left\":{\"PagingPoisoned\":%d,"
                  "\"CompletionPoisoned\":%d,\"MailboxPoisoned\":%d,\"MailboxClosed\":%d,\"FirmwareBooted\":%d,"
                  "\"TdrDmaQuiesced\":%d,\"G17IrqArmed\":%d,\"pmgr_gfx_off\":%d,\"pmgr_gpx_off\":%d,"
                  "\"pmgr_gpx_pinned_on\":%d,\"g17_firmware_running\":%d,\"g17_powered_off\":%d,"
                  "\"irq_drains\":[%d,%d],\"owner_suspended\":%d}",
-                 (int)actions[i], (int)child, (int)adapter, a->PagingPoisoned, a->CompletionPoisoned,
+                 (int)cases[i].action, (int)child, (int)adapter, a->PagingPoisoned, a->CompletionPoisoned,
                  a->MailboxPoisoned, (a->MailboxWorkQueued & AGXW_MAILBOX_WORK_CLOSED) != 0,
                  a->FirmwareBooted, a->TdrDmaQuiesced, a->G17IrqArmed, pmgr_gfx_off, pmgr_gpx_off,
                  pmgr_gpx_pinned_on, g17_plat.boot.running, g17_plat.boot.powered_off,
@@ -1384,7 +1564,32 @@ static void shutdown_d3_render_busy(const char *dir)
     check(thermal_stops == 1 && a->PagingPoisoned == 1 && a->CompletionPoisoned == 1 &&
               a->MailboxPoisoned == 1 && a->TdrDmaQuiesced == 1,
           "hard shutdown still runs thermal stop and fail-stop poison after bounded drain timeout");
+    check(g17_plat.boot.running && !cpu_writes && !pmgr_writes &&
+              !sync_attempts && !g17_plat.boot.retained_stop,
+          "a busy renderer never grants permission to stop firmware or drain hardware");
+    check(a->G17IrqArmed == 2 && render_poll_pauses &&
+              ordered("IRQ:silence-2", "mailbox-close") &&
+              ordered("G17:pause-poll", "mailbox-close"),
+          "late interrupts and timer ticks must not wake the poisoned renderer");
     save(dir, "shutdown_d3_render_busy", NULL);
+}
+
+/* A prior fault can leave the renderer lost and the window unavailable. */
+static void restart_lost_off(const char *dir)
+{
+    reset_world();
+    PAGXW_ADAPTER a = started_owner();
+    g17_render.Lost = 1;
+    a->G17IrqArmed = 0;
+    a->G17GpuOff = pmgr_gfx_off = 1;
+    clear_trace();
+    check(AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3,
+                            PowerActionShutdownReset) == STATUS_SUCCESS,
+          "restart after a prior forced GPU power cut");
+    check(!a->G17IrqArmed && !cpu_writes && !pmgr_writes && !hw_touches &&
+              !sync_attempts && !bugchecks && a->TdrDmaQuiesced,
+          "lost GPU stays disarmed and inaccessible");
+    save(dir, "restart_lost_off", NULL);
 }
 
 /* Monitor off, then wake, on the started owner (no adapter D3). */
@@ -1788,9 +1993,12 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     shutdown_d3(argv[1]);
+    restart_halt_readback(argv[1]);
+    restart_pending_receive(argv[1]);
     sleep_and_warm_d3(argv[1]);
     shutdown_d3_owner_busy(argv[1]);
     shutdown_d3_render_busy(argv[1]);
+    restart_lost_off(argv[1]);
     monitor_off_on(argv[1]);
     armed_boot_flow(argv[1], "boot157_unarmed_then_armed", 0, 1);
     armed_boot_flow(argv[1], "boundary_armed_admission_refused", 1, 0);

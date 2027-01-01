@@ -5026,16 +5026,12 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
         BOOLEAN isHardShutdown =
             (ActionType == PowerActionShutdown ||
              ActionType == PowerActionShutdownReset);
-        BOOLEAN shouldPowerOffGpu =
-            (ActionType == PowerActionHibernate ||
-             ActionType == PowerActionShutdownOff ||
-             ActionType == PowerActionSleep);
         if (DevicePowerState != PowerDeviceD0) {
             if (AgxwUsesAgx3Backend(adapter) && !isHardShutdown) {
                 NTSTATUS suspendStatus =
-                    AgxwG17RenderSuspend(adapter, shouldPowerOffGpu);
+                    AgxwG17RenderSuspend(adapter, ActionType);
                 if (!NT_SUCCESS(suspendStatus)) {
-                    AgxwG17RenderStopThermal(adapter);
+                    (VOID)AgxwG17RenderStopThermal(adapter);
                     if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
                         KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
                                      (ULONG_PTR)DevicePowerState,
@@ -5045,12 +5041,22 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                 }
             } else {
                 if (AgxwUsesAgx3Backend(adapter)) {
-                    /* A hard shutdown has no D0 return. Stop the unified
-                     * firmware and drain the mailbox IRQs before the power
-                     * domains go away, as on fast startup. Keep the final
-                     * fail-stop below even if the bounded drain times out. */
-                    (VOID)AgxwG17RenderSuspend(adapter, TRUE);
-                    AgxwG17RenderStopThermal(adapter);
+                    /* The final DMA fail-stop below still runs if the
+                     * bounded render drain times out. */
+                    (VOID)AgxwG17RenderSuspend(adapter, ActionType);
+                    (VOID)AgxwG17RenderStopThermal(adapter);
+                    /* A busy queue or an unconfirmed halt can leave a
+                     * hardware-pinned mailbox receiver live. Completion is
+                     * about to close permanently. Keep acknowledging late
+                     * interrupts without feeding it new work. This grants no
+                     * right to stop a busy ASC, read its FIFO here or gate
+                     * GFX. */
+                    if (ActionType == PowerActionShutdownReset &&
+                        AgxwG17SessionRetainsMailboxOnReset(adapter) &&
+                        InterlockedCompareExchange(&adapter->G17IrqArmed, 0, 0) == 1) {
+                        AgxwG17IrqSilence(adapter);
+                        AgxwCompletionPausePollForSuspend(adapter);
+                    }
                 }
                 if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
                     KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,

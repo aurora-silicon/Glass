@@ -5682,9 +5682,12 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 /* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmUnifiedGpu.c). */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
-/* DeviceLock held, PASSIVE: cleanly halt ASC, disarm G17IrqArmed, and power off
- * PMGR_GFX/AFR/GPX for S4/Fast Startup suspend without marking the GPU dead. */
-NTSTATUS AgxwG17SessionSuspendGpuOffLocked(PAGXW_ADAPTER Adapter);
+/* TRUE when the booted AGX3 session observed a hardware-pinned GPX domain
+ * (GPX ACTIVE, GFX PWRGATE) whose mailbox must stay powered on reset. */
+BOOLEAN AgxwG17SessionRetainsMailboxOnReset(PAGXW_ADAPTER Adapter);
+/* DeviceLock held, PASSIVE, render idle. Select the firmware stop and
+ * mailbox lifetime for the requested system power transition. */
+NTSTATUS AgxwG17SessionSuspendLocked(PAGXW_ADAPTER Adapter, POWER_ACTION ActionType);
 /* DeviceLock held, PASSIVE: the session after hibernation. PowerLost is 0 while
  * the firmware still runs, else an AGXW_G17_POWER_LOST_* reason. */
 ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter);
@@ -5900,7 +5903,7 @@ BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIsPowerSuspended(_In_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIsDisplayOff(_In_ PAGXW_ADAPTER Adapter);
-NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN PowerOffGpu);
+NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter, _In_ POWER_ACTION ActionType);
 NTSTATUS AgxwG17RenderResume(_Inout_ PAGXW_ADAPTER Adapter);
 /* The SoC sleep's hold and its end (PASSIVE, no lock held): the thread of
  * AppleAgxWddmUnifiedSocSleep.c and its stop. STATUS_DEVICE_BUSY: ask again. */
