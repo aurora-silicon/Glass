@@ -10,6 +10,7 @@ trap 'rm -rf "$out"' EXIT HUP INT TERM
 CFLAGS="-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror -I$root/../../common/adt"
 compiler=${CC:-cc}
 
+# run_suite NAME SOURCES...
 run_suite() {
     name=$1
     shift
@@ -26,5 +27,14 @@ run_suite() {
 
 run_suite dext-sleep "$root/AppleDisplayExtSleepCore.c" "$root/tests/AppleDisplayExtSleepCoreTests.c"
 run_suite dext-adt "$root/AppleDisplayExtAdtCore.c" "$root/AppleDisplayExtSleepCore.c" "$root/tests/AppleDisplayExtAdtCoreTests.c"
+run_suite dext-handover \
+    "$root/AppleDisplayExtHandoverCore.c" \
+    "$root/tests/AppleDisplayExtHandoverCoreTests.c" \
+    "$root/../../common/dcp/AppleDcpAfkTransportCore.c" \
+    "$root/../../common/dcp/AppleDcpRtkitTransportCore.c" \
+    "$root/../AppleDart/AppleDartCore.c" "$root/../AppleDart/AppleDartHandoffCore.c" \
+    "$root/../AppleRtkit/AppleAscCore.c" "$root/../AppleRtkit/AppleRtkitCore.c" \
+    "$root/../AppleRtkit/AppleRtkitRuntimeCore.c" "$root/../AppleRtkit/AppleAfkCore.c" \
+    "$root/../AppleRtkit/AppleAfkRuntimeCore.c"
 
 printf 'apple-display-ext: all host tests passed\n'
