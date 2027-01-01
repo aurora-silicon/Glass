@@ -76,6 +76,7 @@ struct ntasi_tas2764_amp_desc {
     uint32_t sdout_zero_mask; /* 0 == property absent */
 };
 
+#define NTASI_TAS2764_MAX_AMPS        6u
 #define NTASI_TAS2764_J414S_AMP_COUNT 6u
 #define NTASI_TAS2764_J413_AMP_COUNT  4u
 #define NTASI_TAS2764_J415_AMP_COUNT  6u

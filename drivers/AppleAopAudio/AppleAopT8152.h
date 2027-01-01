@@ -18,6 +18,7 @@
 #include "../../common/audio/AppleAopMicDspCore.h"
 #include "AppleAopT8152Core.h"
 #include "AppleAopT8142Core.h"
+#include "AppleAopPlatformCore.h"
 #include "AppleAopAfkCore.h"
 #include "AppleAopIoctl.h"
 #include "AppleAopSleepCore.h"
@@ -71,8 +72,9 @@ typedef enum _NTASI_T8152_STREAM_KIND {
 #define NTASI_T8152_RES_MAX              NTASI_T8142_RES_COUNT
 
 typedef enum _NTASI_AOP_BOARD {
-    NtasiAopBoardJ804 = 0, /* T8152, ACPI\NTAS0081 */
-    NtasiAopBoardJ813 = 1, /* T8142, ACPI\AURA8157 */
+    NtasiAopBoardJ804       = NTASI_AOP_BOARD_J804,       /* T8152 J804, verified 6-amp */
+    NtasiAopBoardJ813       = NTASI_AOP_BOARD_J813,       /* T8142 J813, verified 4-amp */
+    NtasiAopBoardUnverified = NTASI_AOP_BOARD_UNVERIFIED, /* Unverified board: speakers fail closed */
 } NTASI_AOP_BOARD;
 
 /*
@@ -93,7 +95,10 @@ typedef struct _NTASI_T8152_MBOX {
 
 /* Everything that differs between the boards and is not a pure computation. */
 typedef struct _NTASI_T8152_BOARD_PROFILE {
+    enum ntasi_aop_t8152_platform Platform;
     NTASI_AOP_BOARD Board;
+    BOOLEAN IsEvolvedPlatform;  /* T8142: ASC v4 mbox, 13 windows, evolved ADMAC */
+    BOOLEAN SpeakerBoardVerified; /* TRUE only on verified J813 or J804 */
     ULONG   ResCount;
     /* GPIO (pin numbers on pinctrl_ap unless noted) */
     ULONG   GpioAmpSdz;
@@ -212,6 +217,7 @@ typedef struct _NTASI_T8152_AFK_SLOT {
 typedef struct _NTASI_AOP_T8152_STATE {
     PNTASI_AOP_ADAPTER Parent;
     WDFDEVICE          Device;
+    struct ntasi_aop_board_decision BoardDecision;
     NTASI_T8152_BOARD_PROFILE Prof;
 
     /* 12 (J804) or 13 (J813) mapped _CRS windows */

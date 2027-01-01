@@ -82,11 +82,8 @@
 #define NTASI_MCA_RES_CAPTURE_SET  12u
 #define NTASI_MCA_RES_MAX          12u
 
-/* J316s shares the PMGR pages with other devices. Firmware describes those
- * mappings in _DSD and leaves them out of the exclusive _CRS resources. */
-#define NTASI_MCA_J316S_SOC                 0x6000u
-#define NTASI_MCA_J316S_PMGR_BASE           UINT64_C(0x28e580000)
-#define NTASI_MCA_J316S_PMGR_LENGTH         0x1000u
+/* J316s/T6001 shares GPIO and PMGR pages with other devices. Physical bases
+ * are resolved from live ADT first via ntasi_mca_resolve_j316s_shared_bases(). */
 #define NTASI_MCA_J316S_PS_SIO              0x180u
 #define NTASI_MCA_J316S_PS_SIO_CPU          0x188u
 #define NTASI_MCA_J316S_PS_SPI_P            0x1e8u
@@ -335,10 +332,10 @@ typedef struct _NTASI_MCA_TELEMETRY {
     ULONG  SyncgenStatus[NTASI_MCA_MAX_CLUSTERS];   /* REG_SYNCGEN_STATUS */
     ULONG  NcoCtrl[NTASI_MCA_MAX_CLUSTERS];         /* NCO REG_CTRL read-back */
     ULONG  AmpProbeMask;          /* bit N set if amp N answered on I2C */
-    UCHAR  AmpTemp[NTASI_TAS2764_J414S_AMP_COUNT];  /* page 0 reg 0x56 raw */
-    UCHAR  AmpLatchedFault[NTASI_TAS2764_J414S_AMP_COUNT]; /* reg 0x49 */
-    UCHAR  AmpDvcReadback[NTASI_TAS2764_J414S_AMP_COUNT];  /* reg 0x1a */
-    UCHAR  AmpGainReadback[NTASI_TAS2764_J414S_AMP_COUNT]; /* reg 0x03 */
+    UCHAR  AmpTemp[NTASI_TAS2764_MAX_AMPS];  /* page 0 reg 0x56 raw */
+    UCHAR  AmpLatchedFault[NTASI_TAS2764_MAX_AMPS]; /* reg 0x49 */
+    UCHAR  AmpDvcReadback[NTASI_TAS2764_MAX_AMPS];  /* reg 0x1a */
+    UCHAR  AmpGainReadback[NTASI_TAS2764_MAX_AMPS]; /* reg 0x03 */
     BOOLEAN ClkMuxWindowPresent;
     BOOLEAN RenderPermitted;
     BOOLEAN AmpsInitialised;
@@ -478,8 +475,15 @@ typedef struct _NTASI_MCA_ADAPTER {
     BOOLEAN             HardwareResourcesReady;
 
     ULONG               ClusterCount;
-    struct ntasi_mca_soc_inputs SocInputs;
-    struct ntasi_mca_soc_desc   Soc;
+    struct ntasi_mca_soc_inputs       SocInputs;
+    struct ntasi_mca_soc_desc         Soc;
+    struct ntasi_mca_adt_shared_bases AdtBases;
+    struct ntasi_mca_shared_bases     SharedBases;
+    BOOLEAN                           DsdSharedBasesPresent;
+    ULONG64                           DsdApGpioBase;
+    ULONG64                           DsdNubGpioBase;
+    ULONG64                           DsdPmgrBase;
+    ULONG                             DsdPmgrLength;
     BOOLEAN             SocValidated;
     ULONG               PmgrWindowBaseOffset;
     BOOLEAN             PmgrWindowBaseFromAcpi;
@@ -689,7 +693,7 @@ static __forceinline ULONG
 AppleMcaTas2764AmpCount(const NTASI_MCA_ADAPTER *Adapter)
 {
     return (Adapter != NULL && Adapter->Tas2764Amps != NULL &&
-            Adapter->Tas2764AmpCount <= NTASI_TAS2764_J414S_AMP_COUNT)
+            Adapter->Tas2764AmpCount <= NTASI_TAS2764_MAX_AMPS)
                ? Adapter->Tas2764AmpCount
                : 0u;
 }

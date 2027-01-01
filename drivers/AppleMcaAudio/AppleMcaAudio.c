@@ -70,11 +70,19 @@ static VOID AppleMcaFillTelemetryReport(PNTASI_MCA_ADAPTER Adapter,
     }
 
     Report->AmpProbeMask = Adapter->Telemetry.AmpProbeMask;
-    for (i = 0; i < NTASI_MCA_AMP_COUNT && i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
-        Report->AmpTemp[i] = Adapter->Telemetry.AmpTemp[i];
-        Report->AmpLatchedFault[i] = Adapter->Telemetry.AmpLatchedFault[i];
-        Report->AmpDvcReadback[i] = Adapter->Telemetry.AmpDvcReadback[i];
-        Report->AmpGainReadback[i] = Adapter->Telemetry.AmpGainReadback[i];
+    {
+        ULONG ampCount = Adapter->IsT8103 ? NTASI_TAS5770_J313_AMP_COUNT
+                                          : AppleMcaTas2764AmpCount(Adapter);
+        if (ampCount > NTASI_MCA_AMP_COUNT)
+            ampCount = NTASI_MCA_AMP_COUNT;
+        if (ampCount > NTASI_TAS2764_MAX_AMPS)
+            ampCount = NTASI_TAS2764_MAX_AMPS;
+        for (i = 0; i < ampCount; i++) {
+            Report->AmpTemp[i] = Adapter->Telemetry.AmpTemp[i];
+            Report->AmpLatchedFault[i] = Adapter->Telemetry.AmpLatchedFault[i];
+            Report->AmpDvcReadback[i] = Adapter->Telemetry.AmpDvcReadback[i];
+            Report->AmpGainReadback[i] = Adapter->Telemetry.AmpGainReadback[i];
+        }
     }
 
     Report->ClkMuxWindowPresent = Adapter->Telemetry.ClkMuxWindowPresent ? 1 : 0;
@@ -219,18 +227,6 @@ static const struct {
 
 C_ASSERT(RTL_NUMBER_OF(AppleMcaJ316sResources) == NTASI_MCA_RES_CAPTURE_SET - 3u);
 
-#define J316S_AP_GPIO_BASE  0x39b028000ULL
-#define J316S_NUB_GPIO_BASE 0x2921f0000ULL
-
-static const struct {
-    ULONGLONG Base;
-    ULONG Pin;
-    ULONG Slot;
-} AppleMcaJ316sSharedPins[] = {
-    { J316S_AP_GPIO_BASE, NTASI_MCA_J316S_GPIO_SPEAKER_SDZ, NTASI_MCA_RES_GPIO_AP },
-    { J316S_NUB_GPIO_BASE, NTASI_MCA_J316S_GPIO_NUB_JACK_RESET, NTASI_MCA_RES_GPIO_NUB }
-};
-
 static NTSTATUS AppleMcaMapResources(PNTASI_MCA_ADAPTER Adapter,
                                      WDFCMRESLIST ResourcesTranslated)
 {
@@ -286,29 +282,55 @@ static NTSTATUS AppleMcaMapResources(PNTASI_MCA_ADAPTER Adapter,
 
     Adapter->ResourceCount = memIndex;
     if (Adapter->J316s) {
+        struct ntasi_mca_shared_bases_inputs sbIn;
         PHYSICAL_ADDRESS address;
+        int sbRc;
 
         if (memIndex != RTL_NUMBER_OF(AppleMcaJ316sResources))
             return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-        for (i = 0; i < RTL_NUMBER_OF(AppleMcaJ316sSharedPins); ++i) {
-            ULONG slot = AppleMcaJ316sSharedPins[i].Slot;
-            address.QuadPart = AppleMcaJ316sSharedPins[i].Base +
-                AppleMcaJ316sSharedPins[i].Pin * NTASI_MCA_GPIO_REG_STRIDE;
-            Adapter->Mapped[slot] = MmMapIoSpaceEx(
-                address, sizeof(ULONG), PAGE_NOCACHE | PAGE_READWRITE);
-            if (Adapter->Mapped[slot] == NULL)
-                return STATUS_INSUFFICIENT_RESOURCES;
-            Adapter->MappedLength[slot] = sizeof(ULONG);
-        }
+        /* Resolve shared AP GPIO, NUB GPIO, and PMGR physical bases from live
+         * ADT first; fall back to verified J316s/T6001 constants only when live
+         * ADT is unavailable and _DSD agrees; fail closed otherwise. */
+        RtlZeroMemory(&sbIn, sizeof(sbIn));
+        sbIn.adt = Adapter->AdtBases.adt_valid ? &Adapter->AdtBases : NULL;
+        sbIn.acpi_soc_id = Adapter->AcpiSocId;
+        sbIn.j316s_contract_valid = Adapter->SocInputs.j316s_contract_valid;
+        sbIn.dsd_bases_present = Adapter->DsdSharedBasesPresent ? true : false;
+        sbIn.dsd_ap_gpio_base = Adapter->DsdApGpioBase;
+        sbIn.dsd_nub_gpio_base = Adapter->DsdNubGpioBase;
+        sbIn.dsd_pmgr_base = Adapter->DsdPmgrBase;
+        sbIn.dsd_pmgr_length = Adapter->DsdPmgrLength;
 
-        address.QuadPart = NTASI_MCA_J316S_PMGR_BASE;
+        sbRc = ntasi_mca_resolve_j316s_shared_bases(&sbIn, &Adapter->SharedBases);
+        if (sbRc == NTASI_MCA_SOC_ERR_CONFLICT)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if (sbRc != NTASI_MCA_SOC_OK)
+            return STATUS_NOT_SUPPORTED;
+
+        address.QuadPart = (LONGLONG)(Adapter->SharedBases.ap_gpio_base +
+            (ULONGLONG)NTASI_MCA_J316S_GPIO_SPEAKER_SDZ * NTASI_MCA_GPIO_REG_STRIDE);
+        Adapter->Mapped[NTASI_MCA_RES_GPIO_AP] = MmMapIoSpaceEx(
+            address, sizeof(ULONG), PAGE_NOCACHE | PAGE_READWRITE);
+        if (Adapter->Mapped[NTASI_MCA_RES_GPIO_AP] == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        Adapter->MappedLength[NTASI_MCA_RES_GPIO_AP] = sizeof(ULONG);
+
+        address.QuadPart = (LONGLONG)(Adapter->SharedBases.nub_gpio_base +
+            (ULONGLONG)NTASI_MCA_J316S_GPIO_NUB_JACK_RESET * NTASI_MCA_GPIO_REG_STRIDE);
+        Adapter->Mapped[NTASI_MCA_RES_GPIO_NUB] = MmMapIoSpaceEx(
+            address, sizeof(ULONG), PAGE_NOCACHE | PAGE_READWRITE);
+        if (Adapter->Mapped[NTASI_MCA_RES_GPIO_NUB] == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        Adapter->MappedLength[NTASI_MCA_RES_GPIO_NUB] = sizeof(ULONG);
+
+        address.QuadPart = (LONGLONG)Adapter->SharedBases.pmgr_base;
         Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST] =
-            MmMapIoSpaceEx(address, NTASI_MCA_J316S_PMGR_LENGTH,
+            MmMapIoSpaceEx(address, Adapter->SharedBases.pmgr_length,
                            PAGE_NOCACHE | PAGE_READWRITE);
         if (Adapter->Mapped[NTASI_MCA_RES_PMGR_EAST] == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
-        Adapter->MappedLength[NTASI_MCA_RES_PMGR_EAST] = NTASI_MCA_J316S_PMGR_LENGTH;
+        Adapter->MappedLength[NTASI_MCA_RES_PMGR_EAST] = Adapter->SharedBases.pmgr_length;
 
         Adapter->CaptureResourcesPresent = TRUE;
         Adapter->Telemetry.CaptureResourcesPresent = TRUE;
@@ -414,6 +436,12 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
     Adapter->SocValidated = FALSE;
     RtlZeroMemory(&Adapter->SocInputs, sizeof(Adapter->SocInputs));
     RtlZeroMemory(&Adapter->Soc, sizeof(Adapter->Soc));
+    RtlZeroMemory(&Adapter->SharedBases, sizeof(Adapter->SharedBases));
+    Adapter->DsdSharedBasesPresent = FALSE;
+    Adapter->DsdApGpioBase = 0ULL;
+    Adapter->DsdNubGpioBase = 0ULL;
+    Adapter->DsdPmgrBase = 0ULL;
+    Adapter->DsdPmgrLength = 0u;
     Adapter->PmgrWindowBaseOffset = NTASI_MCA_PMGR_WINDOW_OFFSET;
     Adapter->PmgrWindowBaseFromAcpi = FALSE;
     Adapter->SpeakerSdzGpio = 0u;
@@ -556,19 +584,17 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
     if (soc != 0u && Adapter->AcpiSocId == 0u)
         Adapter->AcpiSocId = soc;
 
-    if (soc == NTASI_MCA_J316S_SOC &&
+    if ((soc == NTASI_MCA_SOC_ID_T6000 || soc == NTASI_MCA_SOC_ID_T6001) &&
         AppleMcaAcpiProperty(output, "ntasp,mca-shared-gpio-version") == 1u) {
-        if (AppleMcaAcpiProperty(output, "ntasp,mca-ap-gpio-low") != (ULONG)J316S_AP_GPIO_BASE ||
-            AppleMcaAcpiProperty(output, "ntasp,mca-ap-gpio-high") != (ULONG)(J316S_AP_GPIO_BASE >> 32) ||
-            AppleMcaAcpiProperty(output, "ntasp,mca-nub-gpio-low") != (ULONG)J316S_NUB_GPIO_BASE ||
-            AppleMcaAcpiProperty(output, "ntasp,mca-nub-gpio-high") != (ULONG)(J316S_NUB_GPIO_BASE >> 32) ||
-            AppleMcaAcpiProperty(output, "ntasp,mca-pmgr-base-low") !=
-                (ULONG)NTASI_MCA_J316S_PMGR_BASE ||
-            AppleMcaAcpiProperty(output, "ntasp,mca-pmgr-base-high") !=
-                (ULONG)(NTASI_MCA_J316S_PMGR_BASE >> 32) ||
-            AppleMcaAcpiProperty(output, "ntasp,mca-pmgr-size") !=
-                NTASI_MCA_J316S_PMGR_LENGTH ||
-            AppleMcaAcpiProperty(output, "ntasp,mca-dart-bank-count") !=
+        ULONG64 apGpio = ((ULONG64)AppleMcaAcpiProperty(output, "ntasp,mca-ap-gpio-high") << 32) |
+                         (ULONG64)AppleMcaAcpiProperty(output, "ntasp,mca-ap-gpio-low");
+        ULONG64 nubGpio = ((ULONG64)AppleMcaAcpiProperty(output, "ntasp,mca-nub-gpio-high") << 32) |
+                          (ULONG64)AppleMcaAcpiProperty(output, "ntasp,mca-nub-gpio-low");
+        ULONG64 pmgrBase = ((ULONG64)AppleMcaAcpiProperty(output, "ntasp,mca-pmgr-base-high") << 32) |
+                           (ULONG64)AppleMcaAcpiProperty(output, "ntasp,mca-pmgr-base-low");
+        ULONG pmgrSize = AppleMcaAcpiProperty(output, "ntasp,mca-pmgr-size");
+
+        if (AppleMcaAcpiProperty(output, "ntasp,mca-dart-bank-count") !=
                 NTASI_MCA_J316S_DART_BANKS ||
             AppleMcaAcpiProperty(output, "ntasp,mca-dart-bank-stride") !=
                 NTASI_MCA_J316S_DART_STRIDE ||
@@ -586,6 +612,17 @@ static NTSTATUS AppleMcaReadAcpiProfile(PNTASI_MCA_ADAPTER Adapter)
             AppleMcaAcpiProperty(output, "ntasp,admac-channel-jack-capture") !=
                 ntasi_mca_j414s_capture[NTASI_MCA_CAPTURE_MIC].admac_channel)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+        if (apGpio != 0ULL && nubGpio != 0ULL && pmgrBase != 0ULL && pmgrSize != 0u) {
+            Adapter->DsdSharedBasesPresent = TRUE;
+            Adapter->DsdApGpioBase = apGpio;
+            Adapter->DsdNubGpioBase = nubGpio;
+            Adapter->DsdPmgrBase = pmgrBase;
+            Adapter->DsdPmgrLength = pmgrSize;
+        } else if (apGpio != 0ULL || nubGpio != 0ULL || pmgrBase != 0ULL || pmgrSize != 0u) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+
         Adapter->SocInputs.j316s_contract_valid = true;
         Adapter->J316s = TRUE;
         Adapter->PmgrWindowBaseOffset = 0u;
@@ -690,16 +727,16 @@ static int AppleMcaAdtIdentityCallback(const char *const *path,
 static VOID AppleMcaReadAdtIdentity(PNTASI_MCA_ADAPTER Adapter)
 {
     APPLE_ADT_WIN_MAP full;
-    uint32_t chipId;
     NTASI_MCA_ADT_IDENTITY_CTX ictx;
 
-    chipId = AppleAdtWinDetectChipId();
-    if (chipId == 0u)
+    RtlZeroMemory(&Adapter->AdtBases, sizeof(Adapter->AdtBases));
+    Adapter->AdtChipId = 0u;
+    if (!AppleAdtWinMapLive(&full))
         return;
 
-    Adapter->AdtChipId = chipId;
-    if (!AppleAdtWinMapForChip(chipId, &full))
-        return;
+    (VOID)ntasi_mca_adt_parse_shared_bases(full.Bytes, full.Size, &Adapter->AdtBases);
+    Adapter->AdtChipId = (Adapter->AdtBases.chip_id != 0u) ? Adapter->AdtBases.chip_id
+                                                           : full.ChipId;
 
     RtlZeroMemory(&ictx, sizeof(ictx));
     ictx.Adapter = Adapter;
@@ -1439,7 +1476,8 @@ static NTSTATUS AppleMcaIdentifyResources(PNTASI_MCA_ADAPTER Adapter)
     if (Adapter->ClusterCount == 0 || Adapter->ClusterCount > NTASI_MCA_MAX_CLUSTERS)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    AppleMcaReadAdtIdentity(Adapter);
+    if (!Adapter->AdtBases.adt_valid && Adapter->AdtChipId == 0u)
+        AppleMcaReadAdtIdentity(Adapter);
     Adapter->SocInputs.adt_chip_id = Adapter->AdtChipId;
     Adapter->SocInputs.cluster_count = Adapter->ClusterCount;
 
@@ -1477,7 +1515,10 @@ static NTSTATUS AppleMcaIdentifyResources(PNTASI_MCA_ADAPTER Adapter)
         const struct ntasi_tas2764_amp_desc *boardAmps =
             ntasi_tas2764_amps_for_board(Adapter->Board, &boardAmpCount);
         if (boardAmps != NULL && boardAmpCount > 0u &&
-            boardAmpCount <= NTASI_TAS2764_J414S_AMP_COUNT) {
+            boardAmpCount <= NTASI_TAS2764_MAX_AMPS &&
+            ntasi_mca_verify_board_amp_count(
+                Adapter->AdtBases.adt_valid ? &Adapter->AdtBases : NULL,
+                false, (uint32_t)boardAmpCount)) {
             Adapter->Tas2764Amps = boardAmps;
             Adapter->Tas2764AmpCount = (ULONG)boardAmpCount;
             Adapter->SpeakerBoardVerified = TRUE;
@@ -1501,7 +1542,10 @@ static NTSTATUS AppleMcaIdentifyResources(PNTASI_MCA_ADAPTER Adapter)
          */
         if (Adapter->BoardValid &&
             RtlCompareMemory(Adapter->Board, "j313\0\0\0\0",
-                             NTASI_SGV2_BOARD_MAX) == NTASI_SGV2_BOARD_MAX) {
+                             NTASI_SGV2_BOARD_MAX) == NTASI_SGV2_BOARD_MAX &&
+            ntasi_mca_verify_board_amp_count(
+                Adapter->AdtBases.adt_valid ? &Adapter->AdtBases : NULL,
+                true, NTASI_TAS5770_J313_AMP_COUNT)) {
             Adapter->SpeakerBoardVerified = TRUE;
         }
     }
@@ -1518,8 +1562,12 @@ NTSTATUS AppleMcaEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
 
     status = AppleMcaReadAcpiProfile(adapter);
     AppleMcaReadRegistryRenderOptIn(adapter);
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
+        /* Read live ADT identity & shared GPIO/PMGR bases BEFORE mapping
+         * resources so J316s/T6001 shared PAs come from live ADT first. */
+        AppleMcaReadAdtIdentity(adapter);
         status = AppleMcaMapResources(adapter, ResourcesTranslated);
+    }
     if (NT_SUCCESS(status))
         status = AppleMcaIdentifyResources(adapter);
     if (!NT_SUCCESS(status)) {

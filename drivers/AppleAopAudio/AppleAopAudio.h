@@ -54,6 +54,7 @@
 #include "AppleAopAfkCore.h"
 #include "AppleAopBootCore.h"
 #include "AppleAopCaptureCore.h"
+#include "AppleAopPlatformCore.h"
 #include "AppleAopIoctl.h"
 
 /*
@@ -163,6 +164,10 @@ typedef struct _NTASI_AOP_ADAPTER {
     BOOLEAN   T8152RundownActive;
     BOOLEAN   IsT6030;
     PNTASI_AOP_T6030_STATE T6030;
+
+    /* Live ADT identity & multi-SoC dispatch decision (populated in PrepareHardware). */
+    struct ntasi_aop_adt_identity    AdtIdentity;
+    struct ntasi_aop_dispatch_result Dispatch;
 
     PVOID  Mapped[NTASI_AOP_RES_MAX];
     ULONG  MappedLength[NTASI_AOP_RES_MAX];
