@@ -275,6 +275,12 @@ bool ntasi_smc_battery_status_is_key_not_found(int32_t status)
            status == NTASI_SMC_BATTERY_STATUS_NOT_FOUND;
 }
 
+bool ntasi_smc_battery_read_status_invalidates_width(int32_t status)
+{
+    return status == NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_STATE ||
+           ntasi_smc_battery_status_is_key_not_found(status);
+}
+
 bool ntasi_smc_battery_link_record_call_status(uint32_t *consecutive_failures,
                                                int32_t status)
 {
@@ -378,4 +384,18 @@ void ntasi_smc_battery_width_cache_clear_slot(
         return;
     cache->slots[index].state = (uint8_t)NTASI_SMC_BATTERY_WIDTH_UNKNOWN;
     cache->slots[index].width = 0u;
+}
+
+enum ntasi_smc_battery_fast_probe_action
+ntasi_smc_battery_fast_probe_slot_action(
+    enum ntasi_smc_battery_width_state width_state,
+    uint8_t cached_width,
+    const struct ntasi_smc_battery_key *entry)
+{
+    if (entry == NULL || !ntasi_smc_battery_key_is_power_state(entry->key))
+        return NTASI_SMC_BATTERY_FAST_PROBE_SKIP;
+    if (width_state != NTASI_SMC_BATTERY_WIDTH_KNOWN ||
+        cached_width != entry->size)
+        return NTASI_SMC_BATTERY_FAST_PROBE_SKIP;
+    return NTASI_SMC_BATTERY_FAST_PROBE_READ;
 }

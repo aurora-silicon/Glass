@@ -67,6 +67,21 @@ ntasi_smc_battery_plan_find(uint32_t key);
 bool ntasi_smc_battery_key_is_power_state(uint32_t key);
 
 /*
+ * Per-slot decision for the 500 ms display-on fast probe.
+ *
+ * Only power-state keys whose cached width is KNOWN and matches entry->size
+ * are read.  UNKNOWN (uncached / transient GET_KEY_INFO failure), ABSENT
+ * (optional key unsupported by firmware), and width-mismatched slots return
+ * NTASI_SMC_BATTERY_FAST_PROBE_SKIP so the caller continues to the next key
+ * instead of forcing an immediate full poll (which would otherwise turn an
+ * uncached optional key into a 2 Hz full-poll and registry-write storm).
+ */
+enum ntasi_smc_battery_fast_probe_action {
+    NTASI_SMC_BATTERY_FAST_PROBE_SKIP = 0,
+    NTASI_SMC_BATTERY_FAST_PROBE_READ = 1,
+};
+
+/*
  * Poll cadence.  There is no notification interrupt on this platform and
  * there must not be one (see AppleSmcBatteryCore.h), so every change Windows
  * ever sees is found by polling.
@@ -217,11 +232,19 @@ enum ntasi_smc_battery_link_verdict {
 #define NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND  ((int32_t)0xC0000034)
 #define NTASI_SMC_BATTERY_STATUS_REVISION_MISMATCH      ((int32_t)0xC0000059)
 #define NTASI_SMC_BATTERY_STATUS_DEVICE_DOES_NOT_EXIST  ((int32_t)0xC00000C0)
+#define NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_STATE   ((int32_t)0xC0000184)
 #define NTASI_SMC_BATTERY_STATUS_NOT_FOUND              ((int32_t)0xC0000225)
 
 /* True when GET_KEY_INFO / READ_KEY reported genuine SMC key absence (as
  * opposed to a transient transport, timeout, crash, or session error). */
 bool ntasi_smc_battery_status_is_key_not_found(int32_t status);
+
+/* True when a failed READ_KEY against a cached width means the cached width
+ * may no longer match firmware (short/mismatched read length or key absent),
+ * so that slot should be cleared for GET_KEY_INFO re-verification on the next
+ * full poll.  Transient transport errors (e.g. STATUS_IO_TIMEOUT) return
+ * false so the cached width survives transient hiccups. */
+bool ntasi_smc_battery_read_status_invalidates_width(int32_t status);
 
 #define NTASI_SMC_BATTERY_LINK_REOPEN_FAILURES 3u
 
@@ -293,6 +316,12 @@ void ntasi_smc_battery_width_cache_set_absent(
 
 void ntasi_smc_battery_width_cache_clear_slot(
     struct ntasi_smc_battery_width_cache *cache, size_t index);
+
+enum ntasi_smc_battery_fast_probe_action
+ntasi_smc_battery_fast_probe_slot_action(
+    enum ntasi_smc_battery_width_state width_state,
+    uint8_t cached_width,
+    const struct ntasi_smc_battery_key *entry);
 
 /*
  * Classify the link's recorded statuses.  `open_count` is how many opens have

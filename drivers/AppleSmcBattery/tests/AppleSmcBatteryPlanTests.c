@@ -715,7 +715,9 @@ static void test_fast_probe_keys_match_full_power_state(void)
             } else if (strcmp(entry->name, "CHSC") == 0) {
                 raw[0] = (uint8_t)((scenario == 1) ? 1u : 0u);
             } else if (strcmp(entry->name, "ACSt") == 0) {
-                raw[0] = (uint8_t)((scenario == 3) ? 0u : 0x04u);
+                raw[0] = (uint8_t)((scenario == 3)
+                                       ? 0u
+                                       : NTASI_SMC_ACST_CAN_BOOT_IBOOT);
             } else if (strcmp(entry->name, "AC-i") == 0) {
                 raw[0] =
                     (uint8_t)((scenario == 0 || scenario == 3) ? 0u : 0xE8u);
@@ -736,7 +738,320 @@ static void test_fast_probe_keys_match_full_power_state(void)
         CHECK(fast_ps == full_r.power_state);
         CHECK(fast_warn ==
               (full_r.warnings & NTASI_SMC_BATTERY_WARN_AC_DERIVED));
+        CHECK(((fast_ps & NTASI_BATTERY_CRITICAL) != 0u) == (scenario == 3));
     }
+}
+
+/*
+ * Simulated fast-probe pass matching AppleSmcBatteryFastProbePowerStateChanged:
+ * syncs WidthCache to session_epoch, consults
+ * ntasi_smc_battery_fast_probe_slot_action(), reads only KNOWN matching
+ * power-state keys, invalidates slots via
+ * ntasi_smc_battery_read_status_invalidates_width() on read errors, and
+ * compares ntasi_smc_battery_derive_power_state() against expected_power_state.
+ */
+struct fast_probe_mock_key {
+    uint8_t raw[8];
+    int32_t read_status;
+    uint32_t read_count;
+};
+
+static size_t find_plan_index(const char *name)
+{
+    size_t index;
+
+    for (index = 0; index < ntasi_smc_battery_plan_count(); index++) {
+        const struct ntasi_smc_battery_key *entry =
+            ntasi_smc_battery_plan_at(index);
+        if (strcmp(entry->name, name) == 0)
+            return index;
+    }
+    CHECK(false);
+    return 0;
+}
+
+static bool run_simulated_fast_probe(
+    struct ntasi_smc_battery_width_cache *cache,
+    uint32_t session_epoch,
+    struct fast_probe_mock_key *keys,
+    uint32_t expected_power_state)
+{
+    struct ntasi_smc_battery_sample sample;
+    size_t index;
+
+    ntasi_smc_battery_sample_init(&sample);
+    (void)ntasi_smc_battery_width_cache_sync_epoch(cache, session_epoch);
+
+    for (index = 0; index < ntasi_smc_battery_plan_count(); index++) {
+        const struct ntasi_smc_battery_key *entry =
+            ntasi_smc_battery_plan_at(index);
+        uint8_t cached_width = 0u;
+        enum ntasi_smc_battery_width_state width_state;
+        int32_t status;
+
+        if (!ntasi_smc_battery_key_is_power_state(entry->key))
+            continue;
+
+        (void)ntasi_smc_battery_width_cache_sync_epoch(cache, session_epoch);
+        width_state = ntasi_smc_battery_width_cache_get(cache, index,
+                                                        &cached_width);
+        if (ntasi_smc_battery_fast_probe_slot_action(
+                width_state, cached_width, entry) !=
+            NTASI_SMC_BATTERY_FAST_PROBE_READ)
+            continue;
+
+        keys[index].read_count++;
+        status = keys[index].read_status;
+        if (status < 0) {
+            if (ntasi_smc_battery_read_status_invalidates_width(status))
+                ntasi_smc_battery_width_cache_clear_slot(cache, index);
+            return true;
+        }
+        CHECK(ntasi_smc_battery_ingest(&sample, entry->key, keys[index].raw,
+                                       entry->size));
+    }
+
+    return ntasi_smc_battery_derive_power_state(&sample, NULL) !=
+           expected_power_state;
+}
+
+static void test_fast_probe_no_poll_storm_on_missing_or_unknown_keys(void)
+{
+    struct ntasi_smc_battery_width_cache cache;
+    struct fast_probe_mock_key keys[NTASI_SMC_BATTERY_WIDTH_CACHE_SLOTS];
+    size_t idx_bsfc = find_plan_index("BSFC");
+    size_t idx_chce = find_plan_index("CHCE");
+    size_t idx_chcc = find_plan_index("CHCC");
+    size_t idx_chsc = find_plan_index("CHSC");
+    size_t idx_chnc = find_plan_index("CHNC");
+    size_t idx_ch0r = find_plan_index("CH0R");
+    size_t idx_chis = find_plan_index("CHIS");
+    size_t idx_acst = find_plan_index("ACSt");
+    size_t idx_aci = find_plan_index("AC-i");
+    size_t idx_bncb = find_plan_index("BNCB");
+    size_t index;
+    uint8_t width = 0u;
+
+    /* 1. Per-slot action rules and read-failure invalidation constants. */
+    CHECK(NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_STATE ==
+          (int32_t)0xC0000184);
+    CHECK(ntasi_smc_battery_read_status_invalidates_width(
+        NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_STATE));
+    CHECK(ntasi_smc_battery_read_status_invalidates_width(
+        NTASI_SMC_BATTERY_STATUS_UNSUCCESSFUL));
+    CHECK(ntasi_smc_battery_read_status_invalidates_width(
+        NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND));
+    CHECK(ntasi_smc_battery_read_status_invalidates_width(
+        NTASI_SMC_BATTERY_STATUS_NOT_FOUND));
+    CHECK(!ntasi_smc_battery_read_status_invalidates_width(0));
+    CHECK(!ntasi_smc_battery_read_status_invalidates_width(
+        (int32_t)0xC00000B5)); /* STATUS_IO_TIMEOUT */
+    CHECK(!ntasi_smc_battery_read_status_invalidates_width(
+        (int32_t)0xC00000A3)); /* STATUS_DEVICE_NOT_READY */
+    CHECK(!ntasi_smc_battery_read_status_invalidates_width(
+        NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_REQUEST));
+
+    CHECK(ntasi_smc_battery_fast_probe_slot_action(
+              NTASI_SMC_BATTERY_WIDTH_KNOWN, 1u, NULL) ==
+          NTASI_SMC_BATTERY_FAST_PROBE_SKIP);
+    CHECK(ntasi_smc_battery_fast_probe_slot_action(
+              NTASI_SMC_BATTERY_WIDTH_KNOWN,
+              ntasi_smc_battery_plan_at(idx_bncb)->size,
+              ntasi_smc_battery_plan_at(idx_bncb)) ==
+          NTASI_SMC_BATTERY_FAST_PROBE_SKIP);
+
+    for (index = 0; index < ntasi_smc_battery_plan_count(); index++) {
+        const struct ntasi_smc_battery_key *entry =
+            ntasi_smc_battery_plan_at(index);
+        uint8_t wrong_width = (uint8_t)(entry->size + 1u);
+
+        CHECK(ntasi_smc_battery_fast_probe_slot_action(
+                  NTASI_SMC_BATTERY_WIDTH_UNKNOWN, 0u, entry) ==
+              NTASI_SMC_BATTERY_FAST_PROBE_SKIP);
+        CHECK(ntasi_smc_battery_fast_probe_slot_action(
+                  NTASI_SMC_BATTERY_WIDTH_ABSENT, 0u, entry) ==
+              NTASI_SMC_BATTERY_FAST_PROBE_SKIP);
+        CHECK(ntasi_smc_battery_fast_probe_slot_action(
+                  NTASI_SMC_BATTERY_WIDTH_KNOWN, wrong_width, entry) ==
+              NTASI_SMC_BATTERY_FAST_PROBE_SKIP);
+
+        if (ntasi_smc_battery_key_is_power_state(entry->key)) {
+            CHECK(ntasi_smc_battery_fast_probe_slot_action(
+                      NTASI_SMC_BATTERY_WIDTH_KNOWN, entry->size, entry) ==
+                  NTASI_SMC_BATTERY_FAST_PROBE_READ);
+        } else {
+            CHECK(ntasi_smc_battery_fast_probe_slot_action(
+                      NTASI_SMC_BATTERY_WIDTH_KNOWN, entry->size, entry) ==
+                  NTASI_SMC_BATTERY_FAST_PROBE_SKIP);
+        }
+    }
+
+    /* 2. Regression: uncached (UNKNOWN), absent (ABSENT), and width-mismatched
+     * optional power-state keys MUST NOT trigger a 2 Hz full-poll storm while
+     * the known keys still report charger transitions immediately. */
+    ntasi_smc_battery_width_cache_init(&cache);
+    CHECK(ntasi_smc_battery_width_cache_sync_epoch(&cache, 1u));
+    memset(keys, 0, sizeof(keys));
+
+    /* Known charging keys: BSFC, CHCE, CHCC, CHSC, CHIS, ACSt.
+     * Uncached/missing/mismatched: AC-i (UNKNOWN), CHNC (ABSENT),
+     * CH0R (KNOWN with wrong width 8 != 4). */
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_bsfc, ntasi_smc_battery_plan_at(idx_bsfc)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chce, ntasi_smc_battery_plan_at(idx_chce)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chcc, ntasi_smc_battery_plan_at(idx_chcc)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chsc, ntasi_smc_battery_plan_at(idx_chsc)->size);
+    ntasi_smc_battery_width_cache_set_absent(&cache, idx_chnc, false);
+    ntasi_smc_battery_width_cache_set_known(&cache, idx_ch0r, 8u);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chis, ntasi_smc_battery_plan_at(idx_chis)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_acst, ntasi_smc_battery_plan_at(idx_acst)->size);
+    /* idx_aci intentionally left NTASI_SMC_BATTERY_WIDTH_UNKNOWN. */
+
+    keys[idx_chce].raw[0] = 1u;
+    keys[idx_chcc].raw[0] = 1u;
+    keys[idx_chsc].raw[0] = 1u;
+    keys[idx_chis].raw[0] = 1u;
+    keys[idx_acst].raw[0] = (uint8_t)NTASI_SMC_ACST_CAN_BOOT_IBOOT;
+
+    {
+        uint32_t expected =
+            NTASI_BATTERY_POWER_ON_LINE | NTASI_BATTERY_CHARGING;
+        unsigned tick;
+
+        for (tick = 0u; tick < 10u; tick++) {
+            CHECK(!run_simulated_fast_probe(&cache, 1u, keys, expected));
+        }
+        /* Skipped slots were never read; known slots were read once per tick. */
+        CHECK(keys[idx_aci].read_count == 0u);
+        CHECK(keys[idx_chnc].read_count == 0u);
+        CHECK(keys[idx_ch0r].read_count == 0u);
+        CHECK(keys[idx_bncb].read_count == 0u);
+        CHECK(keys[idx_chce].read_count == 10u);
+        CHECK(keys[idx_chis].read_count == 10u);
+
+        /* Real charger unplug on known keys IS detected on the very next tick. */
+        keys[idx_chce].raw[0] = 0u;
+        keys[idx_chis].raw[0] = 0u;
+        keys[idx_chsc].raw[0] = 0u;
+        CHECK(run_simulated_fast_probe(&cache, 1u, keys, expected));
+    }
+
+    /* 3. All 9 power-state keys missing or unknown -> 0 reads, no 2 Hz storm. */
+    ntasi_smc_battery_width_cache_init(&cache);
+    CHECK(ntasi_smc_battery_width_cache_sync_epoch(&cache, 1u));
+    memset(keys, 0, sizeof(keys));
+    ntasi_smc_battery_width_cache_set_absent(&cache, idx_chnc, false);
+    ntasi_smc_battery_width_cache_set_absent(&cache, idx_ch0r, false);
+    ntasi_smc_battery_width_cache_set_absent(&cache, idx_aci, false);
+    /* Remaining 6 power-state keys stay UNKNOWN. */
+    for (unsigned tick = 0u; tick < 10u; tick++) {
+        CHECK(!run_simulated_fast_probe(&cache, 1u, keys, 0u));
+    }
+    for (index = 0; index < ntasi_smc_battery_plan_count(); index++) {
+        CHECK(keys[index].read_count == 0u);
+    }
+
+    /* 4. CHIS absent + CHCE fallback: steady state silent, unplug detected. */
+    ntasi_smc_battery_width_cache_init(&cache);
+    CHECK(ntasi_smc_battery_width_cache_sync_epoch(&cache, 1u));
+    memset(keys, 0, sizeof(keys));
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_bsfc, ntasi_smc_battery_plan_at(idx_bsfc)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chce, ntasi_smc_battery_plan_at(idx_chce)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chcc, ntasi_smc_battery_plan_at(idx_chcc)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chsc, ntasi_smc_battery_plan_at(idx_chsc)->size);
+    ntasi_smc_battery_width_cache_set_absent(&cache, idx_chis, false);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_acst, ntasi_smc_battery_plan_at(idx_acst)->size);
+    keys[idx_chce].raw[0] = 1u;
+    keys[idx_chcc].raw[0] = 1u;
+    keys[idx_chsc].raw[0] = 1u;
+    keys[idx_acst].raw[0] = (uint8_t)NTASI_SMC_ACST_CAN_BOOT_IBOOT;
+    CHECK(!run_simulated_fast_probe(
+        &cache, 1u, keys,
+        NTASI_BATTERY_POWER_ON_LINE | NTASI_BATTERY_CHARGING));
+    CHECK(keys[idx_chis].read_count == 0u);
+    keys[idx_chce].raw[0] = 0u;
+    CHECK(run_simulated_fast_probe(
+        &cache, 1u, keys,
+        NTASI_BATTERY_POWER_ON_LINE | NTASI_BATTERY_CHARGING));
+
+    /* 5. Read failure handling:
+     *    - STATUS_INVALID_DEVICE_STATE / key-not-found clears slot and triggers
+     *      one full poll; subsequent fast probes skip the cleared slot instead
+     *      of storming at 2 Hz.
+     *    - Transient timeout triggers full poll WITHOUT clearing cached width. */
+    ntasi_smc_battery_width_cache_init(&cache);
+    CHECK(ntasi_smc_battery_width_cache_sync_epoch(&cache, 1u));
+    memset(keys, 0, sizeof(keys));
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_bsfc, ntasi_smc_battery_plan_at(idx_bsfc)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chce, ntasi_smc_battery_plan_at(idx_chce)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chcc, ntasi_smc_battery_plan_at(idx_chcc)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chsc, ntasi_smc_battery_plan_at(idx_chsc)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_chis, ntasi_smc_battery_plan_at(idx_chis)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_acst, ntasi_smc_battery_plan_at(idx_acst)->size);
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_aci, ntasi_smc_battery_plan_at(idx_aci)->size);
+    keys[idx_chce].raw[0] = 1u;
+    keys[idx_chcc].raw[0] = 1u;
+    keys[idx_chsc].raw[0] = 1u;
+    keys[idx_chis].raw[0] = 1u;
+    keys[idx_acst].raw[0] = (uint8_t)NTASI_SMC_ACST_CAN_BOOT_IBOOT;
+    keys[idx_aci].raw[0] = 0xE8u;
+    keys[idx_aci].raw[1] = 0x03u;
+
+    /* Key disappears on live read -> clears slot, returns true once. */
+    keys[idx_aci].read_status = NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND;
+    CHECK(run_simulated_fast_probe(
+        &cache, 1u, keys,
+        NTASI_BATTERY_POWER_ON_LINE | NTASI_BATTERY_CHARGING));
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, idx_aci, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+    /* Even if full poll leaves AC-i UNKNOWN, subsequent fast probes stay calm. */
+    CHECK(!run_simulated_fast_probe(
+        &cache, 1u, keys,
+        NTASI_BATTERY_POWER_ON_LINE | NTASI_BATTERY_CHARGING));
+
+    /* Same for STATUS_INVALID_DEVICE_STATE on cached read. */
+    ntasi_smc_battery_width_cache_set_known(
+        &cache, idx_aci, ntasi_smc_battery_plan_at(idx_aci)->size);
+    keys[idx_aci].read_status = NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_STATE;
+    CHECK(run_simulated_fast_probe(
+        &cache, 1u, keys,
+        NTASI_BATTERY_POWER_ON_LINE | NTASI_BATTERY_CHARGING));
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, idx_aci, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
+
+    /* Transient timeout triggers full poll but preserves cached width. */
+    keys[idx_chis].read_status = (int32_t)0xC00000B5; /* STATUS_IO_TIMEOUT */
+    CHECK(run_simulated_fast_probe(
+        &cache, 1u, keys,
+        NTASI_BATTERY_POWER_ON_LINE | NTASI_BATTERY_CHARGING));
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, idx_chis, &width) ==
+              NTASI_SMC_BATTERY_WIDTH_KNOWN &&
+          width == ntasi_smc_battery_plan_at(idx_chis)->size);
+
+    /* 6. Session epoch bump wipes WidthCache; non-zero expected PowerState
+     *    triggers an immediate full poll to re-discover widths. */
+    keys[idx_chis].read_status = 0;
+    CHECK(run_simulated_fast_probe(&cache, 2u, keys,
+                                   NTASI_BATTERY_DISCHARGING));
+    CHECK(ntasi_smc_battery_width_cache_get(&cache, idx_chis, &width) ==
+          NTASI_SMC_BATTERY_WIDTH_UNKNOWN);
 }
 
 int main(void)
@@ -753,6 +1068,7 @@ int main(void)
     test_link_verdicts();
     test_width_cache_per_session_epoch();
     test_fast_probe_keys_match_full_power_state();
+    test_fast_probe_no_poll_storm_on_missing_or_unknown_keys();
 
     if (failures != 0) {
         printf("AppleSmcBatteryPlan: %d check(s) failed\n", failures);

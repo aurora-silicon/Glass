@@ -5,6 +5,8 @@
 C_ASSERT(NTASI_SMC_BATTERY_STATUS_UNSUCCESSFUL == (int32_t)STATUS_UNSUCCESSFUL);
 C_ASSERT(NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND ==
          (int32_t)STATUS_OBJECT_NAME_NOT_FOUND);
+C_ASSERT(NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_STATE ==
+         (int32_t)STATUS_INVALID_DEVICE_STATE);
 C_ASSERT(NTASI_SMC_BATTERY_STATUS_NOT_FOUND == (int32_t)STATUS_NOT_FOUND);
 
 /*
@@ -1024,9 +1026,8 @@ AppleSmcBatteryPollOnce(
                     accepted = ntasi_smc_battery_ingest(&sample, entry->key,
                                                         raw, entry->size);
                 } else if (fromCache &&
-                           (status == STATUS_INVALID_DEVICE_STATE ||
-                            ntasi_smc_battery_status_is_key_not_found(
-                                (int32_t)status))) {
+                           ntasi_smc_battery_read_status_invalidates_width(
+                               (int32_t)status)) {
                     /* Cached width stopped matching live READ_KEY: re-verify
                      * via GET_KEY_INFO on the next poll pass. */
                     ntasi_smc_battery_width_cache_clear_slot(
@@ -1157,20 +1158,21 @@ AppleSmcBatteryFastProbePowerStateChanged(
             &Context->WidthCache, Context->Link.SessionEpoch);
         widthState = ntasi_smc_battery_width_cache_get(
             &Context->WidthCache, index, &cachedWidth);
-        if (widthState == NTASI_SMC_BATTERY_WIDTH_ABSENT)
-            continue;
-        if (widthState == NTASI_SMC_BATTERY_WIDTH_UNKNOWN)
-            return TRUE;
-        if (cachedWidth != entry->size)
+        if (ntasi_smc_battery_fast_probe_slot_action(
+                widthState, cachedWidth, entry) !=
+            NTASI_SMC_BATTERY_FAST_PROBE_READ)
             continue;
 
         status = AppleSmcBatteryLinkReadKey(
             &Context->Link, (const UCHAR *)entry->name, entry->size, raw);
         if (AppleSmcBatteryStopping(Context))
             return FALSE;
+        if (ntasi_smc_battery_width_cache_sync_epoch(
+                &Context->WidthCache, Context->Link.SessionEpoch))
+            return TRUE;
         if (!NT_SUCCESS(status)) {
-            if (status == STATUS_INVALID_DEVICE_STATE ||
-                ntasi_smc_battery_status_is_key_not_found((int32_t)status)) {
+            if (ntasi_smc_battery_read_status_invalidates_width(
+                    (int32_t)status)) {
                 ntasi_smc_battery_width_cache_clear_slot(
                     &Context->WidthCache, index);
             }
@@ -1310,6 +1312,10 @@ AppleSmcBatteryPollThread(
                 if (AppleSmcBatteryFastProbePowerStateChanged(
                         context, snapshot.power_state)) {
                     break; /* PowerState changed; poll full catalogue now */
+                }
+                if (AppleSmcBatteryStopping(context)) {
+                    stopRequested = TRUE;
+                    break;
                 }
             }
             if (stopRequested)
