@@ -38,6 +38,7 @@
  * dxgkrnl may call ResetFromTimeout synchronously from DxgkCbNotifyInterrupt.
  */
 #include "AppleAgxWddm.h"
+#include "../../../common/pnp/AppleDeviceHandle.h"
 #include "../../../common/smc/AppleSmcClient.h"
 #include "agxw_agx3_boot.h"
 #include "agxw_agx3_job.h"
@@ -610,11 +611,9 @@ typedef struct _AGXW_G17R_STATE {
     ULONGLONG ColdRestartEnd;
     volatile LONG ColdNotes;
     volatile LONG PmpDesiredBusy;
-    volatile LONG PmpLastBusySent;
+    volatile LONG PmpLastBusySent; /* -1: a new handle, ApplePmp has not heard it yet */
     volatile LONG64 PmpLastRetryTime;
-    HANDLE PmpHandle;
-    PFILE_OBJECT PmpFileObj;
-    PDEVICE_OBJECT PmpDevObj;
+    APPLE_DEVICE_HANDLE Pmp; /* lets go when Windows updates ApplePmp */
     volatile LONG GpuTempDeciC;  /* tenths of a degree C from SMC GPU/die keys */
     volatile LONG DieTempDeciC;  /* tenths of a degree C from SMC die hotspot */
     volatile LONG SmcFanRpm;     /* max actual RPM across F0Ac/F1Ac */
@@ -2250,23 +2249,6 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
     }
 }
 
-static VOID AgxwG17rClosePmpHandle(AGXW_G17R_STATE *St)
-{
-    if (St == NULL)
-        return;
-    if (St->PmpFileObj != NULL)
-    {
-        ObDereferenceObject(St->PmpFileObj);
-        St->PmpFileObj = NULL;
-    }
-    St->PmpDevObj = NULL;
-    if (St->PmpHandle != NULL)
-    {
-        (VOID)ZwClose(St->PmpHandle);
-        St->PmpHandle = NULL;
-    }
-}
-
 static NTSTATUS AgxwG17rSendPmpIoctl(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevObj,
                                      ULONG Code, PVOID InBuf, ULONG InLen,
                                      PVOID OutBuf, ULONG OutLen)
@@ -2295,56 +2277,11 @@ static NTSTATUS AgxwG17rSendPmpIoctl(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevObj
     return status;
 }
 
-static BOOLEAN AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
+/* Inside AppleDeviceHandleAcquire. FALSE: ApplePmp did not take it. */
+static BOOLEAN AgxwG17rPmpSyncHeld(AGXW_G17R_STATE *St, BOOLEAN Teardown)
 {
-    if (St == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return FALSE;
-
-    if (!Teardown && St->PmpDevObj == NULL)
-    {
-        ULONGLONG now = KeQueryInterruptTime();
-        ULONGLONG last = (ULONGLONG)InterlockedCompareExchange64(&St->PmpLastRetryTime, 0, 0);
-        if (last == 0u || now < last || (now - last) >= 20000000ULL)
-        {
-            PWSTR links = NULL;
-            (VOID)InterlockedExchange64(&St->PmpLastRetryTime, (LONG64)now);
-            if (NT_SUCCESS(IoGetDeviceInterfaces(&AgxwG17rPmpGuid, NULL, 0u, &links)) &&
-                links != NULL && links[0] != L'\0')
-            {
-                UNICODE_STRING sym;
-                OBJECT_ATTRIBUTES oa;
-                IO_STATUS_BLOCK iosb;
-                HANDLE h = NULL;
-                PFILE_OBJECT fo = NULL;
-
-                RtlInitUnicodeString(&sym, links);
-                InitializeObjectAttributes(&oa, &sym, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                                           NULL, NULL);
-                if (NT_SUCCESS(ZwCreateFile(&h, GENERIC_READ | GENERIC_WRITE, &oa, &iosb, NULL,
-                                            FILE_ATTRIBUTE_NORMAL,
-                                            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
-                                            FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0u)))
-                {
-                    if (NT_SUCCESS(ObReferenceObjectByHandle(h, 0, *IoFileObjectType, KernelMode,
-                                                             (PVOID *)&fo, NULL)))
-                    {
-                        St->PmpHandle = h;
-                        St->PmpFileObj = fo;
-                        St->PmpDevObj = IoGetRelatedDeviceObject(fo);
-                    }
-                    else
-                    {
-                        (VOID)ZwClose(h);
-                    }
-                }
-            }
-            if (links != NULL)
-                ExFreePool(links);
-        }
-    }
-
-    if (St->PmpFileObj == NULL || St->PmpDevObj == NULL)
-        return FALSE;
+    PFILE_OBJECT fileObj = St->Pmp.FileObject;
+    PDEVICE_OBJECT devObj = St->Pmp.DeviceObject;
 
     if (Teardown)
     {
@@ -2352,17 +2289,15 @@ static BOOLEAN AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
         AGXW_PMP_AGX_IN agxIn = { 0u, 0u };
         AGXW_PMP_AGX_OUT agxOut;
 
-        (VOID)AgxwG17rSendPmpIoctl(St->PmpFileObj, St->PmpDevObj, AGXW_PMP_IOCTL_SET_GPU_BUSY,
+        (VOID)AgxwG17rSendPmpIoctl(fileObj, devObj, AGXW_PMP_IOCTL_SET_GPU_BUSY,
                                    &busyIn, sizeof(busyIn), NULL, 0u);
         if (InterlockedCompareExchange(&St->PmpAgxHandshook, 0, 0) != 0)
         {
             RtlZeroMemory(&agxOut, sizeof(agxOut));
-            (VOID)AgxwG17rSendPmpIoctl(St->PmpFileObj, St->PmpDevObj, AGXW_PMP_IOCTL_AGX_HANDSHAKE,
+            (VOID)AgxwG17rSendPmpIoctl(fileObj, devObj, AGXW_PMP_IOCTL_AGX_HANDSHAKE,
                                        &agxIn, sizeof(agxIn), &agxOut, sizeof(agxOut));
             (VOID)InterlockedExchange(&St->PmpAgxHandshook, 0);
         }
-        (VOID)InterlockedExchange(&St->PmpLastBusySent, 0);
-        AgxwG17rClosePmpHandle(St);
         return FALSE;
     }
 
@@ -2373,13 +2308,12 @@ static BOOLEAN AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
         NTSTATUS st;
 
         RtlZeroMemory(&agxOut, sizeof(agxOut));
-        st = AgxwG17rSendPmpIoctl(St->PmpFileObj, St->PmpDevObj, AGXW_PMP_IOCTL_AGX_HANDSHAKE,
+        st = AgxwG17rSendPmpIoctl(fileObj, devObj, AGXW_PMP_IOCTL_AGX_HANDSHAKE,
                                   &agxIn, sizeof(agxIn), &agxOut, sizeof(agxOut));
         if (!NT_SUCCESS(st))
         {
             AgxwG17rColdNote(St, AGXW_G17R_COLD_PMP, AGXW_G17_DDI_SERVICE,
                              AGXW_G17_REASON_COLD_PMP, st, 0u);
-            AgxwG17rClosePmpHandle(St);
             return FALSE;
         }
         if (agxOut.Result == 0)
@@ -2394,19 +2328,51 @@ static BOOLEAN AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
         if (desired != sent)
         {
             AGXW_PMP_BUSY_IN busyIn = { desired != 0 ? 1u : 0u, 0u };
-            NTSTATUS st = AgxwG17rSendPmpIoctl(St->PmpFileObj, St->PmpDevObj,
+            NTSTATUS st = AgxwG17rSendPmpIoctl(fileObj, devObj,
                                               AGXW_PMP_IOCTL_SET_GPU_BUSY,
                                               &busyIn, sizeof(busyIn), NULL, 0u);
             if (NT_SUCCESS(st))
                 (VOID)InterlockedExchange(&St->PmpLastBusySent, desired);
             else
-            {
-                AgxwG17rClosePmpHandle(St);
                 return FALSE;
-            }
         }
     }
     return TRUE;
+}
+
+static BOOLEAN AgxwG17rPmpSyncPassive(AGXW_G17R_STATE *St, BOOLEAN Teardown)
+{
+    BOOLEAN synced = FALSE;
+
+    if (St == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+
+    if (!Teardown && !AppleDeviceHandleIsOpen(&St->Pmp))
+    {
+        ULONGLONG now = KeQueryInterruptTime();
+        ULONGLONG last = (ULONGLONG)InterlockedCompareExchange64(&St->PmpLastRetryTime, 0, 0);
+        if (last == 0u || now < last || (now - last) >= 20000000ULL)
+        {
+            (VOID)InterlockedExchange64(&St->PmpLastRetryTime, (LONG64)now);
+            if (NT_SUCCESS(AppleDeviceHandleOpen(&St->Pmp, AgxwDriverObject, &AgxwG17rPmpGuid,
+                                                 GENERIC_READ | GENERIC_WRITE)))
+                (VOID)InterlockedExchange(&St->PmpLastBusySent, -1);
+        }
+    }
+
+    if (AppleDeviceHandleAcquire(&St->Pmp))
+    {
+        synced = AgxwG17rPmpSyncHeld(St, Teardown);
+        AppleDeviceHandleRelease(&St->Pmp);
+    }
+    if (Teardown)
+    {
+        (VOID)InterlockedExchange(&St->PmpLastBusySent, 0);
+        AppleDeviceHandleClose(&St->Pmp);
+    }
+    else if (!synced)
+        AppleDeviceHandleDrop(&St->Pmp);
+    return synced;
 }
 
 static VOID AgxwG17rQueuePmpWorker(AGXW_G17R_STATE *St);
@@ -2472,7 +2438,9 @@ static VOID AgxwG17rSmcPollWorker(PDEVICE_OBJECT IoObject, PVOID Context)
     if (InterlockedCompareExchange(&st->SmcPollStopping, 0, 0) == 0)
     {
         AgxwG17rPollSmcThermal(st);
-        if (InterlockedCompareExchange(&st->PmpAgxHandshook, 0, 0) == 0)
+        /* A new ApplePmp has to hear about a GPU that stayed busy throughout its update. */
+        if (InterlockedCompareExchange(&st->PmpAgxHandshook, 0, 0) == 0 ||
+            !AppleDeviceHandleIsOpen(&st->Pmp))
             AgxwG17rQueuePmpWorker(st);
     }
     if (InterlockedCompareExchange(&st->SmcPollStopping, 0, 0) != 0)
@@ -2526,16 +2494,32 @@ static VOID AgxwG17rThermalCoolTimerCb(
         (VOID)KeSetEvent(&st->ThermalCoolEvent, IO_NO_INCREMENT, FALSE);
 }
 
+static BOOLEAN AgxwG17rDrained(volatile LONG *Pending, ULONGLONG Deadline)
+{
+    while (InterlockedCompareExchange(Pending, 0, 0) != 0)
+    {
+        LARGE_INTEGER step;
+        if (KeQueryInterruptTime() >= Deadline)
+            return FALSE;
+        step.QuadPart = -10000ll; /* 1 ms */
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &step);
+    }
+    return TRUE;
+}
+
 /* PASSIVE_LEVEL, idempotent teardown: stop queueing SMC thermal polls, drain
- * any in-flight DelayedWorkQueue worker, and close the cached SMC handle. */
+ * any in-flight DelayedWorkQueue worker, and close the cached handles. FALSE:
+ * a worker still runs, or a handle's notification is still registered, so the
+ * driver's code must stay. */
 _Use_decl_annotations_
-VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
+BOOLEAN AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
     ULONGLONG deadline;
+    BOOLEAN pmpDone, smcDone;
 
     if (st == NULL)
-        return;
+        return TRUE;
     (VOID)InterlockedExchange(&st->UmaPrewarmStop, 1);
     (VOID)KeSetEvent(&st->UmaPrewarmEvent, IO_NO_INCREMENT, FALSE);
     (VOID)InterlockedExchange(&st->SmcPollStopping, 1);
@@ -2555,7 +2539,7 @@ VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
         (VOID)KeSetEvent(&st->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
     }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return;
+        return FALSE;
     {
         PKTHREAD umaThread = (PKTHREAD)InterlockedExchangePointer(
             (PVOID volatile *)&st->UmaPrewarmThread, NULL);
@@ -2584,17 +2568,13 @@ VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
     ExReleasePushLockExclusive(&st->ReadPhysCacheLock);
     KeLeaveCriticalRegion();
     deadline = KeQueryInterruptTime() + 5000ULL * 10000ULL;
-    while (InterlockedCompareExchange(&st->SmcPollPending, 0, 0) != 0 ||
-           InterlockedCompareExchange(&st->PmpWorkPending, 0, 0) != 0)
-    {
-        LARGE_INTEGER step;
-        if (KeQueryInterruptTime() >= deadline)
-            return;
-        step.QuadPart = -10000ll; /* 1 ms */
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &step);
-    }
-    (VOID)AgxwG17rPmpSyncPassive(st, TRUE);
-    AgxwG17rCloseSmcHandle(st);
+    pmpDone = AgxwG17rDrained(&st->PmpWorkPending, deadline);
+    if (pmpDone)
+        (VOID)AgxwG17rPmpSyncPassive(st, TRUE);
+    smcDone = AgxwG17rDrained(&st->SmcPollPending, deadline);
+    if (smcDone)
+        AgxwG17rCloseSmcHandle(st);
+    return pmpDone && smcDone;
 }
 
 static ULONG AgxwG17rHdMs(LONG64 Time)
@@ -4674,6 +4654,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     KeInitializeEvent(&st->UmaPrewarmEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&st->UmaPrewarmExitedEvent, NotificationEvent, FALSE);
     ExInitializePushLock(&st->ReadPhysCacheLock);
+    AppleDeviceHandleInit(&st->Pmp);
     st->ThermalCoolTimer = ExAllocateTimer(
         AgxwG17rThermalCoolTimerCb, st, EX_TIMER_HIGH_RESOLUTION);
     KeMemoryBarrier();
@@ -9221,7 +9202,7 @@ completed:
         AgxwG17rColdNote(St, AGXW_G17R_COLD_FIRST_JOB, AGXW_G17_DDI_JOB_SUBMIT,
                          AGXW_G17_REASON_COLD_FIRST_JOB, STATUS_SUCCESS,
                          (InterlockedCompareExchange(&St->PmpAgxHandshook, 0, 0) != 0 ? 1u : 0u) |
-                             (InterlockedCompareExchange(&St->PmpLastBusySent, 0, 0) != 0 ? 2u : 0u) |
+                             (InterlockedCompareExchange(&St->PmpLastBusySent, 0, 0) > 0 ? 2u : 0u) |
                              (compute ? 0u : 4u));
         if (Vm->Submits++ == 0u)
         {

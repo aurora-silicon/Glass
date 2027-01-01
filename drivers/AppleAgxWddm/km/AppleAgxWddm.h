@@ -4335,7 +4335,7 @@ typedef struct _AGXW_ADAPTER {
      * 0x5be30; all earlier crash-decoder offsets unchanged). */
     ULONG J813InterruptCount;
     volatile LONG G17IrqArmed;          /* 0=off/unmapped, 1=active, 2=silence-discard, 3=held for a SoC sleep */
-    volatile LONG G17IrqInBoot;         /* 1 during AgxwG17BootSession, 0 in runtime */
+    volatile LONG G17IrqInBoot;         /* 1 handshake, 2 waiting for consumer, 0 runtime */
     volatile LONG G17IrqOverflow;
     volatile LONG G17IrqMessages[2];    /* [0]=GFX (AIC 1126), [1]=GFX1 (AIC 1130) */
     volatile LONG G17IrqWakeDpc;
@@ -4486,9 +4486,10 @@ typedef struct _AGXW_ADAPTER {
     /* Current PKTHREAD running AgxwCompletionHardwarePollExecutePass (NULL
      * when idle); lets waits detect self-execution on the completion worker. */
     volatile PVOID HardwareCompletionPollOwnerThread;
-    /* Interrupt-time timestamp (100 ns units) of the newest BuildPagingBuffer
-     * operation so CompletionThread does not fire DMA_COMPLETED ahead of
-     * dxgmms2's trailing CPU-only ops or monitored-fence attachment. */
+    /* High-resolution QPC-derived timestamp (100 ns units) of the newest
+     * BuildPagingBuffer / paging-submit activity so CompletionThread does not
+     * fire DMA_COMPLETED ahead of dxgmms2's trailing CPU-only ops or
+     * monitored-fence attachment. */
     volatile LONG64 PagingLastActivityTick;
     /* Overflow entries beyond the frozen 64-slot PagingCtxReg[] so high
      * device-count sessions never drop companion contexts to UNKNOWN. */
@@ -4584,6 +4585,15 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DestroyAllocationErrorCount;
     volatile LONG DestroyAllocationLastErrorStatus;
     volatile LONG DestroyAllocationLastErrorArgs;
+    /* Set once, by the last step of a Remove that keeps this context: dxgkrnl's
+     * device handle is gone, no call may use it again. */
+    volatile LONG DxgkBoundaryClosed;
+    /* High-resolution QPC-derived 100 ns timestamp when the current unheld
+     * head paging completion first became eligible for quiet-window deferral,
+     * bounding deferral under sustained cross-process paging (0 when empty,
+     * non-paging at head, or held behind an older G17 render; appended
+     * strictly at tail). */
+    volatile LONG64 PagingHeadSinceTick;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* AgxwLoadTunables runs with a provisional G14 identity. Resolve auto
@@ -5077,6 +5087,9 @@ _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, ShadowCopyWbPages) & 7u) == 0u,
                "AGXW_ADAPTER shadow copy breakdown 64-bit interlocked alignment");
 _Static_assert((FIELD_OFFSET(AGXW_ADAPTER, DeviceCreateLastFailTime) & 7u) == 0u,
                "AGXW_ADAPTER G15H 64-bit interlocked alignment");
+_Static_assert((FIELD_OFFSET(AGXW_ADAPTER, PagingLastActivityTick) & 7u) == 0u &&
+                   (FIELD_OFFSET(AGXW_ADAPTER, PagingHeadSinceTick) & 7u) == 0u,
+               "AGXW_ADAPTER paging quiet-window 64-bit interlocked alignment");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bc18u &&
                    (FIELD_OFFSET(AGXW_ADAPTER, RefusedFences) & 7u) == 0u,
@@ -5704,7 +5717,7 @@ LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcFanRpm(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcMaxFanRpm(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderSmcPowerDeciW(PAGXW_ADAPTER Adapter);
-VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter);
 /* RemoveDevice, PASSIVE, no lock: stop for good and wait for the work item
  * to stop touching the adapter. FALSE if it did not within the bound. */
 BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);
@@ -7725,6 +7738,7 @@ NTSTATUS AgxwSynchronizeDxgkInterrupt(
     _In_opt_ PVOID Context,
     _In_ ULONG MessageNumber,
     _Out_ PBOOLEAN ReturnValue);
+VOID AgxwCloseDxgkBoundary(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionQueueDpc(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionQueueServiceDpc(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionRetryDpc(_Inout_ PAGXW_ADAPTER Adapter);

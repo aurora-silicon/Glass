@@ -72,6 +72,7 @@ includes=(
 flags=(
     --target=aarch64-pc-windows-msvc
     /nologo /c /W4 /WX /kernel /GS- /guard:cf /Zl
+    /clang:-mstrict-align # byte reads of device memory stay byte reads
     /clang:-Wno-unknown-pragmas
     /clang:-Wno-ignored-attributes
     /clang:-Wno-nonportable-include-path

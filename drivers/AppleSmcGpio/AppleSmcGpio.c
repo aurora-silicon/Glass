@@ -732,6 +732,13 @@ AppleSmcGpioEvtDeviceAdd(
                     (ULONG)status);
     }
 
+    /* Optional service. Registration failure must not take down the SMC. */
+    status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
+        DeviceInit, AppleSmcGpioEvtInternalControl, IRP_MJ_INTERNAL_DEVICE_CONTROL,
+        NULL, 0);
+    if (!NT_SUCCESS(status))
+        SMCGPIO_LOG(DPFLTR_WARNING_LEVEL, "N1 reset unavailable (%08lX)\n", (ULONG)status);
+
     status = WdfDeviceCreate(&DeviceInit, &fdoAttributes, &device);
     if (!NT_SUCCESS(status))
         return status;
@@ -895,15 +902,67 @@ AppleSmcGpioReadBoardDsd(
                 (ULONG)Context->KeyFormatStatus);
 }
 
+/* The same function and provider admitted by Aura for T8142 N1.
+ * Validate the fixed wiring, never accept a key from a client. */
+#define N1_RESET_KEY 0x67503133u /* gP13 */
+#define N1_RESET_OUTPUT 0x00800000u
+typedef struct {
+    uint32_t Pmu, Provider;
+    unsigned PmuCount, ResetCount;
+} N1_RESET_WIRING;
+
+static int
+AppleSmcGpioN1Property(const char *const *Path, const uint32_t *Len, uint32_t Depth,
+                      const char *Name, const uint8_t *Value, uint32_t Size,
+                      uint32_t RawSize, void *Arg)
+{
+    N1_RESET_WIRING *w = Arg;
+    (void)RawSize;
+    if (Depth < 3 || !AppleAdtStrEq(Path[1], Len[1], "arm-io"))
+        return 1;
+    if (Depth == 3 && AppleAdtStrEq(Path[2], Len[2], "apcie") &&
+        AppleAdtStrEq(Path[3], Len[3], "pci-bridge0") &&
+        AppleAdtStrEq(Name, 32, "function-reset")) {
+        w->ResetCount++;
+        if (Size == 16 && AppleAdtRd32(Value + 4) == 0x704b5734u &&
+            AppleAdtRd32(Value + 8) == N1_RESET_KEY &&
+            AppleAdtRd32(Value + 12) == N1_RESET_OUTPUT)
+            w->Provider = AppleAdtRd32(Value);
+    }
+    if (Depth == 4 && AppleAdtStrEq(Path[2], Len[2], "smc") &&
+        AppleAdtStrEq(Path[3], Len[3], "iop-smc-nub") &&
+        AppleAdtStrEq(Path[4], Len[4], "smc-pmu") &&
+        AppleAdtStrEq(Name, 32, "AAPL,phandle")) {
+        w->PmuCount++;
+        if (Size == 4)
+            w->Pmu = AppleAdtRd32(Value);
+    }
+    return 1;
+}
+
+static BOOLEAN
+AppleSmcGpioHasN1Reset(const APPLE_ADT_WIN_MAP *Map)
+{
+    N1_RESET_WIRING w = {0};
+    uint32_t board;
+    return Map->ChipId == 0x8142u &&
+        AppleAdtDetectBoardId(Map->Bytes, Map->Size, &board) &&
+        (board == 0x24u || board == 0x26u) &&
+        AppleAdtWalkProps(Map->Bytes, Map->Size, AppleSmcGpioN1Property, &w) &&
+        w.PmuCount == 1 && w.ResetCount == 1 && w.Pmu && w.Pmu == w.Provider;
+}
+
 static VOID
-AppleSmcGpioReadLiveAdtDp2Hdmi(PAPPLE_SMCGPIO_CONTEXT Context)
+AppleSmcGpioReadLiveAdtFunctions(PAPPLE_SMCGPIO_CONTEXT Context)
 {
     APPLE_ADT_WIN_MAP full;
     APPLE_ADT_DP2HDMI_INFO *info;
 
+    Context->N1ResetValid = FALSE;
     Context->Dp2HdmiValid = FALSE;
     if (!AppleAdtWinMapLive(&full))
         return;
+    Context->N1ResetValid = AppleSmcGpioHasN1Reset(&full);
 
     info = (APPLE_ADT_DP2HDMI_INFO *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(*info), APPLE_SMCGPIO_POOL_TAG);
@@ -965,7 +1024,7 @@ AppleSmcGpioPrepareController(
                 context->Hw.Sram.Physical);
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_RESOURCES_MAPPED);
     AppleSmcGpioReadBoardDsd(context);
-    AppleSmcGpioReadLiveAdtDp2Hdmi(context);
+    AppleSmcGpioReadLiveAdtFunctions(context);
     AppleSmcGpioPublishTelemetry(context, TRUE);
     /*
      * Publish the context to the preprocess path LAST: from this point the
@@ -2965,6 +3024,52 @@ AppleSmcGpioForwardPreprocessed(
 {
     IoSkipCurrentIrpStackLocation(Irp);
     return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+}
+
+/* Serialize both edges with the SMC owner's session and sleep vote.
+ * Windows schedules the wait with interrupts enabled. The bus owns
+ * PERST and the post-release settling interval. */
+NTSTATUS
+AppleSmcGpioEvtInternalControl(WDFDEVICE Device, PIRP Irp)
+{
+    PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(Irp);
+    PAPPLE_SMCGPIO_CONTEXT ctx;
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    LARGE_INTEGER hold;
+
+    if (s->Parameters.DeviceIoControl.IoControlCode != IOCTL_INTERNAL_APPLE_SMC_N1_RESET)
+        return AppleSmcGpioForwardPreprocessed(Device, Irp);
+    if (Irp->RequestorMode != KernelMode || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !s->FileObject || s->FileObject->FileName.Length ||
+        s->Parameters.DeviceIoControl.InputBufferLength ||
+        s->Parameters.DeviceIoControl.OutputBufferLength)
+        goto complete;
+
+    AppleSmcGpioLock();
+    ctx = AppleSmcGpioDiagContext;
+    if (ctx && ctx->ControllerStopped) {
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        status = STATUS_DEVICE_NOT_READY;
+        goto complete;
+    }
+    if (!ctx || ctx->Device != Device || !AppleSmcHwIsUp(&ctx->Hw)) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else if (!ctx->N1ResetValid) {
+        status = STATUS_NOT_SUPPORTED;
+    } else {
+        status = AppleSmcHwWriteU32(&ctx->Hw, N1_RESET_KEY, N1_RESET_OUTPUT);
+        if (NT_SUCCESS(status)) {
+            hold.QuadPart = -50LL * 10000;
+            KeDelayExecutionThread(KernelMode, FALSE, &hold);
+            status = AppleSmcHwWriteU32(&ctx->Hw, N1_RESET_KEY, N1_RESET_OUTPUT | 1u);
+        }
+    }
+    AppleSmcGpioUnlock();
+complete:
+    Irp->IoStatus.Status = status;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return status;
 }
 
 NTSTATUS

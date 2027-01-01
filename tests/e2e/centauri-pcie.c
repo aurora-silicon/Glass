@@ -17,7 +17,13 @@ static void delay(void *p,unsigned us){((struct model *)p)->now+=us;}
 #ifdef CEN_ADV_PORT_IDLE
 static uint64_t now(void *p){return ((struct model *)p)->now;}
 static int named(const char *a,const char *b){return !strcmp(a,b);}
-static unsigned relinks;
+static unsigned relinks, pulses;
+static int pulse(void *context) {
+    struct model *m=context;
+    CHECK(m->down && (m->pad&15)==2 && !m->dark_reads && !m->cfg[3][0x18/4]);
+    CHECK(!pulses++);
+    return named(m->fault,"owner-error")?-1:0;
+}
 /* Aura's guest relink as the hypervisor performs it: SMC N1 reset and port
  * sequence, buses restored, Control BAR assigned, endpoint in cold ROM. */
 static int relink(void *p,uint32_t info[4]) {
@@ -41,6 +47,10 @@ int main(int argc,char **argv) {
     model_init(m,c);m->on_write=print_write;
 #ifdef CEN_ADV_PORT_IDLE
     if(!strncmp(c,"relink-",7))io.relink=relink;
+    if(!strncmp(c,"owner-",6)){
+        p.reset_held=pulse;
+        if(!named(c,"owner-live")){m->pad=2;m->down=1;m->cfg[3][0x18/4]=0;}
+    }
 #endif
     result=cen_pcie_init(&p,&io);
 #ifndef CEN_ADV_PORT_IDLE
@@ -60,7 +70,15 @@ int main(int argc,char **argv) {
               p.ready && !p.clamped && !m->down && p.step==56 && m->dark_reads==2);
         CHECK(cen_pcie_quiet(&p,-1)==0 && m->down);goto done;
     }
-    if(named(c,"relink-ok")) {
+    if(named(c,"owner-error")) {
+        CHECK(result!=0 && pulses==1 && m->down && !m->dark_reads && p.ready);
+        CHECK(cen_pcie_quiet(&p,-1)==0 && m->down && !m->dark_reads);
+        goto done;
+    }
+    if(named(c,"owner-reset")) {
+        CHECK(result==0 && p.recovery==2 && pulses==1 && !m->dark_reads && model_routed(m));
+        CHECK(!p.msi_multi && cen_pcie_cold(&p)==0);
+    } else if(named(c,"relink-ok")) {
         /* EL2 brought the endpoint back: no in-driver cycle, two probe reads. */
         CHECK(result==0 && p.step==6 && p.relinked==3 && !p.recovery && p.snapped && p.snap[15]==UINT32_MAX);
         CHECK(m->dark_reads==2 && !m->down && model_routed(m) && relinks==1 && p.relink_info[1]==1 && !p.relink_info[2]);
@@ -69,9 +87,9 @@ int main(int argc,char **argv) {
         CHECK(p.relinked==(named(c,"relink-fail")?2u:named(c,"relink-unsupported")?1u:0u));
         CHECK(relinks==(named(c,"relink-fail")?1u:0u));
         /* Recovered by the measured cycle without touching the silent endpoint:
-         * only init's two identity probes read it, and nothing wrote it. */
+         * skip even the identity probes with PERST asserted. */
         CHECK(result==0 && p.step==6 && p.recovery==2 && p.snapped && p.snap[15]==UINT32_MAX);
-        CHECK(m->dark_reads==2 && !m->down && model_routed(m) && m->d3hot==0 && m->d0==1);
+        CHECK(m->dark_reads==(named(c,"held-reset")?0u:2u) && !m->down && model_routed(m) && m->d3hot==0 && m->d0==1);
         CHECK(p.snap[1]==(named(c,"buses-cleared") || named(c,"held-reset")?0u:0x00010100u));
         CHECK(p.snap[14]==(named(c,"held-reset")?0x00000002u:0x00000003u));
     } else CHECK(result==0 && p.step==6 && !p.recovery && !p.snapped && !p.relinked && !m->dark_reads);
@@ -98,7 +116,7 @@ int main(int argc,char **argv) {
         CHECK(cen_pcie_quiet(&p,-1)==0 && m->down && m->reset==1 && !p.advisory);goto done;
     }
     CHECK(result==0 && m->reset==before+1 && !m->down && !p.clamped && p.step==59);
-    CHECK(m->d3hot==1 && m->d0==i+1 && m->pme==0 && m->dark_reads==(p.snapped?2u:0u));
+    CHECK(m->d3hot==1 && m->d0==i+1 && m->pme==0 && m->dark_reads==(p.snapped && (p.snap[14]&15u)!=2u?2u:0u));
     if(named(c,"hw-observed"))CHECK(p.advisory==CEN_ADV_PORT_IDLE);
     else if(named(c,"advisory-stuck")) {
         /* Every advisory wait ran to its timeout, bounded in model time:
@@ -113,11 +131,21 @@ int main(int argc,char **argv) {
         }
         CHECK(result==0);
     }
+    /* A radio stop never certifies its DMA and never resets the function: bus
+     * mastering and MSI go off for that radio only, its sibling and the link
+     * stay up. The engine would stop the other radio the same way; the platform
+     * core does not ask for it after the first refusal. */
     before=m->reset;result=cen_pcie_quiet(&p,1);
-    if(named(c,"no-flr") || named(c,"pending"))CHECK(result!=0 && m->flr==0);
-    else CHECK(result==0 && m->flr==1 && (m->cfg[2][1]&4));
+    CHECK(result!=0 && m->flr==0 && !(m->cfg[1][1]&4) && !(m->cfg[1][p.msi[1]/4]&0x10000));
+    CHECK((m->cfg[2][1]&4) && (m->cfg[2][p.msi[2]/4]&0x10000) && !m->down && !p.clamped);
+    CHECK(p.failed==(named(c,"pending")?1u:0u));
+    if(!p.failed) {
+        CHECK(cen_pcie_quiet(&p,2)!=0 && m->flr==0 && !p.failed);
+        CHECK(!(m->cfg[2][1]&4) && !(m->cfg[2][p.msi[2]/4]&0x10000));
+    }
     CHECK(m->reset==before);CHECK(cen_pcie_quiet(&p,-1)==0 && m->down && cen_pcie_cold(&p)!=0);
 done:
+    CHECK(pulses==(named(c,"owner-reset") || named(c,"owner-error") ? 1u : 0u));
     printf("{\"case\":\"%s\",\"result\":\"passed\",\"writes\":%u,\"resets\":%u,\"flr\":%u,"
            "\"advisory\":%u,\"step\":%u,\"model_us\":%llu}\n",c,m->writes,m->reset,m->flr,
            p.advisory,p.step,(unsigned long long)m->now);

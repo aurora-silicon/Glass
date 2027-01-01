@@ -150,7 +150,8 @@ extern WDFDEVICE HostDevice;
 #define WdfPdoGetParent(d) (d)
 #define WdfPdoInitAllocate(d) ((PWDFDEVICE_INIT)(d))
 #define WdfDeviceWdmGetDeviceObject(d) (d)
-#define WdfDeviceGetSystemPowerAction(d) ((void)(d), PowerActionSleep)
+extern POWER_ACTION systemAction;
+#define WdfDeviceGetSystemPowerAction(d) ((void)(d), systemAction)
 #define WdfIoQueueStart(q) ((void)(q))
 #define WdfIoQueueStopSynchronously(q) ((void)(q))
 #define HOST_OK(...) (HostUse(__VA_ARGS__), STATUS_SUCCESS)

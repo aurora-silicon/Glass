@@ -80,6 +80,7 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32 ChargeLimitPutBack;
     NTSTATUS ChargeLimitStatus;
 
+    BOOLEAN N1ResetValid; /* Verified ADT function-reset on T8142 APCIE port 0 */
     /* Allow-listed DP-to-HDMI PCON / HDMI +5 V SMC keys from live ADT
      * /arm-io/dp2hdmi-gpio0 (APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER). */
     BOOLEAN Dp2HdmiValid;
@@ -145,6 +146,7 @@ EVT_WDF_DRIVER_UNLOAD AppleSmcGpioEvtDriverUnload;
 /* Serves the diagnostic surface on the device-interface handle ahead of
  * GpioClx's queues; passes everything else down unchanged. */
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcGpioEvtWdmIoctlPreprocess;
+EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcGpioEvtInternalControl;
 
 GPIO_CLIENT_PREPARE_CONTROLLER AppleSmcGpioPrepareController;
 GPIO_CLIENT_RELEASE_CONTROLLER AppleSmcGpioReleaseController;
