@@ -244,6 +244,7 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     BOOLEAN PalmRejectionEnabled;
     /* WinPE: the trackpad is a relative mouse, not a Precision Touchpad. */
     BOOLEAN TrackpadMouseMode;
+    BOOLEAN SmcAfeReset;
     USHORT PalmClassToolMajor;
     USHORT PalmLargeToolMajor;
     USHORT PalmTouchMajor;
