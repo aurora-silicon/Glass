@@ -19,6 +19,24 @@
 #define APPLE_ADT_PROBE_BYTES        0x40000u /* 256 KiB safe probe prefix (fits 384 KiB M1 ADT) */
 
 /*
+ * Aura EL2 dynamic ADT window discovery ABI (AURAFBCT ops 3 and 4, matching
+ * aura/src/hv/windows/hv.h). Drivers query HV_AURA_CAP_ADT_INFO (BIT(6)) via
+ * op 3 and, when advertised, retrieve exact {adt_pa, adt_size, adt_window_size}
+ * via op 4 so Windows maps the true live ADT without guessing by ChipId.
+ */
+#define APPLE_ADT_AURAFBCT_MAGIC      UINT64_C(0x4155524146424354) /* "AURAFBCT" */
+#define APPLE_ADT_AURAFBCT_QUERY_CAPS UINT64_C(3)
+#define APPLE_ADT_AURAFBCT_QUERY_ADT  UINT64_C(4)
+#define APPLE_ADT_AURA_CAP_VALID      (UINT64_C(1) << 63)
+#define APPLE_ADT_AURA_CAP_RESERVED   UINT64_C(0x7FFFFFFF00000000)
+#ifndef HV_AURA_CAP_ADT_INFO
+#define HV_AURA_CAP_ADT_INFO          (1ULL << 6)
+#endif
+#define APPLE_ADT_QUERY_MIN_PA        UINT64_C(0x10000000)
+#define APPLE_ADT_QUERY_MIN_BYTES     0x4000u   /* 16 KiB minimum aligned ADT */
+#define APPLE_ADT_QUERY_MAX_BYTES     0x200000u /* 2 MiB ceiling (matches Aura hv_hib_layout) */
+
+/*
  * Select the live Aura EL2 ADT physical alias from ID_AA64MMFR0_EL1.PARange
  * (bits [3:0]): 36-bit PA SoCs (PARange <= 1: T8103 M1, T8112 M2) use
  * ADT_EL2_36_BIT (0xF30000000); 40/42/48-bit SoCs (M1 Pro/Max+, M2 Pro/Max+,
@@ -29,6 +47,88 @@ AppleAdtAuraEl2PaFromMmfr0(uint64_t mmfr0)
 {
     return ((mmfr0 & 0xFu) <= 1u) ? APPLE_ADT_AURA_EL2_PA_36BIT
                                   : APPLE_ADT_AURA_EL2_PA_42BIT;
+}
+
+static __inline uint64_t
+AppleAdtPaLimitFromMmfr0(uint64_t mmfr0)
+{
+    switch ((uint32_t)(mmfr0 & 0xFu)) {
+    case 0u:
+        return UINT64_C(1) << 32;
+    case 1u:
+        return UINT64_C(1) << 36;
+    case 2u:
+        return UINT64_C(1) << 40;
+    case 3u:
+        return UINT64_C(1) << 42;
+    case 4u:
+        return UINT64_C(1) << 44;
+    case 5u:
+        return UINT64_C(1) << 48;
+    default:
+        return UINT64_C(1) << 52;
+    }
+}
+
+static __inline int
+AppleAdtAuraCapsHaveAdtInfo(uint64_t auraCaps)
+{
+    return (auraCaps & APPLE_ADT_AURA_CAP_VALID) != 0ULL &&
+           (auraCaps & APPLE_ADT_AURA_CAP_RESERVED) == 0ULL &&
+           (auraCaps & (uint64_t)HV_AURA_CAP_ADT_INFO) != 0ULL;
+}
+
+/*
+ * Validate the 4-register response of AURAFBCT op 4 (HV_FB_SHADOW_CTL_QUERY_ADT):
+ *   x0 = HV_AURA_CAP_VALID | 1 (mapped) or HV_AURA_CAP_VALID (unmapped)
+ *   x1 = guest IPA / EL2 alias base (16 KiB aligned, within PARange)
+ *   x2 = aligned live ADT byte size (16 KiB aligned, [16 KiB, 2 MiB])
+ *   x3 = total truthfully backed window size (>= x2, 16 KiB aligned, <= 2 MiB)
+ *
+ * Returns 1 and populates *outPa / *outSize (exact backed ADT size x2) on a
+ * valid mapped response; returns 0 (caller falls back) on unmapped, SMCCC -1,
+ * or malformed values.
+ */
+static __inline int
+AppleAdtValidateAuraQueryResult(
+    uint64_t x0,
+    uint64_t x1,
+    uint64_t x2,
+    uint64_t x3,
+    uint64_t mmfr0,
+    uint64_t *outPa,
+    uint32_t *outSize)
+{
+    uint64_t paLimit;
+
+    if (outPa == NULL || outSize == NULL)
+        return 0;
+    *outPa = 0ULL;
+    *outSize = 0u;
+
+    if ((x0 & APPLE_ADT_AURA_CAP_VALID) == 0ULL ||
+        (x0 & APPLE_ADT_AURA_CAP_RESERVED) != 0ULL ||
+        (x0 & 1ULL) == 0ULL)
+        return 0;
+
+    if (x1 < APPLE_ADT_QUERY_MIN_PA || (x1 & 0x3FFFULL) != 0ULL)
+        return 0;
+    if (x2 < (uint64_t)APPLE_ADT_QUERY_MIN_BYTES ||
+        x2 > (uint64_t)APPLE_ADT_QUERY_MAX_BYTES ||
+        (x2 & 0x3FFFULL) != 0ULL)
+        return 0;
+    if (x3 < x2 ||
+        x3 > (uint64_t)APPLE_ADT_QUERY_MAX_BYTES ||
+        (x3 & 0x3FFFULL) != 0ULL)
+        return 0;
+
+    paLimit = AppleAdtPaLimitFromMmfr0(mmfr0);
+    if (x1 >= paLimit || x3 > paLimit - x1)
+        return 0;
+
+    *outPa = x1;
+    *outSize = (uint32_t)x2;
+    return 1;
 }
 #define APPLE_ADT_MAP_BYTES_M1       0x60000u /* 384 KiB (M1 / T8103) */
 #define APPLE_ADT_MAP_BYTES_DEFAULT  0x7C000u /* 496 KiB (compact SoCs) */

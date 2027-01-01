@@ -840,5 +840,83 @@ int main(void)
             assert((bytes & 0x3FFFu) == 0u);
         }
     }
-    puts("ADT map size selection (incl. Ultra SoCs & EL2 ceiling): passed");
+    /* Dynamic Aura EL2 ADT window query validation (AURAFBCT op 3/4, P0-27). */
+    {
+        uint64_t pa = 0ULL;
+        uint32_t sz = 0u;
+
+        /* Capability bit checks: reject 0, SMCCC -1, missing VALID, missing BIT(6), reserved bits. */
+        assert(!AppleAdtAuraCapsHaveAdtInfo(0ULL));
+        assert(!AppleAdtAuraCapsHaveAdtInfo(UINT64_MAX));
+        assert(!AppleAdtAuraCapsHaveAdtInfo(HV_AURA_CAP_ADT_INFO));
+        assert(!AppleAdtAuraCapsHaveAdtInfo(APPLE_ADT_AURA_CAP_VALID));
+        assert(!AppleAdtAuraCapsHaveAdtInfo(
+            APPLE_ADT_AURA_CAP_VALID | (UINT64_C(1) << 32) | HV_AURA_CAP_ADT_INFO));
+        assert(AppleAdtAuraCapsHaveAdtInfo(
+            APPLE_ADT_AURA_CAP_VALID | HV_AURA_CAP_ADT_INFO));
+
+        /* Valid 42-bit compact tree (padded window > exact adt_size): returns exact adt_size. */
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID | 1ULL,
+            APPLE_ADT_AURA_EL2_PA_42BIT,
+            0x64000ULL,
+            0xB8000ULL,
+            3ULL /* 42-bit PARange */,
+            &pa, &sz) == 1);
+        assert(pa == APPLE_ADT_AURA_EL2_PA_42BIT);
+        assert(sz == 0x64000u);
+
+        /* Valid 36-bit M1/M2 tree. */
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID | 1ULL,
+            APPLE_ADT_AURA_EL2_PA_36BIT,
+            0x60000ULL,
+            0xB8000ULL,
+            1ULL /* 36-bit PARange */,
+            &pa, &sz) == 1);
+        assert(pa == APPLE_ADT_AURA_EL2_PA_36BIT);
+        assert(sz == 0x60000u);
+
+        /* Valid oversized future/Ultra ADT > 0xB8000 (1 MiB): accepted cleanly up to 2 MiB. */
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID | 1ULL,
+            APPLE_ADT_AURA_EL2_PA_42BIT,
+            0x100000ULL,
+            0x100000ULL,
+            3ULL,
+            &pa, &sz) == 1);
+        assert(pa == APPLE_ADT_AURA_EL2_PA_42BIT);
+        assert(sz == 0x100000u);
+
+        /* Unmapped response (VALID without bit 0), SMCCC -1, reserved bits. */
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID, 0ULL, 0ULL, 0ULL, 3ULL, &pa, &sz) == 0);
+        assert(AppleAdtValidateAuraQueryResult(
+            UINT64_MAX, APPLE_ADT_AURA_EL2_PA_42BIT, 0x60000ULL, 0xB8000ULL, 3ULL, &pa, &sz) == 0);
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID | (UINT64_C(1) << 40) | 1ULL,
+            APPLE_ADT_AURA_EL2_PA_42BIT, 0x60000ULL, 0xB8000ULL, 3ULL, &pa, &sz) == 0);
+
+        /* Reject bad alignment, out-of-PARange PA, zero/oversized/inconsistent sizes. */
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID | 1ULL,
+            APPLE_ADT_AURA_EL2_PA_42BIT + 0x1000ULL, 0x60000ULL, 0xB8000ULL, 3ULL, &pa, &sz) == 0);
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID | 1ULL,
+            APPLE_ADT_AURA_EL2_PA_42BIT, 0x60000ULL, 0xB8000ULL, 1ULL /* 36-bit PARange */, &pa, &sz) == 0);
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID | 1ULL,
+            APPLE_ADT_AURA_EL2_PA_42BIT, 0ULL, 0xB8000ULL, 3ULL, &pa, &sz) == 0);
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID | 1ULL,
+            APPLE_ADT_AURA_EL2_PA_42BIT, 0x204000ULL, 0x204000ULL, 3ULL, &pa, &sz) == 0);
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID | 1ULL,
+            APPLE_ADT_AURA_EL2_PA_42BIT, 0xC0000ULL, 0xB8000ULL /* window < size */, 3ULL, &pa, &sz) == 0);
+        assert(AppleAdtValidateAuraQueryResult(
+            APPLE_ADT_AURA_CAP_VALID | 1ULL,
+            (UINT64_C(1) << 36) - 0x4000ULL, 0x8000ULL, 0x8000ULL, 1ULL /* overflows PARange */, &pa, &sz) == 0);
+        assert(pa == 0ULL && sz == 0u);
+    }
+    puts("ADT map size selection (incl. Ultra SoCs, EL2 ceiling & Aura QUERY_ADT): passed");
 }
