@@ -16,9 +16,14 @@
 #define _UNICODE
 #endif
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #include <windows.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <objbase.h>
+#include <propvarutil.h>
+#include <sensors.h>
+#include <sensorsapi.h>
 #include <setupapi.h>
 #include <shellapi.h>
 #include <winioctl.h>
@@ -27,6 +32,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+#include "KbdAutoLightCore.h"
 
 /* ---- Device interface GUIDs & IOCTLs (matching kernel headers) ----------- */
 
@@ -44,11 +51,91 @@ static const GUID kSmcGuid = {
     CTL_CODE(0x8a31u, 0x800u, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_APPLE_KBL_SET_BRIGHTNESS \
     CTL_CODE(0x8a31u, 0x801u, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_APPLE_KBL_ACTIVITY \
+    CTL_CODE(0x8a31u, 0x802u, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 typedef struct _APPLE_KBL_BRIGHTNESS {
     UINT32 Brightness;
     UINT32 MaxBrightness;
 } APPLE_KBL_BRIGHTNESS;
+
+/* Matches drivers/AppleAopSensors/AppleAopSensorsIoctl.h (fallback ALS source). */
+static const GUID kAopSensorsGuid = {
+    0xa8156f20u, 0x7c4eu, 0x4b19u,
+    { 0x9du, 0x21u, 0x6eu, 0x8fu, 0x4au, 0x12u, 0xc3u, 0x01u }
+};
+
+#define IOCTL_APPLE_AOP_SENSORS_GET_STATE \
+    ((ULONG)CTL_CODE(0x8156u, 0x800u, METHOD_BUFFERED, FILE_READ_DATA))
+#define AOP_SVC_BIT_ALS (1u << 4)
+
+typedef struct _APPLE_AOP_SENSORS_STATE {
+    uint32_t StructSize;
+    uint32_t BootStage;
+    uint32_t LastError;
+    uint32_t DartError0;
+    uint32_t DartExc0;
+    uint32_t ServicesFound;
+    uint32_t ServicesValid;
+    uint32_t TotalServices;
+    uint32_t AdtCalLoaded;
+    uint32_t AlsModelId;
+    char     AlsModel[16];
+    uint32_t HingeAngleCentiDeg;
+    int32_t  AccelX_1e4G;
+    int32_t  AccelY_1e4G;
+    int32_t  AccelZ_1e4G;
+    int32_t  GyroX_1e2Dps;
+    int32_t  GyroY_1e2Dps;
+    int32_t  GyroZ_1e2Dps;
+    int16_t  QuatX_1e4;
+    int16_t  QuatY_1e4;
+    int16_t  QuatZ_1e4;
+    int16_t  QuatW_1e4;
+    uint32_t AlsLux_1e2;
+    uint32_t AlsCct_1e2K;
+    int32_t  AlsTemp_1e2C;
+    uint32_t LasSamples;
+    uint32_t AccelSamples;
+    uint32_t GyroSamples;
+    uint32_t DevMotionSamples;
+    uint32_t AlsSamples;
+    uint32_t AlsTempSamples;
+} APPLE_AOP_SENSORS_STATE;
+
+static const GUID kGuidConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+static const GUID kGuidLidSwitchStateChange = {
+    0xba3e0f4du, 0xb817u, 0x4094u,
+    { 0xa2u, 0xd1u, 0xd5u, 0x63u, 0x79u, 0xe6u, 0xa0u, 0xf3u }
+};
+static const GUID kClsidSensorManager = {
+    0x77a1c827u, 0xfcd2u, 0x4689u,
+    { 0x89u, 0x15u, 0x9du, 0x61u, 0x3cu, 0xc5u, 0xfau, 0x3eu }
+};
+static const GUID kIidSensorManager = {
+    0xbd77db67u, 0x45a8u, 0x42dcu,
+    { 0x8du, 0x00u, 0x6du, 0xcfu, 0x15u, 0xf8u, 0x37u, 0x7au }
+};
+static const GUID kSensorTypeAmbientLight = {
+    0x97f115c8u, 0x599au, 0x4153u,
+    { 0x88u, 0x94u, 0xd2u, 0xd1u, 0x28u, 0x99u, 0x91u, 0x8au }
+};
+static const PROPERTYKEY kSensorDataLightLevelLux = {
+    { 0xe4c77ce2u, 0xdcb7u, 0x46e9u,
+      { 0x84u, 0x39u, 0x4fu, 0xecu, 0x54u, 0x88u, 0x33u, 0xa6u } },
+    2u
+};
+
+/* Room light changes slowly, and the controller smooths it over 2 s. A little less than
+ * KBD_AUTO_REST_POLL_MS, so that a timer that comes early does not skip a reading. */
+#define KBL_ALS_POLL_MS        900u
+/* While the light rests at its idle level only the input time is looked at. */
+#define KBL_IDLE_FULL_STEP_MS  1000u
+
+#define KBL_AUTO_REG_SUBKEY L"Software\\AuroraSilicon\\AuroraControl"
 
 #define IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION_RAW 0x480008u
 #define APPLE_SMCGPIO_DIAG_VERSION          3u
@@ -110,6 +197,8 @@ static const GUID kHidGuid = {
 #define ID_BTN_KBL_50    1012
 #define ID_BTN_KBL_75    1013
 #define ID_BTN_KBL_100   1014
+#define ID_BTN_KBL_AUTO  1015
+#define ID_BTN_KBL_IDLE  1016
 #define ID_BTN_FAN_AUTO  1020
 #define ID_BTN_FAN_2500  1021
 #define ID_BTN_FAN_4000  1022
@@ -128,9 +217,11 @@ static const GUID kHidGuid = {
 #define ID_BTN_MTP_DWT   1048
 #define ID_BTN_MTP_FN    1049
 #define ID_TIMER_POLL    2001
+#define ID_TIMER_KBL_AUTO 2002
 #define WM_TRAYICON      (WM_APP + 1)
 #define ID_TRAY_SHOW     3001
 #define ID_TRAY_EXIT     3002
+#define ID_TRAY_KBL_AUTO 3003
 
 #define CLR_BG           RGB(24, 26, 32)
 #define CLR_CARD         RGB(34, 38, 48)
@@ -147,6 +238,8 @@ static const GUID kHidGuid = {
 
 static HWND gHwnd = NULL;
 static HWND gSlider = NULL;
+static HWND gKblAutoBtn = NULL;
+static HWND gKblIdleBtn = NULL;
 static HWND gMtpSlider = NULL;
 static HWND gMtpBtns[10] = { NULL };
 static HBRUSH gBrushBg = NULL;
@@ -161,12 +254,41 @@ static BOOL gTrayAdded = FALSE;
 static BOOL gUpdatingSlider = FALSE;
 static BOOL gUpdatingMtpSlider = FALSE;
 
-static HANDLE gKblHandle = INVALID_HANDLE_VALUE;
+/* Cached device interface paths for KBL and AOP sensors (zero persistent handles, K14). */
+static wchar_t gKblPath[MAX_PATH] = { 0 };
+static ULONGLONG gKblLastEnumMs = 0u;
+static wchar_t gAopSensorsPath[MAX_PATH] = { 0 };
+static ULONGLONG gAopSensorsLastEnumMs = 0u;
+
 static HANDLE gSmcHandle = INVALID_HANDLE_VALUE;
 static HANDLE gCpuHandle = INVALID_HANDLE_VALUE;
 static HANDLE gMtpHandle = INVALID_HANDLE_VALUE;
 static BOOL   gMtpIsHid = FALSE;
 static ULONG  gMtpHidFeatureLen = 0u;
+
+/* Automatic keyboard backlight controller state. */
+static BOOL gComInit = FALSE;
+static ISensorManager *gSensorMgr = NULL;
+static HPOWERNOTIFY gNotifyDisplay = NULL;
+static HPOWERNOTIFY gNotifyLid = NULL;
+static KBD_AUTO_CONFIG gKblAutoCfg;
+static KBD_AUTO_STATE gKblAuto;
+static BOOL gKblAutoInit = FALSE;
+static BOOL gKblAutoEnabled = TRUE;
+static BOOL gKblWasDisconnected = FALSE;
+static BOOL gKblDisplayOff = FALSE;
+static BOOL gKblLidClosed = FALSE;
+static BOOL gKblPendingResume = FALSE;
+static KBD_AUTO_MODE gKblAutoMode = KBD_AUTO_MODE_WAITING_ALS;
+static BOOL gKblAlsValid = FALSE;
+static double gKblAlsLux = 0.0;
+static ULONGLONG gKblLastStepMs = 0u;
+static ULONGLONG gKblLastAlsPollMs = 0u;
+static UINT gKblAutoTimerMs = 0u;
+static BOOL gKblInTick = FALSE;
+static BOOL gKblIdleAtRest = FALSE;
+static BOOL gKblStepNow = FALSE;
+static DWORD gKblIdleInputTick = 0u;
 
 typedef struct _TELEMETRY_SNAPSHOT {
     BOOL  KblOk;
@@ -216,18 +338,23 @@ static TELEMETRY_SNAPSHOT gSnap;
 
 /* ---- Hardware I/O helpers ------------------------------------------------ */
 
-static HANDLE
-OpenFirstDeviceInterface(const GUID *Guid, DWORD Access)
+static BOOL
+FindFirstDeviceInterfacePath(const GUID *Guid, wchar_t *OutPath, size_t OutChars)
 {
-    HDEVINFO info = SetupDiGetClassDevsW(
-        Guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    HDEVINFO info;
     SP_DEVICE_INTERFACE_DATA ifData;
     DWORD reqSize = 0;
     PSP_DEVICE_INTERFACE_DETAIL_DATA_W detail = NULL;
-    HANDLE h = INVALID_HANDLE_VALUE;
+    BOOL ok = FALSE;
 
+    if (OutPath == NULL || OutChars == 0u)
+        return FALSE;
+    OutPath[0] = L'\0';
+
+    info = SetupDiGetClassDevsW(
+        Guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (info == INVALID_HANDLE_VALUE)
-        return INVALID_HANDLE_VALUE;
+        return FALSE;
 
     ZeroMemory(&ifData, sizeof(ifData));
     ifData.cbSize = sizeof(ifData);
@@ -240,28 +367,61 @@ OpenFirstDeviceInterface(const GUID *Guid, DWORD Access)
                 detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
                 if (SetupDiGetDeviceInterfaceDetailW(
                         info, &ifData, detail, reqSize, NULL, NULL)) {
-                    h = CreateFileW(
-                        detail->DevicePath, Access,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                    size_t len = wcslen(detail->DevicePath);
+                    if (len > 0u && len < OutChars) {
+                        memcpy(OutPath, detail->DevicePath, (len + 1u) * sizeof(wchar_t));
+                        ok = TRUE;
+                    }
                 }
                 HeapFree(GetProcessHeap(), 0, detail);
             }
         }
     }
     SetupDiDestroyDeviceInfoList(info);
-    return h;
+    return ok;
 }
 
-static BOOL
-KblEnsureOpen(void)
+static HANDLE
+OpenFirstDeviceInterface(const GUID *Guid, DWORD Access)
 {
-    if (gKblHandle != INVALID_HANDLE_VALUE)
-        return TRUE;
-    gKblHandle = OpenFirstDeviceInterface(&kKblGuid, GENERIC_READ | GENERIC_WRITE);
-    if (gKblHandle == INVALID_HANDLE_VALUE)
-        gKblHandle = OpenFirstDeviceInterface(&kKblGuid, GENERIC_READ);
-    return gKblHandle != INVALID_HANDLE_VALUE;
+    wchar_t path[MAX_PATH];
+
+    if (!FindFirstDeviceInterfacePath(Guid, path, MAX_PATH))
+        return INVALID_HANDLE_VALUE;
+    return CreateFileW(
+        path, Access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+/*
+ * Open a short-lived handle to AppleKbdBacklight using a cached device path so
+ * AuroraControl never holds an open kernel handle across ticks (K14).
+ */
+static HANDLE
+KblOpenTransient(DWORD Access)
+{
+    ULONGLONG now = GetTickCount64();
+    HANDLE h;
+
+    if (gKblPath[0] == L'\0') {
+        if (gKblLastEnumMs != 0u && (now - gKblLastEnumMs) < 2000u)
+            return INVALID_HANDLE_VALUE;
+        gKblLastEnumMs = now;
+        if (!FindFirstDeviceInterfacePath(&kKblGuid, gKblPath, MAX_PATH))
+            return INVALID_HANDLE_VALUE;
+    }
+
+    h = CreateFileW(
+        gKblPath, Access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    /* Refused is not gone: the path is still right, and the next step may try again. */
+    if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_ACCESS_DENIED) {
+        gKblPath[0] = L'\0';
+        gKblLastEnumMs = now;
+    }
+    return h;
 }
 
 static BOOL
@@ -269,14 +429,17 @@ KblGet(UINT32 *OutVal, UINT32 *OutMax)
 {
     APPLE_KBL_BRIGHTNESS b = { 0, 0 };
     DWORD ret = 0;
+    HANDLE h = KblOpenTransient(GENERIC_READ);
+    BOOL ok;
 
-    if (!KblEnsureOpen())
+    if (h == INVALID_HANDLE_VALUE)
         return FALSE;
-    if (!DeviceIoControl(
-            gKblHandle, IOCTL_APPLE_KBL_GET_BRIGHTNESS,
-            NULL, 0, &b, sizeof(b), &ret, NULL) || ret < sizeof(b)) {
-        CloseHandle(gKblHandle);
-        gKblHandle = INVALID_HANDLE_VALUE;
+    ok = DeviceIoControl(
+        h, IOCTL_APPLE_KBL_GET_BRIGHTNESS,
+        NULL, 0, &b, sizeof(b), &ret, NULL) && ret >= sizeof(b);
+    CloseHandle(h);
+    if (!ok) {
+        gKblPath[0] = L'\0';
         return FALSE;
     }
     *OutVal = b.Brightness;
@@ -287,22 +450,365 @@ KblGet(UINT32 *OutVal, UINT32 *OutMax)
 static BOOL
 KblSet(UINT32 Val)
 {
-    APPLE_KBL_BRIGHTNESS b = { Val, 255u };
+    UINT32 maxv = gSnap.KblMax ? gSnap.KblMax : 255u;
+    APPLE_KBL_BRIGHTNESS b = { Val, maxv };
     DWORD ret = 0;
+    HANDLE h = KblOpenTransient(GENERIC_READ | GENERIC_WRITE);
+    BOOL ok;
 
-    if (!KblEnsureOpen())
+    if (h == INVALID_HANDLE_VALUE)
         return FALSE;
-    if (!DeviceIoControl(
-            gKblHandle, IOCTL_APPLE_KBL_SET_BRIGHTNESS,
-            &b, sizeof(b), &b, sizeof(b), &ret, NULL)) {
-        CloseHandle(gKblHandle);
-        gKblHandle = INVALID_HANDLE_VALUE;
+    ok = DeviceIoControl(
+        h, IOCTL_APPLE_KBL_SET_BRIGHTNESS,
+        &b, sizeof(b), &b, sizeof(b), &ret, NULL);
+    CloseHandle(h);
+    if (!ok) {
+        gKblPath[0] = L'\0';
         return FALSE;
     }
     gSnap.KblOk = TRUE;
-    gSnap.KblVal = b.Brightness;
-    gSnap.KblMax = b.MaxBrightness ? b.MaxBrightness : 255u;
+    gSnap.KblVal = Val;
+    if (ret >= sizeof(b)) {
+        gSnap.KblVal = b.Brightness;
+        if (b.MaxBrightness != 0u)
+            gSnap.KblMax = b.MaxBrightness;
+    }
+    if (gSnap.KblMax == 0u)
+        gSnap.KblMax = maxv;
     return TRUE;
+}
+
+static void
+KblSendActivity(void)
+{
+    DWORD ret = 0;
+    HANDLE h = KblOpenTransient(GENERIC_WRITE);
+
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    if (!DeviceIoControl(
+            h, IOCTL_APPLE_KBL_ACTIVITY,
+            NULL, 0, NULL, 0, &ret, NULL)) {
+        gKblPath[0] = L'\0';
+    }
+    CloseHandle(h);
+}
+
+/* ---- Ambient Light Sensor & Auto-Backlight integration ------------------- */
+
+static BOOL
+AlsReadFromWindowsSensorApi(double *OutLux)
+{
+    ISensorCollection *coll = NULL;
+    ULONG count = 0u;
+    ULONG i;
+    BOOL found = FALSE;
+
+    if (gSensorMgr == NULL)
+        return FALSE;
+    if (FAILED(ISensorManager_GetSensorsByType(
+            gSensorMgr, &kSensorTypeAmbientLight, &coll)) || coll == NULL) {
+        return FALSE;
+    }
+    if (SUCCEEDED(ISensorCollection_GetCount(coll, &count))) {
+        for (i = 0u; i < count && !found; i++) {
+            ISensor *sensor = NULL;
+            SensorState state = SENSOR_STATE_NOT_AVAILABLE;
+            ISensorDataReport *report = NULL;
+
+            if (FAILED(ISensorCollection_GetAt(coll, i, &sensor)) || sensor == NULL)
+                continue;
+            if (SUCCEEDED(ISensor_GetState(sensor, &state)) &&
+                state == SENSOR_STATE_READY &&
+                SUCCEEDED(ISensor_GetData(sensor, &report)) &&
+                report != NULL) {
+                PROPVARIANT pv;
+                PropVariantInit(&pv);
+                if (SUCCEEDED(ISensorDataReport_GetSensorValue(
+                        report, &kSensorDataLightLevelLux, &pv))) {
+                    double lux = -1.0;
+                    if (pv.vt == VT_R4)
+                        lux = (double)pv.fltVal;
+                    else if (pv.vt == VT_R8)
+                        lux = pv.dblVal;
+                    else if (pv.vt == VT_UI4)
+                        lux = (double)pv.ulVal;
+                    else if (pv.vt == VT_I4)
+                        lux = (double)pv.lVal;
+                    if (isfinite(lux) && lux >= 0.0) {
+                        *OutLux = lux;
+                        found = TRUE;
+                    }
+                    PropVariantClear(&pv);
+                }
+                ISensorDataReport_Release(report);
+            }
+            ISensor_Release(sensor);
+        }
+    }
+    ISensorCollection_Release(coll);
+    return found;
+}
+
+static BOOL
+AlsReadFromAopSensorsFallback(double *OutLux)
+{
+    ULONGLONG now = GetTickCount64();
+    APPLE_AOP_SENSORS_STATE st;
+    DWORD ret = 0;
+    HANDLE h;
+    BOOL ok;
+
+    if (gAopSensorsPath[0] == L'\0') {
+        if (gAopSensorsLastEnumMs != 0u && (now - gAopSensorsLastEnumMs) < 2000u)
+            return FALSE;
+        gAopSensorsLastEnumMs = now;
+        if (!FindFirstDeviceInterfacePath(&kAopSensorsGuid, gAopSensorsPath, MAX_PATH))
+            return FALSE;
+    }
+
+    h = CreateFileW(
+        gAopSensorsPath, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        gAopSensorsPath[0] = L'\0';
+        gAopSensorsLastEnumMs = now;
+        return FALSE;
+    }
+
+    ZeroMemory(&st, sizeof(st));
+    ok = DeviceIoControl(
+        h, IOCTL_APPLE_AOP_SENSORS_GET_STATE,
+        NULL, 0, &st, sizeof(st), &ret, NULL) && ret >= sizeof(st);
+    CloseHandle(h);
+    if (!ok) {
+        gAopSensorsPath[0] = L'\0';
+        return FALSE;
+    }
+    if ((st.ServicesValid & AOP_SVC_BIT_ALS) == 0u || st.AlsSamples == 0u)
+        return FALSE;
+    *OutLux = (double)st.AlsLux_1e2 / 100.0;
+    return isfinite(*OutLux) && *OutLux >= 0.0;
+}
+
+static BOOL
+AlsReadLux(double *OutLux)
+{
+    if (AlsReadFromWindowsSensorApi(OutLux))
+        return TRUE;
+    return AlsReadFromAopSensorsFallback(OutLux);
+}
+
+static void
+KblAutoLoadRegistry(void)
+{
+    HKEY key = NULL;
+    DWORD val = 0u;
+    DWORD type = 0u;
+    DWORD size = sizeof(val);
+    KBD_AUTO_CONFIG cfg = kbd_auto_default_config();
+
+    gKblAutoEnabled = TRUE;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, KBL_AUTO_REG_SUBKEY, 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        size = sizeof(val);
+        if (RegQueryValueExW(key, L"KblAutoEnabled", NULL, &type, (LPBYTE)&val, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD) {
+            gKblAutoEnabled = (val != 0u);
+        }
+        size = sizeof(val);
+        if (RegQueryValueExW(key, L"KblAutoIdleSeconds", NULL, &type, (LPBYTE)&val, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && val <= 3600u) {
+            cfg.idle_s = (double)val;
+        }
+        size = sizeof(val);
+        if (RegQueryValueExW(key, L"KblAutoMaxPct", NULL, &type, (LPBYTE)&val, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && val <= 100u && val >= cfg.min_pct) {
+            cfg.max_pct = val;
+        }
+        RegCloseKey(key);
+    }
+    if (kbd_auto_config_valid(&cfg))
+        gKblAutoCfg = cfg;
+    else
+        gKblAutoCfg = kbd_auto_default_config();
+}
+
+static void
+KblAutoSaveRegistry(void)
+{
+    HKEY key = NULL;
+    DWORD enabled = gKblAutoEnabled ? 1u : 0u;
+    DWORD idleSec = (gKblAutoCfg.idle_s > 0.0) ? (DWORD)(gKblAutoCfg.idle_s + 0.5) : 0u;
+
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, KBL_AUTO_REG_SUBKEY, 0, NULL,
+                        REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &key, NULL) == ERROR_SUCCESS) {
+        (void)RegSetValueExW(key, L"KblAutoEnabled", 0, REG_DWORD,
+                             (const BYTE *)&enabled, sizeof(enabled));
+        (void)RegSetValueExW(key, L"KblAutoIdleSeconds", 0, REG_DWORD,
+                             (const BYTE *)&idleSec, sizeof(idleSec));
+        RegCloseKey(key);
+    }
+}
+
+static void
+SyncKblAutoControls(void)
+{
+    wchar_t lbl[32];
+
+    if (gKblAutoBtn != NULL) {
+        SetWindowTextW(gKblAutoBtn, gKblAutoEnabled ? L"Auto: On" : L"Auto: Off");
+        EnableWindow(gKblAutoBtn, gSnap.KblOk);
+    }
+    if (gKblIdleBtn != NULL) {
+        UINT32 sec = (gKblAutoCfg.idle_s > 0.0) ? (UINT32)(gKblAutoCfg.idle_s + 0.5) : 0u;
+        if (sec == 0u)
+            wcscpy(lbl, L"Idle: Off");
+        else
+            swprintf(lbl, 32, L"Idle: %us", sec);
+        SetWindowTextW(gKblIdleBtn, lbl);
+        EnableWindow(gKblIdleBtn, gSnap.KblOk);
+    }
+}
+
+static void
+ArmKblAutoTimer(HWND hwnd, UINT wantMs)
+{
+    if (wantMs < KBD_AUTO_FADE_TICK_MS)
+        wantMs = KBD_AUTO_FADE_TICK_MS;
+    if (wantMs != gKblAutoTimerMs) {
+        SetTimer(hwnd, ID_TIMER_KBL_AUTO, wantMs, NULL);
+        gKblAutoTimerMs = wantMs;
+    }
+}
+
+static void
+StepKbdAutoLight(HWND hwnd, BOOL ForceAlsPoll, const LASTINPUTINFO *LastInput)
+{
+    ULONGLONG now = GetTickCount64();
+    double dt_s = 0.0;
+    UINT32 kVal = 0u, kMax = 0u;
+    BOOL haveLux = FALSE;
+    double lux = 0.0;
+    uint32_t idleMs = (LastInput != NULL)
+        ? kbd_auto_elapsed_ms_u32(GetTickCount(), LastInput->dwTime) : 0u;
+    KBD_AUTO_INPUT in;
+    KBD_AUTO_OUTPUT out;
+    BOOL prevAlsValid = gKblAlsValid;
+    KBD_AUTO_MODE prevMode = gKblAutoMode;
+    UINT32 prevVal = gSnap.KblVal;
+
+    if (gKblLastStepMs != 0u && now >= gKblLastStepMs)
+        dt_s = (double)(now - gKblLastStepMs) / 1000.0;
+    gKblLastStepMs = now;
+
+    if (!KblGet(&kVal, &kMax)) {
+        gSnap.KblOk = FALSE;
+        gKblWasDisconnected = TRUE;
+        SyncKblAutoControls();
+        ArmKblAutoTimer(hwnd, 1000u);
+        return;
+    }
+
+    gSnap.KblOk = TRUE;
+    gSnap.KblVal = kVal;
+    gSnap.KblMax = kMax;
+
+    if (!gKblAutoInit || gKblAuto.max_brightness != kMax) {
+        gKblAutoInit = kbd_auto_init(&gKblAuto, &gKblAutoCfg, kMax, gKblAutoEnabled) ? TRUE : FALSE;
+        gKblWasDisconnected = FALSE;
+    } else if (gKblWasDisconnected) {
+        /* Driver returned after a transient stop/live-update: re-sync without latching. */
+        gKblAuto.initialized = false;
+        gKblWasDisconnected = FALSE;
+    }
+
+    /* Nobody needs the room light while the display or the lid is off, or while
+     * automatic control is off and the window is hidden. */
+    if (!gKblDisplayOff && !gKblLidClosed &&
+        (gKblAutoEnabled || IsWindowVisible(hwnd)) &&
+        (ForceAlsPoll || gKblLastAlsPollMs == 0u ||
+         (now - gKblLastAlsPollMs) >= KBL_ALS_POLL_MS)) {
+        gKblLastAlsPollMs = now;
+        haveLux = AlsReadLux(&lux);
+    }
+
+    ZeroMemory(&in, sizeof(in));
+    in.dt_s = dt_s;
+    in.cur_brightness = kVal;
+    in.has_lux = haveLux ? true : false;
+    in.lux = lux;
+    in.idle_ms = idleMs;
+    in.lid_closed = gKblLidClosed ? true : false;
+    in.display_off = gKblDisplayOff ? true : false;
+    in.resumed = gKblPendingResume ? true : false;
+    gKblPendingResume = FALSE;
+
+    kbd_auto_step(&gKblAuto, &in, &out);
+
+    if (out.write_needed) {
+        BOOL wrote = KblSet(out.next_brightness);
+        kbd_auto_commit_write(&gKblAuto, wrote ? true : false);
+        if (!wrote) {
+            out.want_fast_tick = false;
+            out.next_poll_ms = KBD_AUTO_TICK_MS;
+        }
+    }
+    if (out.need_kernel_keepalive)
+        KblSendActivity();
+
+    gKblAutoMode = out.mode;
+    gKblIdleAtRest = (out.mode == KBD_AUTO_MODE_IDLE && !out.write_needed);
+    if (LastInput != NULL)
+        gKblIdleInputTick = LastInput->dwTime;
+    gKblAlsValid = kbd_auto_smoothed_lux(&gKblAuto, &gKblAlsLux) ? TRUE : FALSE;
+
+    if (gSlider != NULL && gSnap.KblMax > 0u) {
+        int pct = (int)((gSnap.KblVal * 100u + (gSnap.KblMax / 2u)) / gSnap.KblMax);
+        gUpdatingSlider = TRUE;
+        SendMessageW(gSlider, TBM_SETPOS, TRUE, pct);
+        gUpdatingSlider = FALSE;
+    }
+
+    SyncKblAutoControls();
+    ArmKblAutoTimer(hwnd, gKblAutoEnabled ? out.next_poll_ms : 1000u);
+
+    if (IsWindowVisible(hwnd) &&
+        (gSnap.KblVal != prevVal || gKblAutoMode != prevMode || gKblAlsValid != prevAlsValid)) {
+        InvalidateRect(hwnd, NULL, FALSE);
+    }
+}
+
+static void
+TickKbdAutoLight(HWND hwnd, BOOL ForceAlsPoll)
+{
+    LASTINPUTINFO lii;
+    BOOL haveInput;
+
+    /* A COM call below may let another timer message in. */
+    if (gKblInTick)
+        return;
+    /* Avoid fighting the user while the slider thumb is actively dragged. */
+    if (gSlider != NULL && GetCapture() == gSlider)
+        return;
+
+    ZeroMemory(&lii, sizeof(lii));
+    lii.cbSize = sizeof(lii);
+    haveInput = GetLastInputInfo(&lii);
+
+    /*
+     * The light is at its idle level and nobody touched anything: no driver and
+     * no sensor call, so that an idle Mac is not kept busy ten times a second.
+     */
+    if (gKblIdleAtRest && !ForceAlsPoll && !gKblStepNow && haveInput &&
+        lii.dwTime == gKblIdleInputTick &&
+        (GetTickCount64() - gKblLastStepMs) < KBL_IDLE_FULL_STEP_MS)
+        return;
+
+    gKblInTick = TRUE;
+    gKblStepNow = FALSE;
+    StepKbdAutoLight(hwnd, ForceAlsPoll, haveInput ? &lii : NULL);
+    gKblInTick = FALSE;
 }
 
 static BOOL
@@ -857,7 +1363,7 @@ PollTelemetry(void)
         } else if (gSnap.SmcOk) {
             swprintf(gNid.szTip, 128, L"Aurora Control | Die %.1f\x00B0C | %.1fW | KBL %u%%",
                      gSnap.TDie, gSnap.PowerSysW,
-                     gSnap.KblOk ? ((gSnap.KblVal * 100u + 127u) / gSnap.KblMax) : 0u);
+                     gSnap.KblOk ? ((gSnap.KblVal * 100u + gSnap.KblMax / 2u) / gSnap.KblMax) : 0u);
         } else {
             wcscpy(gNid.szTip, L"Aurora Control (Apple Silicon)");
         }
@@ -953,10 +1459,11 @@ PaintWindow(HWND hwnd, HDC hdc)
     DrawCard(hdc, pad, 62, cw, 124, L"KEYBOARD BACKLIGHT (FPWM0)");
     {
         RECT rv = { pad + 16, 90, pad + cw - 16, 112 };
+        RECT ra = { pad + 220, 92, pad + cw - 16, 112 };
         SelectObject(hdc, gFontBody);
         if (gSnap.KblOk) {
             UINT32 pct = (gSnap.KblVal * 100u + (gSnap.KblMax / 2u)) / gSnap.KblMax;
-            swprintf(buf, 160, L"Brightness: %u%%  (%u / %u)  \x2014  also synced with Fn+F5 / Fn+F6",
+            swprintf(buf, 160, L"Brightness: %u%%  (%u / %u)",
                      pct, gSnap.KblVal, gSnap.KblMax);
             SetTextColor(hdc, CLR_TEXT);
         } else {
@@ -964,6 +1471,48 @@ PaintWindow(HWND hwnd, HDC hdc)
             SetTextColor(hdc, CLR_WARN);
         }
         DrawTextW(hdc, buf, -1, &rv, DT_LEFT | DT_SINGLELINE);
+
+        if (gSnap.KblOk) {
+            const wchar_t *modeStr = L"Auto";
+            COLORREF modeClr = CLR_OK;
+            switch (gKblAutoMode) {
+            case KBD_AUTO_MODE_DISABLED:
+                modeStr = L"Manual";
+                modeClr = CLR_MUTED;
+                break;
+            case KBD_AUTO_MODE_WAITING_ALS:
+                modeStr = L"Waiting for the light sensor";
+                modeClr = CLR_WARN;
+                break;
+            case KBD_AUTO_MODE_AUTO:
+                modeStr = L"Auto";
+                modeClr = CLR_OK;
+                break;
+            case KBD_AUTO_MODE_HOLD:
+                modeStr = L"Manual Hold";
+                modeClr = CLR_ACCENT;
+                break;
+            case KBD_AUTO_MODE_OFF_LATCH:
+                modeStr = L"Off (manual)";
+                modeClr = CLR_MUTED;
+                break;
+            case KBD_AUTO_MODE_IDLE:
+                modeStr = L"Idle dim";
+                modeClr = CLR_MUTED;
+                break;
+            case KBD_AUTO_MODE_DARK:
+                modeStr = L"Display/Lid off";
+                modeClr = CLR_MUTED;
+                break;
+            }
+            if (gKblAlsValid)
+                swprintf(buf, 160, L"Room light %.0f lx  |  %ls", gKblAlsLux, modeStr);
+            else
+                wcscpy(buf, modeStr);
+            SelectObject(hdc, gFontMono);
+            SetTextColor(hdc, modeClr);
+            DrawTextW(hdc, buf, -1, &ra, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        }
     }
 
     /* Card 2: Thermals & Power (y = 196, h = 172) */
@@ -1163,13 +1712,53 @@ SetKblPercent(int pct)
     if (pct > 100) pct = 100;
     UINT32 maxv = gSnap.KblMax ? gSnap.KblMax : 255u;
     UINT32 raw = (UINT32)((pct * (int)maxv + 50) / 100);
-    (void)KblSet(raw);
+    if (KblSet(raw) && gKblAutoInit) {
+        kbd_auto_manual_set(&gKblAuto, gSnap.KblVal);
+        gKblIdleAtRest = FALSE;
+        gKblAutoMode = gKblAutoEnabled
+            ? ((gSnap.KblVal == 0u) ? KBD_AUTO_MODE_OFF_LATCH : KBD_AUTO_MODE_HOLD)
+            : KBD_AUTO_MODE_DISABLED;
+    }
     if (gSlider != NULL) {
         gUpdatingSlider = TRUE;
         SendMessageW(gSlider, TBM_SETPOS, TRUE, pct);
         gUpdatingSlider = FALSE;
     }
     InvalidateRect(gHwnd, NULL, FALSE);
+}
+
+static void
+ToggleKblAuto(HWND hwnd)
+{
+    gKblAutoEnabled = !gKblAutoEnabled;
+    if (gKblAutoInit)
+        kbd_auto_set_enabled(&gKblAuto, gKblAutoEnabled ? true : false);
+    KblAutoSaveRegistry();
+    SyncKblAutoControls();
+    TickKbdAutoLight(hwnd, TRUE);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void
+CycleKblIdle(HWND hwnd)
+{
+    UINT32 cur = (gKblAutoCfg.idle_s > 0.0) ? (UINT32)(gKblAutoCfg.idle_s + 0.5) : 0u;
+    UINT32 next = 30u;
+
+    if (cur == 0u) next = 15u;
+    else if (cur < 30u) next = 30u;
+    else if (cur < 60u) next = 60u;
+    else if (cur < 120u) next = 120u;
+    else next = 0u;
+
+    gKblAutoCfg.idle_s = (double)next;
+    if (gKblAutoInit)
+        (void)kbd_auto_set_config(&gKblAuto, &gKblAutoCfg);
+    KblAutoSaveRegistry();
+    SyncKblAutoControls();
+    gKblStepNow = TRUE;
+    TickKbdAutoLight(hwnd, FALSE);
+    InvalidateRect(hwnd, NULL, FALSE);
 }
 
 static void
@@ -1225,6 +1814,20 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 hwnd, (HMENU)(INT_PTR)(ID_BTN_KBL_0 + i), NULL, NULL);
             SendMessageW(btn, WM_SETFONT, (WPARAM)gFontBody, TRUE);
         }
+
+        gKblAutoBtn = CreateWindowExW(
+            0, L"BUTTON", L"Auto: On",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            pad + cw - 208, 66, 92, 24,
+            hwnd, (HMENU)(INT_PTR)ID_BTN_KBL_AUTO, NULL, NULL);
+        SendMessageW(gKblAutoBtn, WM_SETFONT, (WPARAM)gFontBody, TRUE);
+
+        gKblIdleBtn = CreateWindowExW(
+            0, L"BUTTON", L"Idle: 30s",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            pad + cw - 108, 66, 92, 24,
+            hwnd, (HMENU)(INT_PTR)ID_BTN_KBL_IDLE, NULL, NULL);
+        SendMessageW(gKblIdleBtn, WM_SETFONT, (WPARAM)gFontBody, TRUE);
 
         /* Card 4: Force Touch Trackpad & Haptics controls */
         gMtpSlider = CreateWindowExW(
@@ -1302,7 +1905,20 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         wcscpy(gNid.szTip, L"Aurora Control (Apple Silicon)");
         gTrayAdded = Shell_NotifyIconW(NIM_ADD, &gNid);
 
+        KblAutoLoadRegistry();
+        if (SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) {
+            gComInit = TRUE;
+            (void)CoCreateInstance(
+                &kClsidSensorManager, NULL, CLSCTX_INPROC_SERVER,
+                &kIidSensorManager, (void **)&gSensorMgr);
+        }
+        gNotifyDisplay = RegisterPowerSettingNotification(
+            hwnd, &kGuidConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE);
+        gNotifyLid = RegisterPowerSettingNotification(
+            hwnd, &kGuidLidSwitchStateChange, DEVICE_NOTIFY_WINDOW_HANDLE);
+
         PollTelemetry();
+        TickKbdAutoLight(hwnd, TRUE);
 
         if (gSnap.HasFan || !gSnap.CpuOk) {
             static const wchar_t *kFanLabels[5] = {
@@ -1364,6 +1980,13 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case ID_BTN_KBL_50:  SetKblPercent(50);  return 0;
         case ID_BTN_KBL_75:  SetKblPercent(75);  return 0;
         case ID_BTN_KBL_100: SetKblPercent(100); return 0;
+        case ID_BTN_KBL_AUTO:
+        case ID_TRAY_KBL_AUTO:
+            ToggleKblAuto(hwnd);
+            return 0;
+        case ID_BTN_KBL_IDLE:
+            CycleKblIdle(hwnd);
+            return 0;
         case ID_BTN_MTP_TEST:
             (void)MtpTestHaptic(APPLE_MTP_TEST_HAPTIC_PRESS, 0xFFFFFFFFu);
             PollTelemetry();
@@ -1501,6 +2124,8 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             HMENU menu = CreatePopupMenu();
             GetCursorPos(&pt);
             AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"Open Aurora Control");
+            AppendMenuW(menu, MF_STRING | (gKblAutoEnabled ? MF_CHECKED : MF_UNCHECKED),
+                        ID_TRAY_KBL_AUTO, L"Auto Keyboard Light");
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Exit");
             SetForegroundWindow(hwnd);
@@ -1509,10 +2134,35 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         return 0;
 
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
+            const POWERBROADCAST_SETTING *pbs = (const POWERBROADCAST_SETTING *)lParam;
+            if (pbs->DataLength >= sizeof(DWORD)) {
+                DWORD state = 0u;
+                memcpy(&state, pbs->Data, sizeof(state));
+                if (IsEqualGUID(&pbs->PowerSetting, &kGuidConsoleDisplayState)) {
+                    gKblDisplayOff = (state == 0u);
+                    gKblStepNow = TRUE;
+                    TickKbdAutoLight(hwnd, FALSE);
+                } else if (IsEqualGUID(&pbs->PowerSetting, &kGuidLidSwitchStateChange)) {
+                    gKblLidClosed = (state == 0u);
+                    gKblStepNow = TRUE;
+                    TickKbdAutoLight(hwnd, FALSE);
+                }
+            }
+        } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+            gKblPendingResume = TRUE;
+            TickKbdAutoLight(hwnd, TRUE);
+        }
+        return TRUE;
+
     case WM_TIMER:
         if (wParam == ID_TIMER_POLL) {
             PollTelemetry();
-            InvalidateRect(hwnd, NULL, FALSE);
+            if (IsWindowVisible(hwnd))
+                InvalidateRect(hwnd, NULL, FALSE);
+        } else if (wParam == ID_TIMER_KBL_AUTO) {
+            TickKbdAutoLight(hwnd, FALSE);
         }
         return 0;
 
@@ -1538,9 +2188,30 @@ WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_DESTROY:
         KillTimer(hwnd, ID_TIMER_POLL);
+        KillTimer(hwnd, ID_TIMER_KBL_AUTO);
+        if (gKblAutoInit) {
+            uint32_t level = 0u;
+            if (kbd_auto_release_level(&gKblAuto, &level))
+                (void)KblSet(level);
+        }
+        if (gNotifyDisplay != NULL) {
+            UnregisterPowerSettingNotification(gNotifyDisplay);
+            gNotifyDisplay = NULL;
+        }
+        if (gNotifyLid != NULL) {
+            UnregisterPowerSettingNotification(gNotifyLid);
+            gNotifyLid = NULL;
+        }
+        if (gSensorMgr != NULL) {
+            ISensorManager_Release(gSensorMgr);
+            gSensorMgr = NULL;
+        }
+        if (gComInit) {
+            CoUninitialize();
+            gComInit = FALSE;
+        }
         if (gTrayAdded)
             Shell_NotifyIconW(NIM_DELETE, &gNid);
-        if (gKblHandle != INVALID_HANDLE_VALUE) CloseHandle(gKblHandle);
         if (gSmcHandle != INVALID_HANDLE_VALUE) CloseHandle(gSmcHandle);
         if (gCpuHandle != INVALID_HANDLE_VALUE) CloseHandle(gCpuHandle);
         MtpClose();
