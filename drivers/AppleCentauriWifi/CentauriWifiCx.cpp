@@ -594,6 +594,7 @@ static NTSTATUS CxConnectBegin(WIFI_DEVICE *W, const WDI_MESSAGE_HEADER *Header,
         status = STATUS_PENDING;
     }
     WdfWaitLockRelease(W->Bus.Lock);
+    if (status == STATUS_PENDING) WifiPollKick(W);
     if (status != STATUS_PENDING) {
         WdfObjectDelete(completeMem);
         WifiWdiFree(complete);
@@ -1328,6 +1329,7 @@ static void CxCommand(WIFI_DEVICE *W, WIFIREQUEST Request) {
         WdfWaitLockAcquire(W->Bus.Lock, NULL);
         W->Cx.ScanTask = TRUE;
         WdfWaitLockRelease(W->Bus.Lock);
+        WifiPollKick(W);
     }
     if (radioStatusMemory)
         CxSendIndication(W, WDI_INDICATION_RADIO_STATUS, radioStatus, radioStatusMemory);

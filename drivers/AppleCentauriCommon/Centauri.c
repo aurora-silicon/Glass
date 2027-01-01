@@ -8,6 +8,8 @@
 
 const GUID GUID_CENTAURI_PLATFORM_INTERFACE =
     {0xcf29579d, 0x3b50, 0x4662, {0xa4, 0xb1, 0xc2, 0x76, 0x0c, 0xe8, 0x22, 0x61}};
+const GUID GUID_CENTAURI_INTERRUPT_INTERFACE =
+    {0xa2f8ff5d, 0xd452, 0x4d0f, {0xa4, 0x01, 0xac, 0xf4, 0xde, 0xe2, 0x46, 0xe0}};
 static const GUID CenBusInterfaceGuid =
     {0x496b8280, 0x6f25, 0x11d0, {0xbe, 0xaf, 0x08, 0x00, 0x2b, 0xe2, 0x09, 0x2f}};
 
@@ -232,6 +234,16 @@ NTSTATUS CenPrepareWindow(CEN_DEVICE *C, WDFDEVICE Device, PHYSICAL_ADDRESS Star
     if (!NT_SUCCESS(status)) goto fail;
     C->Step = 9;
     if (!C->Lease) { status = STATUS_DEVICE_CONFIGURATION_ERROR; goto fail; }
+    {
+        /* Optional. The platform reference above outlives every use of it. */
+        CEN_INTERRUPT_INTERFACE interrupt;
+        RtlZeroMemory(&interrupt, sizeof(interrupt));
+        if (NT_SUCCESS(WdfFdoQueryForInterface(Device, &GUID_CENTAURI_INTERRUPT_INTERFACE,
+            (PINTERFACE)&interrupt, sizeof(interrupt), CEN_INTERRUPT_VERSION, NULL))) {
+            C->RegisterInterrupt = interrupt.Register;
+            if (interrupt.Header.InterfaceDereference) interrupt.Header.InterfaceDereference(interrupt.Header.Context);
+        }
+    }
     C->ExecRegister = Function == CEN_ALPHA ? 8 : 0x18;
     C->IpcRegister = Function == CEN_ALPHA ? 0xc : 0;
     C->ContextRegister = Function == CEN_ALPHA ? 0x10 : 4;
@@ -372,6 +384,9 @@ VOID CenRegisterStandby(CEN_DEVICE *C, BOOLEAN (*Quiet)(PVOID Context, BOOLEAN E
     if (C->Lease && CEN_PLATFORM_HAS_STANDBY(&C->Platform))
         C->Platform.RegisterStandby(C->Lease, Quiet, Context);
 }
+BOOLEAN CenRegisterInterrupt(CEN_DEVICE *C, VOID (*Notify)(PVOID Context), PVOID Context) {
+    return C->Lease && C->RegisterInterrupt && C->RegisterInterrupt(C->Lease, Notify, Context);
+}
 NTSTATUS CenRelease(CEN_DEVICE *C) {
     NTSTATUS status = CenStop(C);
     if (!NT_SUCCESS(status)) {
@@ -383,7 +398,7 @@ NTSTATUS CenRelease(CEN_DEVICE *C) {
         if (C->Window.Token && C->Window.Token != C->Context.Token)
             C->Platform.Free(C->Lease, &C->Window);
         if (C->Context.Token) C->Platform.Free(C->Lease, &C->Context);
-        C->Platform.Release(C->Lease); C->Lease = NULL;
+        C->Platform.Release(C->Lease); C->Lease = NULL; C->RegisterInterrupt = NULL;
     }
     if (C->InterfaceHeld) {
         if (C->Platform.Header.InterfaceDereference)

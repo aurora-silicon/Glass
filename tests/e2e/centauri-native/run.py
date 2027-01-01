@@ -180,9 +180,9 @@ def main():
     included = [driver / "AppleCentauriWifi/AppleCentauriWifi.c", driver / "AppleCentauriWifi/CentauriWifiRadio.c", driver / "AppleCentauriCommon/Centauri.c"]
     wifi = driver / "AppleCentauriWifi"
     bound = (set(rig + production + included + [pathlib.Path(__file__).resolve(), HERE / "native.h",
-                                                HERE / "native-keyed.inc", HERE / "native-power-save.inc",
-                                                HERE / "native-interface.inc", HERE / "native-awdl.inc",
-                                                HERE / "native-profile.inc",
+                                                HERE / "native-interrupts.inc", HERE / "native-keyed.inc",
+                                                HERE / "native-power-save.inc", HERE / "native-interface.inc",
+                                                HERE / "native-awdl.inc", HERE / "native-profile.inc",
                                                 HERE / "FAILURE-MODES.md"])
              | set(wifi.glob("*.c")) | set(wifi.glob("*.h")) | set(wifi.glob("*.cpp"))
              | set((driver / "AppleCentauriCommon").glob("*.h"))
