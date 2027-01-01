@@ -968,16 +968,9 @@ static int32_t AgxwMeasureGpuParams(PAGXW_ADAPTER Adapter)
     Adapter->Identity.gpu_generation = Adapter->MeasuredParams.gpu_generation;
     Adapter->Identity.gpu_variant = Adapter->MeasuredParams.gpu_variant;
     Adapter->Identity.gpu_revision = Adapter->MeasuredParams.gpu_revision;
-    /* The unified-windows UMD rejects a 592-byte GET_PARAMS reply. G13
-     * answers the same record with the 616-byte tail; G14 keeps 592. */
-    Adapter->Identity.params_blob_size =
-        Adapter->MeasuredParams.gpu_generation == AGXW_T6000_GPU_GENERATION
-            ? AGXW_PARAMS_GLOBAL_G17_SIZE
-            : AGXW_PARAMS_GLOBAL_SIZE;
-    if (Adapter->MeasuredParams.gpu_generation == AGXW_T6000_GPU_GENERATION) {
-        Adapter->Identity.submit_private_max_version =
-            AGXW_SUBMIT_PRIVATE_VERSION_V6;
-    }
+    Adapter->Identity.params_blob_size = AGXW_PARAMS_GLOBAL_G17_SIZE;
+    Adapter->Identity.submit_private_max_version = agxw_legacy_submit_version(
+        &Adapter->Identity, Adapter->LegacyRuntimeDeviceBridge);
     if (AgxwSkipDirectFlush(Adapter)) {
         Adapter->Identity.features |= AGXW_IDENTITY_FEAT_DIRECT_WB_COHERENT;
     } else {

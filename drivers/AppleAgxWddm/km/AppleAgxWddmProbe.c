@@ -420,6 +420,10 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
         return;
     }
     value = 0;
+    Adapter->LegacyRuntimeDeviceBridge =
+        AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                               L"AgxwRuntimeDeviceBridge", &value) ? value : 0u;
+    value = 0;
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwSuppressVsync", &value);
     (VOID)InterlockedExchange(&Adapter->TunableSuppressVsync, (LONG)value);

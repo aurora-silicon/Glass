@@ -179,9 +179,10 @@ struct _AGXW_SUBMIT_BACKING {
     uint64_t *WritebackOrderPhysical;
     uint32_t WritebackCount;
     uint32_t WritebackCapacity;
-    PAGXW_ALLOCATION PrimaryWriteAllocations[8];
+    /* Retain distinct primaries, not just the current scanout slots. */
+    PAGXW_ALLOCATION PrimaryWriteAllocations[AGXW_MAX_PRIMARY_WRITE_RANGES];
     uint32_t PrimaryWriteCount;
-    PAGXW_ALLOCATION PrimaryReadAllocations[8];
+    PAGXW_ALLOCATION PrimaryReadAllocations[AGXW_MAX_PRIMARY_WRITE_RANGES];
     uint32_t PrimaryReadCount;
     uint32_t DiagFullscreenRenderSerial;
     uint64_t DiagFullscreenTargetPhysical;
@@ -6703,7 +6704,7 @@ static uint32_t AgxwQueueWritebackHash(uint64_t PhysicalAddress)
 
 static PAGXW_SUBMISSION_SHADOW_REFERENCE
 AgxwQueueSubmitWritebackFindLocked(
-    PAGXW_SUBMIT_BACKING Backing, uint64_t PhysicalAddress)
+    const AGXW_SUBMIT_BACKING *Backing, uint64_t PhysicalAddress)
 {
     uint32_t slot;
 
@@ -6721,6 +6722,38 @@ AgxwQueueSubmitWritebackFindLocked(
         slot = (slot + 1u) & (Backing->WritebackCapacity - 1u);
     }
     return NULL;
+}
+
+/* Partial GPU writes must preserve untouched bytes. Walk the already retained
+ * pages in submission order, inside the same copy epoch as declared reads. */
+_Use_decl_annotations_
+NTSTATUS AgxwQueueSubmitBackingSyncWritebackLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_SUBMIT_BACKING *Backing)
+{
+    PAGXW_ALLOCATION owner = NULL;
+    SIZE_T first = 0u, pages = 0u;
+
+    for (uint32_t i = 0u; i < Backing->WritebackCount; i++) {
+        const AGXW_SUBMISSION_SHADOW_REFERENCE *ref =
+            AgxwQueueSubmitWritebackFindLocked(
+                Backing, Backing->WritebackOrderPhysical[i]);
+        if (ref == NULL)
+            return STATUS_INVALID_DEVICE_STATE;
+        if (owner != ref->Allocation || first + pages != ref->PageIndex) {
+            if (pages != 0u) {
+                NTSTATUS status = AgxwSyncAllocationShadowRunForGpuLocked(
+                    Adapter, owner, first, pages);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+            owner = ref->Allocation;
+            first = ref->PageIndex;
+            pages = 0u;
+        }
+        pages++;
+    }
+    return pages == 0u ? STATUS_SUCCESS :
+        AgxwSyncAllocationShadowRunForGpuLocked(Adapter, owner, first, pages);
 }
 
 static NTSTATUS AgxwQueueSubmitWritebackGrowLocked(
@@ -6943,7 +6976,7 @@ NTSTATUS AgxwQueueSubmitBackingRetainPrimaryReadPhysicalLocked(
         return STATUS_INVALID_PARAMETER;
     status = AgxwRetainPrimaryReadAllocationByPhysicalLocked(
         Adapter, PhysicalAddress, &allocation);
-    if (status == STATUS_NOT_FOUND || allocation == NULL)
+    if (status == STATUS_NOT_FOUND)
         return STATUS_SUCCESS;
     if (!NT_SUCCESS(status))
         return status;

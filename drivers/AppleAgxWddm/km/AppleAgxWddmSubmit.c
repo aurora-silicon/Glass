@@ -2100,8 +2100,24 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
 
     *FailureStage = 1001;
     source_start = AgxwPerfCounterStart(Adapter);
-    status = AgxwSubmitSyncDeclaredReadSetLocked(
-        Adapter, Source, Private, Backing, &clean_set_all_mapped);
+    if (Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+        Adapter->Identity.gpu_generation != 13u) {
+        /* v6 can omit CPU-authoritative shadows from the bounded read
+         * vector. On overflow even explicit-sync uploads need the VM sweep.
+         * Gather partial output pages in this same epoch: a write vector
+         * need not duplicate the read vector or an attachment. */
+        const uint32_t sync_flags = Private->flags & AGXW_SUBMIT_V6_SYNC_FLAGS_MASK;
+
+        if (sync_flags != 0u)
+            (VOID)InterlockedIncrement64(&Adapter->ShadowCopyInSyncExplicitHits);
+        status = AgxwSyncAllCpuAuthShadowsForGpuLocked(
+            Adapter, Source->vm_id, sync_flags);
+        if (NT_SUCCESS(status) && AgxwQueueSubmitBackingHasWritebackLocked(Backing))
+            status = AgxwQueueSubmitBackingSyncWritebackLocked(Adapter, Backing);
+    }
+    if (NT_SUCCESS(status))
+        status = AgxwSubmitSyncDeclaredReadSetLocked(
+            Adapter, Source, Private, Backing, &clean_set_all_mapped);
     AgxwFinalSyncPerfStop(
         Adapter, AGXW_FINAL_SYNC_PERF_DECLARED, source_start);
     cache = Adapter->SubmitActiveResolutionCache;
@@ -2263,6 +2279,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     BOOLEAN scenes_transferred = FALSE;
     BOOLEAN fallback_gate_acquired = FALSE;
     BOOLEAN fallback_gate_fault = FALSE;
+    BOOLEAN validated_g14_submit = FALSE;
     BOOLEAN heap_full = FALSE;
     BOOLEAN need_init_buffer = FALSE;
     BOOLEAN tvb_needs_init = FALSE;
@@ -2589,44 +2606,13 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     diag_stage = 10;
     {
 
-        /* Version 2 makes attachments an explicit complete GPU write set.
-         * An older/incomplete UMD remains legal while every UAT leaf is
-         * direct.  If any fallback-shadow page exists, however, an unknown
-         * shader device-address store could make fence-visible source bytes
-         * stale.
-         *
-         * That risk is real, but faulting is the wrong answer to it.
-         * Reporting DXGK_INTERRUPT_DMA_FAULTED obliges dxgkrnl to reset the
-         * whole adapter, and this is where the desktop actually dies:
-         * measured 2026-08-19 (driver 0.1.582) write_set_fault_count 2 ==
-         * completion_fault_reports 2, first fault fence 111 reason
-         * FAULT_TRANSPORT, with every work queue drained, every submission
-         * notified, tdr_fence_census_outstanding 0 and
-         * query_engine_status_count 0.  Nothing was hung; dxgkrnl never even
-         * asked whether the engine was responsive, because this driver had
-         * declared a fault.  Adapter reset -> FirmwareBooted cleared -> DWM's
-         * CreateDevice refused -> DWM exits.
-         *
-         * It also fires precisely when the CDD source shadow is incompletely
-         * provisioned (that is what puts AllocationFallbackInUse != 0 -- see
-         * the 766-of-5808-page prefix), so the provisioning gap and the dead
-         * desktop are the same bug seen from two ends.
-         *
-         * Trade it honestly: completing the packet risks stale source bytes
-         * in one submission, i.e. a visual artifact.  Faulting it guarantees
-         * an adapter reset and no desktop at all.  Complete, and count, so a
-         * real incidence stays visible rather than becoming invisible. */
-        if (((submit_private->flags &
-              AGXW_SUBMIT_WRITE_SET_COMPLETE) == 0u ||
-             (submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
-              submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
-              submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
-              submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V6) ||
-             (submit_private->flags &
-              AGXW_SUBMIT_READ_SET_COMPLETE) == 0u ||
-             (submit_private->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
-              (submit_private->flags &
-               AGXW_SUBMIT_CLEAN_SET_COMPLETE) == 0u)) &&
+        /* Preflight requires v6's complete read and primary-write vectors;
+         * v6 forbids the old attachment-completeness flag. For v3-v5 it
+         * already checked reads (and v5 cleans), but attachment completeness
+         * remains optional. Keep the old fallback policy for these packets. */
+        if (submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+            (submit_private->version < AGXW_SUBMIT_PRIVATE_VERSION_V3 ||
+             (submit_private->flags & AGXW_SUBMIT_WRITE_SET_COMPLETE) == 0u) &&
             adapter->Identity.gpu_generation != 13u &&
             InterlockedCompareExchange(
                 &adapter->AllocationFallbackInUse, 0, 0) != 0) {
@@ -2675,6 +2661,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         status = STATUS_INVALID_PARAMETER;
         goto unlock;
     }
+    validated_g14_submit =
+        submit_private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+        AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_G14 &&
+        AgxwLegacyV6Enabled(adapter);
     RtlCopyMemory(
         reserve_command_count, preflight->plan.command_count,
         sizeof(reserve_command_count));
@@ -2855,6 +2845,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         goto unlock;
     } else {
         LARGE_INTEGER perf_lock_hold_end;
+        const uintptr_t vm_identity = resolution_epoch.Cache.vm_identity;
+        const uint64_t mapping_generation = resolution_epoch.Cache.mapping_generation;
 
         /* Only fragmented native-shadow outputs serialize. Completion needs
          * DeviceLock to copy out and signal this event, so never wait while
@@ -2895,8 +2887,16 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         fallback_gate_acquired = TRUE;
         diag_stage = 19;
         backing_stage_start = AgxwPerfCounterStart(adapter);
-        status = AgxwQueueSubmitBackingValidateWritebackLocked(
-            adapter, backing);
+        /* A v6 primary can change mappings without invalidating any
+         * per-page fallback reference, including on a read-snapshot miss. */
+        if (submit_private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+            adapter->Identity.gpu_generation != 13u &&
+            !AgxwUserUatSubmitEpochCurrentLocked(
+                device, vm_identity, mapping_generation))
+            status = STATUS_RETRY;
+        else
+            status = AgxwQueueSubmitBackingValidateWritebackLocked(
+                adapter, backing);
         if (NT_SUCCESS(status))
             status = AgxwQueueSubmitBackingValidateReadsLocked(
                 adapter, backing);
@@ -3430,19 +3430,19 @@ unlock:
             AgxwReleaseAllocationShadowSubmission(adapter);
             fallback_gate_acquired = FALSE;
         }
-        if (fallback_gate_fault) {
-            /* A valid scheduler packet may not expose a gate timeout/busy:
-             * SubmitCommandVirtual permits only SUCCESS or malformed-input
-             * INVALID_PARAMETER. Retain an asynchronous legal terminal and
-             * let TDR/reset own the prior token if the gate timed out. */
-            if (AgxwDiagnosticsCountersEnabled(adapter))
+        if (fallback_gate_fault || validated_g14_submit) {
+            /* A validated G14 packet can lose its mapping even on the
+             * direct path, which never acquires the fallback gate. Returning
+             * INVALID_PARAMETER for that runtime failure bugchecks VidSch
+             * (0x119/2). After rollback, report a fault, not DMA_COMPLETED.
+             * Keep the original stage/status for the first-failure record. */
+            if (fallback_gate_fault && AgxwDiagnosticsCountersEnabled(adapter))
                 (void)InterlockedIncrement(&adapter->GateFaultCount);
             if (!AgxwCompletionEnqueueImmediateFence(
                     adapter, pSubmitCommand->SubmissionFenceId, TRUE)) {
                 AgxwSubmitNotePoison(adapter, 24);
             }
             ddi_success = TRUE;
-            status = STATUS_SUCCESS;
         }
     }
     /* This counter owns only the executing DeviceLock-held publication

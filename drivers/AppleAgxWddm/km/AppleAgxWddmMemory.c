@@ -5651,9 +5651,11 @@ NTSTATUS AgxwRetainPrimaryWriteAllocationByPhysicalExLocked(
                ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
     status = AgxwFindAllocationShadowPhysicalLocked(
         Adapter, physical, &allocation, &page_index);
-    if (!NT_SUCCESS(status) || allocation == NULL)
-        return STATUS_NOT_FOUND;
-    if (!allocation->DirectScanout)
+    if (!NT_SUCCESS(status))
+        return status;
+    /* A v6 write names the GPU storage, which for an adopted primary is
+     * the donor. Hold that storage even if adoption happens after submit. */
+    if (!AgxwAllocationOwnsCanonicalBacking(allocation))
         return STATUS_NOT_FOUND;
     if (InterlockedIncrement(&allocation->SubmissionReferenceCount) <= 0) {
         (VOID)InterlockedDecrement(&allocation->SubmissionReferenceCount);
@@ -5722,8 +5724,8 @@ NTSTATUS AgxwRetainPrimaryReadAllocationByPhysicalLocked(
                ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
     status = AgxwFindAllocationShadowPhysicalLocked(
         Adapter, physical, &allocation, &page_index);
-    if (!NT_SUCCESS(status) || allocation == NULL)
-        return STATUS_NOT_FOUND;
+    if (!NT_SUCCESS(status))
+        return status;
     if (InterlockedIncrement(&allocation->SubmissionReferenceCount) <= 0) {
         (VOID)InterlockedDecrement(&allocation->SubmissionReferenceCount);
         return STATUS_INTEGER_OVERFLOW;
@@ -7067,8 +7069,15 @@ BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
      * pages too. */
     if (AgxwStandardPrimary(allocation))
         return AgxwStandardWriteSetsLive(allocation);
-    if (!allocation->DirectScanout)
+    if (!allocation->DirectScanout) {
+#if AGXW_ENABLE_SCANOUT_ADOPTION
+        if (allocation->ContentDonor == NULL || !AgxwLegacyV6Enabled(Adapter))
+            return FALSE;
+        allocation = allocation->ContentDonor;
+#else
         return FALSE;
+#endif
+    }
 
     /* A direct primary is the Honeykrisp render target and the DCP surface.
      * Submit validation marks its exact backing pages gpu_dirty before the
@@ -7890,15 +7899,17 @@ static NTSTATUS AgxwCreateAllocationImpl(
             return STATUS_GRAPHICS_DRIVER_MISMATCH;
         }
     }
-    if (AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_T6000_G13 &&
-        (plan.shareable != 0u || plan.cached == 0u) && plan.primary == 0u &&
+    /* Preserve kernel CDD and scanout placement. */
+    if (AgxwLegacyV6Enabled(adapter) && plan.primary == 0u &&
+        (plan.vm_private || plan.shareable || !plan.cached) &&
         plan.direct_scanout == 0u && plan.scanout_donor == 0u &&
         plan.adopt_content == 0u &&
         !(plan.shareable != 0u &&
           private_data->align_log2 == AGXW_PAGE_BITS &&
           private_data->reserved != 0u)) {
-        if (agxw_allocation_plan_g17_local(&plan) == AGXW_MEMORY_OK)
-            plan.require_direct_aperture = 0u;
+        if (agxw_allocation_plan_legacy_v6(
+                &plan, adapter->Identity.gpu_generation) != AGXW_MEMORY_OK)
+            return STATUS_GRAPHICS_DRIVER_MISMATCH;
     }
     if (adapter->G17PrimaryWriteContract && AgxwG17StandardPrimaryPlanValid(&plan)) {
         uint32_t width, height, format;

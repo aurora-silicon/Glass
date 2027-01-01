@@ -171,6 +171,10 @@ int agxw_allocation_plan_restrict_aperture(struct agxw_allocation_plan *plan);
  */
 int agxw_allocation_plan_g17_local(struct agxw_allocation_plan *plan);
 
+/* Placement for legacy v6 UMD allocations, excluding scanout and CDD. */
+int agxw_allocation_plan_legacy_v6(struct agxw_allocation_plan *plan,
+                                   uint32_t gpu_generation);
+
 /*
  * A standard primary's CPU readiness (FAILURE-MODES-user-present-path-2.md Q3,
  * Q7): the facts AgxwStandardCpuReadyLocked (km/AppleAgxWddmMemory.c) reads,

@@ -2073,8 +2073,7 @@ static NTSTATUS AgxwUpdatePageTable(
      * ordinary refusal. Before the commit every touched group must already be
      * invalid in the AGX twin (PARTIAL_LIVE otherwise), so a live neighbouring
      * mapping is never zeroed. */
-    if ((AgxwUsesAgx3Backend(Adapter) ||
-         AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13) &&
+    if ((AgxwUsesAgx3Backend(Adapter) || AgxwLegacyV6Enabled(Adapter)) &&
         !initial_table_leaf && !use64k &&
         !partial_initial_clear && Update->PageTableLevel == 0u &&
         Update->hAllocation == NULL &&
@@ -2304,8 +2303,7 @@ static NTSTATUS AgxwUpdatePageTable(
     base_known = AgxwLeafUpdateBaseVa(Update, logical_page_size, &base_va);
     table_transaction->LeafBaseKnown = base_known;
     table_transaction->LeafBaseVa = base_va;
-    if ((AgxwUsesAgx3Backend(Adapter) ||
-         AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13) &&
+    if ((AgxwUsesAgx3Backend(Adapter) || AgxwLegacyV6Enabled(Adapter)) &&
         Update->hProcess != NULL && Update->PageTableLevel == 0u &&
         (flags & 6u) == 2u && base_known && output_count < agxw_page_table_entry_count(0u))
         leaf_initial_unit = use64k ? 2u : 1u;
@@ -2703,7 +2701,7 @@ static NTSTATUS AgxwUpdatePageTable(
         AgxwG17RenderNoteLeafSkip(
             Adapter, Update->hProcess, g17_skip_count, g17_skip_valid,
             (uint64_t)Update->FirstPteVirtualAddress);
-    if (g17_partial_leaf)
+    if (g17_partial_leaf && AgxwUsesAgx3Backend(Adapter))
         AgxwG17RenderNotePartialLeaf(
             Adapter, Update->StartIndex, Update->NumPageTableEntries,
             g17_partial_valid, (uint64_t)Update->FirstPteVirtualAddress);
@@ -2968,8 +2966,7 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
     base_known = AgxwLeafUpdateBaseVa(Update, logical_page_size, &base_va);
     table_transaction->LeafBaseKnown = base_known;
     table_transaction->LeafBaseVa = base_va;
-    if ((AgxwUsesAgx3Backend(Adapter) ||
-         AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_T6000_G13) &&
+    if ((AgxwUsesAgx3Backend(Adapter) || AgxwLegacyV6Enabled(Adapter)) &&
         Update->hProcess != NULL && level == 0u &&
         (flags & 6u) == 2u && base_known && count < entries)
         table_transaction->LeafInitialUnit = use64k ? 2u : 1u;
@@ -5752,7 +5749,7 @@ NTSTATUS AgxwBuildPagingBuffer(
                  * cleanly to the G17 aperture path when the pages are not in
                  * Local Segment 2. */
                 if ((AgxwUsesAgx3Backend(adapter) ||
-                     AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_T6000_G13) &&
+                     (is_local && AgxwLegacyV6Enabled(adapter))) &&
                     (status == STATUS_INVALID_ADDRESS ||
                      status == STATUS_NOT_FOUND ||
                      status == STATUS_INVALID_DEVICE_STATE)) {
@@ -5811,7 +5808,7 @@ NTSTATUS AgxwBuildPagingBuffer(
                  * all pages before writing any byte, so fall back cleanly to
                  * the G17 aperture path when the pages live in Aperture. */
                 if ((AgxwUsesAgx3Backend(adapter) ||
-                     AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_T6000_G13) &&
+                     (is_local && AgxwLegacyV6Enabled(adapter))) &&
                     (status == STATUS_INVALID_ADDRESS ||
                      status == STATUS_NOT_FOUND ||
                      status == STATUS_INVALID_DEVICE_STATE)) {

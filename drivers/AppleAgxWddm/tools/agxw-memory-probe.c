@@ -120,16 +120,14 @@ reserve_exact(D3DKMT_HANDLE paging_queue,
 }
 
 static int
-identity_is_ours(const struct agxw_adapter_identity *identity,
-                 int allow_extended_params)
+identity_is_ours(const struct agxw_adapter_identity *identity)
 {
     int params_ok;
 
     if (identity == NULL)
         return 0;
     params_ok = identity->params_blob_size == AGXW_PARAMS_GLOBAL_SIZE ||
-                (allow_extended_params &&
-                 identity->params_blob_size == AGXW_PARAMS_GLOBAL_G17_SIZE);
+                identity->params_blob_size == AGXW_PARAMS_GLOBAL_G17_SIZE;
     return identity->magic == AGXW_ADAPTER_IDENTITY_MAGIC &&
            identity->version == AGXW_ADAPTER_IDENTITY_VERSION &&
            identity->struct_size == sizeof(*identity) &&
@@ -589,7 +587,6 @@ main(int argc, char **argv)
     int primary_diagnostics_only = 0;
     int registry_paging_diagnostics_only = 0;
     int watch_fullscreen = 0;
-    int allow_extended_params = 0;
     struct agxw_adapter_identity matched_identity = {0};
     int locked = 0;
     int result = 0;
@@ -640,13 +637,6 @@ main(int argc, char **argv)
         return 2;
     }
 
-    /* Read-only diagnostic modes do not allocate a 592-byte GET_PARAMS buffer
-     * and must work on J516c (chip 0x6031, gen 15, params_blob_size=616) and
-     * all unified G13-G18 targets. Paths with 592-byte buffers keep the strict
-     * AGXW_PARAMS_GLOBAL_SIZE check. */
-    allow_extended_params =
-        (paging_diagnostics_only || primary_diagnostics_only ||
-         watch_fullscreen || scheduler_stats_only);
 
     if (registry_paging_diagnostics_only)
         goto paging_diagnostics;
@@ -745,7 +735,7 @@ main(int argc, char **argv)
         query.PrivateDriverDataSize = sizeof(identity);
 
         status = D3DKMTQueryAdapterInfo(&query);
-        if (status >= 0 && identity_is_ours(&identity, allow_extended_params)) {
+        if (status >= 0 && identity_is_ours(&identity)) {
             if (adapter != 0) {
                 fprintf(stderr,
                         "FAIL stage=identity reason=multiple_agxw_adapters\n");
@@ -757,11 +747,12 @@ main(int argc, char **argv)
             matched_identity = identity;
             printf("PASS stage=identity luid=%08" PRIx32 ":%08" PRIx32
                    " chip=0x%04" PRIx32 " generation=%" PRIu32
-                   " variant=%c revision=0x%02" PRIx32 "\n",
+                   " variant=%c revision=0x%02" PRIx32 " submit_max=%" PRIu32 "\n",
                    (uint32_t)adapters[i].AdapterLuid.HighPart,
                    (uint32_t)adapters[i].AdapterLuid.LowPart,
                    identity.chip_id, identity.gpu_generation,
-                   (char)identity.gpu_variant, identity.gpu_revision);
+                   (char)identity.gpu_variant, identity.gpu_revision,
+                   identity.submit_private_max_version);
         }
     }
     if (adapter == 0) {
@@ -773,33 +764,23 @@ main(int argc, char **argv)
     if (get_params_only) {
         struct {
             struct agxw_escape_header header;
-            uint8_t payload[AGXW_PARAMS_GLOBAL_SIZE];
+            uint8_t payload[AGXW_PARAMS_GLOBAL_G17_SIZE];
         } blob = {0};
         D3DKMT_ESCAPE escape = {0};
-
-        if (matched_identity.params_blob_size != AGXW_PARAMS_GLOBAL_SIZE) {
-            fprintf(stderr,
-                    "FAIL stage=get_params reason=params_size_mismatch "
-                    "expected=%" PRIu32 " observed=%" PRIu32 "\n",
-                    (uint32_t)AGXW_PARAMS_GLOBAL_SIZE,
-                    matched_identity.params_blob_size);
-            result = 3;
-            goto cleanup;
-        }
 
         blob.header.magic = AGXW_ESCAPE_MAGIC;
         blob.header.version = AGXW_ESCAPE_VERSION;
         blob.header.op = AGXW_ESC_GET_PARAMS;
-        blob.header.payload_size = AGXW_PARAMS_GLOBAL_SIZE;
+        blob.header.payload_size = matched_identity.params_blob_size;
         escape.hAdapter = adapter;
         escape.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
         escape.pPrivateDriverData = &blob;
-        escape.PrivateDriverDataSize = sizeof(blob);
+        escape.PrivateDriverDataSize = (UINT)sizeof(blob.header) + blob.header.payload_size;
 
         status = D3DKMTEscape(&escape);
         printf("INFO stage=get_params ntstatus=0x%08" PRIx32
-               " escape_status=%" PRId32 " bytes=%zu\n",
-               (uint32_t)status, blob.header.status, sizeof(blob.payload));
+               " escape_status=%" PRId32 " bytes=%" PRIu32 "\n",
+               (uint32_t)status, blob.header.status, matched_identity.params_blob_size);
         if (status < 0) {
             result = 3;
             goto cleanup;

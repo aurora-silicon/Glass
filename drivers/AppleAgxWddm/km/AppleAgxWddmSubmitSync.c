@@ -528,7 +528,7 @@ int AgxwSubmitReadPhysical(
          * and CDD, including when the same DMA slot is recycled. */
         if (adapter != NULL &&
             (AgxwG17LocalPoolReady(adapter) ||
-             (AgxwHardwareProfile(adapter)->id == AGXW_PROFILE_T6000_G13 &&
+             (AgxwLegacyV6Enabled(adapter) &&
               InterlockedCompareExchange(&adapter->BackingPoolReady, 0, 0) != 0)) &&
             adapter->BackingPoolPartition.vidmm_local_size != 0u &&
             PhysicalAddress >= adapter->BackingPoolPartition.vidmm_local_base &&
@@ -858,7 +858,7 @@ NTSTATUS AgxwSubmitArgumentsValidate(
     {
         const struct agxw_submit_private *p = Submit->pDmaBufferPrivateData;
         if (p->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
-            Adapter->Identity.gpu_generation != 13u &&
+            !AgxwLegacyV6Enabled(Adapter) &&
             (!Adapter->G17PrimaryWriteContract ||
              !agxw_profile_is_unified(AgxwHardwareProfile(Adapter))))
             return STATUS_NOT_SUPPORTED;
