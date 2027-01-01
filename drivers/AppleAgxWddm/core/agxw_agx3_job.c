@@ -6056,14 +6056,16 @@ static int agx3_job_compute_generation_retired_proven(struct agxw_g17_job *j, ui
 static int agx3_job_handoff_ready(struct agxw_g17_job *j)
 {
     if (j == NULL || j->boot == NULL || !j->published || !j->external_vm || !j->common_ready ||
-        (j->graphics_ready && !j->succeeded) || (!j->graphics_ready && j->compute_generation == 0u) ||
-        j->faulted || j->inflight_count != 0u || j->inflight_generation != 0u ||
+        (j->graphics_ready && !j->succeeded) || j->faulted || j->inflight_count != 0u ||
+        j->inflight_generation != 0u ||
         j->generation >= GENERATION_MAX || /* 0.19.21.0: no record cap (F127) */
         !j->boot->running || j->boot->faulted || j->boot->roles[0].crashed ||
         j->boot->roles[1].crashed)
         return 0;
     /* graphics_job.rs rebind_vm: scheduler [2, 0], submitted 2, both stamps
-     * at generation x 0x100 (with the queues and outer ring at their heads). */
+     * at generation x 0x100 (with the queues and outer ring at their heads).
+     * A compute-first job holds nothing of its VM until a compute ran, so one
+     * whose first compute was refused passes too. */
     return owner_retired(j);
 }
 
