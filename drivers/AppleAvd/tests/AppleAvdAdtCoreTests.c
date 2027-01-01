@@ -6,7 +6,7 @@
  *   - AVD-F1: Unsupported M1/M2/T8132/T8140/T6032/T6051/unknown SoCs fail closed
  *   - AVD-F2: Incompatible DART generation (dart,gen3 on CM3, dart,t8020/t6000) fails closed
  *   - AVD-F3: PMGR1 vs PMGR2 mismatch fails closed
- *   - AVD-F4: Multi-bank PMGR selection on T6050 (reg[31] = 0x2380600000, NOT reg[0])
+ *   - AVD-F4: Multi-bank PMGR selection on T6050 (reg[46] = 0x2380600000, NOT reg[0] or reg[31])
  *   - AVD-F5: Dynamic /arm-io/ranges translation across verified M3/M4/M5/M6 profiles
  *   - AVD-F6: Unaligned, undersized, or overflowing sub-window apertures rejected safely
  *   - AVD-F7: Bad /arm-io/avd* compatible string rejected
@@ -146,14 +146,19 @@ typedef struct {
     uint32_t pmgr_target_bank;
     uint64_t pmgr_bank0_bus;
     uint64_t pmgr_target_bus;
+    uint32_t pmgr_decoy_bank;
+    uint64_t pmgr_decoy_bus;
+    int omit_pmgr_reg;
     const char *avd_node;
     const char *avd_compat;
     uint64_t avd_bus;
     uint64_t avd_size;
+    int omit_avd_reg;
     const char *dart_node;
     const char *dart_compat;
     uint64_t dart_bus;
     uint64_t dart_size;
+    int omit_dart_reg;
     int omit_avd;
 } AvdSynthSpec;
 
@@ -184,15 +189,19 @@ static void build_avd_adt(AdtBuf *b, const AvdSynthSpec *s)
     }
 
     /* arm-io/pmgr */
-    {
+    if (s->omit_pmgr_reg) {
+        adt_begin_node(b, "pmgr", 1u, 0u);
+        adt_put_str_prop(b, "compatible", s->pmgr_compat);
+    } else {
         uint32_t banks = s->pmgr_bank_count ? s->pmgr_bank_count : 1u;
         uint32_t reg_bytes = banks * 16u;
         uint8_t *pmgr_reg = (uint8_t *)calloc(1u, reg_bytes);
         CHECK(pmgr_reg != NULL, "calloc pmgr_reg");
         for (uint32_t i = 0u; i < banks; ++i) {
             uint64_t bus = (i == 0u) ? s->pmgr_bank0_bus
-                         : ((i == s->pmgr_target_bank) ? s->pmgr_target_bus
-                                                       : (0x10000000ULL + (uint64_t)i * 0x10000ULL));
+                         : ((s->pmgr_target_bank != 0u && i == s->pmgr_target_bank) ? s->pmgr_target_bus
+                         : ((s->pmgr_decoy_bank != 0u && i == s->pmgr_decoy_bank) ? s->pmgr_decoy_bus
+                                                       : (0x10000000ULL + (uint64_t)i * 0x10000ULL)));
             pack_reg_pair(pmgr_reg + i * 16u, bus, 0x10000ULL);
         }
         adt_begin_node(b, "pmgr", 2u, 0u);
@@ -204,21 +213,23 @@ static void build_avd_adt(AdtBuf *b, const AvdSynthSpec *s)
     if (!s->omit_avd) {
         uint8_t reg[16];
         pack_reg_pair(reg, s->avd_bus, s->avd_size);
-        uint32_t nprops = s->avd_compat ? 2u : 1u;
+        uint32_t nprops = (s->avd_compat ? 1u : 0u) + (s->omit_avd_reg ? 0u : 1u);
         adt_begin_node(b, s->avd_node, nprops, 0u);
         if (s->avd_compat)
             adt_put_str_prop(b, "compatible", s->avd_compat);
-        adt_put_prop(b, "reg", reg, sizeof(reg));
+        if (!s->omit_avd_reg)
+            adt_put_prop(b, "reg", reg, sizeof(reg));
     }
 
     if (s->dart_node != NULL) {
         uint8_t reg[16];
         pack_reg_pair(reg, s->dart_bus, s->dart_size);
-        uint32_t nprops = s->dart_compat ? 2u : 1u;
+        uint32_t nprops = (s->dart_compat ? 1u : 0u) + (s->omit_dart_reg ? 0u : 1u);
         adt_begin_node(b, s->dart_node, nprops, 0u);
         if (s->dart_compat)
             adt_put_str_prop(b, "compatible", s->dart_compat);
-        adt_put_prop(b, "reg", reg, sizeof(reg));
+        if (!s->omit_dart_reg)
+            adt_put_prop(b, "reg", reg, sizeof(reg));
     }
 }
 
@@ -352,6 +363,8 @@ static void test_avd_verified_m3_m6_and_j813_parity(void)
         CHECK(AppleAvdAdtResolveProfile(adt.buf, adt.len, chip, &r) == 1,
               "T6040/T6041 resolves cleanly");
         CHECK(r.Desc->BackendKind == APPLE_AVD_BACKEND_CM3_V5_T2, "T604x uses v5-t2");
+        CHECK(r.Desc->FabricParentCount == 1u && r.Desc->FabricParentOff[0] == 0x168u,
+              "T604x enables ps_fab0_soc (+0x168)");
         CHECK(r.Desc->AvdSysOff == 0x170u, "T604x AvdSysOff 0x170");
         CHECK(r.Bases.PmgrBase == 0x502800000ULL, "T604x PmgrBase");
         CHECK(r.Bases.DartBase == 0x281020000ULL, "T604x DartBase");
@@ -368,7 +381,7 @@ static void test_avd_verified_m3_m6_and_j813_parity(void)
         adt_free(&adt);
     }
 
-    /* AVD-F4: T6050 (M5 Pro / Max) multi-bank PMGR reg[31] == 0x2380600000 */
+    /* AVD-F4: T6050 (M5 Pro / Max) multi-bank PMGR reg[46] == 0x2380600000 (decoy CPU PMGR at reg[31]) */
     {
         AdtBuf adt;
         AvdSynthSpec spec = {
@@ -376,10 +389,12 @@ static void test_avd_verified_m3_m6_and_j813_parity(void)
             .arm_io_compat = "arm-io,t6050",
             .range_bus = 0ULL, .range_parent = 0x200000000ULL, .range_size = 0x2400000000ULL,
             .pmgr_compat = "pmgr1,t6050",
-            .pmgr_bank_count = 35u,
-            .pmgr_target_bank = 31u,
-            .pmgr_bank0_bus = 0x80600000ULL,     /* 0x280600000 — WRONG bank for AVD */
-            .pmgr_target_bus = 0x2180600000ULL,  /* 0x2380600000 — pmgr4 (AVD_SYS +0x1d8) */
+            .pmgr_bank_count = 60u,
+            .pmgr_target_bank = 46u,
+            .pmgr_bank0_bus = 0x80600000ULL,     /* 0x280600000 — WRONG bank (reg[0]) */
+            .pmgr_decoy_bank = 31u,
+            .pmgr_decoy_bus = 0x11150000ULL,     /* 0x211150000 — WRONG bank (CPU/ACC PMGR at reg[31]) */
+            .pmgr_target_bus = 0x2180600000ULL,  /* 0x2380600000 — pmgr4 (AVD_SYS +0x1d8 at reg[46]) */
             .avd_node = "avd0", .avd_compat = "avd,t8103",
             .avd_bus = 0x2108000000ULL, .avd_size = 0x1404000ULL,
             .dart_node = "dart-avd0", .dart_compat = "dart,t8110",
@@ -390,20 +405,23 @@ static void test_avd_verified_m3_m6_and_j813_parity(void)
         CHECK(AppleAvdAdtResolveProfile(adt.buf, adt.len, 0x6050u, &r) == 1,
               "AVD-F4: T6050 resolves cleanly");
         CHECK(r.Desc->BackendKind == APPLE_AVD_BACKEND_CM3_V5_T2, "T6050 uses v5-t2");
+        CHECK(r.Desc->PmgrBankIndex == 46u, "AVD-F4: T6050 uses reg[46]");
+        CHECK(r.Desc->FabricParentCount == 1u && r.Desc->FabricParentOff[0] == 0x1B0u,
+              "T6050 enables ps_fab1_soc (+0x1b0) and does NOT touch ps_fab1_piogw (+0x1a0)");
         CHECK(r.Desc->AvdSysOff == 0x1D8u, "T6050 AvdSysOff 0x1D8");
         CHECK(r.Bases.PmgrBase == 0x2380600000ULL,
-              "AVD-F4: T6050 must select pmgr reg[31] (0x2380600000), NOT reg[0]");
+              "AVD-F4: T6050 must select pmgr reg[46] (0x2380600000), NOT reg[0] or reg[31]");
         CHECK(r.Bases.DartBase == 0x2309020000ULL, "T6050 DartBase");
         CHECK(r.Bases.CtrlBase == 0x2309100000ULL, "T6050 CtrlBase");
         CHECK(r.Bases.CodeBase == 0x2309080000ULL && r.Bases.SramBase == 0x2309094000ULL,
               "T6050 Code/Sram");
         adt_free(&adt);
 
-        /* T6050 with truncated pmgr reg[] (only 16 banks) MUST fail closed instead of mapping reg[0] */
-        spec.pmgr_bank_count = 16u;
+        /* T6050 with truncated pmgr reg[] (35 banks: has decoy reg[31] but lacks reg[46]) MUST fail closed */
+        spec.pmgr_bank_count = 35u;
         build_avd_adt(&adt, &spec);
         CHECK(AppleAvdAdtResolveProfile(adt.buf, adt.len, 0x6050u, &r) == 0,
-              "AVD-F4: T6050 missing pmgr[31] must fail closed");
+              "AVD-F4: T6050 missing pmgr[46] must fail closed");
         CHECK(r.FailReason == APPLE_AVD_FAIL_PMGR_BANK_MISSING,
               "AVD-F4: missing bank reports APPLE_AVD_FAIL_PMGR_BANK_MISSING");
         adt_free(&adt);
@@ -528,6 +546,57 @@ static void test_avd_f2_f3_f6_f7_fail_closed_guards(void)
               "AVD-F7: non-avd compatible must fail closed");
         CHECK(r.FailReason == APPLE_AVD_FAIL_BAD_AVD_COMPAT,
               "AVD-F7: reports BAD_AVD_COMPAT");
+        adt_free(&adt);
+    }
+
+    /* AVD-F3 (ValidMask == 0): 0-reg pmgr2,arch + missing/unaligned avd/dart regs MUST still fail closed */
+    {
+        AdtBuf adt;
+        AvdSynthSpec spec = {
+            .chip_id = 0x8142u,
+            .arm_io_compat = "arm-io,t8142",
+            .range_bus = 0ULL, .range_parent = 0ULL, .range_size = 0x600000000ULL,
+            .pmgr_compat = "pmgr2,arch",
+            .omit_pmgr_reg = 1,
+            .avd_node = "avd", .avd_compat = "avd,t8103",
+            .avd_bus = 0x500001000ULL, .avd_size = 0x10000ULL, /* unaligned + undersized -> ValidMask bit 0 = 0 */
+            .dart_node = "dart-avd", .dart_compat = "dart,t8110",
+            .omit_dart_reg = 1,
+        };
+        build_avd_adt(&adt, &spec);
+        APPLE_AVD_ADT_MMIO mmio;
+        CHECK(AppleAvdAdtQueryMmio(adt.buf, adt.len, &mmio) == 1,
+              "AVD-F3: QueryMmio must return 1 when metadata is populated even if ValidMask == 0");
+        CHECK(mmio.ValidMask == 0u && mmio.PmgrIsPmgr2 == 1u,
+              "AVD-F3: confirms ValidMask == 0 with PmgrIsPmgr2 == 1");
+        APPLE_AVD_ADT_RESOLVED r;
+        CHECK(AppleAvdAdtResolveProfile(adt.buf, adt.len, 0x8142u, &r) == 0,
+              "AVD-F3: 0-reg pmgr2,arch with ValidMask == 0 must fail closed");
+        CHECK(r.FailReason == APPLE_AVD_FAIL_PMGR_GEN_MISMATCH,
+              "AVD-F3: ValidMask == 0 pmgr2 reports PMGR_GEN_MISMATCH");
+        adt_free(&adt);
+    }
+
+    /* AVD-F2 (ValidMask == 0): 0-reg pmgr1 + missing/unaligned dart,gen3 on T8142 MUST still fail closed */
+    {
+        AdtBuf adt;
+        AvdSynthSpec spec = {
+            .chip_id = 0x8142u,
+            .arm_io_compat = "arm-io,t8142",
+            .range_bus = 0ULL, .range_parent = 0ULL, .range_size = 0x600000000ULL,
+            .pmgr_compat = "pmgr1,t8142",
+            .omit_pmgr_reg = 1,
+            .avd_node = "avd", .avd_compat = "avd,t8103",
+            .omit_avd_reg = 1,
+            .dart_node = "dart-avd", .dart_compat = "dart,gen3",
+            .dart_bus = 0x501021000ULL, .dart_size = 0x1000ULL, /* unaligned + undersized */
+        };
+        build_avd_adt(&adt, &spec);
+        APPLE_AVD_ADT_RESOLVED r;
+        CHECK(AppleAvdAdtResolveProfile(adt.buf, adt.len, 0x8142u, &r) == 0,
+              "AVD-F2: ValidMask == 0 with dart,gen3 on T8142 must fail closed");
+        CHECK(r.Adt.ValidMask == 0u && r.FailReason == APPLE_AVD_FAIL_DART_GEN_MISMATCH,
+              "AVD-F2: ValidMask == 0 dart,gen3 reports DART_GEN_MISMATCH");
         adt_free(&adt);
     }
 

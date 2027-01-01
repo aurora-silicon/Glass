@@ -5,7 +5,7 @@
  * Covers every failure mode in drivers/AppleAve/FAILURE-MODES-ave-adt.md:
  *   - AVE-F1: Unsupported M1/M2/T6032/T8132/T8140/T6051/unknown SoCs fail closed
  *   - AVE-F2: Incompatible DART generation (dart,gen3 on T8110, dart,t8020/t6000) fails closed
- *   - AVE-F3: PMGR1/PMGR2 mismatch & multi-bank PMGR resolution past bank 16 (T6050 reg[31])
+ *   - AVE-F3: PMGR1/PMGR2 mismatch & multi-bank PMGR resolution past bank 16 (T6050 reg[46])
  *   - AVE-F4: Declarative profile capabilities & AppleAveAdtResolveFwLayout()
  *   - AVE-F5: MboxIdleOff == 0u on T6040/T6041 (must never clobber mbox +0x0)
  *   - AVE-F6: Strict unknown-CRC rejection on T8142, T6050, T6040/T6041
@@ -144,6 +144,9 @@ typedef struct {
     uint32_t pmgr_target_bank;
     uint64_t pmgr_bank0_bus;
     uint64_t pmgr_target_bus;
+    uint32_t pmgr_decoy_bank;
+    uint64_t pmgr_decoy_bus;
+    int omit_pmgr_reg;
     int has_pmgr_child;
     uint64_t pmgr_child_bus;
     const char *ave_node;
@@ -153,11 +156,13 @@ typedef struct {
     uint64_t mbox_bus;
     uint64_t ave_pmgr_bus;
     int has_ave_pmgr;
+    int omit_ave_reg;
     const char *dart_node;
     const char *dart_compat;
     uint64_t dart0_bus;
     uint64_t dart1_bus;
     int has_dart1;
+    int omit_dart_reg;
 } AveSynthSpec;
 
 static void build_ave_adt(AdtBuf *b, const AveSynthSpec *s)
@@ -177,15 +182,19 @@ static void build_ave_adt(AdtBuf *b, const AveSynthSpec *s)
     }
 
     /* pmgr */
-    {
+    if (s->omit_pmgr_reg) {
+        adt_begin_node(b, "pmgr", 1u, 0u);
+        adt_put_str_prop(b, "compatible", s->pmgr_compat);
+    } else {
         uint32_t banks = s->pmgr_bank_count ? s->pmgr_bank_count : 1u;
         uint32_t reg_bytes = banks * 16u;
         uint8_t *pmgr_reg = (uint8_t *)calloc(1u, reg_bytes);
         CHECK(pmgr_reg != NULL, "calloc pmgr_reg");
         for (uint32_t i = 0u; i < banks; ++i) {
             uint64_t bus = (i == 0u) ? s->pmgr_bank0_bus
-                         : ((i == s->pmgr_target_bank) ? s->pmgr_target_bus
-                                                       : (0x10000000ULL + (uint64_t)i * 0x10000ULL));
+                         : ((s->pmgr_target_bank != 0u && i == s->pmgr_target_bank) ? s->pmgr_target_bus
+                         : ((s->pmgr_decoy_bank != 0u && i == s->pmgr_decoy_bank) ? s->pmgr_decoy_bus
+                                                       : (0x10000000ULL + (uint64_t)i * 0x10000ULL)));
             pack_reg_pair(pmgr_reg + i * 16u, bus, 0x10000ULL);
         }
         adt_begin_node(b, "pmgr", 2u, 0u);
@@ -202,7 +211,10 @@ static void build_ave_adt(AdtBuf *b, const AveSynthSpec *s)
     }
 
     /* ave node */
-    {
+    if (s->omit_ave_reg) {
+        adt_begin_node(b, s->ave_node, 1u, 0u);
+        adt_put_str_prop(b, "compatible", s->ave_compat ? s->ave_compat : "ave2");
+    } else {
         uint8_t reg[64];
         pack_reg_pair(reg + 0u, s->coproc_bus - 0x700000ULL, 0x45C000ULL);
         pack_reg_pair(reg + 16u, s->coproc_bus, s->coproc_size);
@@ -214,7 +226,10 @@ static void build_ave_adt(AdtBuf *b, const AveSynthSpec *s)
     }
 
     /* dart-ave node */
-    {
+    if (s->omit_dart_reg) {
+        adt_begin_node(b, s->dart_node, 1u, 0u);
+        adt_put_str_prop(b, "compatible", s->dart_compat ? s->dart_compat : "dart,t8110");
+    } else {
         uint8_t reg[32];
         pack_reg_pair(reg + 0u, s->dart0_bus, 0xC000ULL);
         pack_reg_pair(reg + 16u, s->dart1_bus, 0xC000ULL);
@@ -295,6 +310,8 @@ static void test_ave_verified_profiles_and_j813_parity(void)
         CHECK(d->MboxIdleOff == 0u, "AVE-F5: T604x MboxIdleOff == 0 (no SVE idle reg)");
         CHECK(d->TextBootWordOff == 0x4224u, "T604x masks boot word at 0x4224");
         CHECK(d->CandPairs[0][0] == 27u && d->CandPairs[0][1] == 25u, "T604x {27,25}");
+        CHECK(d->FabricParentCount == 1u && d->FabricParents[0] == 0x168u,
+              "T604x enables ps_fab0_soc (+0x168)");
         CHECK(d->PmgrBase == 0x502800000ULL && d->PmgrDomains[0] == 0x278u, "T604x PMGR");
         uint32_t layout = 0u, fc = 0u;
         AppleAveAdtResolveFwLayout(d->FwLayoutPolicy, 0x68d5f9f6u, 0x14C000u, &layout, &fc);
@@ -305,25 +322,32 @@ static void test_ave_verified_profiles_and_j813_parity(void)
         CHECK(layout == APPLE_AVE_LAYOUT_UNKNOWN, "AVE-F6: T604x unknown FW fails closed");
     }
 
-    /* AVE-F3 & AVE-F8: T6050 (M5 Pro/Max) dual-engine ave0+ave1 with pmgr reg[31] */
+    /* AVE-F3 & AVE-F8: T6050 (M5 Pro/Max) dual-engine ave0+ave1 with pmgr reg[46] + decoy reg[31] */
     {
         CHECK(AppleAveAdtEngineCount(0x6050u) == 2u, "AVE-F8: T6050 declares 2 engines");
         const APPLE_AVE_ADT_ENGINE_DESC *d0 = AppleAveAdtLookupEngine(0x6050u, 0u);
         const APPLE_AVE_ADT_ENGINE_DESC *d1 = AppleAveAdtLookupEngine(0x6050u, 1u);
         CHECK(d0 != NULL && d1 != NULL, "T6050 ave0+ave1 exist");
+        CHECK(d0->PmgrBankIndex == 46u && d1->PmgrBankIndex == 46u, "AVE-F3: T6050 uses reg[46]");
+        CHECK(d0->FabricParentCount == 1u && d0->FabricParents[0] == 0x1A8u,
+              "T6050 ave0 enables ps_fab0_soc (+0x1a8)");
+        CHECK(d1->FabricParentCount == 1u && d1->FabricParents[0] == 0x1B8u,
+              "T6050 ave1 enables ps_fab2_soc (+0x1b8)");
         CHECK(d0->PmgrDomains[0] == 0x1C0u && d1->PmgrDomains[0] == 0x1F0u, "T6050 venc sys offs");
         CHECK(d1->PmgrDomains[1] == 0x8028u && d1->PmgrDomains[5] == 0x8048u, "T6050 ave1 sub domains");
 
-        /* Shifted by +0x10000000 with pmgr reg[31] = 0x2390600000 (bus 0x2180600000 + parent 0x210000000) */
+        /* Shifted by +0x10000000 with pmgr reg[46] = 0x2390600000 (decoy CPU PMGR at reg[31]) */
         AdtBuf adt;
         AveSynthSpec spec = {
             .chip_id = 0x6050u,
             .arm_io_compat = "arm-io,t6050",
             .range_bus = 0ULL, .range_parent = 0x210000000ULL, .range_size = 0x2400000000ULL,
             .pmgr_compat = "pmgr1,t6050",
-            .pmgr_bank_count = 35u, .pmgr_target_bank = 31u,
+            .pmgr_bank_count = 60u, .pmgr_target_bank = 46u,
             .pmgr_bank0_bus = 0x80600000ULL,
-            .pmgr_target_bus = 0x2180600000ULL, /* -> 0x2390600000 */
+            .pmgr_decoy_bank = 31u,
+            .pmgr_decoy_bus = 0x11150000ULL,    /* decoy CPU/ACC PMGR at reg[31] */
+            .pmgr_target_bus = 0x2180600000ULL, /* -> 0x2390600000 at reg[46] */
             .ave_node = "ave0", .ave_compat = "ave2",
             .coproc_bus = 0x2083800000ULL, .coproc_size = 0x800000ULL,
             .mbox_bus = 0x2083050000ULL,
@@ -342,13 +366,41 @@ static void test_ave_verified_profiles_and_j813_parity(void)
         AppleAveAdtInitBasesFromDesc(d0, &bases);
         uint32_t applied = AppleAveAdtApplyOverrides(&mmio, &bases);
         CHECK((applied & APPLE_AVE_ADT_RES_PMGR) != 0u,
-              "AVE-F3: T6050 pmgr bank 31 override applied");
+              "AVE-F3: T6050 pmgr bank 46 override applied");
         CHECK(bases.PmgrBase == 0x2390600000ULL,
-              "AVE-F3: T6050 resolved shifted pmgr4 bank 31 (NOT bank 0)");
+              "AVE-F3: T6050 resolved shifted pmgr4 bank 46 (NOT bank 0 or bank 31)");
         CHECK(bases.CoprocBase == 0x2293800000ULL && bases.MboxBase == 0x2293050000ULL,
               "T6050 shifted coproc/mbox");
         CHECK(bases.Dart0Base == 0x22930A0000ULL && bases.Dart1Base == 0x2293080000ULL,
               "T6050 shifted dual DART");
+        adt_free(&adt);
+
+        /* T6050 ave0 WITHOUT ave reg[3] PMGR hint must resolve reg[46] directly, NEVER fall back to reg[0] */
+        spec.has_ave_pmgr = 0;
+        build_ave_adt(&adt, &spec);
+        CHECK(AppleAveAdtQueryEngineMmio(adt.buf, adt.len, "ave0", "dart-ave0", &mmio) == 1,
+              "AVE-F3: T6050 ave0 (no ave_pmgr) queries cleanly");
+        CHECK(AppleAveAdtValidateEngine(d0, &mmio, &reason) == 1 && reason == APPLE_AVE_FAIL_NONE,
+              "AVE-F3: T6050 ave0 (no ave_pmgr) validates cleanly");
+        AppleAveAdtInitBasesFromDesc(d0, &bases);
+        applied = AppleAveAdtApplyOverrides(&mmio, &bases);
+        CHECK((applied & APPLE_AVE_ADT_RES_PMGR) != 0u && bases.PmgrBase == 0x2390600000ULL,
+              "AVE-F3: T6050 ave0 without ave_pmgr translates reg[46] directly, never reg[0]");
+        adt_free(&adt);
+
+        /* T6050 ave0 with truncated PMGR (35 banks: has decoy reg[31], lacks reg[46]) MUST fail closed
+         * AND ApplyOverrides must NOT silently overwrite PmgrBase with reg[0] */
+        spec.pmgr_bank_count = 35u;
+        build_ave_adt(&adt, &spec);
+        CHECK(AppleAveAdtQueryEngineMmio(adt.buf, adt.len, "ave0", "dart-ave0", &mmio) == 1,
+              "AVE-F3: truncated T6050 pmgr queries cleanly");
+        CHECK(AppleAveAdtValidateEngine(d0, &mmio, &reason) == 0 &&
+              reason == APPLE_AVE_FAIL_PMGR_BANK_MISSING,
+              "AVE-F3: truncated T6050 pmgr missing reg[46] fails closed");
+        AppleAveAdtInitBasesFromDesc(d0, &bases);
+        applied = AppleAveAdtApplyOverrides(&mmio, &bases);
+        CHECK((applied & APPLE_AVE_ADT_RES_PMGR) == 0u && bases.PmgrBase == 0x2380600000ULL,
+              "AVE-F3: truncated T6050 pmgr must never fall back to reg[0] (0x290600000)");
         adt_free(&adt);
 
         /* T6050 strict CRC layout */
@@ -430,6 +482,60 @@ static void test_ave_f2_f3_fail_closed_guards(void)
               "AVE-F3: pmgr2 on T8142 fails closed");
         CHECK(reason == APPLE_AVE_FAIL_PMGR_GEN_MISMATCH,
               "AVE-F3: reports PMGR_GEN_MISMATCH");
+        adt_free(&adt);
+    }
+
+    /* AVE-F3 (ValidMask == 0): 0-reg pmgr2,arch + missing ave/dart regs MUST still query & fail closed */
+    {
+        AdtBuf adt;
+        AveSynthSpec spec = {
+            .chip_id = 0x8142u,
+            .arm_io_compat = "arm-io,t8142",
+            .range_bus = 0ULL, .range_parent = 0ULL, .range_size = 0x600000000ULL,
+            .pmgr_compat = "pmgr2,arch",
+            .omit_pmgr_reg = 1,
+            .ave_node = "ave", .ave_compat = "ave2",
+            .omit_ave_reg = 1,
+            .dart_node = "dart-ave", .dart_compat = "dart,t8110",
+            .omit_dart_reg = 1,
+        };
+        build_ave_adt(&adt, &spec);
+        APPLE_AVE_ADT_MMIO mmio;
+        CHECK(AppleAveAdtQueryEngineMmio(adt.buf, adt.len, "ave", "dart-ave", &mmio) == 1,
+              "AVE-F3: QueryEngineMmio returns 1 when metadata is populated even if ValidMask == 0");
+        CHECK(mmio.ValidMask == 0u && mmio.PmgrIsPmgr2 == 1u,
+              "AVE-F3: confirms ValidMask == 0 with PmgrIsPmgr2 == 1");
+        APPLE_AVE_FAIL_REASON reason = APPLE_AVE_FAIL_NONE;
+        CHECK(AppleAveAdtValidateEngine(d8142, &mmio, &reason) == 0 &&
+              reason == APPLE_AVE_FAIL_PMGR_GEN_MISMATCH,
+              "AVE-F3: 0-reg pmgr2,arch with ValidMask == 0 fails closed");
+        adt_free(&adt);
+    }
+
+    /* AVE-F2 (ValidMask == 0): 0-reg pmgr1 + missing ave/dart regs with dart,gen3 MUST fail closed */
+    {
+        AdtBuf adt;
+        AveSynthSpec spec = {
+            .chip_id = 0x8142u,
+            .arm_io_compat = "arm-io,t8142",
+            .range_bus = 0ULL, .range_parent = 0ULL, .range_size = 0x600000000ULL,
+            .pmgr_compat = "pmgr1,t8142",
+            .omit_pmgr_reg = 1,
+            .ave_node = "ave", .ave_compat = "ave2",
+            .omit_ave_reg = 1,
+            .dart_node = "dart-ave", .dart_compat = "dart,gen3",
+            .omit_dart_reg = 1,
+        };
+        build_ave_adt(&adt, &spec);
+        APPLE_AVE_ADT_MMIO mmio;
+        CHECK(AppleAveAdtQueryEngineMmio(adt.buf, adt.len, "ave", "dart-ave", &mmio) == 1,
+              "AVE-F2: QueryEngineMmio returns 1 for ValidMask == 0 dart,gen3");
+        CHECK(mmio.ValidMask == 0u && mmio.DartGen == APPLE_AVE_DART_GEN3,
+              "AVE-F2: confirms ValidMask == 0 with dart,gen3");
+        APPLE_AVE_FAIL_REASON reason = APPLE_AVE_FAIL_NONE;
+        CHECK(AppleAveAdtValidateEngine(d8142, &mmio, &reason) == 0 &&
+              reason == APPLE_AVE_FAIL_DART_GEN_MISMATCH,
+              "AVE-F2: ValidMask == 0 dart,gen3 fails closed");
         adt_free(&adt);
     }
 }

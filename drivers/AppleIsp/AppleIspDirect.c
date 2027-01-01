@@ -59,7 +59,7 @@ AppleIspDirectResolveRoute(_In_opt_ PCM_RESOURCE_LIST Translated,
         }
     }
 
-#if defined(_M_ARM64)
+#if defined(_M_ARM64) || defined(__aarch64__)
     {
         APPLE_ADT_WIN_MAP adtMap;
         if (AppleAdtWinMapLive(&adtMap)) {

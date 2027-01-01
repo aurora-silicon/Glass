@@ -757,6 +757,7 @@ AveApplyAdtProfileOverrides(
         bases.EngineIndex = Prof->EngineIndex;
         bases.UsePmgr2Psd = Prof->UsePmgr2Psd ? 1u : 0u;
         bases.FirstPmgrDomainOff = Prof->PmgrDomains[0];
+        bases.PmgrBankIndex = Desc ? Desc->PmgrBankIndex : 0u;
         bases.PmgrBase = Prof->PmgrBase;
         bases.Pmgr0Base = Prof->Pmgr0Base;
         bases.PmgrSubBase = Prof->PmgrSubBase;

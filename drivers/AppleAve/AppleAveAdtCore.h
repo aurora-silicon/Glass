@@ -6,7 +6,7 @@
  *
  * Zero WDK dependencies so both AppleAve.c and macOS Clang ASan/UBSan host
  * tests execute identical ADT parsing, multi-bank PMGR matching (including
- * T6050 pmgr4 reg[31]), firmware CRC/layout classification, and fail-closed
+ * T6050 pmgr4 reg[46]), firmware CRC/layout classification, and fail-closed
  * silicon checks.
  */
 #ifndef APPLE_AVE_ADT_CORE_H_
@@ -73,6 +73,7 @@ typedef enum _APPLE_AVE_FAIL_REASON {
     APPLE_AVE_FAIL_BAD_AVE_COMPAT,
     APPLE_AVE_FAIL_DART_GEN_MISMATCH,
     APPLE_AVE_FAIL_PMGR_GEN_MISMATCH,
+    APPLE_AVE_FAIL_PMGR_BANK_MISSING,
 } APPLE_AVE_FAIL_REASON;
 
 typedef struct _APPLE_AVE_ADT_MMIO {
@@ -107,7 +108,7 @@ typedef struct _APPLE_AVE_ADT_MMIO {
     uint64_t PmgrChildSize;
 
     /* Raw /arm-io/pmgr reg[] pointer & arm-io ranges so multi-bank PMGR
-     * matching reaches past index 15 (e.g. T6050 pmgr4 at reg[31]). */
+     * matching reaches past index 15 (e.g. T6050 pmgr4 at reg[46]). */
     uint32_t PmgrTotalBanks;
     uint32_t RangeCount;
     APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
@@ -119,6 +120,7 @@ typedef struct _APPLE_AVE_MMIO_BASES {
     uint32_t EngineIndex;
     uint32_t UsePmgr2Psd;
     uint32_t FirstPmgrDomainOff;
+    uint32_t PmgrBankIndex;
     uint64_t PmgrBase;
     uint64_t Pmgr0Base;
     uint64_t PmgrSubBase;
@@ -141,6 +143,7 @@ typedef struct _APPLE_AVE_ADT_ENGINE_DESC {
     uint32_t TextStage2Denied;
     uint32_t RequireKnownLayout;
     uint32_t TextBootWordOff;
+    uint32_t PmgrBankIndex;
     uint64_t PmgrBase;
     uint32_t PmgrSize;
     uint64_t Pmgr0Base;
@@ -304,7 +307,7 @@ static const APPLE_AVE_ADT_ENGINE_DESC g_AppleAveAdtEngines[] = {
             { 20u, 20u }, { 19u, 17u }, { 18u, 17u },
         },
     },
-    /* T6031 / T6034 (M3 Max / J516c): engine 1 (ave1). */
+    /* T6031 / T6034 (M3 Max / J516c): engine 1 (ave1, pmgr reg[2] = 0x292280000). */
     {
         .SocId = 0x6031u,
         .EngineIndex = 1u,
@@ -316,6 +319,7 @@ static const APPLE_AVE_ADT_ENGINE_DESC g_AppleAveAdtEngines[] = {
         .TextStage2Denied = 0u,
         .RequireKnownLayout = 0u,
         .TextBootWordOff = 0u,
+        .PmgrBankIndex = 2u,
         .PmgrBase = 0x292280000ULL,
         .PmgrSize = 0x10000u,
         .FabricParentCount = 3u,
@@ -338,7 +342,7 @@ static const APPLE_AVE_ADT_ENGINE_DESC g_AppleAveAdtEngines[] = {
             { 20u, 20u }, { 19u, 17u }, { 18u, 17u },
         },
     },
-    /* T6040 (M4 Pro / J616s): ave0, v40 coproc, MboxIdleOff=0, 9003.78.0. */
+    /* T6040 (M4 Pro / J616s): ave0, v40 coproc, MboxIdleOff=0, ps_fab0_soc (+0x168), 9003.78.0. */
     {
         .SocId = 0x6040u,
         .EngineIndex = 0u,
@@ -350,10 +354,11 @@ static const APPLE_AVE_ADT_ENGINE_DESC g_AppleAveAdtEngines[] = {
         .TextStage2Denied = 0u,
         .RequireKnownLayout = 1u,
         .TextBootWordOff = 0x4224u,
+        .PmgrBankIndex = 0u,
         .PmgrBase = 0x502800000ULL,
         .PmgrSize = 0x10000u,
-        .FabricParentCount = 0u,
-        .FabricParents = { 0u, 0u, 0u, 0u },
+        .FabricParentCount = 1u,
+        .FabricParents = { 0x168u, 0u, 0u, 0u },
         .PmgrDomains = { 0x278u, 0x8000u, 0x8008u, 0x8010u, 0x8018u, 0x8020u },
         .Dart0Base = 0x2830A0000ULL,
         .Dart1Base = 0x283080000ULL,
@@ -369,7 +374,7 @@ static const APPLE_AVE_ADT_ENGINE_DESC g_AppleAveAdtEngines[] = {
         .CandPairCount = 2u,
         .CandPairs = { { 27u, 25u }, { 27u, 27u } },
     },
-    /* T6041 (M4 Max / J616c): verified ave0 only (ave1 VENC1_DMA PMGR unverified). */
+    /* T6041 (M4 Max / J616c): verified ave0 only (ave1 VENC1_DMA PMGR unverified), ps_fab0_soc (+0x168). */
     {
         .SocId = 0x6041u,
         .EngineIndex = 0u,
@@ -381,10 +386,11 @@ static const APPLE_AVE_ADT_ENGINE_DESC g_AppleAveAdtEngines[] = {
         .TextStage2Denied = 0u,
         .RequireKnownLayout = 1u,
         .TextBootWordOff = 0x4224u,
+        .PmgrBankIndex = 0u,
         .PmgrBase = 0x502800000ULL,
         .PmgrSize = 0x10000u,
-        .FabricParentCount = 0u,
-        .FabricParents = { 0u, 0u, 0u, 0u },
+        .FabricParentCount = 1u,
+        .FabricParents = { 0x168u, 0u, 0u, 0u },
         .PmgrDomains = { 0x278u, 0x8000u, 0x8008u, 0x8010u, 0x8018u, 0x8020u },
         .Dart0Base = 0x2830A0000ULL,
         .Dart1Base = 0x283080000ULL,
@@ -431,7 +437,8 @@ static const APPLE_AVE_ADT_ENGINE_DESC g_AppleAveAdtEngines[] = {
         .CandPairCount = 3u,
         .CandPairs = { { 27u, 27u }, { 27u, 25u }, { 29u, 27u } },
     },
-    /* T6050 (M5 Pro / Max): engine 0 (ave0), pmgr4 reg[31] (0x2380600000). */
+    /* T6050 (M5 Pro / Max): engine 0 (ave0), pmgr4 reg[46] (0x2380600000),
+     * enable-only fabric parent ps_fab0_soc (+0x1a8). */
     {
         .SocId = 0x6050u,
         .EngineIndex = 0u,
@@ -443,10 +450,11 @@ static const APPLE_AVE_ADT_ENGINE_DESC g_AppleAveAdtEngines[] = {
         .TextStage2Denied = 0u,
         .RequireKnownLayout = 1u,
         .TextBootWordOff = 0u,
+        .PmgrBankIndex = 46u,
         .PmgrBase = 0x2380600000ULL,
         .PmgrSize = 0x10000u,
-        .FabricParentCount = 0u,
-        .FabricParents = { 0u, 0u, 0u, 0u },
+        .FabricParentCount = 1u,
+        .FabricParents = { 0x1A8u, 0u, 0u, 0u },
         .PmgrDomains = { 0x1C0u, 0x8000u, 0x8008u, 0x8010u, 0x8018u, 0x8020u },
         .Dart0Base = 0x22830A0000ULL,
         .Dart1Base = 0x2283080000ULL,
@@ -462,7 +470,8 @@ static const APPLE_AVE_ADT_ENGINE_DESC g_AppleAveAdtEngines[] = {
         .CandPairCount = 2u,
         .CandPairs = { { 28u, 28u }, { 27u, 27u } },
     },
-    /* T6050 (M5 Max): engine 1 (ave1, skipped cleanly on M5 Pro when absent). */
+    /* T6050 (M5 Max): engine 1 (ave1, skipped cleanly on M5 Pro when absent),
+     * pmgr4 reg[46] (0x2380600000), enable-only fabric parent ps_fab2_soc (+0x1b8). */
     {
         .SocId = 0x6050u,
         .EngineIndex = 1u,
@@ -474,10 +483,11 @@ static const APPLE_AVE_ADT_ENGINE_DESC g_AppleAveAdtEngines[] = {
         .TextStage2Denied = 0u,
         .RequireKnownLayout = 1u,
         .TextBootWordOff = 0u,
+        .PmgrBankIndex = 46u,
         .PmgrBase = 0x2380600000ULL,
         .PmgrSize = 0x10000u,
-        .FabricParentCount = 0u,
-        .FabricParents = { 0u, 0u, 0u, 0u },
+        .FabricParentCount = 1u,
+        .FabricParents = { 0x1B8u, 0u, 0u, 0u },
         .PmgrDomains = { 0x1F0u, 0x8028u, 0x8030u, 0x8038u, 0x8040u, 0x8048u },
         .Dart0Base = 0x23A30A0000ULL,
         .Dart1Base = 0x23A3080000ULL,
@@ -591,6 +601,7 @@ AppleAveAdtInitBasesFromDesc(const APPLE_AVE_ADT_ENGINE_DESC *desc, APPLE_AVE_MM
     bases->EngineIndex = desc->EngineIndex;
     bases->UsePmgr2Psd = desc->UsePmgr2Psd;
     bases->FirstPmgrDomainOff = desc->PmgrDomains[0];
+    bases->PmgrBankIndex = desc->PmgrBankIndex;
     bases->PmgrBase = desc->PmgrBase;
     bases->Pmgr0Base = desc->Pmgr0Base;
     bases->PmgrSubBase = desc->PmgrSubBase;
@@ -679,6 +690,45 @@ AppleAveAdtClassifyDartCompat(const uint8_t *propVal, uint32_t propSize)
 }
 
 static __inline int
+AppleAveAdtTranslatePmgrBank(
+    const APPLE_AVE_ADT_MMIO *adt,
+    uint32_t bankIndex,
+    uint64_t *outPa,
+    uint64_t *outSize)
+{
+    if (!adt || !outPa || !outSize)
+        return 0;
+    *outPa = 0ULL;
+    *outSize = 0ULL;
+
+    if (bankIndex < adt->PmgrRegCount) {
+        *outPa = adt->PmgrRegPa[bankIndex];
+        *outSize = adt->PmgrRegSize[bankIndex];
+        return (*outPa != 0ULL) ? 1 : 0;
+    }
+
+    if (!adt->PmgrRegProp || bankIndex >= adt->PmgrTotalBanks)
+        return 0;
+
+    uint32_t off = bankIndex * 16u;
+    if (off + 16u > adt->PmgrRegPropSize)
+        return 0;
+
+    uint64_t bus = AppleAdtRd64(adt->PmgrRegProp + off);
+    uint64_t sz = AppleAdtRd64(adt->PmgrRegProp + off + 8u);
+    if (sz < 0x1000ULL)
+        return 0;
+
+    uint64_t pa = AppleAdtTranslateArmIoAddr(adt->Ranges, adt->RangeCount, bus, sz);
+    if (pa == 0ULL || (pa & 0x3FFFULL) != 0ULL)
+        return 0;
+
+    *outPa = pa;
+    *outSize = sz;
+    return 1;
+}
+
+static __inline int
 AppleAveAdtValidateEngine(
     const APPLE_AVE_ADT_ENGINE_DESC *desc,
     const APPLE_AVE_ADT_MMIO *adt,
@@ -706,6 +756,14 @@ AppleAveAdtValidateEngine(
         (!desc->UsePmgr2Psd && adt->PmgrIsPmgr2)) {
         if (outReason) *outReason = APPLE_AVE_FAIL_PMGR_GEN_MISMATCH;
         return 0;
+    }
+    if (desc->PmgrBankIndex > 0u && adt->PmgrTotalBanks > 0u) {
+        uint64_t checkPa = 0ULL;
+        uint64_t checkSz = 0ULL;
+        if (!AppleAveAdtTranslatePmgrBank(adt, desc->PmgrBankIndex, &checkPa, &checkSz)) {
+            if (outReason) *outReason = APPLE_AVE_FAIL_PMGR_BANK_MISSING;
+            return 0;
+        }
     }
     return 1;
 }
@@ -915,7 +973,9 @@ AppleAveAdtQueryEngineMmio(
         }
     }
 
-    return (out->ValidMask != 0u) ? 1 : 0;
+    return (out->ChipId != 0u || out->ValidMask != 0u || out->HasAveCompat ||
+            out->DartGen != APPLE_AVE_DART_UNKNOWN ||
+            out->PmgrIsPmgr1 || out->PmgrIsPmgr2) ? 1 : 0;
 }
 
 static __inline uint64_t
@@ -929,7 +989,7 @@ AppleAveAdtMatchPmgrBankPa(const APPLE_AVE_ADT_MMIO *adt, uint64_t wantBase)
             return wantBase;
     }
 
-    /* Scan banks beyond index 15 directly from raw /arm-io/pmgr reg[] (e.g. T6050 bank 31). */
+    /* Scan banks beyond index 15 directly from raw /arm-io/pmgr reg[] (e.g. T6050 bank 46). */
     if (adt->PmgrRegProp && adt->PmgrTotalBanks > adt->PmgrRegCount) {
         uint32_t limit = adt->PmgrTotalBanks;
         if (limit > 128u)
@@ -999,12 +1059,20 @@ AppleAveAdtApplyOverrides(const APPLE_AVE_ADT_MMIO *adt, APPLE_AVE_MMIO_BASES *b
             uint64_t wantBase = adt->AvePmgrRegPa - (uint64_t)bases->FirstPmgrDomainOff;
             resolvedPmgr = AppleAveAdtMatchPmgrBankPa(adt, wantBase);
             if (resolvedPmgr == 0ULL && adt->PmgrRegCount == 0u &&
-                (wantBase & 0xFFFFULL) == 0ULL) {
+                adt->PmgrTotalBanks == 0u && (wantBase & 0xFFFFULL) == 0ULL) {
                 resolvedPmgr = wantBase;
             }
         }
-        if (resolvedPmgr == 0ULL && bases->EngineIndex == 0u && adt->PmgrRegCount > 0u)
-            resolvedPmgr = adt->PmgrRegPa[0];
+        if (resolvedPmgr == 0ULL) {
+            if (bases->PmgrBankIndex > 0u) {
+                uint64_t bankPa = 0ULL;
+                uint64_t bankSz = 0ULL;
+                if (AppleAveAdtTranslatePmgrBank(adt, bases->PmgrBankIndex, &bankPa, &bankSz))
+                    resolvedPmgr = bankPa;
+            } else if (bases->EngineIndex == 0u && adt->PmgrRegCount > 0u) {
+                resolvedPmgr = adt->PmgrRegPa[0];
+            }
+        }
         if (resolvedPmgr != 0ULL) {
             bases->PmgrBase = resolvedPmgr;
             applied |= APPLE_AVE_ADT_RES_PMGR;

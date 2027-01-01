@@ -11,7 +11,7 @@
  * Hardware facts verified against real M1-M6 ADTs and Linux avd-drv.c/DTS:
  *   - M3 (T8122), M3 Pro (T6030), M3 Max (T6031/T6034): avd_fw_v4_t0, dart,t8110
  *   - M4 Pro (T6040), M4 Max (T6041): avd_fw_v5_t2, dart,t8110 (T6041 sets NO_RECOVERY_RESET)
- *   - M5 (T8142), M5 Pro/Max (T6050): avd_fw_v5_t2, dart,t8110 (T6050 PMGR at reg[31])
+ *   - M5 (T8142), M5 Pro/Max (T6050): avd_fw_v5_t2, dart,t8110 (T6050 PMGR at reg[46])
  *   - M6 (T8152): Kopsia direct host, dart,gen3, PMGR2 PSD #50
  *   - M1/M2 (no v2/v3 FW), T8132 (needs v5-t1), T8140 (needs v5-t0), T6032,
  *     T6051/T6052, unknown silicon, or incompatible DART/PMGR: strictly fail closed.
@@ -93,7 +93,7 @@ typedef struct _APPLE_AVD_ADT_MMIO {
     uint64_t PmgrSize;
 
     /* Raw /arm-io/pmgr reg[] pointer inside the caller's immutable ADT buffer
-     * plus translated range count so banks beyond index 15 (e.g. T6050 bank 31)
+     * plus translated range count so banks beyond index 15 (e.g. T6050 bank 46)
      * translate without fixed-array truncation. */
     uint32_t PmgrBankCount;
     uint32_t RangeCount;
@@ -305,7 +305,7 @@ static const APPLE_AVD_ADT_PROFILE_DESC g_AppleAvdAdtProfiles[] = {
         .ExpectedAperture = 0x01092000u,
         .Quirks = 0u,
     },
-    /* T6040 (M4 Pro / J616s): v5-t2 CM3 firmware, dart,t8110, pmgr_aux +0x170. */
+    /* T6040 (M4 Pro / J616s): v5-t2 CM3 firmware, dart,t8110, ps_fab0_soc (+0x168) -> ps_avd_sys (+0x170). */
     {
         .ChipId = 0x6040u,
         .CanonicalSocId = 0x6040u,
@@ -316,8 +316,8 @@ static const APPLE_AVD_ADT_PROFILE_DESC g_AppleAvdAdtProfiles[] = {
         .PmgrBankIndex = 0u,
         .PmgrBase = 0x502800000ULL,
         .PmgrSize = 0x1000u,
-        .FabricParentCount = 0u,
-        .FabricParentOff = { 0u, 0u, 0u, 0u },
+        .FabricParentCount = 1u,
+        .FabricParentOff = { 0x168u, 0u, 0u, 0u },
         .AvdSysOff = 0x170u,
         .DartBase = 0x281020000ULL,
         .DartSize = 0xC000u,
@@ -334,7 +334,7 @@ static const APPLE_AVD_ADT_PROFILE_DESC g_AppleAvdAdtProfiles[] = {
         .ExpectedAperture = 0x01094000u,
         .Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER,
     },
-    /* T6041 (M4 Max / J616c): v5-t2 CM3 firmware, dart,t8110, NO_RECOVERY_RESET. */
+    /* T6041 (M4 Max / J616c): v5-t2 CM3 firmware, dart,t8110, ps_fab0_soc (+0x168), NO_RECOVERY_RESET. */
     {
         .ChipId = 0x6041u,
         .CanonicalSocId = 0x6041u,
@@ -345,8 +345,8 @@ static const APPLE_AVD_ADT_PROFILE_DESC g_AppleAvdAdtProfiles[] = {
         .PmgrBankIndex = 0u,
         .PmgrBase = 0x502800000ULL,
         .PmgrSize = 0x1000u,
-        .FabricParentCount = 0u,
-        .FabricParentOff = { 0u, 0u, 0u, 0u },
+        .FabricParentCount = 1u,
+        .FabricParentOff = { 0x168u, 0u, 0u, 0u },
         .AvdSysOff = 0x170u,
         .DartBase = 0x281020000ULL,
         .DartSize = 0xC000u,
@@ -392,7 +392,8 @@ static const APPLE_AVD_ADT_PROFILE_DESC g_AppleAvdAdtProfiles[] = {
         .ExpectedAperture = 0x01094000u,
         .Quirks = APPLE_AVD_QUIRK_HEVC_V5_HEADER | APPLE_AVD_QUIRK_H264_MV_128,
     },
-    /* T6050 (M5 Pro / Max): Hibiscus v5-t2, dart,t8110, pmgr4 bank 31 (+0x1d8). */
+    /* T6050 (M5 Pro / Max): Hibiscus v5-t2, dart,t8110, pmgr4 reg[46] (0x2380600000),
+     * enable-only fabric parent ps_fab1_soc (+0x1b0; never touch firmware-owned ps_fab1_piogw +0x1a0). */
     {
         .ChipId = 0x6050u,
         .CanonicalSocId = 0x6050u,
@@ -400,11 +401,11 @@ static const APPLE_AVD_ADT_PROFILE_DESC g_AppleAvdAdtProfiles[] = {
         .ExpectedDartGen = APPLE_AVD_DART_T8110,
         .UsePmgr2Psd = 0u,
         .UseDirectHost = 0u,
-        .PmgrBankIndex = 31u,
+        .PmgrBankIndex = 46u,
         .PmgrBase = 0x2380600000ULL,
         .PmgrSize = 0x1000u,
-        .FabricParentCount = 0u,
-        .FabricParentOff = { 0u, 0u, 0u, 0u },
+        .FabricParentCount = 1u,
+        .FabricParentOff = { 0x1B0u, 0u, 0u, 0u },
         .AvdSysOff = 0x1D8u,
         .DartBase = 0x2309020000ULL,
         .DartSize = 0x20000u,
@@ -670,7 +671,8 @@ AppleAvdAdtQueryMmio(const uint8_t *buf, uint32_t size, APPLE_AVD_ADT_MMIO *out)
         out->ValidMask |= APPLE_AVD_ADT_RES_PMGR;
     }
 
-    return (out->ValidMask != 0u) ? 1 : 0;
+    return (out->ChipId != 0u || out->ValidMask != 0u || out->HasAvdNode ||
+            out->HasDartNode || out->PmgrIsPmgr1 || out->PmgrIsPmgr2) ? 1 : 0;
 }
 
 static __inline int
