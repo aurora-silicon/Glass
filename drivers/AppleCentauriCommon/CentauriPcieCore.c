@@ -97,7 +97,7 @@ static int cycle(struct cen_pcie *p,int (*reset_held)(void *));
 int cen_pcie_init(struct cen_pcie *p,const struct cen_pcie_io *io) {
     uint32_t id,link;uint16_t exp;
     if(!p || !io || !io->read || !io->write || !io->delay_us || p->ready)return -1;
-    p->io=*io;p->step=1;p->msi_multi=0;p->irq_on=0;p->link_power=0;
+    p->io=*io;p->step=1;p->msi_multi=0;p->irq_on=0;p->link_power=0;p->link_ltr=0;
     if(rd(p,CEN_ECAM,3,0,4,&id))return -1;p->last=id;
     if((id&0xffff)!=0x106b || (id>>16)<0x1000 || (id>>16)>0x10ff)return -1;
     p->step=2;if(rd(p,CEN_PAD,0,0,4,&p->pad) || (p->pad&(1u<<21)))return -1;
@@ -177,8 +177,8 @@ static int link_power_off(struct cen_pcie *p) {
     if(p->link_l1ss[0])bad|=field(p,0,p->link_l1ss[0]+8u,4,0xf,0);
     if(p->link_l1ss[1])bad|=field(p,3,p->link_l1ss[1]+8u,4,0xf,0);
     /* The endpoint stops reporting before the port stops listening. */
-    if(p->link_ltr&1)bad|=field(p,0,p->link_exp[0]+0x28u,2,0x400,0);
-    if(p->link_ltr&8)bad|=field(p,3,p->link_exp[3]+0x28u,2,0x400,0);
+    if((p->link_ltr&1) && p->link_exp[0])bad|=field(p,0,p->link_exp[0]+0x28u,2,0x400,0);
+    if((p->link_ltr&8) && p->link_exp[3])bad|=field(p,3,p->link_exp[3]+0x28u,2,0x400,0);
     if(!bad)p->link_ltr=0;
     p->link_power=bad?p->link_power|CEN_LINK_L1:0;return bad?-1:0;
 }
@@ -191,7 +191,7 @@ static int link_function(struct cen_pcie *p,unsigned f) {
 }
 static int link_power_on(struct cen_pcie *p) {
     uint32_t v,id,link[2]={0},caps[2],latency=0,accept=UINT32_MAX,ctl2,common;unsigned f,state,ltr=0,clock=1,us;
-    memset(p->link_exp,0,sizeof(p->link_exp));memset(p->link_l1ss,0,sizeof(p->link_l1ss));p->link_ltr=0;
+    uint16_t link_exp[4]={0},link_l1ss[2]={0};
     /* Every present function and the root port: L1 is a property of the link. */
     for(f=0;f<4;f++) {
         uint16_t exp;
@@ -207,11 +207,15 @@ static int link_power_on(struct cen_pcie *p) {
         if(rd(p,CEN_ECAM,f,exp+0x24u,4,&v))return -1;
         /* Function 0 switches it for the chip; the bit is reserved in the others. */
         if((v&0x800) && (!f || f==3))ltr|=1u<<f;
-        p->link_exp[f]=exp;
+        link_exp[f]=exp;
     }
     if(latency>accept)return 1;
-    if(ext_cap(p,0,0x1e,&p->link_l1ss[0]) || ext_cap(p,3,0x1e,&p->link_l1ss[1]))return -1;
+    if(ext_cap(p,0,0x1e,&link_l1ss[0]) || ext_cap(p,3,0x1e,&link_l1ss[1]))return -1;
+    memcpy(p->link_exp,link_exp,sizeof(link_exp));
+    memcpy(p->link_l1ss,link_l1ss,sizeof(link_l1ss));
     p->link_caps[0]=link[0];p->link_caps[1]=link[1];
+    /* Preserve prior p->link_ltr across link_power_off(p) so re-invocation
+     * cleanly disables DevCtl2 LTR before reprogramming or on error. */
     if(link_power_off(p))return -1;
     state=CEN_LINK_L1;
     if(p->link_l1ss[0] && p->link_l1ss[1]) {
@@ -222,6 +226,12 @@ static int link_power_on(struct cen_pcie *p) {
          * power-on times in a defined scale. */
         if((ltr&9)!=9 || ((caps[0]>>16)&3)==3 || ((caps[1]>>16)&3)==3)v&=~5u;
         if(v&5) {
+            uint16_t ltr_cap=0;
+            if(ext_cap(p,0,0x18,&ltr_cap))return -1;
+            /* PERST clears function 0's LTR max-latency limits (Ext Cap 0x18 + 0x04)
+             * to 0, preventing L1.2 entry; program default 3.145 ms (0x1003/0x1003)
+             * before enabling L1.2 so L1.2 survives PERST across all SoCs. */
+            if(ltr_cap && field(p,0,ltr_cap+4u,4,0x1fff1fffu,0x10031003u))return -1;
             f=power_on_us(caps[1])>power_on_us(caps[0]);
             ctl2=((caps[f]>>16)&3)|((caps[f]>>16)&0xf8);
             common=(caps[0]>>8)&255;if(((caps[1]>>8)&255)>common)common=(caps[1]>>8)&255;

@@ -90,6 +90,7 @@ static void power(struct model *m,struct cen_pcie *p) {
     CHECK(reg(m,0,0x148+8)==(link|substates));
     CHECK(reg(m,3,0x180+8)==(link|substates|(substates==15?32u<<8:0)));
     CHECK(reg(m,0,0x148+0xc)==(substates==15?0x29u:0) && reg(m,3,0x180+0xc)==(substates==15?0x29u:0));
+    CHECK(reg(m,0,0x174)==(substates==15?0x10031003u:0u));
     link=want&CEN_LINK_CLOCK?0x102:2;
     CHECK((model_linkctl(m,3)&0x103)==2 && model_linkctl(m,0)==link && model_linkctl(m,1)==link);
     CHECK(model_linkctl(m,2)==(named(c,"power-absent")?0:link));
@@ -215,6 +216,27 @@ int main(int argc,char **argv) {
         CHECK(result==0 && m->reset==before+1 && !m->down);
         CHECK(p.advisory==(named(c,"power-stuck")?CEN_ADV_LINK_POWER:0u));
         CHECK(!p.link_power);if(!named(c,"power-stuck"))check_awake(m);
+        CHECK(reg(m,0,0x174)==0);
+        if(named(c,"power")) {
+            /* Post-PERST L1.2 re-enable must re-program default LTR (0x10031003). */
+            for(i=0;i<3;i++)CHECK(cen_pcie_prepare(&p,i,MEMORY(i))==0);
+            CHECK(cen_pcie_link_power(&p,1)==0 &&
+                  p.link_power==(CEN_LINK_L1|CEN_LINK_L1_1|CEN_LINK_L1_2|CEN_LINK_CLOCK) &&
+                  reg(m,0,0x174)==0x10031003u);
+            /* Re-invocation error before link_power_off must still disable DevCtl2 LTR. */
+            uint32_t saved_cap=*model_reg(m,3,0x180);
+            *model_reg(m,3,0x180)=0x14810002;
+            CHECK(cen_pcie_link_power(&p,1)<0 && !p.link_power && !p.link_ltr && !p.failed);
+            *model_reg(m,3,0x180)=saved_cap;
+            check_awake(m);
+            /* Re-enable cleanly, then verify post-link_power_off re-invocation error. */
+            CHECK(cen_pcie_link_power(&p,1)==0 &&
+                  p.link_power==(CEN_LINK_L1|CEN_LINK_L1_1|CEN_LINK_L1_2|CEN_LINK_CLOCK));
+            m->fault="power-io";
+            CHECK(cen_pcie_link_power(&p,1)<0 && !p.link_power && !p.link_ltr && !p.failed);
+            m->fault="power";
+            check_awake(m);
+        }
         CHECK(cen_pcie_quiet(&p,-1)==0 && m->down && cen_pcie_link_power(&p,1)<0);goto done;
     }
     check_route(m,&p,named(c,"irq"));

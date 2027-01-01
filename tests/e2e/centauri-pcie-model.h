@@ -56,8 +56,9 @@ static void model_power_init(struct model *m) {
         *model_reg(m,f,e+4)=f<3?0x10000c00:0;            /* FLR, 64 us to leave L1 is fine */
         *model_reg(m,f,e+0xc)=0x00018c13|(f<3?1u<<18:0); /* L0s, L1 with 8 us, clock PM */
         *model_reg(m,f,e+0x24)=0x800;                    /* latency reporting */
-        *model_reg(m,f,0x100)=0x14810001;*model_reg(m,f,0x148)=f==3?0x18010019:0x0001001e;
+        *model_reg(m,f,0x100)=0x14810001;*model_reg(m,f,0x148)=f==3?0x18010019:(f==0?0x1701001e:0x0001001e);
     }
+    *model_reg(m,0,0x170)=0x00010018;*model_reg(m,0,0x174)=0; /* LTR extended capability on function 0 */
     *model_reg(m,3,0x180)=0x0001001e;
     *model_reg(m,0,model_l1ss(0)+4)=0x1f|10u<<8|1u<<16|5u<<19;
     *model_reg(m,3,model_l1ss(3)+4)=0x1f|32u<<8|14u<<19;
@@ -105,6 +106,7 @@ static void model_endpoint_reset(struct model *m) {
         *model_reg(m,i,m->exp[i]+0x10)=*model_reg(m,i,m->exp[i]+0x28)=0;
         *model_reg(m,i,model_l1ss(i)+8)=*model_reg(m,i,model_l1ss(i)+0xc)=0;
     }
+    if(model_power(m))*model_reg(m,0,0x174)=0;
     for(i=0;i<3;i++){m->cfg[i][1]&=0xffff0000u;m->cfg[i][0x44/4]&=~3u;m->cfg[i][0x10/4]=4;m->cfg[i][0x14/4]=0;}
 }
 static uint32_t model_read(struct model *m,unsigned s,unsigned f,uint32_t off,unsigned width) {
@@ -167,6 +169,8 @@ static void model_power_write(struct model *m,unsigned f,uint32_t off,uint32_t v
         }
     } else if((f==0 || f==3) && off==l1ss+0xc) {
         m->power_writes++;CHECK(!(*model_reg(m,f,l1ss+8)&5));
+    } else if(f==0 && off==0x174) {
+        m->power_writes++;CHECK(!(*model_reg(m,0,model_l1ss(0)+8)&5));
     }
 }
 /* The link is about to go down: neither end may still be allowed to sleep. */
