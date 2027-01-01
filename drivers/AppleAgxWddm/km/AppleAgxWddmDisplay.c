@@ -5227,9 +5227,9 @@ static VOID AgxwDisplayDescribeFlip(
     ExAcquirePushLockShared(&Adapter->DeviceLock);
     Flip->waits =
         AgxwDisplayAllocationGpuWritePendingLocked(
-            Adapter, Slot->View.Allocation) ||
+            Adapter, Slot->View.Allocation, Slot->Generation) ||
         AgxwDisplayAllocationGpuWritePendingLocked(
-            Adapter, state->Video.View.Allocation);
+            Adapter, state->Video.View.Allocation, Slot->Generation);
     ExReleasePushLockShared(&Adapter->DeviceLock);
     KeLeaveCriticalRegion();
 }
@@ -5629,8 +5629,11 @@ static VOID AgxwDisplayFlipWorkerRun(
             if (!AgxwDisplayLive(adapter))
                 live_lost = TRUE;
             else if (AgxwDisplayAllocationGpuWritePendingLocked(
-                         adapter, mpo_state.Video.View.Allocation))
+                         adapter, mpo_state.Video.View.Allocation,
+                         generation)) {
                 gpu_write_blocked_allocation = mpo_state.Video.View.Allocation;
+                gpu_write_blocked_generation = generation;
+            }
             ExReleasePushLockShared(&adapter->DeviceLock);
             KeLeaveCriticalRegion();
         }
