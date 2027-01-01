@@ -364,3 +364,84 @@ int agxw_standard_cpu_busy(const struct agxw_standard_ready_facts *facts, int sn
         return facts->write_refs - facts->quarantined_refs > 0 || facts->quarantined_refs > 0;
     return facts->gpu_active || facts->submission_refs != 0 || facts->read_mapping_refs != 0;
 }
+
+uint32_t agxw_compute_g17_primary_pool_pages(
+    uint32_t width,
+    uint32_t height,
+    uint32_t gpu_gen,
+    uint32_t chip_id,
+    uint64_t ram_bytes)
+{
+    const uint64_t kLowRamMax = UINT64_C(10) << 30;
+    const uint64_t kMidHighRam = UINT64_C(22) << 30;
+    const uint64_t kHighRam = UINT64_C(30) << 30;
+    const uint64_t kLowRamCapPages = UINT64_C(12288);
+    const uint32_t kMaxDim = 16384u;
+    int is_pro = ((chip_id & 0xF000u) == 0x6000u);
+    uint64_t frame_bytes;
+    uint64_t frame_pages;
+    uint64_t target_frames;
+    uint64_t needed_pages;
+    uint64_t rounded_pages;
+
+    if (width == 0u || height == 0u) {
+        if (is_pro) {
+            width = 3456u;
+            height = 2234u;
+        } else if (gpu_gen >= 18u) {
+            width = 3024u;
+            height = 1964u;
+        } else {
+            width = 2560u;
+            height = 1664u;
+        }
+    }
+    if (width > kMaxDim)
+        width = kMaxDim;
+    if (height > kMaxDim)
+        height = kMaxDim;
+
+    frame_bytes = (uint64_t)width * (uint64_t)height * UINT64_C(4);
+    frame_pages =
+        (frame_bytes + (uint64_t)AGXW_G17_PRIMARY_POOL_PAGE_BYTES - 1u) /
+        (uint64_t)AGXW_G17_PRIMARY_POOL_PAGE_BYTES;
+    if (frame_pages == 0u)
+        frame_pages = 1u;
+
+    if (ram_bytes != 0u && ram_bytes <= kLowRamMax) {
+        target_frames = 4u;
+    } else if (is_pro) {
+        target_frames = 15u;
+    } else if (gpu_gen >= 18u) {
+        target_frames = 10u;
+    } else {
+        target_frames = 7u;
+    }
+
+    needed_pages = frame_pages * target_frames;
+    rounded_pages =
+        ((needed_pages + (uint64_t)AGXW_G17_PRIMARY_POOL_STEP_PAGES - 1u) /
+         (uint64_t)AGXW_G17_PRIMARY_POOL_STEP_PAGES) *
+        (uint64_t)AGXW_G17_PRIMARY_POOL_STEP_PAGES;
+
+    if (ram_bytes >= kMidHighRam) {
+        rounded_pages += (uint64_t)AGXW_G17_PRIMARY_POOL_STEP_PAGES;
+    }
+    if (ram_bytes >= kHighRam) {
+        uint64_t high_floor = is_pro
+            ? (uint64_t)AGXW_G17_PRIMARY_POOL_MAX_PAGES
+            : UINT64_C(16384);
+        if (rounded_pages < high_floor)
+            rounded_pages = high_floor;
+    }
+
+    if (ram_bytes != 0u && ram_bytes <= kLowRamMax &&
+        rounded_pages > kLowRamCapPages) {
+        rounded_pages = kLowRamCapPages;
+    }
+    if (rounded_pages < (uint64_t)AGXW_G17_PRIMARY_POOL_MIN_PAGES)
+        rounded_pages = (uint64_t)AGXW_G17_PRIMARY_POOL_MIN_PAGES;
+    if (rounded_pages > (uint64_t)AGXW_G17_PRIMARY_POOL_MAX_PAGES)
+        rounded_pages = (uint64_t)AGXW_G17_PRIMARY_POOL_MAX_PAGES;
+    return (uint32_t)rounded_pages;
+}

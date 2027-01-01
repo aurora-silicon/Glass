@@ -192,6 +192,27 @@ struct agxw_standard_ready_facts {
 };
 int agxw_standard_cpu_busy(const struct agxw_standard_ready_facts *facts, int snapshot);
 
+/*
+ * Dynamic G17PrimaryPool desktop sizing (in 16 KiB UAT pages).
+ * Driven by active display pixel area, SoC tier (base 0x8xxx vs Pro/Max/Ultra
+ * 0x6xxx), GPU generation, and available OS physical RAM. Always returns a
+ * multiple of AGXW_G17_PRIMARY_POOL_CHUNK_PAGES (256 pages = 4 MiB) clamped to
+ * [AGXW_G17_PRIMARY_POOL_MIN_PAGES, AGXW_G17_PRIMARY_POOL_MAX_PAGES] so the
+ * handover-v3 AGXW_G17_PRIMARY_CHUNKS_MAX ceiling is never exceeded.
+ */
+#define AGXW_G17_PRIMARY_POOL_PAGE_BYTES  16384u
+#define AGXW_G17_PRIMARY_POOL_CHUNK_PAGES 256u
+#define AGXW_G17_PRIMARY_POOL_STEP_PAGES  4096u
+#define AGXW_G17_PRIMARY_POOL_MIN_PAGES   4096u  /* 64 MiB */
+#define AGXW_G17_PRIMARY_POOL_MAX_PAGES   24576u /* 384 MiB */
+
+uint32_t agxw_compute_g17_primary_pool_pages(
+    uint32_t width,
+    uint32_t height,
+    uint32_t gpu_gen,
+    uint32_t chip_id,
+    uint64_t ram_bytes);
+
 #if defined(__cplusplus)
 }
 #endif

@@ -516,6 +516,22 @@ int agxw_j804_unified_resources(const struct agxw_unified_resource *memory,
     return 0;
 }
 
+int agxw_unified_has_post_office_mailbox(
+    uint32_t gpu_gen,
+    const struct agxw_j804_extra_resources *extra)
+{
+    const struct agxw_unified_resource *po;
+
+    if (gpu_gen < 18u || extra == NULL)
+        return 0;
+    po = &extra->windows[5];
+    if (po->start == 0u || po->length < UINT64_C(0x80) ||
+        po->length > UINT64_C(0x4000) ||
+        ((po->start | po->length) & UINT64_C(0x7f)) != 0u)
+        return 0;
+    return 1;
+}
+
 int agxw_multi_unified_resources(const struct agxw_unified_resource *memory,
     size_t count, size_t interrupt_count, int single_asc, uint32_t oas_bits,
     agxw_unified_ram_overlap overlap, void *context,

@@ -807,6 +807,123 @@ static void test_shadow_page_digest_16k(void)
     free(page);
 }
 
+static void test_g17_primary_pool_sizing(void)
+{
+    const uint64_t gib = UINT64_C(1) << 30;
+
+    /* P2: J313 (8 GiB M1 2560x1600) keeps lean 64 MiB floor; J813 (16 GiB M5
+     * 2560x1664, ~15 GiB OS RAM after carveouts) keeps exact 128 MiB (8192
+     * pages = 32 chunks) for U20 live-update handover compatibility. */
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1600u, 13u, 0x8103u, 7u * gib + (gib / 2u)) == 4096u,
+          "P2: J313 8 GiB 2560x1600 stays at 64 MiB (4096 pages)");
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1664u, 17u, 0x8142u, 15u * gib) == 8192u,
+          "P2: J813 16 GiB (15 GiB OS RAM) 2560x1664 stays at 128 MiB (8192 pages)");
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1664u, 17u, 0x8142u, 16u * gib) == 8192u,
+          "P2: J813 16 GiB nominal 2560x1664 stays at 128 MiB (8192 pages)");
+
+    /* P1: T6050/T6051 (M5 Pro/Max 16" 3456x2234) and T6040/T6041 (M4 Pro/Max)
+     * must scale cleanly to 384 MiB (24576 pages), never starved at 128 MiB. */
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 17u, 0x6050u, 24u * gib) == 24576u,
+          "P1: T6050 M5 Pro 16\" 3456x2234 scales to 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 17u, 0x6051u, 64u * gib) == 24576u,
+          "P1: T6051 M5 Max 16\" 3456x2234 scales to 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3024u, 1964u, 17u, 0x6050u, 24u * gib) == 24576u,
+          "P1: T6050 M5 Pro 14\" 3024x1964 scales to 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 16u, 0x6041u, 36u * gib) == 24576u,
+          "P1: T6041 M4 Max 16\" 3456x2234 scales to 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 18u, 0x6060u, 36u * gib) == 24576u,
+          "P1: T6060 M6 Pro 16\" 3456x2234 scales to 384 MiB (24576 pages)");
+
+    /* P3: J514s (14" M3 Pro), J516c (16" M3 Max), J804 (14" M6 G18), and
+     * 15" Air / 14" base MBP scale appropriately without regressions. */
+    check(agxw_compute_g17_primary_pool_pages(3024u, 1964u, 15u, 0x6030u, 17u * gib) == 24576u,
+          "P3: J514s M3 Pro 14\" 3024x1964 keeps 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 15u, 0x6031u, 35u * gib) == 24576u,
+          "P3: J516c M3 Max 16\" 3456x2234 keeps 384 MiB (24576 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3024u, 1964u, 18u, 0x8152u, 15u * gib) == 16384u,
+          "P3: J804 M6 G18 14\" 3024x1964 keeps 256 MiB (16384 pages)");
+    check(agxw_compute_g17_primary_pool_pages(2880u, 1864u, 17u, 0x8142u, 15u * gib) == 12288u,
+          "P3: 15\" Air 2880x1864 scales above 128 MiB to 192 MiB (12288 pages)");
+    check(agxw_compute_g17_primary_pool_pages(3024u, 1964u, 17u, 0x8142u, 15u * gib) == 12288u,
+          "P3: J704 14\" M5 3024x1964 16 GiB gets 192 MiB (12288 pages)");
+
+    /* P4: 4.5K / 5K / 6K displays scale up cleanly to 320-384 MiB. */
+    check(agxw_compute_g17_primary_pool_pages(4480u, 2520u, 16u, 0x8132u, 15u * gib) >= 20480u,
+          "P4: 4.5K iMac 4480x2520 scales to >= 320 MiB");
+    check(agxw_compute_g17_primary_pool_pages(5120u, 2880u, 17u, 0x8142u, 15u * gib) == 24576u,
+          "P4: 5K Studio Display 5120x2880 scales to 384 MiB");
+    check(agxw_compute_g17_primary_pool_pages(6016u, 3384u, 17u, 0x6050u, 64u * gib) == 24576u,
+          "P4: 6K Pro Display XDR 6016x3384 scales to 384 MiB ceiling");
+
+    /* P5: High-RAM Macs (>= 24 GiB, >= 32 GiB) get extra headroom. */
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1664u, 17u, 0x8142u, 23u * gib) == 12288u,
+          "P5: 24 GiB J813 scales from 128 MiB to 192 MiB");
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1664u, 17u, 0x8142u, 31u * gib) == 16384u,
+          "P5: 32 GiB base Mac scales to 256 MiB");
+    check(agxw_compute_g17_primary_pool_pages(3024u, 1964u, 17u, 0x8142u, 23u * gib) == 16384u,
+          "P5: 24 GiB J704 14\" scales to 256 MiB");
+
+    /* P6: Zero/unknown display dimensions or RAM never starve Pro/Max/G18 or return 0. */
+    check(agxw_compute_g17_primary_pool_pages(0u, 0u, 17u, 0x6050u, 36u * gib) == 24576u,
+          "P6: unknown display on T6050 Pro/Max defaults to 384 MiB");
+    check(agxw_compute_g17_primary_pool_pages(0u, 0u, 18u, 0x8152u, 15u * gib) == 16384u,
+          "P6: unknown display on G18 J804/J873 defaults to 256 MiB");
+    check(agxw_compute_g17_primary_pool_pages(0u, 0u, 17u, 0x8142u, 15u * gib) == 8192u,
+          "P6: unknown display on base M5 16 GiB defaults to 128 MiB");
+    check(agxw_compute_g17_primary_pool_pages(3456u, 2234u, 17u, 0x6050u, 0u) == 24576u,
+          "P6: unknown RAM on T6050 16\" still yields 384 MiB");
+    check(agxw_compute_g17_primary_pool_pages(2560u, 1664u, 17u, 0x8142u, 0u) == 8192u,
+          "P6: unknown RAM on J813 yields 128 MiB");
+
+    /* P7 & P8: Overflow protection, chunk alignment, ceiling clamp, and 8 GiB cap. */
+    {
+        uint32_t huge = agxw_compute_g17_primary_pool_pages(
+            UINT32_MAX, UINT32_MAX, 18u, 0x6061u, UINT64_MAX);
+        uint32_t tiny = agxw_compute_g17_primary_pool_pages(
+            640u, 480u, 13u, 0x8103u, 4u * gib);
+        uint32_t low_ram_45k = agxw_compute_g17_primary_pool_pages(
+            4480u, 2520u, 15u, 0x8122u, 8u * gib);
+
+        check(huge == AGXW_G17_PRIMARY_POOL_MAX_PAGES &&
+                  (huge % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) == 0u,
+              "P7: UINT32_MAX dimensions clamp cleanly to desktop ceiling & chunk multiple");
+        check(tiny == AGXW_G17_PRIMARY_POOL_MIN_PAGES &&
+                  (tiny % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) == 0u,
+              "P7: tiny display clamps cleanly to 64 MiB floor & chunk multiple");
+        check(low_ram_45k <= 12288u && low_ram_45k >= 4096u &&
+                  (low_ram_45k % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) == 0u,
+              "P8: 8 GiB 4.5K Mac stays within 192 MiB low-RAM safety cap");
+    }
+
+    /* P9: Monotonicity across increasing resolutions and RAM tiers. */
+    {
+        static const uint32_t dims[][2] = {
+            {1920u, 1080u}, {2560u, 1600u}, {2560u, 1664u}, {2880u, 1864u},
+            {3024u, 1964u}, {3456u, 2234u}, {4480u, 2520u}, {5120u, 2880u},
+            {6016u, 3384u},
+        };
+        static const uint64_t rams[] = {8u, 16u, 24u, 32u, 64u};
+        uint32_t prev = 0u;
+        for (size_t d = 0u; d < sizeof(dims) / sizeof(dims[0]); d++) {
+            uint32_t cur = agxw_compute_g17_primary_pool_pages(
+                dims[d][0], dims[d][1], 17u, 0x8142u, 16u * gib);
+            check(cur >= prev && cur >= AGXW_G17_PRIMARY_POOL_MIN_PAGES &&
+                      cur <= AGXW_G17_PRIMARY_POOL_MAX_PAGES &&
+                      (cur % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) == 0u,
+                  "P9: pool pages are monotonic across resolutions and chunk-aligned");
+            prev = cur;
+        }
+        prev = 0u;
+        for (size_t r = 0u; r < sizeof(rams) / sizeof(rams[0]); r++) {
+            uint32_t cur = agxw_compute_g17_primary_pool_pages(
+                2560u, 1664u, 17u, 0x8142u, rams[r] * gib);
+            check(cur >= prev && (cur % AGXW_G17_PRIMARY_POOL_CHUNK_PAGES) == 0u,
+                  "P9: pool pages are monotonic across RAM sizes");
+            prev = cur;
+        }
+    }
+}
+
 int main(void)
 {
     test_native_page_span();
@@ -822,6 +939,7 @@ int main(void)
     test_malformed_requests();
     test_standard_readiness();
     test_g17_local_placement();
+    test_g17_primary_pool_sizing();
 
     printf("agxw-memory: OK (%d checks)\n", g_checks);
     return 0;

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleAgxWddmMemoryInternal.h"
 #include "AppleAgxWddmHandover.h"
+#include "../../../common/adt/AppleAdtWin.h"
 
 ULONG AgxwMemoryShadowLookupBucket(
     const AGXW_ADAPTER *Adapter, uint64_t PhysicalAddress)
@@ -1833,6 +1834,111 @@ VOID AgxwG17PrimaryPoolHandoverRelease(PAGXW_ADAPTER Adapter, PAGXW_G17_HANDOVER
         ExFreePoolWithTag(raw, 'pPGA');
 }
 
+typedef struct _AGXW_G17_POOL_ADT_TARGET {
+    char TargetType[32];
+    BOOLEAN Found;
+} AGXW_G17_POOL_ADT_TARGET;
+
+static int AgxwG17PoolAdtTargetCallback(
+    const char *const *Path,
+    const uint32_t *PathLen,
+    uint32_t Depth,
+    const char *PropName,
+    const uint8_t *PropVal,
+    uint32_t PropSize,
+    uint32_t PropRawSize,
+    void *UserCtx)
+{
+    AGXW_G17_POOL_ADT_TARGET *q = (AGXW_G17_POOL_ADT_TARGET *)UserCtx;
+    uint32_t out = 0u;
+
+    (void)Path;
+    (void)PathLen;
+    (void)PropRawSize;
+    if (Depth == 0u && AppleAdtStrEq(PropName, 32u, "target-type") &&
+        PropSize > 0u) {
+        for (uint32_t i = 0u; i < PropSize && out + 1u < sizeof(q->TargetType); ++i) {
+            uint8_t ch = PropVal[i];
+            if (ch == 0u)
+                break;
+            q->TargetType[out++] = (char)ch;
+        }
+        q->TargetType[out] = '\0';
+        q->Found = (out > 0u) ? TRUE : FALSE;
+        return 0;
+    }
+    return 1;
+}
+
+static uint64_t AgxwG17QueryPhysicalRamBytes(VOID)
+{
+    PPHYSICAL_MEMORY_RANGE ranges;
+    uint64_t totalBytes = 0u;
+
+    if (KeGetCurrentIrql() > APC_LEVEL)
+        return 0u;
+    ranges = MmGetPhysicalMemoryRangesEx2(NULL, 0u);
+    if (ranges == NULL)
+        return 0u;
+    for (SIZE_T i = 0u; ; i++) {
+        if (ranges[i].BaseAddress.QuadPart == 0 &&
+            ranges[i].NumberOfBytes.QuadPart == 0)
+            break;
+        if (ranges[i].NumberOfBytes.QuadPart > 0) {
+            uint64_t len = (uint64_t)ranges[i].NumberOfBytes.QuadPart;
+            if (totalBytes <= UINT64_MAX - len)
+                totalBytes += len;
+        }
+    }
+    ExFreePool(ranges);
+    return totalBytes;
+}
+
+static VOID AgxwG17QueryDisplayDimensions(
+    PAGXW_ADAPTER Adapter,
+    uint32_t *WidthOut,
+    uint32_t *HeightOut)
+{
+    const struct asi_dcp_board_config *board;
+
+    *WidthOut = 0u;
+    *HeightOut = 0u;
+    if (Adapter == NULL)
+        return;
+    if (Adapter->Display.PostDisplayInfo.Width != 0u &&
+        Adapter->Display.PostDisplayInfo.Height != 0u) {
+        *WidthOut = Adapter->Display.PostDisplayInfo.Width;
+        *HeightOut = Adapter->Display.PostDisplayInfo.Height;
+        return;
+    }
+    board = asi_dcp_board_detect_from_windows(
+        Adapter->J813UnifiedResources.display, ASI_DIRECT_RESOURCE_COUNT);
+    if (board != NULL) {
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            APPLE_ADT_WIN_MAP probe;
+            if (AppleAdtWinMapProbe(&probe)) {
+                AGXW_G17_POOL_ADT_TARGET query;
+                const struct asi_dcp_board_config *refined;
+
+                RtlZeroMemory(&query, sizeof(query));
+                (VOID)AppleAdtWalkProps(probe.Bytes, probe.Size,
+                                        AgxwG17PoolAdtTargetCallback, &query);
+                AppleAdtWinUnmap(&probe);
+                if (query.Found) {
+                    refined = asi_dcp_board_lookup_by_target_type(
+                        query.TargetType, board);
+                    if (refined != NULL)
+                        board = refined;
+                }
+            }
+        }
+#endif
+        *WidthOut = board->panel_width;
+        *HeightOut = board->panel_height;
+    }
+}
+
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17_PRIMARY_POOL *pool;
@@ -1846,6 +1952,10 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     ULONG requested = 0;
     const struct agxw_hardware_profile *profile;
     uint64_t paLimit;
+    uint32_t dispWidth = 0u;
+    uint32_t dispHeight = 0u;
+    uint32_t chipId;
+    uint64_t ramBytes;
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !agxw_profile_is_unified(AgxwHardwareProfile(Adapter)) ||
         !Adapter->G17PrimaryWriteContract || Adapter->Started ||
@@ -1855,16 +1965,14 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     paLimit = (profile->uat.oas != 0u) ? (UINT64_C(1) << profile->uat.oas) : (UINT64_C(1) << 42);
     pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pool), 'pPGA');
     if (pool == NULL) return STATUS_INSUFFICIENT_RESOURCES;
-    pool->TotalPages =
-        agxw_profile_is_g14_v27_2(profile)
-            ? AGXW_G17_PRIMARY_PAGES_J313
-            : (profile->id == AGXW_PROFILE_J514S
-                   ? AGXW_G17_PRIMARY_PAGES_J514S
-                   : ((agxw_profile_is_g15(profile) || agxw_profile_is_g16x(profile))
-                          ? AGXW_G17_PRIMARY_PAGES_J516C
-                          : (agxw_profile_is_g18(profile)
-                                 ? AGXW_G17_PRIMARY_PAGES_G18
-                                 : AGXW_G17_PRIMARY_PAGES_J813)));
+    chipId = Adapter->UnifiedChipId != 0u
+                 ? Adapter->UnifiedChipId
+                 : agxw_profile_chip_id(profile);
+    ramBytes = AgxwG17QueryPhysicalRamBytes();
+    AgxwG17QueryDisplayDimensions(Adapter, &dispWidth, &dispHeight);
+    pool->TotalPages = agxw_compute_g17_primary_pool_pages(
+        dispWidth, dispHeight, agxw_profile_gpu_generation(profile),
+        chipId, ramBytes);
     desktopChunks = pool->TotalPages / AGXW_G17_PRIMARY_CHUNK_PAGES;
     pool->TotalChunks = desktopChunks;
     if (Adapter->VideoPlane.Enabled) {

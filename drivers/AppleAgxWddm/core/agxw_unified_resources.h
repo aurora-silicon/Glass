@@ -128,6 +128,12 @@ int agxw_j804_unified_resources(const struct agxw_unified_resource *memory,
     size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
     void *context, struct agxw_unified_inventory *out,
     struct agxw_j804_extra_resources *extra_out);
+/* General G18+ (gpu_gen >= 18) post-office DCP mailbox capability check derived
+ * from GPU generation and the 6th extra _CRS window (windows[5] = mbox_dcp).
+ * Replaces board-specific IsJ804Unified gating for M6 Pro/Max and future SoCs. */
+int agxw_unified_has_post_office_mailbox(
+    uint32_t gpu_gen,
+    const struct agxw_j804_extra_resources *extra);
 /* Generic multi-SoC unified _CRS validation for non-pinned profiles (M1 Pro/Max/Ultra,
  * M2 family, M3/M3 Pro, M4 family, A18 Pro, M5 Pro/Max/Ultra): validates alignment,
  * non-overlap, OS-RAM disjointness, OAS bounds, and single-ASC (2 MMIO + 7 carveouts)

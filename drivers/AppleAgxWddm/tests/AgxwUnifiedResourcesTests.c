@@ -408,11 +408,84 @@ static void test_walk_interrupts(void)
           "CmResourceTypePort rejected");
 }
 
+static void test_post_office_capability(void)
+{
+    struct agxw_j804_extra_resources extra;
+    struct asi_direct_range po_windows[ASI_DIRECT_RESOURCE_COUNT + 1u];
+    uint64_t mbox_phys = 0u;
+    uint32_t mbox_len = 0u;
+    uint8_t is_po = 0u;
+
+    memset(&extra, 0, sizeof(extra));
+    extra.windows[5].start = UINT64_C(0x316020500);
+    extra.windows[5].length = UINT64_C(0x80);
+
+    /* M1: Works for any gpu_gen >= 18 (J804 T8152, M6 Pro/Max T606x, future G19+). */
+    check(agxw_unified_has_post_office_mailbox(18u, &extra) == 1,
+          "M1: gpu_gen == 18 with valid extra[5] enables post-office mailbox");
+    check(agxw_unified_has_post_office_mailbox(19u, &extra) == 1,
+          "M1: gpu_gen == 19 with valid extra[5] enables post-office mailbox");
+
+    /* M2: Never fires for G13..G17 even if extra[5] is populated. */
+    check(agxw_unified_has_post_office_mailbox(0u, &extra) == 0,
+          "M2: gpu_gen == 0 refuses post-office mailbox");
+    check(agxw_unified_has_post_office_mailbox(13u, &extra) == 0 &&
+              agxw_unified_has_post_office_mailbox(15u, &extra) == 0 &&
+              agxw_unified_has_post_office_mailbox(17u, &extra) == 0,
+          "M2: G13..G17 refuse post-office mailbox");
+
+    /* M3: Missing / malformed extra[5] refused on G18+. */
+    check(agxw_unified_has_post_office_mailbox(18u, NULL) == 0,
+          "M3: NULL extra refused");
+    extra.windows[5].start = 0u;
+    check(agxw_unified_has_post_office_mailbox(18u, &extra) == 0,
+          "M3: zero start refused");
+    extra.windows[5].start = UINT64_C(0x316020500);
+    extra.windows[5].length = UINT64_C(0x40);
+    check(agxw_unified_has_post_office_mailbox(18u, &extra) == 0,
+          "M3: length < 0x80 refused");
+    extra.windows[5].length = UINT64_C(0x8000);
+    check(agxw_unified_has_post_office_mailbox(18u, &extra) == 0,
+          "M3: length > 0x4000 refused");
+    extra.windows[5].start = UINT64_C(0x316020540); /* not 128-byte aligned */
+    extra.windows[5].length = UINT64_C(0x80);
+    check(agxw_unified_has_post_office_mailbox(18u, &extra) == 0,
+          "M3: unaligned start refused");
+    extra.windows[5].start = UINT64_C(0x316020500);
+    extra.windows[5].length = UINT64_C(0xc0); /* not 128-byte aligned */
+    check(agxw_unified_has_post_office_mailbox(18u, &extra) == 0,
+          "M3: unaligned length refused");
+
+    /* M4: Shifted synthetic M6 Pro/Max (T606x) windows resolve via
+     * agxw_unified_has_post_office_mailbox + asi_dcp_resolve_mailbox_from_windows
+     * without matching J804 pinned PAs. */
+    memset(po_windows, 0, sizeof(po_windows));
+    po_windows[0].start = UINT64_C(0x484000000); po_windows[0].length = UINT64_C(0xb1c000);
+    po_windows[1].start = UINT64_C(0x486240000); po_windows[1].length = UINT64_C(0x10000);
+    po_windows[2].start = UINT64_C(0x486300000); po_windows[2].length = UINT64_C(0xc000);
+    po_windows[3].start = UINT64_C(0x486340000); po_windows[3].length = UINT64_C(0x20000);
+    po_windows[4].start = UINT64_C(0x4863ac000); po_windows[4].length = UINT64_C(0x4000);
+    po_windows[5].start = UINT64_C(0x486800000); po_windows[5].length = UINT64_C(0x800000);
+    po_windows[6].start = UINT64_C(0x403a10000); po_windows[6].length = UINT64_C(0x4000);
+    extra.windows[5].start = UINT64_C(0x416020500);
+    extra.windows[5].length = UINT64_C(0x80);
+    po_windows[ASI_DIRECT_RESOURCE_COUNT].start = extra.windows[5].start;
+    po_windows[ASI_DIRECT_RESOURCE_COUNT].length = extra.windows[5].length;
+    check(agxw_unified_has_post_office_mailbox(18u, &extra) == 1 &&
+              asi_dcp_resolve_mailbox_from_windows(
+                  po_windows, ASI_DIRECT_RESOURCE_COUNT + 1u, 18u,
+                  &mbox_phys, &mbox_len, &is_po) &&
+              mbox_phys == UINT64_C(0x416020500) &&
+              mbox_len == 0x80u && is_po == 1u,
+          "M4: synthetic shifted G18 M6 Pro/Max post-office resolves cleanly");
+}
+
 int main(void)
 {
     test_walk_16_and_17();
     test_unified_resources_16_and_17();
     test_walk_interrupts();
+    test_post_office_capability();
     printf("agxw-j813-resources: OK (%d checks)\n", g_checks);
     return 0;
 }

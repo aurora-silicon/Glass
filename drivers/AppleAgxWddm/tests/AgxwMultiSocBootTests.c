@@ -1389,6 +1389,51 @@ static void test_g16x_identity_and_params_matrix(void)
         struct agxw_g17_params_global out;
         CHECK(agxw_g17_params_build(&id, prof, &out) == AGXW_G17_PARAMS_ERR_NODEV);
     }
+
+    /* I1-I4: Zero-initialized identity before probe produces neutral branding
+     * (never G14S/J414s), then populates cleanly from measured G17/G18 params. */
+    {
+        struct agxw_adapter_identity ident;
+        wchar_t arch[AGXW_ARCH_NAME_CCH];
+        wchar_t name[AGXW_ADAPTER_NAME_CCH];
+        const struct agxw_hardware_profile *j813 = agxw_profile_lookup(AGXW_PROFILE_J813);
+        struct agxw_g17_params_identity raw = {0x0b021000u, 0x0011010au, {0x3ffu, 0u, 0u}};
+        struct agxw_g17_params_global params;
+
+        memset(&ident, 0x5au, sizeof(ident));
+        agxw_adapter_identity_init_unprobed(&ident);
+        CHECK(ident.chip_id == 0u && ident.gpu_generation == 0u &&
+              ident.gpu_variant == 0u && ident.gpu_revision == 0u &&
+              ident.features == 0u && ident.params_blob_size == 0u);
+        CHECK(agxw_gpu_architecture(&ident, arch) == 0);
+        CHECK(arch[0] == L'A' && arch[1] == L'G' && arch[2] == L'X' && arch[3] == L'\0');
+        agxw_adapter_name(&ident, name);
+        CHECK(name[0] == L'A' && name[21] == L'\0'); /* "Apple Silicon AGX GPU" */
+
+        CHECK(agxw_g17_params_build(&raw, j813, &params) == AGXW_G17_PARAMS_OK);
+        agxw_g17_params_identity_fill(&params, &ident);
+        CHECK(ident.magic == AGXW_ADAPTER_IDENTITY_MAGIC &&
+              ident.version == AGXW_ADAPTER_IDENTITY_VERSION &&
+              ident.struct_size == sizeof(ident) &&
+              ident.contract_version == AGXW_CONTRACT_VERSION &&
+              ident.chip_id == 0x8142u && ident.gpu_generation == 17u &&
+              ident.gpu_variant == (uint32_t)'G' &&
+              ident.params_blob_size == AGXW_PARAMS_GLOBAL_G17_SIZE);
+        CHECK(agxw_gpu_architecture(&ident, arch) == 1);
+        CHECK(arch[0] == L'G' && arch[1] == L'1' && arch[2] == L'7' &&
+              arch[3] == L'G' && arch[4] == L'\0');
+    }
+
+    /* M1/M2: Profile-level post-office capability matches gpu_gen >= 18. */
+    {
+        CHECK(agxw_profile_uses_post_office(agxw_profile_lookup(AGXW_PROFILE_J804)) == 1);
+        CHECK(agxw_profile_uses_post_office(agxw_profile_lookup(AGXW_PROFILE_J813)) == 0);
+        CHECK(agxw_profile_uses_post_office(agxw_profile_lookup(AGXW_PROFILE_T6050_S)) == 0);
+        CHECK(agxw_profile_uses_post_office(agxw_profile_lookup(AGXW_PROFILE_T6050_C)) == 0);
+        CHECK(agxw_profile_uses_post_office(agxw_profile_lookup(AGXW_PROFILE_J516C)) == 0);
+        CHECK(agxw_profile_uses_post_office(agxw_profile_lookup(AGXW_PROFILE_J313)) == 0);
+        CHECK(agxw_profile_uses_post_office(NULL) == 0);
+    }
 }
 
 int main(void)
