@@ -37,8 +37,8 @@
 
 #define ANE_POOL_TAG                  'enAA'
 
-/* T8142 (J813 / M5) hardware physical addresses (t8142-peripherals.dtsi) */
-#define ANE_ENGINE_BASE_PHYS          0x420000000ULL
+/* Legacy fallback T8142 (J813 / M5) hardware physical addresses (live ADT preferred) */
+#define ANE_ENGINE_BASE_PHYS          APPLE_ANE_ADT_LEGACY_T8142_ENGINE_PA
 #define ANE_ENGINE_MAP_SIZE           0x2000000u
 #define ANE_PMGR_BASE_PHYS            0x380700000ULL
 #define ANE_PMGR_MAP_SIZE             0x18000u
@@ -53,8 +53,8 @@
 #define ANE_DART_COUNT                3u
 #define ANE_DART_MAX_COUNT            4u
 
-/* T8152 (M6) H18 ANE constants + Gen3 DART TLBI HVC */
-#define ANE_T8152_ENGINE_BASE_PHYS    0x418000000ULL
+/* Legacy fallback T8152 (M6) H18 ANE constants + Gen3 DART TLBI HVC (live ADT preferred) */
+#define ANE_T8152_ENGINE_BASE_PHYS    APPLE_ANE_ADT_LEGACY_T8152_ENGINE_PA
 #define ANE_T8152_ENGINE_MAP_SIZE     0x1970000u
 #define ANE_T8152_TLBI_CALL           0x414E45544C420001ULL /* "ANETLB\0\1" */
 #define ANE_T8152_POSTMBOX_MIN_SIZE   0x80u
@@ -249,11 +249,11 @@ static const ANE_BRIDGE_OP g_T8142BridgeOps[] = {
     { 0x400cu, 0x00000001u, 0x00000000u },
 };
 
-/* Default T8142 DAPF ranges from t8142-peripherals.dtsi (overridden by live ADT if present) */
-#define ANE_T6030_ENGINE_BASE_PHYS    0x308000000ULL
+/* Legacy fallback H15 physical bases (live ADT preferred) */
+#define ANE_T6030_ENGINE_BASE_PHYS    APPLE_ANE_ADT_LEGACY_T6030_ENGINE_PA
 #define ANE_T6030_PMGR_BASE_PHYS      0x350700000ULL
 #define ANE_T6030_PMGR_MAP_SIZE       0x10000u
-#define ANE_T6031_ENGINE_BASE_PHYS    0x3C8000000ULL
+#define ANE_T6031_ENGINE_BASE_PHYS    APPLE_ANE_ADT_LEGACY_T6031_ENGINE_PA
 #define ANE_T6031_PMGR_BASE_PHYS      0x292280000ULL
 #define ANE_T6031_PMGR_MAP_SIZE       0x10000u
 #define ANE_CUSTOM_BAR_STRIDE         24u
@@ -528,7 +528,6 @@ typedef struct _ANE_DEVICE_STATE {
     FAST_MUTEX Lock;
     APPLE_MEMORY_FLOOR_INTERFACE *Floor;      /* AppleCpuFreqPep: who works on memory, or NULL */
     const ANE_SOC_PROFILE *Profile;
-    BOOLEAN ProfilePinned;
     uint32_t DetectedSocId;
 
     /* Mapped MMIO apertures */
@@ -3486,6 +3485,19 @@ AneExecuteReportedLocked(_Inout_ ANE_DEVICE_STATE *Dev,
 
 /* --------------------------------------------------------- Hardware Init & Cleanup */
 
+static const ANE_SOC_PROFILE *
+AneLookupProfileBySoc(_In_ uint32_t SocId)
+{
+    switch (SocId) {
+    case 0x6030u: return &g_ProfileT6030;
+    case 0x6031u: return &g_ProfileT6031;
+    case 0x6034u: return &g_ProfileT6034;
+    case 0x8142u: return &g_ProfileT8142;
+    case 0x8152u: return &g_ProfileT8152;
+    default:      return NULL;
+    }
+}
+
 static NTSTATUS
 AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
 {
@@ -3494,14 +3506,27 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
 
     /* Probe prefix first to classify chipId before choosing full ADT map size. */
     if (!AppleAdtWinMapProbe(&probe)) {
+        uint32_t fallbackSoc = AppleAneAdtResolveProfileSoc(0, 0u, 0u, Dev->EnginePhys);
+        Dev->Profile = AneLookupProfileBySoc(fallbackSoc);
+        if (Dev->Profile == NULL) {
+            Dev->FailStep = 10u;
+            return STATUS_NOT_SUPPORTED;
+        }
         Dev->FailStep = 9u;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     uint32_t detectedChip = probe.ChipId;
     AppleAdtWinUnmap(&probe);
 
-    uint32_t hintChip = detectedChip ? detectedChip : (Dev->Profile ? Dev->Profile->SocId : 0u);
+    uint32_t hintChip = detectedChip ? detectedChip : AppleAneAdtLegacySocFromEngineBase(Dev->EnginePhys);
     if (!AppleAdtWinMapForChip(hintChip, &full)) {
+        uint32_t fallbackSoc = AppleAneAdtResolveProfileSoc(
+            detectedChip != 0u ? 1 : 0, detectedChip, 0u, Dev->EnginePhys);
+        Dev->Profile = AneLookupProfileBySoc(fallbackSoc);
+        if (Dev->Profile == NULL) {
+            Dev->FailStep = 10u;
+            return STATUS_NOT_SUPPORTED;
+        }
         Dev->FailStep = 9u;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -3517,35 +3542,20 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
 
     if (ok && Dev->Adt.AneFound) {
         uint32_t aneType = Dev->Adt.AneType ? Dev->Adt.AneType : adtMmio.AneType;
-        uint32_t matchedSoc = AppleAneAdtSelectSupportedSoc(Dev->DetectedSocId, aneType);
+        uint32_t matchedSoc = (Dev->DetectedSocId != 0u || aneType != 0u)
+            ? AppleAneAdtSelectSupportedSoc(Dev->DetectedSocId, aneType)
+            : AppleAneAdtResolveProfileSoc(0, 0u, 0u, Dev->EnginePhys);
 
-        if (!Dev->ProfilePinned) {
-            if (matchedSoc == 0x8152u)
-                Dev->Profile = &g_ProfileT8152;
-            else if (matchedSoc == 0x6030u)
-                Dev->Profile = &g_ProfileT6030;
-            else if (matchedSoc == 0x6034u)
-                Dev->Profile = &g_ProfileT6034;
-            else if (matchedSoc == 0x6031u)
-                Dev->Profile = &g_ProfileT6031;
-            else if (matchedSoc == 0x8142u)
-                Dev->Profile = &g_ProfileT8142;
-            else
-                Dev->Profile = NULL;
-        } else if (Dev->Profile == &g_ProfileT6031 && Dev->DetectedSocId == 0x6034u) {
-            Dev->Profile = &g_ProfileT6034;
-        } else if (Dev->DetectedSocId != 0u &&
-                   (!Dev->Profile || matchedSoc != Dev->Profile->SocId)) {
-            Dev->Profile = NULL;
-        }
-
+        Dev->Profile = AneLookupProfileBySoc(matchedSoc);
         if (Dev->Profile == NULL) {
             Dev->FailStep = 10u;
             return STATUS_NOT_SUPPORTED;
         }
 
-        /* Populate runtime MMIO bases from live ADT unless already supplied by _CRS. */
-        if (Dev->EnginePhys == 0ULL && (adtMmio.ValidMask & APPLE_ANE_ADT_RES_ENGINE) != 0u) {
+        /* Prefer live ADT MMIO/PMGR discovery FIRST across all SoCs, keeping
+         * _CRS windows only when live ADT did not report a corresponding range. */
+        if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_ENGINE) != 0u &&
+            adtMmio.EnginePa != 0ULL) {
             Dev->EnginePhys = adtMmio.EnginePa;
             if (adtMmio.EngineSize >= Dev->Profile->EngineMapSize &&
                 adtMmio.EngineSize <= 0x4000000ULL)
@@ -3554,30 +3564,33 @@ AneDiscoverAdt(_Inout_ ANE_DEVICE_STATE *Dev)
         if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_DARTS) != 0u &&
             adtMmio.DartCount >= Dev->Profile->DartCount) {
             for (uint32_t d = 0u; d < Dev->Profile->DartCount && d < ANE_DART_MAX_COUNT; ++d) {
-                if (Dev->DartPhys[d] == 0ULL)
-                    Dev->DartPhys[d] = adtMmio.DartPa[d];
+                Dev->DartPhys[d] = adtMmio.DartPa[d];
             }
         }
         if (Dev->Profile->UsePmgr2Psd) {
-            if (Dev->PostMboxPhys == 0ULL && (adtMmio.ValidMask & APPLE_ANE_ADT_RES_POSTMBOX) != 0u) {
+            if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_POSTMBOX) != 0u &&
+                adtMmio.PostOfficeMboxPa != 0ULL) {
                 Dev->PostMboxPhys = adtMmio.PostOfficeMboxPa;
                 Dev->PostMboxMapSize = ANE_T8152_POSTMBOX_MIN_SIZE;
             }
-            if (Dev->PsdPhys == 0ULL && (adtMmio.ValidMask & APPLE_ANE_ADT_RES_PSD) != 0u) {
+            if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_PSD) != 0u &&
+                adtMmio.PsdPa != 0ULL) {
                 Dev->PsdPhys = adtMmio.PsdPa;
                 Dev->PsdMapSize = 0x4000u;
             }
-            if (Dev->PmgrPhys == 0ULL && (adtMmio.ValidMask & APPLE_ANE_ADT_RES_PMGR0) != 0u) {
+            if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_PMGR0) != 0u &&
+                adtMmio.Pmgr0Pa != 0ULL) {
                 Dev->PmgrPhys = adtMmio.Pmgr0Pa;
                 Dev->PmgrMapSize = 0x4000u;
             }
-            if (Dev->PmgrSubPhys == 0ULL && (adtMmio.ValidMask & APPLE_ANE_ADT_RES_PMGR_SUB) != 0u) {
+            if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_PMGR_SUB) != 0u &&
+                adtMmio.PmgrSubPa != 0ULL) {
                 Dev->PmgrSubPhys = adtMmio.PmgrSubPa;
                 Dev->PmgrSubMapSize = 0x4000u;
             }
         } else {
-            if (Dev->PmgrPhys == 0ULL && (adtMmio.ValidMask & APPLE_ANE_ADT_RES_PMGR) != 0u &&
-                !adtMmio.PmgrIsPmgr2) {
+            if ((adtMmio.ValidMask & APPLE_ANE_ADT_RES_PMGR) != 0u &&
+                !adtMmio.PmgrIsPmgr2 && adtMmio.PmgrPa != 0ULL) {
                 Dev->PmgrPhys = adtMmio.PmgrPa;
                 Dev->PmgrMapSize = Dev->Profile->PmgrMapSize;
             }
@@ -3905,10 +3918,15 @@ AneInitHardwareStaged(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint32_t TargetStage)
                 Dev->PostMboxMapSize = mboxSz;
         }
         if (prof->HasPwgate && !Dev->PwgatePage) {
-            pa.QuadPart = (LONGLONG)(prof->PwgatePhys & ~0xfffULL);
+            uint64_t pwgatePa = prof->PwgatePhys;
+            if (Dev->PmgrPhys != 0ULL && prof->PmgrPhys != 0ULL &&
+                prof->PwgatePhys >= prof->PmgrPhys) {
+                pwgatePa = Dev->PmgrPhys + (prof->PwgatePhys - prof->PmgrPhys);
+            }
+            pa.QuadPart = (LONGLONG)(pwgatePa & ~0xfffULL);
             Dev->PwgatePage = (PUCHAR)MmMapIoSpaceEx(pa, ANE_PWGATE_MAP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
             if (Dev->PwgatePage)
-                Dev->Pwgate = Dev->PwgatePage + prof->PwgatePageOff;
+                Dev->Pwgate = Dev->PwgatePage + (uint32_t)(pwgatePa & 0xfffULL);
         }
         if (!Dev->Engine) {
             uint64_t engPa = Dev->EnginePhys ? Dev->EnginePhys : prof->EnginePhys;
@@ -4307,21 +4325,11 @@ AneHwConfigureFromResourcesEx(
         if (base == 0ULL || len == 0u)
             continue;
         if (len >= 0x1000000u && dev->EnginePhys == 0ULL) {
+            /* Record _CRS engine window only; SoC profile selection happens
+             * ADT-first in AneDiscoverAdt() with legacy _CRS fallback only
+             * when live ADT is unavailable. */
             dev->EnginePhys = base;
             dev->EngineMapSize = len;
-            if (base == ANE_T6030_ENGINE_BASE_PHYS) {
-                dev->Profile = &g_ProfileT6030;
-                dev->ProfilePinned = TRUE;
-            } else if (base == ANE_T6031_ENGINE_BASE_PHYS) {
-                dev->Profile = &g_ProfileT6031;
-                dev->ProfilePinned = TRUE;
-            } else if (base == ANE_ENGINE_BASE_PHYS) {
-                dev->Profile = &g_ProfileT8142;
-                dev->ProfilePinned = TRUE;
-            } else if (base == ANE_T8152_ENGINE_BASE_PHYS) {
-                dev->Profile = &g_ProfileT8152;
-                dev->ProfilePinned = TRUE;
-            }
         } else if (len >= ANE_T8152_POSTMBOX_MIN_SIZE && len <= 0x100u &&
                    ((base | (uint64_t)len) & 0x7fu) == 0ULL &&
                    dev->PostMboxPhys == 0ULL) {

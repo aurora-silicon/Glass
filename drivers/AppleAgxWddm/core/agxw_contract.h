@@ -1449,6 +1449,15 @@ agxw_submit_private_fence_dependencies(
          (size_t)read_range_count * sizeof(*ranges));
 }
 
+/* Initialize an adapter identity prior to live hardware/ADT probing: populates
+ * the wire envelope header (magic, version, struct_size, contract_version,
+ * submit_private_max_version) while zeroing all silicon-specific fields
+ * (chip_id, gpu_generation, gpu_variant, gpu_revision, features,
+ * params_blob_size) so an early StartDevice failure never misreports another
+ * SoC's identity via KMTQAITYPE_UMDRIVERPRIVATE. */
+void agxw_adapter_identity_init_unprobed(
+    struct agxw_adapter_identity *identity);
+
 /* Validate an escape header and report the payload size the op requires.
  * Writes *out_required_payload on success. Returns 0 or -1. */
 int agxw_escape_validate(const struct agxw_escape_header *escape,

@@ -1004,21 +1004,12 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     /* Before the interrupts are connected, which is before StartDevice. */
     AgxwHandoverClaim(adapter);
 
-    /* Identity is fixed at compile time for this target; the measured values
-     * replace the pinned ones once the identity registers have been read in
-     * StartDevice. Publishing it here means KMTQAITYPE_UMDRIVERPRIVATE has a
-     * truthful answer even if firmware boot later fails. */
-    adapter->Identity.magic = AGXW_ADAPTER_IDENTITY_MAGIC;
-    adapter->Identity.version = AGXW_ADAPTER_IDENTITY_VERSION;
-    adapter->Identity.struct_size = sizeof(struct agxw_adapter_identity);
-    adapter->Identity.chip_id = AGXW_J414S_CHIP_ID;
-    adapter->Identity.gpu_generation = AGXW_J414S_GPU_GENERATION;
-    adapter->Identity.gpu_variant = AGXW_J414S_GPU_VARIANT;
-    adapter->Identity.gpu_revision = AGXW_J414S_GPU_REVISION;
-    adapter->Identity.contract_version = AGXW_CONTRACT_VERSION;
-    adapter->Identity.params_blob_size = AGXW_PARAMS_GLOBAL_SIZE;
-    adapter->Identity.submit_private_max_version =
-        AGXW_SUBMIT_PRIVATE_VERSION_V5;
+    /* Leave silicon identity fields (chip_id, gpu_generation, gpu_variant,
+     * gpu_revision, features, params_blob_size) zero-initialized until live
+     * ADT/hardware probing populates them in StartDevice. Keeping only the
+     * wire envelope header valid ensures early KMTQAITYPE_UMDRIVERPRIVATE
+     * queries never crash and never misreport J414s/T6020 on another Mac. */
+    agxw_adapter_identity_init_unprobed(&adapter->Identity);
 
     *MiniportDeviceContext = adapter;
     return STATUS_SUCCESS;
@@ -1766,9 +1757,8 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
                 : 0u;
             BOOLEAN resolved = FALSE;
 
-            if (adapter->IsJ804Unified &&
-                adapter->J804ExtraResources.windows[5].start != 0u &&
-                adapter->J804ExtraResources.windows[5].length != 0u) {
+            if (agxw_unified_has_post_office_mailbox(
+                    gpuGen, &adapter->J804ExtraResources)) {
                 struct asi_direct_range poWindows[ASI_DIRECT_RESOURCE_COUNT + 1u];
 
                 RtlCopyMemory(poWindows, adapter->J813UnifiedResources.display,

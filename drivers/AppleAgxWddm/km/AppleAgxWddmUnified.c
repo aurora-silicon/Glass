@@ -288,6 +288,7 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     BOOLEAN isJ514s = FALSE;
     BOOLEAN isJ313 = FALSE;
     BOOLEAN isJ804 = FALSE;
+    BOOLEAN usesPostOffice = FALSE;
     BOOLEAN admitted = FALSE;
     ULONG count = 0;
     ULONG irqCount = 0;
@@ -324,6 +325,7 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
     isJ514s = (profileId == AGXW_PROFILE_J514S);
     isJ313 = (profileId == AGXW_PROFILE_J313);
     isJ804 = (profileId == AGXW_PROFILE_J804);
+    usesPostOffice = agxw_profile_uses_post_office(profile) ? TRUE : FALSE;
     *Handled = TRUE;
     /* A retained owner cannot replace either half of its snapshot. */
     if (Adapter->J813UnifiedResourcesReady || Adapter->Started ||
@@ -360,7 +362,7 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
             (SIZE_T)info.TranslatedResourceList->List[0].PartialResourceList.Count *
                 AGXW_UNIFIED_CM_DESCRIPTOR_BYTES;
         walked_list = TRUE;
-        if ((isJ804
+        if ((usesPostOffice
                  ? agxw_unified_resource_walk_j804(
                        (const uint8_t *)info.TranslatedResourceList, bytes,
                        memory, &walked, &walkedIrqs, &walk.report)
@@ -387,7 +389,7 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
         }
     }
     ram = MmGetPhysicalMemoryRanges();
-    if (isJ804) {
+    if (usesPostOffice) {
         if (agxw_j804_unified_resources(
                 memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
                 &inventory, &j804_extra) != 0) {
@@ -430,8 +432,8 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
                          inventory.display, ASI_DIRECT_RESOURCE_COUNT);
     if (NT_SUCCESS(status)) {
 #if APPLE_DISPLAY_DIRECT_SESSION
-        if (isJ804 && j804_extra.windows[5].start != 0u &&
-            j804_extra.windows[5].length != 0u) {
+        if (agxw_unified_has_post_office_mailbox(
+                agxw_profile_gpu_generation(profile), &j804_extra)) {
             AppleDisplayDirectSetPostOfficeMailbox(
                 j804_extra.windows[5].start,
                 (uint32_t)j804_extra.windows[5].length);

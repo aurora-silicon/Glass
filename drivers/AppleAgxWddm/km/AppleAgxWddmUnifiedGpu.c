@@ -1751,7 +1751,7 @@ static NTSTATUS AgxwG17AdmitUnifiedResources(struct agxw_g17_platform *P,
         P->resources.base[i] = Adapter->J813UnifiedResources.gpu[i].start;
         P->resources.size[i] = Adapter->J813UnifiedResources.gpu[i].length;
     }
-    if (Adapter->IsJ804Unified) {
+    if (agxw_profile_uses_post_office(AgxwHardwareProfile(Adapter))) {
         for (ULONG e = 0; e < 5u; e++) {
             P->g18_extra_base[e] = Adapter->J804ExtraResources.windows[e].start;
             P->g18_extra_size[e] = Adapter->J804ExtraResources.windows[e].length;

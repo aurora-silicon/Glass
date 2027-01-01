@@ -155,6 +155,8 @@ struct _AGXW_ADAPTER {
     MODEL_ADAPTER
 };
 
+static inline VOID AgxwG17rReportWorkEndLocked(AGXW_G17R_STATE *St) { (void)St; }
+
 /* The WDDM update, reduced to what the test of "takes nothing" reads. */
 typedef struct { UINT Valid, Segment; uint64_t Address; } DXGK_PTE;
 typedef struct { UINT Value; } MODEL_UPDATE_FLAGS;
