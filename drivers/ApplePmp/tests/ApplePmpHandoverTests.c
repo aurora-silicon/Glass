@@ -85,6 +85,9 @@ struct machine {
     uint8_t *ram;
     size_t   used;
     uint32_t dart[0x1000];
+    uint32_t asc_cpu_control;
+    uint32_t asc_cpu_status;
+    uint32_t mbox_a2i_control;
     uint64_t ptd[PTD_UPDATE / 16u];
     bool     floor_written[PTD_UPDATE / 16u];
     uint64_t in[64];
@@ -172,10 +175,31 @@ static struct apple_pmp_dart_ops dart_ops(struct machine *m)
     return ops;
 }
 
+static uint32_t asc_cpu_read32(void *ctx, uint32_t offset)
+{
+    struct machine *m = ctx;
+
+    if (offset == NTASI_ASC_CPU_CONTROL)
+        return m->asc_cpu_control;
+    if (offset == NTASI_ASC_CPU_STATUS)
+        return m->asc_cpu_status;
+    return 0u;
+}
+
+static void asc_cpu_write32(void *ctx, uint32_t offset, uint32_t value)
+{
+    struct machine *m = ctx;
+
+    if (offset == NTASI_ASC_CPU_CONTROL)
+        m->asc_cpu_control = value;
+}
+
 static uint32_t mbox_read32(void *ctx, uint32_t offset)
 {
     struct machine *m = ctx;
 
+    if (offset == NTASI_ASC_MBOX_A2I_CONTROL)
+        return m->mbox_a2i_control;
     if (offset == NTASI_ASC_MBOX_I2A_CONTROL && m->in_head == m->in_tail)
         return NTASI_ASC_MBOX_CONTROL_EMPTY;
     return 0u;
@@ -377,7 +401,8 @@ static void machine_init(struct machine *m, const struct config *cfg)
 /* What the driver sets up before it boots the PMP, or before it takes it over. */
 static void driver_init(struct driver *d, struct machine *m)
 {
-    const struct ntasi_asc_ops asc_ops = { .cpu_read32 = mbox_read32, .cpu_write32 = dart_write32,
+    const struct ntasi_asc_ops asc_ops = { .cpu_read32 = asc_cpu_read32,
+                                           .cpu_write32 = asc_cpu_write32,
                                            .mailbox_read32 = mbox_read32,
                                            .mailbox_read64 = mbox_read64,
                                            .mailbox_write64 = mbox_write64 };
@@ -477,6 +502,9 @@ static void boot(struct machine *m, struct driver *d, struct pmp_side *p)
     d->rtkit.started_endpoints[1] = 1u;
     d->rtkit.boot_step = NTASI_RTKIT_BOOT_STEP_DONE;
     d->rtkit.booted = true;
+    m->asc_cpu_control = NTASI_ASC_CPU_CONTROL_START;
+    m->asc_cpu_status = NTASI_ASC_CPU_STATUS_RUNNING;
+    m->mbox_a2i_control = NTASI_ASC_MBOX_CONTROL_ENABLE;
 
     if (m->cfg->dart_type == AURA_PMP_DART_NONE) {
         /* The firmware places the buffers itself. */
@@ -907,6 +935,15 @@ static void test_wrong(const struct config *cfg)
 
         other.proto.v1_ready = 0u;
         CHECK(take(&changed, &new_driver, &other) == APPLE_PMP_HANDOVER_SILENT);
+        changed.asc_cpu_control = 0u;
+        CHECK(take(&changed, &new_driver, &record) == APPLE_PMP_HANDOVER_SILENT);
+        changed.asc_cpu_control = NTASI_ASC_CPU_CONTROL_START;
+        changed.asc_cpu_status = NTASI_ASC_CPU_STATUS_STOPPED;
+        CHECK(take(&changed, &new_driver, &record) == APPLE_PMP_HANDOVER_SILENT);
+        changed.asc_cpu_status = NTASI_ASC_CPU_STATUS_RUNNING;
+        changed.mbox_a2i_control = NTASI_ASC_MBOX_CONTROL_FULL;
+        CHECK(take(&changed, &new_driver, &record) == APPLE_PMP_HANDOVER_SILENT);
+        changed.mbox_a2i_control = NTASI_ASC_MBOX_CONTROL_ENABLE;
     }
 
     for (i = 0; i < 4000u; i++) {

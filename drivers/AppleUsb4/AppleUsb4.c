@@ -15,6 +15,7 @@
 
 #include "AppleUsb4.h"
 #include "../../common/adt/AppleAdtWin.h"
+#include "AppleUsb4IdentityCore.h"
 
 #define USB4_LOG(_lvl, _fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, (_lvl), "AppleUsb4: " _fmt, ##__VA_ARGS__)
@@ -1920,8 +1921,6 @@ static void Usb4SendWords(PAPPLE_USB4_PORT_STATE Port, uint8_t Pdf, const uint32
 static const uint32_t gXdpProtoUuid[4] = { 0x0ed738b6u, 0xbb40ff42u, 0xe290c297u, 0x07ffb2c0u };
 /* ThunderboltIP / USB4NET protocol UUID: 798f589e-3616-8a47-97c6-5664a920c8dd (LE u32 words) */
 static const uint32_t gTbIpSvcUuid[4]  = { 0x9e588f79u, 0x478a1636u, 0x6456c697u, 0xddc820a9u };
-/* Local Aurora Windows 11 Domain UUID (intentionally high in both byte/word orders so peer drives bonding) */
-static const uint32_t gLocalDomainUuid[4] = { 0xf8f8f8f8u, 0xf8134e55u, 0x90a1b2c3u, 0xd4e5f607u };
 
 /* XDomain root property block advertising ThunderboltIP / USB4NET ("network" directory).
  * Exact packed layout verified against Linux drivers/thunderbolt/test.c:2646-2700. */
@@ -1976,10 +1975,10 @@ static void Usb4SendXDomainPropsChanged(PAPPLE_USB4_PORT_STATE Port)
     w[5] = gXdpProtoUuid[2];
     w[6] = gXdpProtoUuid[3];
     w[7] = 5u; /* PROPERTIES_CHANGED_REQUEST */
-    w[8]  = gLocalDomainUuid[0];
-    w[9]  = gLocalDomainUuid[1];
-    w[10] = gLocalDomainUuid[2];
-    w[11] = gLocalDomainUuid[3];
+    w[8]  = Port->LocalDomainUuid[0];
+    w[9]  = Port->LocalDomainUuid[1];
+    w[10] = Port->LocalDomainUuid[2];
+    w[11] = Port->LocalDomainUuid[3];
     Usb4SendWords(Port, USB4_PDF_XDOMAIN_REQ, w, 12u);
 }
 
@@ -1995,10 +1994,10 @@ static void Usb4SendXDomainPropsReq(PAPPLE_USB4_PORT_STATE Port, uint16_t Offset
     w[5] = gXdpProtoUuid[2];
     w[6] = gXdpProtoUuid[3];
     w[7] = 3u; /* PROPERTIES_REQUEST */
-    w[8]  = gLocalDomainUuid[0];
-    w[9]  = gLocalDomainUuid[1];
-    w[10] = gLocalDomainUuid[2];
-    w[11] = gLocalDomainUuid[3];
+    w[8]  = Port->LocalDomainUuid[0];
+    w[9]  = Port->LocalDomainUuid[1];
+    w[10] = Port->LocalDomainUuid[2];
+    w[11] = Port->LocalDomainUuid[3];
     w[12] = Port->PeerUuid[0];
     w[13] = Port->PeerUuid[1];
     w[14] = Port->PeerUuid[2];
@@ -2020,10 +2019,10 @@ static void Usb4SendTbIpLogin(PAPPLE_USB4_PORT_STATE Port)
     w[4] = gTbIpSvcUuid[1];
     w[5] = gTbIpSvcUuid[2];
     w[6] = gTbIpSvcUuid[3];
-    w[7]  = gLocalDomainUuid[0];
-    w[8]  = gLocalDomainUuid[1];
-    w[9]  = gLocalDomainUuid[2];
-    w[10] = gLocalDomainUuid[3];
+    w[7]  = Port->LocalDomainUuid[0];
+    w[8]  = Port->LocalDomainUuid[1];
+    w[9]  = Port->LocalDomainUuid[2];
+    w[10] = Port->LocalDomainUuid[3];
     w[11] = Port->PeerUuid[0];
     w[12] = Port->PeerUuid[1];
     w[13] = Port->PeerUuid[2];
@@ -2049,10 +2048,10 @@ static void Usb4SendTbIpLoginResp(PAPPLE_USB4_PORT_STATE Port, uint32_t RouteHi,
     w[4] = gTbIpSvcUuid[1];
     w[5] = gTbIpSvcUuid[2];
     w[6] = gTbIpSvcUuid[3];
-    w[7]  = gLocalDomainUuid[0];
-    w[8]  = gLocalDomainUuid[1];
-    w[9]  = gLocalDomainUuid[2];
-    w[10] = gLocalDomainUuid[3];
+    w[7]  = Port->LocalDomainUuid[0];
+    w[8]  = Port->LocalDomainUuid[1];
+    w[9]  = Port->LocalDomainUuid[2];
+    w[10] = Port->LocalDomainUuid[3];
     w[11] = Port->PeerUuid[0];
     w[12] = Port->PeerUuid[1];
     w[13] = Port->PeerUuid[2];
@@ -2080,10 +2079,10 @@ static void Usb4SendTbIpStatus(PAPPLE_USB4_PORT_STATE Port, uint32_t RouteHi, ui
     w[4] = gTbIpSvcUuid[1];
     w[5] = gTbIpSvcUuid[2];
     w[6] = gTbIpSvcUuid[3];
-    w[7]  = gLocalDomainUuid[0];
-    w[8]  = gLocalDomainUuid[1];
-    w[9]  = gLocalDomainUuid[2];
-    w[10] = gLocalDomainUuid[3];
+    w[7]  = Port->LocalDomainUuid[0];
+    w[8]  = Port->LocalDomainUuid[1];
+    w[9]  = Port->LocalDomainUuid[2];
+    w[10] = Port->LocalDomainUuid[3];
     w[11] = Port->PeerUuid[0];
     w[12] = Port->PeerUuid[1];
     w[13] = Port->PeerUuid[2];
@@ -2244,10 +2243,10 @@ static void Usb4HandleXDomainReq(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
     if (xdpType == 1u || xdpType == 12u) { /* UUID_REQUEST_OLD / UUID_REQUEST */
         rsp[2] = (seq << 27) | 11u;
         rsp[7] = 2u; /* UUID_RESPONSE */
-        rsp[8]  = gLocalDomainUuid[0];
-        rsp[9]  = gLocalDomainUuid[1];
-        rsp[10] = gLocalDomainUuid[2];
-        rsp[11] = gLocalDomainUuid[3];
+        rsp[8]  = Port->LocalDomainUuid[0];
+        rsp[9]  = Port->LocalDomainUuid[1];
+        rsp[10] = Port->LocalDomainUuid[2];
+        rsp[11] = Port->LocalDomainUuid[3];
         rsp[12] = routeHi;
         rsp[13] = routeLo;
         Usb4SendWords(Port, USB4_PDF_XDOMAIN_RESP, rsp, 14u);
@@ -2271,7 +2270,7 @@ static void Usb4HandleXDomainReq(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
             Port->PeerUuid[3] = srcUuid[3];
         }
 
-        if (!UuidEq4(dstUuid, gLocalDomainUuid)) {
+        if (!UuidEq4(dstUuid, Port->LocalDomainUuid)) {
             rsp[2] = (seq << 27) | 6u;
             rsp[7] = 7u; /* ERROR_RESPONSE */
             rsp[8] = 2u; /* ERROR_UNKNOWN_DOMAIN */
@@ -2291,10 +2290,10 @@ static void Usb4HandleXDomainReq(PAPPLE_USB4_PORT_STATE Port, const uint8_t *Wir
         }
         rsp[2] = (seq << 27) | (15u + chunk);
         rsp[7] = 4u; /* PROPERTIES_RESPONSE */
-        rsp[8]  = gLocalDomainUuid[0];
-        rsp[9]  = gLocalDomainUuid[1];
-        rsp[10] = gLocalDomainUuid[2];
-        rsp[11] = gLocalDomainUuid[3];
+        rsp[8]  = Port->LocalDomainUuid[0];
+        rsp[9]  = Port->LocalDomainUuid[1];
+        rsp[10] = Port->LocalDomainUuid[2];
+        rsp[11] = Port->LocalDomainUuid[3];
         rsp[12] = srcUuid[0];
         rsp[13] = srcUuid[1];
         rsp[14] = srcUuid[2];
@@ -4468,6 +4467,17 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
         }
         idx = 5u;
     }
+    APPLE_USB4_IDENTITY machineId;
+    RtlZeroMemory(&machineId, sizeof(machineId));
+    {
+        APPLE_ADT_WIN_MAP adtMap;
+        if (AppleAdtWinMapLive(&adtMap)) {
+            (void)AppleUsb4QueryAdtIdentity(adtMap.Bytes, adtMap.Size, &machineId);
+            AppleAdtWinUnmap(&adtMap);
+        }
+    }
+    AppleUsb4DeriveDomainUuid(&machineId, ctx->ChipId, ctx->BoardId, ctx->LocalDomainUuid);
+
     ULONG perPortMems = prof->HasAcioV1Layout ? 16u : 14u;
 
     for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
@@ -4526,12 +4536,8 @@ NTSTATUS AppleUsb4EvtPrepareHardware(
         port->ProxyUsb4Only = ((ctx->ProxyUsb4PortMask & (1u << p)) != 0) ? TRUE : FALSE;
         port->State         = APPLE_USB4_STATE_OFF;
         port->LocalTxHop    = TBIP_LOCAL_TX_HOP;
-        port->LocalMac[0]   = (uint8_t)(((p + 1u) << 4) | 0x02u);
-        port->LocalMac[1]   = 0xA0u;
-        port->LocalMac[2]   = (uint8_t)((ctx->ChipId >> 8) & 0xFFu);
-        port->LocalMac[3]   = (uint8_t)(ctx->ChipId & 0xFFu);
-        port->LocalMac[4]   = (uint8_t)(p + 1u);
-        port->LocalMac[5]   = 0x40u;
+        RtlCopyMemory(port->LocalDomainUuid, ctx->LocalDomainUuid, sizeof(port->LocalDomainUuid));
+        AppleUsb4DerivePortMac(&machineId, ctx->ChipId, ctx->BoardId, p, port->LocalMac);
         KeInitializeSpinLock(&port->DataTxLock);
         KeInitializeSpinLock(&port->DataRxLock);
     }

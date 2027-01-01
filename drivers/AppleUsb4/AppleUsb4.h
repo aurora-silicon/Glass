@@ -187,6 +187,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
     uint8_t         PeerUpLanePort;
     uint8_t         PeerUsb3UpPort;
     uint8_t         PeerPcieUpPort;
+    uint32_t        LocalDomainUuid[4];
     uint32_t        PeerUuid[4];
 
     uint32_t        Usb3TunnelActive;
@@ -306,6 +307,7 @@ typedef struct _APPLE_USB4_DEVICE_CONTEXT {
     const APPLE_USB4_SOC_PROFILE *Profile;
     uint32_t          ChipId;
     uint32_t          BoardId;
+    uint32_t          LocalDomainUuid[4];
     uint32_t          GuestPortMask;
     uint32_t          ProxyUsb4PortMask;
     uint32_t          HandoffSections;

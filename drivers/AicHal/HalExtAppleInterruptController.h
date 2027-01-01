@@ -10,7 +10,8 @@
 #include "../AppleAic/aic_target.h"
 #include "../AppleAic/nt_kernel_resolve.h"
 
-#define NTASI_AIC_MAX_CPUS 32u
+#define NTASI_AIC_MAX_CPUS 64u
+#define NTASI_AIC_MAX_HARDWARE_LINE_RANGES (NTASI_AIC2_T6020_LINE_RANGE_COUNT + 7u)
 #define NTASI_AIC_MAX_ACTIVE_DEPTH 16u
 /*
  * Bounded per-CPU depth for hardware lines forwarded from a processor that
@@ -253,8 +254,8 @@ typedef struct _NTASI_AIC_CONTEXT {
     ULONG HalExtHandle;
     ULONG ProcessorCount;
     ULONGLONG Mpidrs[NTASI_AIC_MAX_CPUS];
-    volatile LONG ProcessorPresent;
-    volatile LONG InitializedProcessorMask;
+    volatile LONG64 ProcessorPresent;
+    volatile LONG64 InitializedProcessorMask;
     volatile LONG HandoffStarted;
     volatile LONG PsciRegistrationStarted;
     volatile LONG BspHandoffComplete;

@@ -10,7 +10,7 @@
 #include "ApplePmpProtocol.h"
 
 #define APPLE_PMP_FLOOR_VALID (UINT64_C(1) << 61)
-#define APPLE_PMP_MAX_CPU_CLIENTS 4u
+#define APPLE_PMP_MAX_CPU_CLIENTS 8u
 #define APPLE_PMP_MAX_DISPEXT 4u
 #define APPLE_PMP_MAX_DVFS_DOMAINS 32u
 

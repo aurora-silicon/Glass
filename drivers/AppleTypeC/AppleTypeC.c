@@ -359,9 +359,11 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6050 = {
     .DpXbarState         = { 2u,    4u,    6u,    0u    },
     .HpmBus              = { 0u,    0u,    1u,    0u    },
     .HpmUsid             = { 0x0Cu, 0x0Au, 0x0Cu, 0xFFu },
-    .HasMagSafeHpm       = TRUE,
+    /* MagSafe 3 HPM is populated exclusively from live ADT (topo.MagSafeValid)
+     * so T6050 desktops (Mac mini / Studio) never poll a non-existent USID. */
+    .HasMagSafeHpm       = FALSE,
     .MagSafeHpmBus       = 0u,
-    .MagSafeHpmUsid      = 0x08u,
+    .MagSafeHpmUsid      = 0xFFu,
 };
 
 static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6031 = {
@@ -651,6 +653,10 @@ ApplyLiveAdtOverlayTypec(APPLE_TYPEC_SOC_PROFILE *Prof, BOOLEAN OverlayUsbPorts)
             Prof->HasMagSafeHpm  = TRUE;
             Prof->MagSafeHpmBus  = topo.MagSafeHpmBus;
             Prof->MagSafeHpmUsid = topo.MagSafeHpmUsid;
+        } else {
+            Prof->HasMagSafeHpm  = FALSE;
+            Prof->MagSafeHpmBus  = 0u;
+            Prof->MagSafeHpmUsid = 0xFFu;
         }
     }
     AppleAdtWinUnmap(&full);
@@ -3698,16 +3704,38 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
     CM_PARTIAL_RESOURCE_DESCRIPTOR mems[48];
     ULONG memCount = 0;
 
-    UNREFERENCED_PARAMETER(ResourcesRaw);
+    ctx->InterruptObjCount = 0;
+    RtlZeroMemory(ctx->Interrupts, sizeof(ctx->Interrupts));
 
     for (ULONG i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (d != NULL && d->Type == CmResourceTypeMemory && memCount < ARRAYSIZE(mems)) {
+        if (d == NULL) {
+            continue;
+        }
+        if (d->Type == CmResourceTypeMemory && memCount < ARRAYSIZE(mems)) {
             mems[memCount++] = *d;
+        } else if (d->Type == CmResourceTypeInterrupt &&
+                   ctx->InterruptObjCount < APPLE_TYPEC_MAX_SPMI_BUSES) {
+            WDF_INTERRUPT_CONFIG irqCfg;
+            WDF_INTERRUPT_CONFIG_INIT(&irqCfg, AppleTypeCEvtInterruptIsr, AppleTypeCEvtInterruptDpc);
+            irqCfg.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+            irqCfg.InterruptTranslated = d;
+            NTSTATUS irqStatus = WdfInterruptCreate(
+                Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES,
+                &ctx->Interrupts[ctx->InterruptObjCount]);
+            if (NT_SUCCESS(irqStatus)) {
+                ctx->InterruptObjCount++;
+            } else {
+                TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                          "WdfInterruptCreate[%lu] failed 0x%08x (continuing polled)\n",
+                          ctx->InterruptObjCount, irqStatus);
+                ctx->Interrupts[ctx->InterruptObjCount] = NULL;
+            }
         }
     }
 
-    TYPEC_LOG(DPFLTR_INFO_LEVEL, "PrepareHardware: %lu memory resources\n", memCount);
+    TYPEC_LOG(DPFLTR_INFO_LEVEL, "PrepareHardware: %lu memory resources, %lu interrupts\n",
+              memCount, ctx->InterruptObjCount);
     if (memCount < 4) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "expected >= 4 memory resources, got %lu\n", memCount);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -4060,6 +4088,9 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
         ctx->Ports[p].FixedHdmi = FALSE;
     }
     ctx->MagSafePort.Present = FALSE;
+    /* KMDF deletes PrepareHardware-created WDFINTERRUPT objects automatically. */
+    RtlZeroMemory(ctx->Interrupts, sizeof(ctx->Interrupts));
+    ctx->InterruptObjCount = 0;
     UnmapIf(&ctx->SpmiBase[0], &ctx->SpmiLen[0]);
     UnmapIf(&ctx->SpmiBase[1], &ctx->SpmiLen[1]);
     UnmapIf(&ctx->PmgrNubBase, &ctx->PmgrNubLen);
@@ -4286,7 +4317,6 @@ VOID AppleTypeCEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObjec
 NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_OBJECT_ATTRIBUTES attrs;
-    WDF_INTERRUPT_CONFIG irqCfg;
     WDF_TIMER_CONFIG timerCfg;
     WDF_WORKITEM_CONFIG workCfg;
     WDF_IO_QUEUE_CONFIG queueCfg;
@@ -4302,33 +4332,6 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     status = WdfDeviceInitAssignName(DeviceInit, &ntName);
     if (!NT_SUCCESS(status)) {
         return status;
-    }
-
-    /* Determine how many SPMI interrupts this hardware ID publishes (AURA6038 = 2, AURA8158 = 1). */
-    ULONG wantIrqs = 1u;
-    {
-        static const DEVICE_REGISTRY_PROPERTY kIdProps[] = {
-            DevicePropertyHardwareID,
-            DevicePropertyCompatibleIDs,
-        };
-        for (ULONG p = 0; p < ARRAYSIZE(kIdProps) && wantIrqs < 2u; p++) {
-            WCHAR hwIdBuf[128];
-            ULONG reqLen = 0;
-            RtlZeroMemory(hwIdBuf, sizeof(hwIdBuf));
-            if (NT_SUCCESS(WdfFdoInitQueryProperty(DeviceInit, kIdProps[p],
-                                                   sizeof(hwIdBuf) - sizeof(WCHAR), hwIdBuf, &reqLen))) {
-                ULONG chars = reqLen / sizeof(WCHAR);
-                for (ULONG i = 0; i + 8 <= chars; i++) {
-                    if (hwIdBuf[i + 0] == L'A' && hwIdBuf[i + 1] == L'U' &&
-                        hwIdBuf[i + 2] == L'R' && hwIdBuf[i + 3] == L'A' &&
-                        hwIdBuf[i + 4] == L'6' && hwIdBuf[i + 5] == L'0' &&
-                        hwIdBuf[i + 6] == L'3' && hwIdBuf[i + 7] == L'8') {
-                        wantIrqs = 2u;
-                        break;
-                    }
-                }
-            }
-        }
     }
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
@@ -4379,17 +4382,9 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
         return status;
     }
 
+    /* SPMI bus interrupts are connected dynamically in PrepareHardware for every
+     * CmResourceTypeInterrupt (up to APPLE_TYPEC_MAX_SPMI_BUSES), independent of HWID. */
     ctx->InterruptObjCount = 0;
-    for (ULONG i = 0; i < wantIrqs && i < ARRAYSIZE(ctx->Interrupts); i++) {
-        WDF_INTERRUPT_CONFIG_INIT(&irqCfg, AppleTypeCEvtInterruptIsr, AppleTypeCEvtInterruptDpc);
-        status = WdfInterruptCreate(device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupts[i]);
-        if (NT_SUCCESS(status)) {
-            ctx->InterruptObjCount++;
-        } else {
-            TYPEC_LOG(DPFLTR_WARNING_LEVEL, "WdfInterruptCreate[%lu] failed 0x%08x (continuing polled)\n", i, status);
-            ctx->Interrupts[i] = NULL;
-        }
-    }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
     queueCfg.EvtIoDeviceControl = AppleTypeCEvtIoDeviceControl;

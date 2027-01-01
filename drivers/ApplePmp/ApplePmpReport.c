@@ -85,6 +85,14 @@ static bool name_eq8(const uint8_t *rec_name, const char *lit)
     return true;
 }
 
+static bool name_prefix8(const uint8_t *rec_name, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    if (n > 8u)
+        return false;
+    return memcmp(rec_name, prefix, n) == 0;
+}
+
 void apple_pmp_report_init(struct apple_pmp_report *rep,
                            const struct apple_pmp_ptd_ops *ops,
                            const struct apple_pmp_soc_profile *profile,
@@ -262,8 +270,9 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
             }
 
             if (dvfs_sel != 0u) {
-                bool is_cpu = name_eq8(nm, "EACC0") || name_eq8(nm, "EACC") ||
-                              name_eq8(nm, "PACC0") || name_eq8(nm, "PACC1");
+                bool is_cpu = name_prefix8(nm, "EACC") ||
+                              name_prefix8(nm, "PACC") ||
+                              name_prefix8(nm, "MACC");
                 if (is_cpu && rep->has_soc_dvfs &&
                     dvfs_ord < rep->soc_dvfs_count &&
                     rep->cpu_client_count < APPLE_PMP_MAX_CPU_CLIENTS) {
@@ -273,7 +282,8 @@ void apple_pmp_report_init(struct apple_pmp_report *rep,
                     c->name[8] = '\0';
                     c->soc_dev_index = i;
                     c->dvfs_entry = rep->soc_dvfs_base + dvfs_ord;
-                    if (name_eq8(nm, "PACC0"))
+                    if (name_eq8(nm, "PACC0") ||
+                        (rep->pacc0_client_idx < 0 && name_prefix8(nm, "PACC")))
                         rep->pacc0_client_idx = (int32_t)rep->cpu_client_count;
                     rep->cpu_client_count++;
                 }
@@ -1008,7 +1018,10 @@ void apple_pmp_report_reclaim_after_sleep(struct apple_pmp_report *rep,
         }
     }
 
-    if (rep->agx_enabled && rep->agx_found && rep->agx_bit < 64u) {
+    if (rep->agx_enabled && rep->agx_found && rep->agx_bit < 64u &&
+        rep->profile->agx_mode != APPLE_PMP_AGX_NONE &&
+        rep->profile->agx_mode != APPLE_PMP_AGX_T602X_RTKIT_VOTE &&
+        rep->has_ps_req) {
         uint64_t req = ptd_read64(rep, rep->ps_req_base);
         uint64_t agx_mask = UINT64_C(1) << rep->agx_bit;
         if ((req & agx_mask) == 0u) {
