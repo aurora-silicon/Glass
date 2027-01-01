@@ -3,8 +3,8 @@
 #define AURORA_COMMON_DEVICE_HANDLE_H
 
 /*
- * A kernel handle to another driver's device interface that lets go when Windows
- * wants to remove that device. Windows refuses to remove a device while somebody
+ * A kernel handle to another driver's device that lets go when Windows wants to remove
+ * that device. Windows refuses to remove a device while somebody
  * holds it open, so an open handle makes every update of the other driver ask for
  * a restart. (WDFIOTARGET does the same for KMDF drivers.)
  *
@@ -32,6 +32,9 @@
  *       leaves Leaving latched (or clears the new device's Leaving). Each registration
  *       uses its own slot, and switching devices deactivates the old slot before
  *       publishing the new handle.
+ *   H12 the owner uses the device without Acquire, through something the other driver has
+ *       handed out (pointers to its functions), and still does when the device has gone.
+ *       The owner's leave routine ends that before the handle goes.
  *
  * Open, Drop and Close belong to one owner that does one at a time, at PASSIVE_LEVEL
  * and never inside Acquire. Calls to the device go between Acquire and Release. The lock
@@ -42,7 +45,14 @@
 #include <ntddk.h>
 #endif
 
+#ifndef _In_opt_
+#define _In_opt_
+#endif
+
 struct _APPLE_DEVICE_HANDLE;
+
+/* PASSIVE_LEVEL, with the lock held: it calls nothing in this file. */
+typedef VOID APPLE_DEVICE_HANDLE_LEAVE(_In_opt_ PVOID Context);
 
 typedef struct _APPLE_DEVICE_HANDLE_NOTICE {
     struct _APPLE_DEVICE_HANDLE *Owner; /* set once in Init */
@@ -60,6 +70,8 @@ typedef struct _APPLE_DEVICE_HANDLE {
     BOOLEAN Leaving;                     /* Lock: asked to go, and no end of it yet (H3) */
     ULONG Current;                       /* owner only: active index into Slots (0 or 1) */
     APPLE_DEVICE_HANDLE_NOTICE Slots[2]; /* two slots so old unregisters after new (H9, H11) */
+    APPLE_DEVICE_HANDLE_LEAVE *Leave;    /* or NULL (H12) */
+    PVOID LeaveContext;
 } APPLE_DEVICE_HANDLE, *PAPPLE_DEVICE_HANDLE;
 
 static __inline VOID
@@ -69,6 +81,18 @@ AppleDeviceHandleInit(_Out_ PAPPLE_DEVICE_HANDLE Device)
     KeInitializeMutex(&Device->Lock, 0u);
     Device->Slots[0].Owner = Device;
     Device->Slots[1].Owner = Device;
+}
+
+/* After Init and before the first Open: Leave runs each time a handle is about to go,
+ * whatever the reason, and never without one (H12). */
+static __inline VOID
+AppleDeviceHandleOnLeave(
+    _Inout_ PAPPLE_DEVICE_HANDLE Device,
+    _In_ APPLE_DEVICE_HANDLE_LEAVE *Leave,
+    _In_opt_ PVOID Context)
+{
+    Device->Leave = Leave;
+    Device->LeaveContext = Context;
 }
 
 /* A look without the lock: it may be stale, so only Acquire decides. */
@@ -107,6 +131,8 @@ AppleDeviceHandleLetGoLocked(_Inout_ PAPPLE_DEVICE_HANDLE Device)
     Device->Ready = FALSE;
     if (Device->Handle == NULL)
         return;
+    if (Device->Leave != NULL)
+        Device->Leave(Device->LeaveContext); /* H12 */
     ObDereferenceObject(Device->FileObject); /* H1 */
     (VOID)ZwClose(Device->Handle);
     Device->FileObject = NULL;
@@ -158,16 +184,36 @@ AppleDeviceHandleNotice(_In_ PVOID NotificationStructure, _Inout_opt_ PVOID Cont
     return STATUS_SUCCESS;
 }
 
-/* Open the first device that offers this interface. STATUS_SUCCESS when it is open already. */
-static __inline NTSTATUS
-AppleDeviceHandleOpen(
+/* TRUE: it is not open, and nothing speaks against opening it. Otherwise Status is the
+ * answer to the open. */
+static __inline BOOLEAN
+AppleDeviceHandleMayOpen(
     _Inout_ PAPPLE_DEVICE_HANDLE Device,
     _In_ PDRIVER_OBJECT DriverObject,
-    _In_ const GUID *Interface,
+    _Out_ NTSTATUS *Status)
+{
+    BOOLEAN open;
+    BOOLEAN leaving;
+
+    *Status = STATUS_INVALID_PARAMETER;
+    if (DriverObject == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    AppleDeviceHandleLock(Device);
+    open = Device->Ready;
+    leaving = Device->Leaving;
+    AppleDeviceHandleRelease(Device);
+    *Status = open ? STATUS_SUCCESS : STATUS_DELETE_PENDING; /* H3 */
+    return !open && !leaving;
+}
+
+/* Open a device by its name. STATUS_SUCCESS when it is open already. */
+static __inline NTSTATUS
+AppleDeviceHandleOpenName(
+    _Inout_ PAPPLE_DEVICE_HANDLE Device,
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_ UNICODE_STRING *Name,
     _In_ ACCESS_MASK Access)
 {
-    PZZWSTR links = NULL;
-    UNICODE_STRING name;
     OBJECT_ATTRIBUTES attrs;
     IO_STATUS_BLOCK iosb;
     HANDLE handle = NULL;
@@ -177,37 +223,17 @@ AppleDeviceHandleOpen(
     PAPPLE_DEVICE_HANDLE_NOTICE oldSlot;
     PAPPLE_DEVICE_HANDLE_NOTICE newSlot;
     PVOID unregisterEntry = NULL;
-    BOOLEAN open;
-    BOOLEAN leaving;
     BOOLEAN sameDevice;
     NTSTATUS status;
 
-    if (DriverObject == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return STATUS_INVALID_PARAMETER;
-    AppleDeviceHandleLock(Device);
-    open = Device->Ready;
-    leaving = Device->Leaving;
-    AppleDeviceHandleRelease(Device);
-    if (open)
-        return STATUS_SUCCESS;
-    if (leaving)
-        return STATUS_DELETE_PENDING; /* H3 */
-
-    status = IoGetDeviceInterfaces(Interface, NULL, 0u, &links);
-    if (!NT_SUCCESS(status))
+    if (!AppleDeviceHandleMayOpen(Device, DriverObject, &status))
         return status;
-    if (links == NULL || links[0] == UNICODE_NULL) {
-        if (links != NULL)
-            ExFreePool(links);
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-    }
-    RtlInitUnicodeString(&name, links);
-    InitializeObjectAttributes(&attrs, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+
+    InitializeObjectAttributes(&attrs, Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
                                NULL, NULL);
     status = ZwCreateFile(&handle, Access | SYNCHRONIZE, &attrs, &iosb, NULL,
                           FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
                           FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0u);
-    ExFreePool(links);
     if (!NT_SUCCESS(status))
         return status;
     status = ObReferenceObjectByHandle(handle, 0u, *IoFileObjectType, KernelMode,
@@ -279,6 +305,35 @@ AppleDeviceHandleOpen(
     else
         AppleDeviceHandleLetGoLocked(Device); /* H6, H10 */
     AppleDeviceHandleRelease(Device);
+    return status;
+}
+
+/* Open the first device that offers this interface. STATUS_SUCCESS when it is open already. */
+static __inline NTSTATUS
+AppleDeviceHandleOpen(
+    _Inout_ PAPPLE_DEVICE_HANDLE Device,
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_ const GUID *Interface,
+    _In_ ACCESS_MASK Access)
+{
+    PZZWSTR links = NULL;
+    UNICODE_STRING name;
+    NTSTATUS status;
+
+    if (!AppleDeviceHandleMayOpen(Device, DriverObject, &status))
+        return status;
+
+    status = IoGetDeviceInterfaces(Interface, NULL, 0u, &links);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (links == NULL || links[0] == UNICODE_NULL) {
+        if (links != NULL)
+            ExFreePool(links);
+        return STATUS_DEVICE_DOES_NOT_EXIST;
+    }
+    RtlInitUnicodeString(&name, links);
+    status = AppleDeviceHandleOpenName(Device, DriverObject, &name, Access);
+    ExFreePool(links);
     return status;
 }
 

@@ -10,10 +10,11 @@
  * hands-free device so that one can be found.
  *
  * This driver is that audio driver for the Centauri controller.  It publishes
- * one render and one capture endpoint, 8 kHz mono 16-bit, whose jack is
+ * one render and one capture endpoint, 16 kHz mono 16-bit, whose jack is
  * plugged while a paired headset is connected.  Streaming opens
  * the voice link through the profile driver and moves the audio as HCI SCO
- * packets through AppleCentauriBluetooth's internal voice IOCTLs.
+ * packets through AppleCentauriBluetooth's internal voice IOCTLs, coded as
+ * mSBC on a wideband link and as 8 kHz PCM on a narrowband one.
  *
  * The rate arithmetic is in HfpScoCore.c, host-tested; this is the WDF/ACX
  * shell around it.

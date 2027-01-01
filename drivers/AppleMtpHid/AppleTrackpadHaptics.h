@@ -103,6 +103,13 @@ typedef struct _APPLE_HAPTIC_STATE {
     int32_t OriginX[APPLE_HAPTIC_MAX_CONTACTS];
     int32_t OriginY[APPLE_HAPTIC_MAX_CONTACTS];
 
+    /* Where each finger was when the button went down (or when it joined
+     * later), and whether one has dragged since: no Stage 2 click then. */
+    uint8_t Dragging;
+    uint16_t ClickMask;
+    int32_t ClickX[APPLE_HAPTIC_MAX_CONTACTS];
+    int32_t ClickY[APPLE_HAPTIC_MAX_CONTACTS];
+
     /* Diagnostics counters */
     uint32_t ClicksPlayed;
     uint32_t DeepClicksPlayed;

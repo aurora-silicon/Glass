@@ -36,6 +36,9 @@
 #define APPLE_HAPTIC_STATIONARY_EXTRA_FINGER   500U    /* +0.5x per finger > 2 */
 #define APPLE_HAPTIC_STATIONARY_MAX_BOOST      2000U   /* +2.0x -> 3.0x */
 
+/* A finger that moved this far with the button down is dragging. */
+#define APPLE_HAPTIC_DRAG_TRAVEL_MIN_10UM      300U    /* 3.0 mm */
+
 #define APPLE_HAPTIC_FRAME_DT_MAX_MS           100ULL
 #define APPLE_HAPTIC_DELTA_MAX_10UM            20000U  /* 200 mm clamp */
 
@@ -169,6 +172,10 @@ AppleTrackpadHapticsResetForce(
     memset(State->PrevY, 0, sizeof(State->PrevY));
     memset(State->OriginX, 0, sizeof(State->OriginX));
     memset(State->OriginY, 0, sizeof(State->OriginY));
+    State->Dragging = 0U;
+    State->ClickMask = 0U;
+    memset(State->ClickX, 0, sizeof(State->ClickX));
+    memset(State->ClickY, 0, sizeof(State->ClickY));
 }
 
 void
@@ -400,6 +407,65 @@ UpdateMotionState(
         State->PressBoostPermille = State->GestureBoostPermille;
 }
 
+/*
+ * With the button down: has a finger dragged since the click? A hand that drags
+ * presses harder as it goes, and a second click in the middle of a drag is not
+ * meant. Latched until the button is up. A finger that joins later counts from
+ * where it landed.
+ */
+static void
+UpdateDragState(
+    APPLE_HAPTIC_STATE *State,
+    const APPLE_HAPTIC_CONTACT *Contacts,
+    size_t ContactCount,
+    uint32_t ResX,
+    uint32_t ResY
+    )
+{
+    uint16_t present = 0U;
+    size_t i;
+
+    for (i = 0U; i < ContactCount; i++) {
+        const APPLE_HAPTIC_CONTACT *c = &Contacts[i];
+        uint16_t bit;
+        uint32_t dx;
+        uint32_t dy;
+
+        if (c->Slot >= APPLE_HAPTIC_MAX_CONTACTS)
+            continue;
+        bit = (uint16_t)(1U << c->Slot);
+        present = (uint16_t)(present | bit);
+        if ((State->ClickMask & bit) == 0U) {
+            State->ClickX[c->Slot] = c->X;
+            State->ClickY[c->Slot] = c->Y;
+            continue;
+        }
+        dx = Delta10um(c->X, State->ClickX[c->Slot], ResX);
+        dy = Delta10um(c->Y, State->ClickY[c->Slot], ResY);
+        if (IntegerSqrt(dx * dx + dy * dy) >= APPLE_HAPTIC_DRAG_TRAVEL_MIN_10UM)
+            State->Dragging = 1U;
+    }
+    State->ClickMask = present;
+}
+
+static APPLE_HAPTIC_EVENT
+PressButton(
+    APPLE_HAPTIC_STATE *State,
+    const APPLE_HAPTIC_CONTACT *Contacts,
+    size_t ContactCount,
+    uint32_t ResX,
+    uint32_t ResY,
+    uint8_t Collective
+    )
+{
+    State->ButtonDown = 1U;
+    State->Collective = Collective;
+    State->Dragging = 0U;
+    State->ClickMask = 0U;
+    UpdateDragState(State, Contacts, ContactCount, ResX, ResY);
+    return AppleHapticEventPress;
+}
+
 APPLE_HAPTIC_EVENT
 AppleTrackpadHapticsStepForce(
     APPLE_HAPTIC_STATE *State,
@@ -495,18 +561,13 @@ AppleTrackpadHapticsStepForce(
     if (!State->ButtonDown) {
         if (ContactCount == 0U)
             return AppleHapticEventNone;
-        if (State->FiltMax >= pressThr) {
-            State->ButtonDown = 1U;
-            State->Collective = 0U;
-            return AppleHapticEventPress;
-        }
-        if (ContactCount >= 2U && State->FiltTop2 >= collectiveThr) {
-            State->ButtonDown = 1U;
-            State->Collective = 1U;
-            return AppleHapticEventPress;
-        }
+        if (State->FiltMax >= pressThr)
+            return PressButton(State, Contacts, ContactCount, ResX, ResY, 0U);
+        if (ContactCount >= 2U && State->FiltTop2 >= collectiveThr)
+            return PressButton(State, Contacts, ContactCount, ResX, ResY, 1U);
         return AppleHapticEventNone;
     }
+    UpdateDragState(State, Contacts, ContactCount, ResX, ResY);
 
     if (State->FiltMax <= releaseThr &&
         (!State->Collective || State->FiltTop2 <= colReleaseThr)) {
@@ -522,7 +583,7 @@ AppleTrackpadHapticsStepForce(
         return AppleHapticEventNone;
 
     if (!State->DeepDown) {
-        if (deepThr != 0U && State->FiltMax >= deepThr) {
+        if (deepThr != 0U && !State->Dragging && State->FiltMax >= deepThr) {
             State->DeepDown = 1U;
             return AppleHapticEventDeepPress;
         }

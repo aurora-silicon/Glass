@@ -41,9 +41,13 @@
 #include "../pnp/AppleDeviceHandle.h"
 #include "AppleSmcDiagProtocol.h"
 
+/* As long as the SMC itself may take for an answer (APPLE_SMC_SESSION_POLL_LIMIT). */
+#define APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS 500u
+
 typedef struct _APPLE_SMC_CLIENT {
     APPLE_DEVICE_HANDLE Device;
     ULONG SessionEpoch;
+    BOOLEAN NoCooldown; /* this SMC driver does not know GET_COOLDOWN */
 } APPLE_SMC_CLIENT, *PAPPLE_SMC_CLIENT;
 
 static __inline BOOLEAN
@@ -62,6 +66,7 @@ AppleSmcClientInit(_Out_ PAPPLE_SMC_CLIENT Client)
     if (Client != NULL) {
         AppleDeviceHandleInit(&Client->Device);
         Client->SessionEpoch = 0u;
+        Client->NoCooldown = FALSE;
     }
 }
 
@@ -117,6 +122,7 @@ AppleSmcClientOpen(
         Client->SessionEpoch++;
         if (Client->SessionEpoch == 0u)
             Client->SessionEpoch = 1u;
+        Client->NoCooldown = FALSE;
     }
     return STATUS_SUCCESS;
 }
@@ -136,16 +142,6 @@ AppleSmcClientClose(_Inout_ PAPPLE_SMC_CLIENT Client)
     if (Client != NULL)
         AppleDeviceHandleClose(&Client->Device);
 }
-
-/*
- * Bounded cancelable IRP timeout for diagnostic SMC IOCTLs, matching Linux's
- * SMC_TIMEOUT_MS (500 ms) and AppleSmcGpio's APPLE_SMC_SESSION_POLL_LIMIT
- * (500000 us).  When AppleSmcGpio handles the request in its preprocess
- * callback, IoCallDriver completes synchronously and this timer is never
- * armed; it only engages if the IRP is forwarded to GpioClx (e.g. while
- * AppleSmcGpio is unpublished during stop/D3) and pended on a queue.
- */
-#define APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS 500u
 
 /*
  * Direct IRP IOCTL round-trip (IoBuildDeviceIoControlRequest).
@@ -234,6 +230,38 @@ AppleSmcClientCall(
     if (AppleSmcClientIsTransportGoneStatus(status))
         AppleSmcClientDrop(Client);
     return status;
+}
+
+/*
+ * GET_COOLDOWN on an open client: *UntilMs becomes the interrupt time at which the SMC's
+ * last request to cool down ends.  Without an answer it stays as it is, so that a lost answer does not
+ * end the cool-down early and a lost SMC driver does not keep it on.  A driver that does not know the
+ * function is asked once per open.
+ */
+static __inline VOID
+AppleSmcClientAskCooldown(_Inout_ PAPPLE_SMC_CLIENT Client, _Inout_ uint64_t *UntilMs)
+{
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS status;
+
+    if (Client == NULL || UntilMs == NULL || !AppleSmcClientIsOpen(Client) || Client->NoCooldown)
+        return;
+    RtlZeroMemory(&in, sizeof(in));
+    in.Version = APPLE_SMCGPIO_DIAG_VERSION;
+    in.Function = APPLE_SMCGPIO_DIAG_GET_COOLDOWN;
+    status = AppleSmcClientCall(Client, &in, &out, APPLE_SMC_CLIENT_IOCTL_TIMEOUT_MS);
+    if (status == STATUS_INVALID_DEVICE_REQUEST)
+        Client->NoCooldown = TRUE;
+    if (NT_SUCCESS(status))
+        *UntilMs = AppleSmcCooldownUntil(AppleSmcCooldownMsLeft(&out),
+                                         KeQueryInterruptTime() / 10000ULL);
+}
+
+static __inline BOOLEAN
+AppleSmcClientCooling(_In_ uint64_t UntilMs)
+{
+    return AppleSmcCooldownHolds(UntilMs, KeQueryInterruptTime() / 10000ULL) != 0;
 }
 
 /* Open, one diagnostic function, close: for a driver that needs the SMC once in a while. */
