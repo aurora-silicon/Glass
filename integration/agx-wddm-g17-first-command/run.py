@@ -73,16 +73,22 @@ CORE_PLANTED = [  # (mode, each edit as (what the core says, what it says instea
 
 def core(out):
     """core.c on the driver's job core, then once for each planted error."""
-    uat = hp.ROOT / 'drivers/AppleAgxGpu/cores/agx-uat-core'
+    uat = hp.CORE if (hp.CORE / 'agx_uat.c').exists() else hp.ROOT / 'drivers/AppleAgxGpu/cores/agx-uat-core'
+    legacy = hp.ROOT / 'drivers/AppleAgxWddm/legacy-cores'
+    if not legacy.exists():
+        legacy = hp.ROOT / 'drivers/AppleAgxGpu/cores'
     names = out / 'include'  # the first-compute model still asks for the cores by their g17 names
     names.mkdir(parents=True, exist_ok=True)
     for h in hp.CORE.glob('agxw_agx3_*.h'):
         (names / h.name.replace('agx3', 'g17')).write_text(f'#include "{h.name}"\n')
     job = hp.CORE / 'agxw_agx3_job.c'
-    files = [HERE / 'core.c', uat / 'agx_uat.c', *(f for g in ('agxw_agx3_*.c', 'agxw_g1*.c') for f in hp.CORE.glob(g)),
+    common = [hp.CORE / f'agxw_{n}.c' for n in ('boot_common', 'rtkit_common', 'job_common')
+              if (hp.CORE / f'agxw_{n}.c').exists()]
+    files = [HERE / 'core.c', uat / 'agx_uat.c', *common,
+             *(f for g in ('agxw_agx3_*.c', 'agxw_g1*.c') for f in hp.CORE.glob(g)),
              *(hp.CORE / f'agxw_{n}.c' for n in ('kernel_uat', 'profile', 'contract', 'vm'))]
     flags = ['-std=gnu11', '-D_GNU_SOURCE', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
-             '-Wall', '-Wno-unused-function', f'-I{hp.CORE}', f'-I{names}',
+             '-Wall', '-Wno-unused-function', f'-I{hp.CORE}', f'-I{names}', f'-I{legacy / "agx-cmdstream-core"}',
              *(f'-I{hp.ROOT}/drivers/AppleAgxGpu/cores/{d}' for d in ('agx-uat-core', 'kmd-uapi-core', 'agx-cmdstream-core'))]
 
     def compile_one(src, obj):
