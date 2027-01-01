@@ -530,11 +530,243 @@ static void verify_gpu_profile_selection(void)
     puts("ADT GPU profile selection (incl. T6051 M5 Max): 4/4 cases passed");
 }
 
+static void put_u32_le(uint8_t *dst, uint32_t value)
+{
+    for (unsigned int i = 0; i < 4; ++i)
+        dst[i] = (uint8_t)(value >> (i * 8));
+}
+
+static void verify_n1_reset_discovery(void)
+{
+    APPLE_ADT_N1_RESET_INFO info;
+    uint8_t pkw4[16];
+    uint8_t pkw8[20];
+
+    /* Case 1: T8142 (J813/J815) pKW4('gP13', 0x00800000) under /arm-io/apcie/pci-bridge0 */
+    {
+        struct tree t = {0};
+        put_u32_le(pkw4 + 0, 0x42u);
+        put_u32_le(pkw4 + 4, 0x704b5734u); /* 'pKW4' */
+        put_u32_le(pkw4 + 8, 0x67503133u); /* 'gP13' */
+        put_u32_le(pkw4 + 12, 0x00800000u);
+
+        node(&t, 1, 2);
+        prop(&t, "name", "device-tree", sizeof("device-tree"));
+        chosen_node(&t, 0x8142u);
+        node(&t, 1, 2);
+        prop(&t, "name", "arm-io", sizeof("arm-io"));
+        node(&t, 1, 1);
+        prop(&t, "name", "apcie", sizeof("apcie"));
+        node(&t, 2, 0);
+        prop(&t, "name", "pci-bridge0", sizeof("pci-bridge0"));
+        prop(&t, "function-reset", pkw4, sizeof(pkw4));
+        node(&t, 1, 1);
+        prop(&t, "name", "smc", sizeof("smc"));
+        node(&t, 1, 1);
+        prop(&t, "name", "iop-smc-nub", sizeof("iop-smc-nub"));
+        node(&t, 2, 0);
+        prop(&t, "name", "smc-pmu", sizeof("smc-pmu"));
+        prop_u32(&t, "AAPL,phandle", 0x42u);
+
+        assert(AppleAdtQueryN1Reset(t.bytes, t.length, &info) == 1);
+        assert(info.Valid == 1u && info.Is64 == 0u);
+        assert(info.Provider == 0x42u && info.Key == 0x67503133u);
+        assert(info.Lo == 0x00800000u && info.Hi == 0u);
+    }
+
+    /* Case 2: T6050/T6051 non-J813 key pKW4('gP19', 0x01000000) under /arm-io/apcie0/pci-bridge0 */
+    {
+        struct tree t = {0};
+        put_u32_le(pkw4 + 0, 0x77u);
+        put_u32_le(pkw4 + 4, 0x704b5734u); /* 'pKW4' */
+        put_u32_le(pkw4 + 8, 0x67503139u); /* 'gP19' */
+        put_u32_le(pkw4 + 12, 0x01000000u);
+
+        node(&t, 1, 2);
+        prop(&t, "name", "device-tree", sizeof("device-tree"));
+        chosen_node(&t, 0x6050u);
+        node(&t, 1, 2);
+        prop(&t, "name", "arm-io", sizeof("arm-io"));
+        node(&t, 1, 1);
+        prop(&t, "name", "apcie0", sizeof("apcie0"));
+        node(&t, 2, 0);
+        prop(&t, "name", "pci-bridge0", sizeof("pci-bridge0"));
+        prop(&t, "function-reset", pkw4, sizeof(pkw4));
+        node(&t, 1, 1);
+        prop(&t, "name", "smc", sizeof("smc"));
+        node(&t, 1, 1);
+        prop(&t, "name", "iop-smc-nub", sizeof("iop-smc-nub"));
+        node(&t, 2, 0);
+        prop(&t, "name", "smc-pmu", sizeof("smc-pmu"));
+        prop_u32(&t, "AAPL,phandle", 0x77u);
+
+        assert(AppleAdtQueryN1Reset(t.bytes, t.length, &info) == 1);
+        assert(info.Valid == 1u && info.Is64 == 0u);
+        assert(info.Provider == 0x77u && info.Key == 0x67503139u);
+        assert(info.Lo == 0x01000000u && info.Hi == 0u);
+    }
+
+    /* Case 3: T8152 (M6) pKW8('pcIO', 0x00800000, 0x00130000) under /arm-io/apcie/pci-bridge0 */
+    {
+        struct tree t = {0};
+        put_u32_le(pkw8 + 0, 0x91u);
+        put_u32_le(pkw8 + 4, 0x704b5738u); /* 'pKW8' */
+        put_u32_le(pkw8 + 8, 0x7063494fu); /* 'pcIO' */
+        put_u32_le(pkw8 + 12, 0x00800000u);
+        put_u32_le(pkw8 + 16, 0x00130000u);
+
+        node(&t, 1, 2);
+        prop(&t, "name", "device-tree", sizeof("device-tree"));
+        chosen_node(&t, 0x8152u);
+        node(&t, 1, 2);
+        prop(&t, "name", "arm-io", sizeof("arm-io"));
+        node(&t, 1, 1);
+        prop(&t, "name", "apcie", sizeof("apcie"));
+        node(&t, 2, 0);
+        prop(&t, "name", "pci-bridge0", sizeof("pci-bridge0"));
+        prop(&t, "function-reset", pkw8, sizeof(pkw8));
+        node(&t, 1, 1);
+        prop(&t, "name", "smc", sizeof("smc"));
+        node(&t, 1, 1);
+        prop(&t, "name", "iop-smc-nub", sizeof("iop-smc-nub"));
+        node(&t, 2, 0);
+        prop(&t, "name", "smc-pmu", sizeof("smc-pmu"));
+        prop_u32(&t, "AAPL,phandle", 0x91u);
+
+        assert(AppleAdtQueryN1Reset(t.bytes, t.length, &info) == 1);
+        assert(info.Valid == 1u && info.Is64 == 1u);
+        assert(info.Provider == 0x91u && info.Key == 0x7063494fu);
+        assert(info.Lo == 0x00800000u && info.Hi == 0x00130000u);
+    }
+
+    /* Case 4: Phandle mismatch (non-smc-pmu provider) fails closed */
+    {
+        struct tree t = {0};
+        put_u32_le(pkw4 + 0, 0x99u);
+        put_u32_le(pkw4 + 4, 0x704b5734u);
+        put_u32_le(pkw4 + 8, 0x67503133u);
+        put_u32_le(pkw4 + 12, 0x00800000u);
+
+        node(&t, 1, 2);
+        prop(&t, "name", "device-tree", sizeof("device-tree"));
+        chosen_node(&t, 0x8142u);
+        node(&t, 1, 2);
+        prop(&t, "name", "arm-io", sizeof("arm-io"));
+        node(&t, 1, 1);
+        prop(&t, "name", "apcie", sizeof("apcie"));
+        node(&t, 2, 0);
+        prop(&t, "name", "pci-bridge0", sizeof("pci-bridge0"));
+        prop(&t, "function-reset", pkw4, sizeof(pkw4));
+        node(&t, 1, 1);
+        prop(&t, "name", "smc", sizeof("smc"));
+        node(&t, 1, 1);
+        prop(&t, "name", "iop-smc-nub", sizeof("iop-smc-nub"));
+        node(&t, 2, 0);
+        prop(&t, "name", "smc-pmu", sizeof("smc-pmu"));
+        prop_u32(&t, "AAPL,phandle", 0x42u);
+
+        assert(AppleAdtQueryN1Reset(t.bytes, t.length, &info) == 0);
+        assert(info.Valid == 0u);
+    }
+
+    /* Case 5: GPIO fourcc / bad Lo bit 0 / non-printable key / missing function-reset fail closed */
+    {
+        struct tree t = {0};
+        put_u32_le(pkw4 + 0, 0x42u);
+        put_u32_le(pkw4 + 4, 0x4750494fu); /* 'GPIO' */
+        put_u32_le(pkw4 + 8, 192u);
+        put_u32_le(pkw4 + 12, 0u);
+
+        node(&t, 1, 2);
+        prop(&t, "name", "device-tree", sizeof("device-tree"));
+        chosen_node(&t, 0x8142u);
+        node(&t, 1, 2);
+        prop(&t, "name", "arm-io", sizeof("arm-io"));
+        node(&t, 1, 1);
+        prop(&t, "name", "apcie", sizeof("apcie"));
+        node(&t, 2, 0);
+        prop(&t, "name", "pci-bridge0", sizeof("pci-bridge0"));
+        prop(&t, "function-reset", pkw4, sizeof(pkw4));
+        node(&t, 1, 1);
+        prop(&t, "name", "smc", sizeof("smc"));
+        node(&t, 1, 1);
+        prop(&t, "name", "iop-smc-nub", sizeof("iop-smc-nub"));
+        node(&t, 2, 0);
+        prop(&t, "name", "smc-pmu", sizeof("smc-pmu"));
+        prop_u32(&t, "AAPL,phandle", 0x42u);
+
+        assert(AppleAdtQueryN1Reset(t.bytes, t.length, &info) == 0);
+        assert(info.Valid == 0u);
+    }
+    {
+        struct tree t = {0};
+        put_u32_le(pkw4 + 0, 0x42u);
+        put_u32_le(pkw4 + 4, 0x704b5734u);
+        put_u32_le(pkw4 + 8, 0x67503133u);
+        put_u32_le(pkw4 + 12, 0x00800001u); /* bit 0 already set -> cannot pulse 0->1 */
+
+        node(&t, 1, 2);
+        prop(&t, "name", "device-tree", sizeof("device-tree"));
+        chosen_node(&t, 0x8142u);
+        node(&t, 1, 2);
+        prop(&t, "name", "arm-io", sizeof("arm-io"));
+        node(&t, 1, 1);
+        prop(&t, "name", "apcie", sizeof("apcie"));
+        node(&t, 2, 0);
+        prop(&t, "name", "pci-bridge0", sizeof("pci-bridge0"));
+        prop(&t, "function-reset", pkw4, sizeof(pkw4));
+        node(&t, 1, 1);
+        prop(&t, "name", "smc", sizeof("smc"));
+        node(&t, 1, 1);
+        prop(&t, "name", "iop-smc-nub", sizeof("iop-smc-nub"));
+        node(&t, 2, 0);
+        prop(&t, "name", "smc-pmu", sizeof("smc-pmu"));
+        prop_u32(&t, "AAPL,phandle", 0x42u);
+
+        assert(AppleAdtQueryN1Reset(t.bytes, t.length, &info) == 0);
+        assert(info.Valid == 0u);
+    }
+    {
+        struct tree t = {0};
+        put_u32_le(pkw4 + 0, 0x42u);
+        put_u32_le(pkw4 + 4, 0x704b5734u);
+        put_u32_le(pkw4 + 8, 0x00503133u); /* NUL byte in key */
+        put_u32_le(pkw4 + 12, 0x00800000u);
+
+        node(&t, 1, 2);
+        prop(&t, "name", "device-tree", sizeof("device-tree"));
+        chosen_node(&t, 0x8142u);
+        node(&t, 1, 2);
+        prop(&t, "name", "arm-io", sizeof("arm-io"));
+        node(&t, 1, 1);
+        prop(&t, "name", "apcie", sizeof("apcie"));
+        node(&t, 2, 0);
+        prop(&t, "name", "pci-bridge0", sizeof("pci-bridge0"));
+        prop(&t, "function-reset", pkw4, sizeof(pkw4));
+        node(&t, 1, 1);
+        prop(&t, "name", "smc", sizeof("smc"));
+        node(&t, 1, 1);
+        prop(&t, "name", "iop-smc-nub", sizeof("iop-smc-nub"));
+        node(&t, 2, 0);
+        prop(&t, "name", "smc-pmu", sizeof("smc-pmu"));
+        prop_u32(&t, "AAPL,phandle", 0x42u);
+
+        assert(AppleAdtQueryN1Reset(t.bytes, t.length, &info) == 0);
+        assert(info.Valid == 0u);
+        assert(AppleAdtQueryN1Reset(NULL, 128u, &info) == 0);
+        assert(AppleAdtQueryN1Reset(t.bytes, 4u, &info) == 0);
+        assert(AppleAdtQueryN1Reset(t.bytes, t.length, NULL) == 0);
+    }
+
+    puts("ADT dynamic N1 function-reset discovery: 7/7 cases passed");
+}
+
 int main(void)
 {
     static const char list[] = "other\0arm-io,t8112";
     static const char both[] = "arm-io,t8112\0arm-io,t8142";
     static const char t8152[] = "arm-io,t8152";
+    static const char t6052[] = "arm-io,t6052";
     static const char t6051[] = "arm-io,t6051";
     static const char t6051_extra[] = "arm-io,t6051-extra";
     static const char longer[] = "arm-io,t8112-extra";
@@ -542,6 +774,7 @@ int main(void)
     assert(detect("arm-io", "compatible", list, sizeof(list), 0, 0, 0) == 0x8112);
     assert(detect("arm-io", "compatible", both, sizeof(both), 0, 0, 0) == 0x8142);
     assert(detect("arm-io", "compatible", t8152, sizeof(t8152), 0, 0, 0) == 0x8152);
+    assert(detect("arm-io", "compatible", t6052, sizeof(t6052), 0, 0, 0) == 0x6052);
     assert(detect("arm-io", "compatible", t6051, sizeof(t6051), 0, 0, 0) == 0x6051);
     assert(detect("arm-io", "compatible", t6051_extra, sizeof(t6051_extra), 0, 0, 0) == 0);
     assert(detect("arm-io", "compatible", list, sizeof(list), 0x8103, 1, 0) == 0x8103);
@@ -560,14 +793,52 @@ int main(void)
     verify_t8152_ane_mmio_discovery();
     verify_sdxc_dart_discovery();
     verify_gpu_profile_selection();
+    verify_n1_reset_discovery();
     assert(AppleAdtMapBytesForChip(0x8103u) == APPLE_ADT_MAP_BYTES_M1);
+    assert(AppleAdtMapBytesForChip(0x6000u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x6001u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x8112u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x6020u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x6021u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x8122u) == APPLE_ADT_MAP_BYTES_DEFAULT);
+    assert(AppleAdtMapBytesForChip(0x8140u) == APPLE_ADT_MAP_BYTES_DEFAULT);
     assert(AppleAdtMapBytesForChip(0x8132u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6030u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6031u) == APPLE_ADT_MAP_BYTES_LARGE);
+    assert(AppleAdtMapBytesForChip(0x6034u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x6040u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x6041u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x8142u) == APPLE_ADT_MAP_BYTES_LARGE);
     assert(AppleAdtMapBytesForChip(0x8142u) > 0x7C290u);
-    assert(AppleAdtMapBytesForChip(0x8152u) == APPLE_ADT_MAP_BYTES_LARGE);
+    /* Real J873 (T8152 M6) live ADT is 0xB48D4 bytes: needs full 0xB8000 EL2 window. */
+    assert(AppleAdtMapBytesForChip(0x8152u) == APPLE_ADT_MAP_BYTES_EL2_MAX);
+    assert(AppleAdtMapBytesForChip(0x8152u) >= 0xB48D4u);
     assert(AppleAdtMapBytesForChip(0x6050u) == APPLE_ADT_MAP_BYTES_T6050);
     assert(AppleAdtMapBytesForChip(0x6051u) == APPLE_ADT_MAP_BYTES_T6050);
-    puts("ADT map size selection: 9/9 cases passed");
+    /* P0-27: Dual-die Ultra SoCs get full Aura-backed EL2 window (0xB8000),
+     * never silently truncated to 0x7C000 and never exceeding ADT_EL2_WINDOW_SIZE. */
+    {
+        static const uint32_t kUltraChips[] = { 0x6002u, 0x6022u, 0x6032u, 0x6052u };
+        static const uint32_t kAllChips[] = {
+            0x8103u, 0x6000u, 0x6001u, 0x6002u,
+            0x8112u, 0x6020u, 0x6021u, 0x6022u,
+            0x8122u, 0x6030u, 0x6031u, 0x6034u, 0x6032u,
+            0x8132u, 0x6040u, 0x6041u,
+            0x8140u, 0x8142u, 0x6050u, 0x6051u, 0x6052u,
+            0x8152u, 0x0000u, 0xFFFFu,
+        };
+        for (size_t i = 0; i < sizeof(kUltraChips) / sizeof(kUltraChips[0]); ++i) {
+            uint32_t bytes = AppleAdtMapBytesForChip(kUltraChips[i]);
+            assert(bytes == APPLE_ADT_MAP_BYTES_ULTRA);
+            assert(bytes > APPLE_ADT_MAP_BYTES_LARGE);
+            assert(bytes <= APPLE_ADT_MAP_BYTES_EL2_MAX);
+        }
+        for (size_t i = 0; i < sizeof(kAllChips) / sizeof(kAllChips[0]); ++i) {
+            uint32_t bytes = AppleAdtMapBytesForChip(kAllChips[i]);
+            assert(bytes >= APPLE_ADT_MAP_BYTES_M1);
+            assert(bytes <= APPLE_ADT_MAP_BYTES_EL2_MAX);
+            assert((bytes & 0x3FFFu) == 0u);
+        }
+    }
+    puts("ADT map size selection (incl. Ultra SoCs & EL2 ceiling): passed");
 }

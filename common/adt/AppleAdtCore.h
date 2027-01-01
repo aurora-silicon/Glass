@@ -33,7 +33,9 @@ AppleAdtAuraEl2PaFromMmfr0(uint64_t mmfr0)
 #define APPLE_ADT_MAP_BYTES_M1       0x60000u /* 384 KiB (M1 / T8103) */
 #define APPLE_ADT_MAP_BYTES_DEFAULT  0x7C000u /* 496 KiB (compact SoCs) */
 #define APPLE_ADT_MAP_BYTES_LARGE    0x98000u /* 608 KiB (Max/Pro SoCs) */
-#define APPLE_ADT_MAP_BYTES_T6050    0xB8000u /* 736 KiB (T6050 / M5 Pro ADT) */
+#define APPLE_ADT_MAP_BYTES_EL2_MAX  0xB8000u /* 736 KiB (Aura ADT_EL2_WINDOW_SIZE ceiling) */
+#define APPLE_ADT_MAP_BYTES_T6050    APPLE_ADT_MAP_BYTES_EL2_MAX /* 736 KiB (T6050/T6051 M5 Pro/Max) */
+#define APPLE_ADT_MAP_BYTES_ULTRA    APPLE_ADT_MAP_BYTES_EL2_MAX /* 736 KiB (dual-die Ultra SoCs) */
 #define APPLE_ADT_MAX_DAPF_RANGES    16u
 #define APPLE_ADT_MAX_DEPTH          16u
 
@@ -210,6 +212,14 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     switch (chipId) {
     case 0x8103u:
         return APPLE_ADT_MAP_BYTES_M1;
+    case 0x6000u:
+    case 0x6001u:
+    case 0x8112u:
+    case 0x6020u:
+    case 0x6021u:
+    case 0x8122u:
+    case 0x8140u:
+        return APPLE_ADT_MAP_BYTES_DEFAULT;
     case 0x6030u:
     case 0x6031u:
     case 0x6034u:
@@ -217,11 +227,15 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     case 0x6041u:
     case 0x8132u:
     case 0x8142u:
-    case 0x8152u:
         return APPLE_ADT_MAP_BYTES_LARGE;
+    case 0x6002u:
+    case 0x6022u:
+    case 0x6032u:
     case 0x6050u:
     case 0x6051u:
-        return APPLE_ADT_MAP_BYTES_T6050;
+    case 0x6052u:
+    case 0x8152u:
+        return APPLE_ADT_MAP_BYTES_EL2_MAX;
     default:
         return APPLE_ADT_MAP_BYTES_DEFAULT;
     }
@@ -383,6 +397,7 @@ AppleAdtChipIdFromCompatible(const uint8_t *value, uint32_t size)
         { "arm-io,t8122", 0x8122u },
         { "arm-io,t8112", 0x8112u },
         { "arm-io,t8103", 0x8103u },
+        { "arm-io,t6052", 0x6052u },
         { "arm-io,t6051", 0x6051u },
         { "arm-io,t6050", 0x6050u },
         { "arm-io,t6041", 0x6041u },
@@ -2801,6 +2816,136 @@ AppleAdtQuerySdxcDart(
     out->IommuPhandle = w.TargetPhandle;
     out->DartPa = pa;
     out->DartSize = w.MatchedSize;
+    return 1;
+}
+
+/* -------------------------------------------------------------------------
+ * Dynamic SMC function-reset discovery for Centauri/N1 Wi-Fi/BT on APCIE
+ * port 0 (/arm-io/apcie/pci-bridge0 or /arm-io/apcie0/pci-bridge0).
+ *
+ * Extracts the pKW4 (16-byte) or pKW8 (20-byte) SMC reset key and output
+ * command word directly from the live ADT and verifies its provider phandle
+ * against /arm-io/smc/.../smc-pmu so non-T8142 N1 SKUs (T6050/T6051/T8152)
+ * work without hardcoded chip IDs, board IDs, or key literals.
+ * ------------------------------------------------------------------------- */
+
+typedef struct _APPLE_ADT_N1_RESET_INFO {
+    uint32_t Valid;
+    uint32_t Is64;      /* 0 = pKW4 (16 bytes), 1 = pKW8 (20 bytes) */
+    uint32_t Provider;  /* Verified smc-pmu AAPL,phandle */
+    uint32_t Key;       /* SMC 4CC key (e.g. 'gP13' or 'pcIO') */
+    uint32_t Lo;        /* Low output command word (bit 0 clear) */
+    uint32_t Hi;        /* High output word for pKW8 (0 for pKW4) */
+} APPLE_ADT_N1_RESET_INFO;
+
+typedef struct _APPLE_ADT_N1_RESET_WALK_CTX {
+    uint32_t Pmu;
+    uint32_t Provider;
+    uint32_t Key;
+    uint32_t Lo;
+    uint32_t Hi;
+    uint32_t Is64;
+    uint32_t Parsed;
+    uint32_t PmuCount;
+    uint32_t ResetCount;
+} APPLE_ADT_N1_RESET_WALK_CTX;
+
+static __inline int
+AppleAdtIsPrintableFourCc(uint32_t key)
+{
+    for (unsigned shift = 0u; shift < 32u; shift += 8u) {
+        uint32_t ch = (key >> shift) & 0xFFu;
+        if (ch < 0x20u || ch > 0x7Eu)
+            return 0;
+    }
+    return 1;
+}
+
+static __inline int
+AppleAdtN1ResetCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_N1_RESET_WALK_CTX *w = (APPLE_ADT_N1_RESET_WALK_CTX *)userCtx;
+    (void)propRawSize;
+
+    if (depth < 3u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
+        return 1;
+
+    if (depth == 3u &&
+        (AppleAdtStrEq(path[2], pathLen[2], "apcie") ||
+         AppleAdtStrEq(path[2], pathLen[2], "apcie0")) &&
+        AppleAdtStrEq(path[3], pathLen[3], "pci-bridge0") &&
+        AppleAdtStrEq(propName, 32u, "function-reset")) {
+        w->ResetCount++;
+        if (propSize == 16u && AppleAdtRd32(propVal + 4u) == 0x704b5734u /* 'pKW4' */) {
+            w->Provider = AppleAdtRd32(propVal + 0u);
+            w->Key      = AppleAdtRd32(propVal + 8u);
+            w->Lo       = AppleAdtRd32(propVal + 12u);
+            w->Hi       = 0u;
+            w->Is64     = 0u;
+            w->Parsed   = 1u;
+        } else if (propSize == 20u && AppleAdtRd32(propVal + 4u) == 0x704b5738u /* 'pKW8' */) {
+            w->Provider = AppleAdtRd32(propVal + 0u);
+            w->Key      = AppleAdtRd32(propVal + 8u);
+            w->Lo       = AppleAdtRd32(propVal + 12u);
+            w->Hi       = AppleAdtRd32(propVal + 16u);
+            w->Is64     = 1u;
+            w->Parsed   = 1u;
+        }
+    } else if (depth >= 3u &&
+               AppleAdtStrEq(path[2], pathLen[2], "smc") &&
+               AppleAdtStrEq(path[depth], pathLen[depth], "smc-pmu") &&
+               AppleAdtStrEq(propName, 32u, "AAPL,phandle")) {
+        w->PmuCount++;
+        if (propSize == 4u)
+            w->Pmu = AppleAdtRd32(propVal);
+    }
+    return 1;
+}
+
+static __inline int
+AppleAdtQueryN1Reset(
+    const uint8_t *buf,
+    uint32_t size,
+    APPLE_ADT_N1_RESET_INFO *out)
+{
+    APPLE_ADT_N1_RESET_WALK_CTX w;
+    uint8_t *p;
+
+    if (!out)
+        return 0;
+    p = (uint8_t *)out;
+    for (size_t i = 0u; i < sizeof(*out); ++i)
+        p[i] = 0u;
+    if (!buf || size < 8u)
+        return 0;
+    p = (uint8_t *)&w;
+    for (size_t i = 0u; i < sizeof(w); ++i)
+        p[i] = 0u;
+
+    if (!AppleAdtWalkProps(buf, size, AppleAdtN1ResetCallback, &w))
+        return 0;
+    if (w.PmuCount != 1u || w.ResetCount != 1u || !w.Parsed ||
+        w.Pmu == 0u || w.Pmu != w.Provider)
+        return 0;
+    if (!AppleAdtIsPrintableFourCc(w.Key))
+        return 0;
+    if ((w.Lo & 1u) != 0u || (w.Lo == 0u && (!w.Is64 || w.Hi == 0u)))
+        return 0;
+
+    out->Valid    = 1u;
+    out->Is64     = w.Is64;
+    out->Provider = w.Provider;
+    out->Key      = w.Key;
+    out->Lo       = w.Lo;
+    out->Hi       = w.Hi;
     return 1;
 }
 

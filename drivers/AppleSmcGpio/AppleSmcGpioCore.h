@@ -362,6 +362,11 @@ struct ntasi_smc_fan_curve_output {
 /* Reject negative, +Inf, and NaN IEEE-754 binary32 bit patterns. */
 bool ntasi_smc_fan_target_bits_valid(uint32_t bits);
 
+/* Decode 4-byte SMC thermal pressure (mTPL): handles both big-endian and
+ * little-endian si32 encodings (small 0..16 pressure levels), matching
+ * AppleSmcSensors. Returns 0 for NULL input. */
+uint32_t ntasi_smc_decode_thermal_pressure(const uint8_t bytes[4]);
+
 /* Reset the fan curve filter and hysteresis state. */
 void ntasi_smc_fan_curve_init(struct ntasi_smc_fan_curve_state *state);
 

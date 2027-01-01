@@ -2,6 +2,11 @@
 
 #include "AppleSmcBattery.h"
 
+C_ASSERT(NTASI_SMC_BATTERY_STATUS_UNSUCCESSFUL == (int32_t)STATUS_UNSUCCESSFUL);
+C_ASSERT(NTASI_SMC_BATTERY_STATUS_OBJECT_NAME_NOT_FOUND ==
+         (int32_t)STATUS_OBJECT_NAME_NOT_FOUND);
+C_ASSERT(NTASI_SMC_BATTERY_STATUS_NOT_FOUND == (int32_t)STATUS_NOT_FOUND);
+
 /*
  * KMDF binding for the SMC-backed battery.  Everything decidable offline lives
  * in AppleSmcBatteryCore.c (what a payload means) and AppleSmcBatteryPlan.c
@@ -684,6 +689,7 @@ AppleSmcBatteryEvtD0Exit(
 
     AppleSmcBatteryStopPolling(context);
     AppleSmcBatteryLinkClose(&context->Link);
+    ntasi_smc_battery_width_cache_invalidate(&context->WidthCache);
     /* Last write while the device still exists, so the final state survives a
      * clean power-down rather than whatever the last poll happened to see. */
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
@@ -706,6 +712,7 @@ AppleSmcBatteryEvtSelfManagedIoCleanup(
     }
     AppleSmcBatteryStopPolling(context);
     AppleSmcBatteryLinkClose(&context->Link);
+    ntasi_smc_battery_width_cache_invalidate(&context->WidthCache);
     if (context->ClassHandle != NULL) {
         (VOID)BatteryClassUnload(context->ClassHandle);
         context->ClassHandle = NULL;
@@ -958,39 +965,83 @@ AppleSmcBatteryPollOnce(
 
     ntasi_smc_battery_sample_init(&sample);
     ntasi_smc_battery_poll_stats_init(&stats);
+    (void)ntasi_smc_battery_width_cache_sync_epoch(
+        &Context->WidthCache, Context->Link.SessionEpoch);
 
     for (index = 0; index < ntasi_smc_battery_plan_count(); index++) {
         const struct ntasi_smc_battery_key *entry =
             ntasi_smc_battery_plan_at(index);
         UCHAR raw[APPLE_SMCGPIO_DIAG_MAX_READ];
         UCHAR firmwareSize = 0;
+        uint8_t cachedWidth = 0;
+        enum ntasi_smc_battery_width_state widthState;
+        BOOLEAN fromCache = FALSE;
         BOOLEAN ok = FALSE;
         BOOLEAN accepted = FALSE;
 
         if (AppleSmcBatteryStopping(Context))
             return;
 
-        status = AppleSmcBatteryLinkGetKeyInfo(
-            &Context->Link, (const UCHAR *)entry->name, &firmwareSize);
-        if (AppleSmcBatteryStopping(Context))
-            return;
-        if (NT_SUCCESS(status) && firmwareSize == entry->size) {
-            status = AppleSmcBatteryLinkReadKey(
-                &Context->Link, (const UCHAR *)entry->name, entry->size, raw);
-            if (NT_SUCCESS(status)) {
-                ok = TRUE;
-                accepted = ntasi_smc_battery_ingest(&sample, entry->key, raw,
-                                                    entry->size);
+        (void)ntasi_smc_battery_width_cache_sync_epoch(
+            &Context->WidthCache, Context->Link.SessionEpoch);
+        widthState = ntasi_smc_battery_width_cache_get(
+            &Context->WidthCache, index, &cachedWidth);
+
+        if (widthState == NTASI_SMC_BATTERY_WIDTH_ABSENT) {
+            /* Genuinely absent optional key cached for this SMC session epoch. */
+            firmwareSize = 0;
+        } else {
+            if (widthState == NTASI_SMC_BATTERY_WIDTH_KNOWN) {
+                firmwareSize = cachedWidth;
+                status = STATUS_SUCCESS;
+                fromCache = TRUE;
+            } else {
+                status = AppleSmcBatteryLinkGetKeyInfo(
+                    &Context->Link, (const UCHAR *)entry->name, &firmwareSize);
+                if (AppleSmcBatteryStopping(Context))
+                    return;
+                (void)ntasi_smc_battery_width_cache_sync_epoch(
+                    &Context->WidthCache, Context->Link.SessionEpoch);
+                if (NT_SUCCESS(status)) {
+                    ntasi_smc_battery_width_cache_set_known(
+                        &Context->WidthCache, index, firmwareSize);
+                } else if (ntasi_smc_battery_status_is_key_not_found(
+                               (int32_t)status) &&
+                           Context->Link.SessionUp != 0u) {
+                    ntasi_smc_battery_width_cache_set_absent(
+                        &Context->WidthCache, index, entry->required);
+                }
             }
-        } else if (NT_SUCCESS(status)) {
-            /* Read nothing: a width we do not recognise is a key whose
-             * meaning we no longer know. */
-            ok = TRUE;
-            BATT_LOG(DPFLTR_ERROR_LEVEL,
-                     "key %c%c%c%c width %u, expected %u; refusing it\n",
-                     entry->name[0], entry->name[1], entry->name[2],
-                     entry->name[3], (unsigned)firmwareSize,
-                     (unsigned)entry->size);
+
+            if (NT_SUCCESS(status) && firmwareSize == entry->size) {
+                status = AppleSmcBatteryLinkReadKey(
+                    &Context->Link, (const UCHAR *)entry->name, entry->size,
+                    raw);
+                if (NT_SUCCESS(status)) {
+                    ok = TRUE;
+                    accepted = ntasi_smc_battery_ingest(&sample, entry->key,
+                                                        raw, entry->size);
+                } else if (fromCache &&
+                           (status == STATUS_INVALID_DEVICE_STATE ||
+                            ntasi_smc_battery_status_is_key_not_found(
+                                (int32_t)status))) {
+                    /* Cached width stopped matching live READ_KEY: re-verify
+                     * via GET_KEY_INFO on the next poll pass. */
+                    ntasi_smc_battery_width_cache_clear_slot(
+                        &Context->WidthCache, index);
+                }
+            } else if (NT_SUCCESS(status)) {
+                /* Read nothing: a width we do not recognise is a key whose
+                 * meaning we no longer know. */
+                ok = TRUE;
+                if (!fromCache) {
+                    BATT_LOG(DPFLTR_ERROR_LEVEL,
+                             "key %c%c%c%c width %u, expected %u; refusing it\n",
+                             entry->name[0], entry->name[1], entry->name[2],
+                             entry->name[3], (unsigned)firmwareSize,
+                             (unsigned)entry->size);
+                }
+            }
         }
 
         ntasi_smc_battery_poll_stats_record(&stats, entry, ok != FALSE,
@@ -1093,7 +1144,8 @@ AppleSmcBatteryPollThread(
          * its devnode can be restarted underneath us.
          */
         if (!context->Link.Open ||
-            context->Link.ConsecutiveFailures >= 3) {
+            context->Link.ConsecutiveFailures >=
+                NTASI_SMC_BATTERY_LINK_REOPEN_FAILURES) {
             AppleSmcBatteryLinkClose(&context->Link);
             status = AppleSmcBatteryLinkOpen(&context->Link);
             if (NT_SUCCESS(status)) {

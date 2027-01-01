@@ -361,8 +361,10 @@ AppleSmcGpioBootSession(
     status = AppleSmcHwStart(&Context->Hw);
     if (NT_SUCCESS(status) && Context->BootSuccesses != MAXULONG)
         Context->BootSuccesses++;
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
+        Context->FanCountProbed = FALSE;
         ntasi_smc_wake_booted(&AppleSmcGpioWake); /* W15 */
+    }
     return status;
 }
 
@@ -902,67 +904,37 @@ AppleSmcGpioReadBoardDsd(
                 (ULONG)Context->KeyFormatStatus);
 }
 
-/* The same function and provider admitted by Aura for T8142 N1.
- * Validate the fixed wiring, never accept a key from a client. */
-#define N1_RESET_KEY 0x67503133u /* gP13 */
-#define N1_RESET_OUTPUT 0x00800000u
-typedef struct {
-    uint32_t Pmu, Provider;
-    unsigned PmuCount, ResetCount;
-} N1_RESET_WIRING;
-
-static int
-AppleSmcGpioN1Property(const char *const *Path, const uint32_t *Len, uint32_t Depth,
-                      const char *Name, const uint8_t *Value, uint32_t Size,
-                      uint32_t RawSize, void *Arg)
-{
-    N1_RESET_WIRING *w = Arg;
-    (void)RawSize;
-    if (Depth < 3 || !AppleAdtStrEq(Path[1], Len[1], "arm-io"))
-        return 1;
-    if (Depth == 3 && AppleAdtStrEq(Path[2], Len[2], "apcie") &&
-        AppleAdtStrEq(Path[3], Len[3], "pci-bridge0") &&
-        AppleAdtStrEq(Name, 32, "function-reset")) {
-        w->ResetCount++;
-        if (Size == 16 && AppleAdtRd32(Value + 4) == 0x704b5734u &&
-            AppleAdtRd32(Value + 8) == N1_RESET_KEY &&
-            AppleAdtRd32(Value + 12) == N1_RESET_OUTPUT)
-            w->Provider = AppleAdtRd32(Value);
-    }
-    if (Depth == 4 && AppleAdtStrEq(Path[2], Len[2], "smc") &&
-        AppleAdtStrEq(Path[3], Len[3], "iop-smc-nub") &&
-        AppleAdtStrEq(Path[4], Len[4], "smc-pmu") &&
-        AppleAdtStrEq(Name, 32, "AAPL,phandle")) {
-        w->PmuCount++;
-        if (Size == 4)
-            w->Pmu = AppleAdtRd32(Value);
-    }
-    return 1;
-}
-
-static BOOLEAN
-AppleSmcGpioHasN1Reset(const APPLE_ADT_WIN_MAP *Map)
-{
-    N1_RESET_WIRING w = {0};
-    uint32_t board;
-    return Map->ChipId == 0x8142u &&
-        AppleAdtDetectBoardId(Map->Bytes, Map->Size, &board) &&
-        (board == 0x24u || board == 0x26u) &&
-        AppleAdtWalkProps(Map->Bytes, Map->Size, AppleSmcGpioN1Property, &w) &&
-        w.PmuCount == 1 && w.ResetCount == 1 && w.Pmu && w.Pmu == w.Provider;
-}
-
 static VOID
 AppleSmcGpioReadLiveAdtFunctions(PAPPLE_SMCGPIO_CONTEXT Context)
 {
     APPLE_ADT_WIN_MAP full;
+    APPLE_ADT_N1_RESET_INFO n1;
     APPLE_ADT_DP2HDMI_INFO *info;
 
     Context->N1ResetValid = FALSE;
+    Context->N1ResetIs64  = FALSE;
+    Context->N1ResetKey   = 0u;
+    Context->N1ResetLo    = 0u;
+    Context->N1ResetHi    = 0u;
     Context->Dp2HdmiValid = FALSE;
     if (!AppleAdtWinMapLive(&full))
         return;
-    Context->N1ResetValid = AppleSmcGpioHasN1Reset(&full);
+
+    /* Extract the pKW4/pKW8 N1 reset key + output word dynamically from live
+     * ADT /arm-io/apcie[0]/pci-bridge0/function-reset (verified against the
+     * smc-pmu phandle); never accept a key from a client. */
+    if (AppleAdtQueryN1Reset(full.Bytes, full.Size, &n1)) {
+        Context->N1ResetValid = TRUE;
+        Context->N1ResetIs64  = (n1.Is64 != 0u);
+        Context->N1ResetKey   = n1.Key;
+        Context->N1ResetLo    = n1.Lo;
+        Context->N1ResetHi    = n1.Hi;
+        SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
+                    "n1 live ADT reset key: 0x%08x (%s, lo=0x%08x, hi=0x%08x)\n",
+                    Context->N1ResetKey,
+                    Context->N1ResetIs64 ? "pKW8" : "pKW4",
+                    Context->N1ResetLo, Context->N1ResetHi);
+    }
 
     info = (APPLE_ADT_DP2HDMI_INFO *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(*info), APPLE_SMCGPIO_POOL_TAG);
@@ -2203,8 +2175,12 @@ AppleSmcGpioPublishThermalRegistryLocked(
     WRITE_REG_DWORD(L"FanCount", Context->FanCount);
     WRITE_REG_DWORD(L"Fan0Rpm", Context->FanLastActualRpm[0]);
     WRITE_REG_DWORD(L"Fan1Rpm", Context->FanLastActualRpm[1]);
+    WRITE_REG_DWORD(L"Fan2Rpm", Context->FanLastActualRpm[2]);
+    WRITE_REG_DWORD(L"Fan3Rpm", Context->FanLastActualRpm[3]);
     WRITE_REG_DWORD(L"Fan0TargetRpm", Context->FanLastTargetRpm[0]);
     WRITE_REG_DWORD(L"Fan1TargetRpm", Context->FanLastTargetRpm[1]);
+    WRITE_REG_DWORD(L"Fan2TargetRpm", Context->FanLastTargetRpm[2]);
+    WRITE_REG_DWORD(L"Fan3TargetRpm", Context->FanLastTargetRpm[3]);
     WRITE_REG_DWORD(L"FanCurveActive", Context->ThermalCurveActive ? 1u : 0u);
     WRITE_REG_DWORD(L"FanCurvePermille", Context->FanCurvePermille);
     WRITE_REG_DWORD(L"FanFtstUnlocked", Context->FtstUnlocked ? 1u : 0u);
@@ -2289,10 +2265,22 @@ AppleSmcGpioThermalPollOnce(
     }
     Context->LastThermalPoll100ns = now;
 
-    if (Context->FanCount == 0u &&
-        NT_SUCCESS(AppleSmcHwRead(&Context->Hw, ntasi_smc_key_encode("FNum"), 1u, &fanCount))) {
-        Context->FanCount = fanCount > 4u ? 4u : fanCount;
-        stateChanged = TRUE;
+    if (!Context->FanCountProbed) {
+        NTSTATUS fnumStatus = AppleSmcHwRead(
+            &Context->Hw, ntasi_smc_key_encode("FNum"), 1u, &fanCount);
+        if (NT_SUCCESS(fnumStatus)) {
+            Context->FanCount = fanCount > 4u ? 4u : fanCount;
+            Context->FanCountProbed = TRUE;
+            stateChanged = TRUE;
+        } else if (fnumStatus == STATUS_UNSUCCESSFUL &&
+                   Context->Hw.Session.last_result_code == 0x84u) {
+            /* SMC explicitly returned 0x84 (key not found) for FNum (fanless
+             * Mac): cache once per session instead of re-probing every 2 s
+             * forever, without poisoning transient non-0x84 command errors. */
+            Context->FanCount = 0u;
+            Context->FanCountProbed = TRUE;
+            stateChanged = TRUE;
+        }
     }
 
     for (i = 0u; i < RTL_NUMBER_OF(kCurveSensorKeys); i++) {
@@ -2316,10 +2304,8 @@ AppleSmcGpioThermalPollOnce(
     }
 
     if (NT_SUCCESS(AppleSmcHwRead(&Context->Hw, ntasi_smc_key_encode("mTPL"), 4u, pressureBytes))) {
-        Context->ThermalPressure = (LONG)(((ULONG)pressureBytes[0] << 24) |
-                                          ((ULONG)pressureBytes[1] << 16) |
-                                          ((ULONG)pressureBytes[2] << 8) |
-                                          (ULONG)pressureBytes[3]);
+        Context->ThermalPressure =
+            (LONG)ntasi_smc_decode_thermal_pressure(pressureBytes);
     }
 
     for (i = 0u; i < Context->FanCount && i < 4u; i++) {
@@ -2780,6 +2766,7 @@ AppleSmcGpioDiagIo(
         if (!NT_SUCCESS(status))
             return AppleSmcGpioDiagResult(Context, status, FALSE);
         Context->FanCount = fanCount > 4u ? 4u : fanCount;
+        Context->FanCountProbed = TRUE;
         if (in.FanIndex >= fanCount)
             return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
                                           FALSE);
@@ -3085,12 +3072,23 @@ AppleSmcGpioEvtInternalControl(WDFDEVICE Device, PIRP Irp)
         status = STATUS_DEVICE_NOT_READY;
     } else if (!ctx->N1ResetValid) {
         status = STATUS_NOT_SUPPORTED;
-    } else {
-        status = AppleSmcHwWriteU32(&ctx->Hw, N1_RESET_KEY, N1_RESET_OUTPUT);
+    } else if (ctx->N1ResetIs64) {
+        uint64_t baseVal = ((uint64_t)ctx->N1ResetHi << 32) |
+                           (uint64_t)ctx->N1ResetLo;
+        status = AppleSmcHwWriteU64(&ctx->Hw, ctx->N1ResetKey, baseVal);
         if (NT_SUCCESS(status)) {
             hold.QuadPart = -50LL * 10000;
             KeDelayExecutionThread(KernelMode, FALSE, &hold);
-            status = AppleSmcHwWriteU32(&ctx->Hw, N1_RESET_KEY, N1_RESET_OUTPUT | 1u);
+            status = AppleSmcHwWriteU64(&ctx->Hw, ctx->N1ResetKey,
+                                        baseVal | 1ULL);
+        }
+    } else {
+        status = AppleSmcHwWriteU32(&ctx->Hw, ctx->N1ResetKey, ctx->N1ResetLo);
+        if (NT_SUCCESS(status)) {
+            hold.QuadPart = -50LL * 10000;
+            KeDelayExecutionThread(KernelMode, FALSE, &hold);
+            status = AppleSmcHwWriteU32(&ctx->Hw, ctx->N1ResetKey,
+                                        ctx->N1ResetLo | 1u);
         }
     }
     AppleSmcGpioUnlock();
