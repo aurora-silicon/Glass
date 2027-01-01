@@ -447,10 +447,22 @@ ResolveLiveAdtPmgrLayout(
 }
 
 static uint32_t
-DetectLiveAdtChipId(void)
+DetectLiveAdtChipId(_Out_ PBOOLEAN J704RtkitBoot)
 {
+    *J704RtkitBoot = FALSE;
 #if defined(_M_ARM64)
-    return AppleAdtWinDetectChipId();
+    uint32_t chip = AppleAdtWinDetectChipId();
+    APPLE_ADT_WIN_MAP adt;
+
+    /* T8132 shares the ASC base. Other T8142 boards likewise cannot be
+     * distinguished by MMIO. Keep the default if identification fails. */
+    if (chip == 0x8142u && AppleAdtWinMapForChip(chip, &adt)) {
+        uint32_t board = 0;
+        if (AppleAdtDetectBoardId(adt.Bytes, adt.Size, &board) && board == 0x22u)
+            *J704RtkitBoot = TRUE;
+        AppleAdtWinUnmap(&adt);
+    }
+    return chip;
 #else
     return 0u;
 #endif
@@ -2249,7 +2261,10 @@ AllocateRtkitShared(
         return -1;
     rounded = ((ULONGLONG)Size + NTASI_SART_PAGE_SIZE - 1u) &
               ~((ULONGLONG)NTASI_SART_PAGE_SIZE - 1u);
-    address = PoolAllocate(adapter, (SIZE_T)rounded, NTASI_SART_PAGE_SIZE,
+    /* Match Aura rtkit.c memalign(SZ_16K) on J704. The alignment
+     * padding stays outside the buffer's SART grant. See Glass #403. */
+    address = PoolAllocate(adapter, (SIZE_T)rounded,
+                           adapter->J704RtkitBoot ? 0x4000u : NTASI_SART_PAGE_SIZE,
                            &physical);
     if (address == NULL)
         return -1;
@@ -3641,6 +3656,8 @@ StartHardware(
     Adapter->RtkitBootMode = Adapter->AscWarmPath ?
         (ULONG)NTASI_RTKIT_BOOT_MODE_WAKE : (ULONG)NTASI_RTKIT_BOOT_MODE_COLD;
     Adapter->Rtkit.boot_mode = Adapter->RtkitBootMode;
+    if (Adapter->J704RtkitBoot)
+        Adapter->Rtkit.compat_flags |= NTASI_RTKIT_COMPAT_COLD_INIT;
     /*
      * The ps_ans2 sample that used to live here has moved INTO the release
      * itself (AnsReadyToRelease): a reading taken before the log line below
@@ -3742,6 +3759,8 @@ StartHardware(
         Adapter->Rtkit.cpu_start_exclusive = true;
         Adapter->RtkitBootMode = (ULONG)NTASI_RTKIT_BOOT_MODE_COLD;
         Adapter->Rtkit.boot_mode = Adapter->RtkitBootMode;
+        if (Adapter->J704RtkitBoot)
+            Adapter->Rtkit.compat_flags |= NTASI_RTKIT_COMPAT_COLD_INIT;
         status = ntasi_rtkit_runtime_boot(&Adapter->Rtkit);
     }
     if (status != NTASI_RTKIT_RUNTIME_OK)
@@ -4925,7 +4944,7 @@ MapResources(
              * PASSIVE_LEVEL before deriving ps_ans. If live ADT reports an
              * unrecognized chip ID on a shared ASC base, clear PmgrSoc so
              * live-ADT PMGR derivation runs instead of guessing a static SoC. */
-            uint32_t chipId = DetectLiveAdtChipId();
+            uint32_t chipId = DetectLiveAdtChipId(&Adapter->J704RtkitBoot);
             const struct ntasi_ans_pmgr_soc_layout *matched =
                 ntasi_ans_pmgr_soc_for_asc_and_chip(
                     Adapter->AscAperturePhysical, chipId);
