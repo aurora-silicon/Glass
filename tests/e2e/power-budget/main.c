@@ -25,6 +25,7 @@ static double idleMs[10];
 static ULONG cap[2];
 static ULONG gpuCap;
 static bool gpuTakes, gpuWorks;
+static APPLE_CPUFREQ_RESOLVED_PROFILE resolvedSoc;
 static const APPLE_CPUFREQ_SOC_PROFILE *soc;
 
 enum { There, Missing, Silent };
@@ -149,16 +150,72 @@ static APPLE_CPUFREQ_POWER_BUDGET_STATUS st(void) { APPLE_CPUFREQ_POWER_BUDGET_S
 static ULONG ceilingP(void) { return AppleCpuFreqStateAtLeast(soc, 1, 2508); }
 static bool open(void) { return cap[0] == soc->Domains[0].MaxState && cap[1] == soc->Domains[1].MaxState && gpuCap == 0; }
 
-static void boot(ULONG targetMw)
+static void writeLe32(uint8_t *b, size_t *o, uint32_t v)
+{
+    b[(*o)++] = (uint8_t)(v & 0xffu); b[(*o)++] = (uint8_t)((v >> 8) & 0xffu);
+    b[(*o)++] = (uint8_t)((v >> 16) & 0xffu); b[(*o)++] = (uint8_t)((v >> 24) & 0xffu);
+}
+static void writeLe64(uint8_t *b, size_t *o, uint64_t v)
+{
+    writeLe32(b, o, (uint32_t)(v & 0xffffffffu)); writeLe32(b, o, (uint32_t)(v >> 32));
+}
+static void writeProp(uint8_t *b, size_t *o, const char *name, const uint8_t *val, uint32_t sz)
+{
+    char n[32] = { 0 };
+    size_t l = strlen(name);
+    if (l >= sizeof(n)) l = sizeof(n) - 1;
+    memcpy(n, name, l); memcpy(b + *o, n, 32); *o += 32;
+    writeLe32(b, o, sz); memcpy(b + *o, val, sz); *o += sz;
+    while ((*o & 3u) != 0u) b[(*o)++] = 0;
+}
+static void beginNode(uint8_t *b, size_t *o, const char *name, uint32_t extraProps, uint32_t children)
+{
+    writeLe32(b, o, 1u + extraProps); writeLe32(b, o, children);
+    writeProp(b, o, "name", (const uint8_t *)name, (uint32_t)(strlen(name) + 1));
+}
+static size_t buildT8142EnergyAdt(uint8_t *buf)
+{
+    static const uint64_t cpuBases[10] = {
+        0x210050000ull, 0x210150000ull, 0x210250000ull, 0x210350000ull, 0x210450000ull, 0x210550000ull,
+        0x211050000ull, 0x211150000ull, 0x211250000ull, 0x211350000ull
+    };
+    uint8_t ranges[24], pmgrReg[32];
+    size_t o = 0, ro = 0, po = 0;
+    writeLe64(ranges, &ro, 0x0ull); writeLe64(ranges, &ro, 0x200000000ull); writeLe64(ranges, &ro, 0x200000000ull);
+    writeLe64(pmgrReg, &po, 0x10e40000ull); writeLe64(pmgrReg, &po, 0xc028ull);
+    writeLe64(pmgrReg, &po, 0x11e40000ull); writeLe64(pmgrReg, &po, 0xc028ull);
+    beginNode(buf, &o, "device-tree", 0, 2);
+    beginNode(buf, &o, "cpus", 0, 10);
+    for (uint32_t c = 0; c < 10; c++) {
+        char cname[16];
+        uint8_t impl[16];
+        size_t io = 0;
+        snprintf(cname, sizeof(cname), "cpu%u", c);
+        writeLe64(impl, &io, cpuBases[c]); writeLe64(impl, &io, 0x9010ull);
+        beginNode(buf, &o, cname, 1, 0);
+        writeProp(buf, &o, "cpu-impl-reg", impl, 16);
+    }
+    beginNode(buf, &o, "arm-io", 1, 1);
+    writeProp(buf, &o, "ranges", ranges, (uint32_t)ro);
+    beginNode(buf, &o, "pmgr", 1, 0);
+    writeProp(buf, &o, "reg", pmgrReg, (uint32_t)po);
+    return o;
+}
+
+static void bootChip(uint32_t chipId, ULONG targetMw)
 {
     uint32_t top[APPLE_CPUFREQ_CORE_MAX_DOMAINS] = { 0 };
-    soc = AppleCpuFreqProfileForChipId(0x8142);
-    EXPECT(soc && soc->Energy && soc->DomainCount == 2, "no profile");
+    uint8_t adt[4096];
+    const size_t adtSz = buildT8142EnergyAdt(adt);
+    EXPECT(AppleCpuFreqResolveProfileFromAdt(chipId, adt, (uint32_t)adtSz, &resolvedSoc), "no profile");
+    soc = &resolvedSoc.Profile;
+    EXPECT(resolvedSoc.EnergyPresent && soc->Energy && soc->DomainCount == 2, "no energy");
     top[0] = cap[0] = soc->Domains[0].MaxState; cap[1] = soc->Domains[1].MaxState;
     top[1] = ceilingP();
     PowerBudgetStart(soc, top, targetMw, &cpus);
     EXPECT(calls == 0, "talks to the SMC at the start");
 }
+static void boot(ULONG targetMw) { bootChip(0x8142u, targetMw); }
 
 /* -- Scenarios ------------------------------------------------------------ */
 static void quiet(void)          /* normal use: no caps, and next to no work */
@@ -293,6 +350,13 @@ static void no_charger_keys(void)
 {
     key("BUIC")->state = Missing; boot(5000); run(5000); calls = 0; run(60000); EXPECT(calls == 0, "%u calls", calls);
 }
+static void uncalibrated_soc(void) /* PjPerTick == 0: zero MMIO maps, SMC PPSM drives budget */
+{
+    bootChip(0x8152u, 5000);
+    EXPECT(maps == 0 && st().Counters == 0, "mapped %u counters on uncalibrated SoC", maps);
+    mode(true); cpuLoad[0] = cpuLoad[1] = 1; run(40000);
+    EXPECT(counterReads == 0 && mean(10000) <= 5.1 && st().StepsDown > 0, "SMC fallback failed: %.2f W", mean(1000));
+}
 static void both(void)           /* PB-6 */
 {
     key("BUIC")->value = 10; key("CHIS")->value = 1; key("ACPW")->value = 20000; gpuTakes = gpuWorks = true;
@@ -308,7 +372,7 @@ int main(int argc, char **argv)
         { "quiet", quiet }, { "cpu_load", cpu_load }, { "below_5w", below_5w }, { "gpu_load", gpu_load }, { "old_gpu", old_gpu },
         { "one_reading", one_reading }, { "no_key", no_key }, { "second_key", second_key }, { "late_key", late_key },
         { "late_smc", late_smc }, { "refused", refused }, { "standby", standby }, { "race", race }, { "no_target", no_target },
-        { "device_tree", device_tree },
+        { "device_tree", device_tree }, { "uncalibrated_soc", uncalibrated_soc },
         { "charger", charger }, { "no_charger_keys", no_charger_keys }, { "both", both } };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
         if (argc < 2) puts(all[i].name);

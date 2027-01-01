@@ -102,7 +102,7 @@ typedef struct _APPLE_CPUFREQ_THERMAL_CFG {
 } APPLE_CPUFREQ_THERMAL_CFG;
 
 /* The CPUs' energy counters: two 64-bit ones at the start of each window, counting up. */
-#define APPLE_CPUFREQ_ENERGY_WINDOWS 12u
+#define APPLE_CPUFREQ_ENERGY_WINDOWS 64u
 typedef struct _APPLE_CPUFREQ_ENERGY_DESC {
     uint32_t PjPerTick;
     uint64_t Pa[APPLE_CPUFREQ_ENERGY_WINDOWS];  /* 0: no more */
@@ -128,7 +128,8 @@ typedef struct _APPLE_CPUFREQ_SOC_PROFILE {
     APPLE_CPUFREQ_DOMAIN_DESC Domains[APPLE_CPUFREQ_CORE_MAX_DOMAINS];
     APPLE_CPUFREQ_THERMAL_CFG Thermal;
     const struct _APPLE_MEMORY_FLOOR_DESC *MemoryFloor; /* AppleMemoryFloorCore.h; NULL: unknown here */
-    const APPLE_CPUFREQ_ENERGY_DESC *Energy;            /* NULL: unknown here */
+    const APPLE_CPUFREQ_ENERGY_DESC *Energy;            /* Resolved from live ADT; NULL: unknown here */
+    uint32_t EnergyPjPerTick;                           /* Calibrated pJ/tick; 0: use SMC PPSM/PHPC */
     APPLE_CPUFREQ_ANE_FLOOR AneFloor;
 } APPLE_CPUFREQ_SOC_PROFILE;
 
@@ -193,6 +194,8 @@ typedef struct _APPLE_CPUFREQ_RESOLVED_PROFILE {
     APPLE_CPUFREQ_FAST_DIE FastDie;
     APPLE_MEMORY_FLOOR_DESC MemoryFloor;
     bool MemoryFloorPresent;
+    APPLE_CPUFREQ_ENERGY_DESC Energy;
+    bool EnergyPresent;
 } APPLE_CPUFREQ_RESOLVED_PROFILE;
 
 typedef struct _APPLE_CPUFREQ_THERMAL_STATE {

@@ -7,7 +7,7 @@
 #include "AppleMemoryFloor.h"
 #include "AppleSmcClient.h"
 
-#define POWER_BUDGET_MAX_CPUS 32u
+#define POWER_BUDGET_MAX_CPUS APPLE_CPUFREQ_CORE_MAX_CPUS
 #define POWER_BUDGET_MIN_WINDOW_MS 5u   /* a shorter look at busy times says nothing */
 #define POWER_BUDGET_KEY_RETRY_MS 1000u /* the SMC did not answer: ask again */
 #define POWER_BUDGET_KEY_READABLE 0x80u
@@ -452,7 +452,7 @@ PowerBudgetStart(const APPLE_CPUFREQ_SOC_PROFILE *Profile, const uint32_t *Ceili
         gStatus.CapState[i] = Profile->Domains[i].MaxState;
         gStatus.CapMhz[i] = AppleCpuFreqStateMhz(Profile, i, Profile->Domains[i].MaxState);
     }
-    if (energy == NULL || TargetMw == 0u)
+    if (energy == NULL || energy->PjPerTick == 0u || energy->Pa[0] == 0u || TargetMw == 0u)
         return;
     /* All of them or none: a part of the CPUs would read as a low power. */
     for (i = 0u; i < APPLE_CPUFREQ_ENERGY_WINDOWS && energy->Pa[i] != 0u; i++) {
