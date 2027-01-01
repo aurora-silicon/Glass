@@ -89,13 +89,13 @@ COMMIT_FIELD_KEYS = frozenset({"glass", "aura", "mu", "mesa"})
 
 # Patterns constructed to avoid embedding literal local user/volume paths.
 POSIX_LOCAL_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])/(?:Users|Volumes|home|private/var)/[^\s\"'<>|,;)\]}]+"
+    r"(?i)(?<![A-Za-z0-9_])/(?:Users|Volumes|home|private/var)/[^\s\"'<>|,;)\]}]+"
 )
 WIN_USER_PATH_RE = re.compile(
     r"(?i)\b[A-Z]:\\(?:Users|Documents and Settings)\\[^\s\"'<>|,;)\]}]+"
 )
 UNC_PATH_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_\\])\\\\[A-Za-z0-9._-]+\\[^\s\"'<>|,;)\]}]+"
+    r"(?i)(?<![A-Za-z0-9_\\])\\\\(?!\.(?:\\))[A-Za-z0-9._-]+\\[^\s\"'<>|,;)\]}]+"
 )
 EMAIL_RE = re.compile(
     r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
@@ -107,15 +107,18 @@ MAC_CISCO_DOT_RE = re.compile(
     r"(?i)\b(?:[0-9A-F]{4}\.){2}[0-9A-F]{4}\b"
 )
 BTH_MAC_TOKEN_RE = re.compile(
-    r"(?i)(DEV_|_)([0-9A-F]{12})(?=[\\&_]|$)"
+    r"(?i)(DEV_|_|&)([0-9A-F]{12})(?=[\\&_]|$)"
+)
+LABELED_SSID_RE = re.compile(
+    r"(?i)\b(ssid)\s*([:=])\s*(?!<redacted)([^,;|\"'\r\n]+?)(?=\s+[A-Za-z0-9_]+\s*[:=]|[,;|\"'\r\n]|$)"
 )
 LABELED_SECRET_RE = re.compile(
-    r"(?i)\b(serial(?:_number)?|sn|bssid|ssid|mac|ip|ipv4|ipv6)\s*([:=])\s*([^\s,;\"'<>|]+)"
+    r"(?i)\b(serial(?:_number)?|sn|bssid|mac|ip|ipv4|ipv6)\s*([:=])\s*([^\s,;\"'<>|]+)"
 )
 HEX_BLOB_CONTIGUOUS_RE = re.compile(r"\b[0-9A-Fa-f]{32,}\b")
 HEX_BLOB_DELIMITED_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[\s:-]){15,}[0-9A-Fa-f]{2}\b")
 CLASSIC_APPLE_SERIAL_RE = re.compile(
-    r"\b(?:C02|C07|C1M|C2Q|DLX|DMP|FVF|FVG|FVH|FVW|FX[A-Z]|G0[A-Z]|G8[A-Z]|H0[A-Z]|H2[A-Z]|YM[0-9])[A-HJ-NP-Z0-9]{8,10}\b"
+    r"(?i)\b(?:C02|C07|C1M|C2Q|DLX|DMP|FVF|FVG|FVH|FVW|FX[A-Z]|G0[A-Z]|G8[A-Z]|H0[A-Z]|H2[A-Z]|YM[0-9])[A-HJ-NP-Z0-9]{8,10}\b"
 )
 RANDOMIZED_APPLE_SERIAL_RE = re.compile(
     r"\b(?=[A-Z0-9]{10}\b)(?=(?:[0-9]*[A-Z]){3})(?=(?:[A-Z]*[0-9]){2})[A-HJ-NP-Z0-9]{10}\b"
@@ -125,6 +128,9 @@ IPV4_CANDIDATE_RE = re.compile(
 )
 IPV6_CANDIDATE_RE = re.compile(
     r"(?<![0-9A-Fa-f:])([0-9A-Fa-f:]{2,39}(?:%[A-Za-z0-9._-]+)?)(?![0-9A-Fa-f:])"
+)
+VERSION_CONTEXT_RE = re.compile(
+    r"(?i)(?:\b(?:Apple[A-Za-z0-9_]*|Aurora[A-Za-z0-9_]*|AgxWddm|AicHal|Centauri[A-Za-z0-9_]*|DriverVer|version|ver|fw|firmware|build|win11|windows)\s*[=:\s]\s*(?:[0-9.]+\s*->\s*|none\s*->\s*)?|\bv)$"
 )
 
 SAFE_10CHAR_TOKENS = frozenset({
@@ -184,10 +190,12 @@ def validate_and_normalize_report(raw: Any, source_label: str) -> dict[str, Any]
             )
 
     report = copy.deepcopy(raw)
-    report.setdefault("metadata", {})
+    if report.get("metadata") is None:
+        report["metadata"] = {}
     if not isinstance(report["metadata"], dict):
         raise DoctorError(f"{source_label}: 'metadata' must be an object")
-    report["metadata"].setdefault("commits", {})
+    if report["metadata"].get("commits") is None:
+        report["metadata"]["commits"] = {}
     if not isinstance(report["metadata"]["commits"], dict):
         raise DoctorError(f"{source_label}: 'metadata.commits' must be an object")
 
@@ -205,8 +213,19 @@ def validate_and_normalize_report(raw: Any, source_label: str) -> dict[str, Any]
         raise DoctorError(f"{source_label}.memory.total_visible_mib must be numeric")
 
     stab = report["subsystems"]["stability_power"]
-    for k in ("critical_bugcheck_count", "whea_count", "display_tdr_count"):
-        v = stab.get(k, 0)
+    if stab.get("sleep_states") is None:
+        stab["sleep_states"] = {}
+    for k in (
+        "critical_bugcheck_count",
+        "event_id_41_count",
+        "event_id_1001_count",
+        "event_id_6008_count",
+        "whea_count",
+        "display_tdr_count",
+    ):
+        v = stab.get(k)
+        if v is None:
+            continue
         if not _is_int(v) or v < 0:
             raise DoctorError(f"{source_label}.subsystems.stability_power.{k} must be a non-negative integer")
 
@@ -234,11 +253,20 @@ def _redact_ipv6_match(match: re.Match[str], findings: list[tuple[str, str]], pa
     return "<redacted-ip>"
 
 
-def _redact_ipv4_match(match: re.Match[str], findings: list[tuple[str, str]], path: str) -> str:
+def _is_version_context(text: str, start_idx: int, token: str) -> bool:
+    if token.startswith(("192.168.", "169.254.")):
+        return False
+    prefix = text[max(0, start_idx - 48) : start_idx]
+    return bool(VERSION_CONTEXT_RE.search(prefix))
+
+
+def _redact_ipv4_match(text: str, match: re.Match[str], findings: list[tuple[str, str]], path: str) -> str:
     token = match.group(1)
     try:
         ipaddress.IPv4Address(token)
     except ValueError:
+        return token
+    if _is_version_context(text, match.start(1), token):
         return token
     findings.append((path, "ipv4"))
     return "<redacted-ip>"
@@ -249,31 +277,42 @@ def _redact_instance_id_segments(text: str, findings: list[tuple[str, str]], pat
     if len(parts) < 3:
         return text
     bus = parts[0].upper()
-    if bus in ("USB", "USBSTOR", "HID", "BTH", "BTHENUM", "STORAGE", "SCSI", "DISPLAY", "WPD"):
+    if bus in (
+        "USB",
+        "USBSTOR",
+        "HID",
+        "BTH",
+        "BTHENUM",
+        "BTHLE",
+        "BTHLEDEVICE",
+        "STORAGE",
+        "SCSI",
+        "DISPLAY",
+        "WPD",
+    ):
         tail = parts[2]
         if tail and not tail.startswith("<redacted"):
-            if not re.fullmatch(r"[0-9A-Fa-f]+&[0-9A-Fa-f]+(?:&[0-9A-Fa-f]+)*", tail) and len(tail) > 4:
-                # Scrub trailing MAC or serial components inside segment 2 while preserving prefix topology if present
-                if "&" in tail:
-                    subparts = tail.split("&")
-                    changed = False
-                    for idx in range(len(subparts)):
-                        sp = subparts[idx]
-                        if re.fullmatch(r"[0-9A-Fa-f]{12}", sp):
-                            subparts[idx] = "<redacted-mac>"
-                            findings.append((path, "instance_id_mac"))
-                            changed = True
-                        elif RANDOMIZED_APPLE_SERIAL_RE.fullmatch(sp) or CLASSIC_APPLE_SERIAL_RE.fullmatch(sp):
-                            subparts[idx] = "<redacted-serial>"
-                            findings.append((path, "instance_id_serial"))
-                            changed = True
-                    if changed:
-                        parts[2] = "&".join(subparts)
-                        return "\\".join(parts)
-                else:
-                    parts[2] = "<redacted-serial>"
-                    findings.append((path, "instance_id_serial"))
+            if "&" in tail:
+                subparts = tail.split("&")
+                changed = False
+                for idx, sp in enumerate(subparts):
+                    if sp.startswith("<redacted"):
+                        continue
+                    if re.fullmatch(r"[0-9A-Fa-f]{12}", sp):
+                        subparts[idx] = "<redacted-mac>"
+                        findings.append((path, "instance_id_mac"))
+                        changed = True
+                    elif RANDOMIZED_APPLE_SERIAL_RE.fullmatch(sp) or CLASSIC_APPLE_SERIAL_RE.fullmatch(sp):
+                        subparts[idx] = "<redacted-serial>"
+                        findings.append((path, "instance_id_serial"))
+                        changed = True
+                if changed:
+                    parts[2] = "&".join(subparts)
                     return "\\".join(parts)
+            elif len(tail) > 4:
+                parts[2] = "<redacted-serial>"
+                findings.append((path, "instance_id_serial"))
+                return "\\".join(parts)
     return text
 
 
@@ -325,7 +364,14 @@ def redact_string(
     _sub(MAC_CISCO_DOT_RE, "<redacted-mac>", "mac_address")
     _sub(BTH_MAC_TOKEN_RE, r"\1<redacted-mac>", "bth_mac")
 
-    # Scrub labeled secrets (serial=..., bssid=..., ssid=..., mac=..., ip=...)
+    # Scrub multi-word labeled SSID values and single-token labeled secrets
+    def _ssid_repl(m: re.Match[str]) -> str:
+        lbl, sep = m.group(1), m.group(2)
+        findings.append((path, "labeled:ssid"))
+        return f"{lbl}{sep}<redacted>"
+
+    out = LABELED_SSID_RE.sub(_ssid_repl, out)
+
     def _labeled_repl(m: re.Match[str]) -> str:
         lbl, sep, raw_val = m.group(1), m.group(2), m.group(3)
         if raw_val.startswith("<redacted"):
@@ -337,7 +383,8 @@ def redact_string(
 
     if not is_version:
         out = IPV6_CANDIDATE_RE.sub(lambda m: _redact_ipv6_match(m, findings, path), out)
-        out = IPV4_CANDIDATE_RE.sub(lambda m: _redact_ipv4_match(m, findings, path), out)
+        src_for_v4 = out
+        out = IPV4_CANDIDATE_RE.sub(lambda m: _redact_ipv4_match(src_for_v4, m, findings, path), src_for_v4)
 
     if not is_commit:
         _sub(HEX_BLOB_CONTIGUOUS_RE, "<redacted-hex>", "hex_blob")
@@ -365,6 +412,7 @@ def redact_tree(
     path: str = "$",
     findings: list[tuple[str, str]],
     in_commits: bool = False,
+    force_redact: bool = False,
 ) -> Any:
     """Recursively sanitize every dict, list, and string in a report."""
     if isinstance(obj, dict):
@@ -373,7 +421,8 @@ def redact_tree(
         for k, v in obj.items():
             child_path = f"{path}.{k}"
             k_lower = str(k).lower()
-            if k_lower in SENSITIVE_EXACT_KEYS and not isinstance(v, (dict, list)):
+            child_force = force_redact or (k_lower in SENSITIVE_EXACT_KEYS)
+            if child_force and not isinstance(v, (dict, list)):
                 if v is None or (isinstance(v, str) and (not v or v.startswith("<redacted"))):
                     result[k] = "<redacted>" if isinstance(v, str) and v else v
                 else:
@@ -386,6 +435,7 @@ def redact_tree(
                     path=child_path,
                     findings=findings,
                     in_commits=child_in_commits,
+                    force_redact=child_force,
                 )
         return result
     if isinstance(obj, list):
@@ -396,9 +446,15 @@ def redact_tree(
                 path=f"{path}[{idx}]",
                 findings=findings,
                 in_commits=in_commits,
+                force_redact=force_redact,
             )
             for idx, item in enumerate(obj)
         ]
+    if force_redact:
+        if obj is None or (isinstance(obj, str) and (not obj or obj.startswith("<redacted"))):
+            return "<redacted>" if isinstance(obj, str) and obj else obj
+        findings.append((path, f"sensitive_key:{key.lower()}"))
+        return "<redacted>"
     if isinstance(obj, str):
         return redact_string(
             obj,
@@ -414,7 +470,7 @@ def verify_rendered_clean(
     rendered_text: str,
     *,
     allow_commit_40hex: bool = False,
-    allow_version_quads: bool = False,
+    is_version_field: bool = False,
 ) -> None:
     """Fail-closed post-render check verifying zero sensitive patterns survived."""
     checks: list[tuple[str, re.Pattern[str]]] = [
@@ -425,8 +481,10 @@ def verify_rendered_clean(
         ("mac_address", MAC_COLON_DASH_RE),
         ("mac_address_dot", MAC_CISCO_DOT_RE),
         ("bth_mac", BTH_MAC_TOKEN_RE),
-        ("apple_serial_12", CLASSIC_APPLE_SERIAL_RE),
     ]
+    if not is_version_field:
+        checks.append(("apple_serial_12", CLASSIC_APPLE_SERIAL_RE))
+
     for rule_name, pattern in checks:
         if pattern.search(rendered_text):
             raise DoctorError(
@@ -438,17 +496,20 @@ def verify_rendered_clean(
             "fail-closed redaction check rejected output: matched rule 'hex_blob'"
         )
 
-    for m in RANDOMIZED_APPLE_SERIAL_RE.finditer(rendered_text):
-        if m.group(0) not in SAFE_10CHAR_TOKENS:
-            raise DoctorError(
-                "fail-closed redaction check rejected output: matched rule 'apple_serial_10'"
-            )
+    if not is_version_field:
+        for m in RANDOMIZED_APPLE_SERIAL_RE.finditer(rendered_text):
+            if m.group(0) not in SAFE_10CHAR_TOKENS:
+                raise DoctorError(
+                    "fail-closed redaction check rejected output: matched rule 'apple_serial_10'"
+                )
 
-    if not allow_version_quads:
         for m in IPV4_CANDIDATE_RE.finditer(rendered_text):
+            tok = m.group(1)
             try:
-                ipaddress.IPv4Address(m.group(1))
+                ipaddress.IPv4Address(tok)
             except ValueError:
+                continue
+            if _is_version_context(rendered_text, m.start(1), tok):
                 continue
             raise DoctorError(
                 "fail-closed redaction check rejected output: matched rule 'ipv4'"
@@ -485,11 +546,11 @@ def verify_json_payload_clean(obj: Any, *, key: str = "", in_commits: bool = Fal
     elif isinstance(obj, str):
         k_lower = key.lower()
         is_commit = in_commits and k_lower in COMMIT_FIELD_KEYS
-        is_version = k_lower in VERSION_FIELD_KEYS or k_lower in ("candidate_row", "before", "after")
+        is_version = k_lower in VERSION_FIELD_KEYS or k_lower in ("before", "after")
         verify_rendered_clean(
             obj,
             allow_commit_40hex=is_commit,
-            allow_version_quads=is_version,
+            is_version_field=is_version,
         )
 
 
@@ -554,11 +615,11 @@ def recompute_verdict(report: dict[str, Any]) -> dict[str, Any]:
     elif net_status == "WARN":
         warnings.append(f"Networking: {net.get('summary') or 'warning'}")
 
-    audio_status = str(audio.get("status", "N/A")).upper()
+    audio_status = str(audio.get("status") or "N/A").upper()
     speaker_hw = bool(audio.get("speaker_hardware_present", False))
-    sg_running = bool(audio.get("speaker_guard_running", False))
-    sg_status = str(audio.get("speaker_guard_status", "Missing"))
-    if speaker_hw and not sg_running:
+    sg_status = str(audio.get("speaker_guard_status") or "Missing")
+    sg_ok = bool(audio.get("speaker_guard_running", False)) and sg_status.lower() == "running"
+    if speaker_hw and not sg_ok:
         failures.append(
             f"Audio/SpeakerGuard: SAFETY WARNING speaker hardware present with AuroraSpeakerGuard={sg_status}"
         )
@@ -568,18 +629,24 @@ def recompute_verdict(report: dict[str, Any]) -> dict[str, Any]:
         warnings.append(f"Audio/SpeakerGuard: {audio.get('summary') or 'warning'}")
 
     if isinstance(plat, dict):
-        plat_failed = str(plat.get("status", "N/A")).upper() == "FAIL"
+        plat_failed = str(plat.get("status") or "N/A").upper() == "FAIL"
         for grp_name in ("input", "usb_typec", "smc_power", "media_codecs"):
             grp = plat.get(grp_name)
-            if isinstance(grp, dict) and str(grp.get("status", "N/A")).upper() == "FAIL":
+            if isinstance(grp, dict) and str(grp.get("status") or "N/A").upper() == "FAIL":
                 plat_failed = True
         if plat_failed:
             failures.append("Platform subsystems: driver failure detected")
 
-    crit = int(stab.get("critical_bugcheck_count", 0))
-    whea = int(stab.get("whea_count", 0))
-    tdr = int(stab.get("display_tdr_count", 0))
-    stab_status = str(stab.get("status", "PASS")).upper()
+    id41 = int(stab.get("event_id_41_count") or 0)
+    id1001 = int(stab.get("event_id_1001_count") or 0)
+    id6008 = int(stab.get("event_id_6008_count") or 0)
+    crit = max(int(stab.get("critical_bugcheck_count") or 0), id41 + id1001 + id6008)
+    whea = int(stab.get("whea_count") or 0)
+    tdr = int(stab.get("display_tdr_count") or 0)
+    stab["critical_bugcheck_count"] = crit
+    stab["whea_count"] = whea
+    stab["display_tdr_count"] = tdr
+    stab_status = str(stab.get("status") or "PASS").upper()
     if crit > 0 or whea > 0 or tdr > 0 or stab_status == "FAIL":
         failures.append(f"Stability: {crit} crit, {whea} WHEA, {tdr} TDR")
     elif stab_status == "WARN":
@@ -614,7 +681,7 @@ def apply_commit_overrides(report: dict[str, Any], args: argparse.Namespace) -> 
 
 
 def _format_repos(report: dict[str, Any]) -> str:
-    commits = report.get("metadata", {}).get("commits", {})
+    commits = (report.get("metadata") or {}).get("commits") or {}
     pairs = []
     for label, key in (("Glass", "glass"), ("aura", "aura"), ("mu", "mu"), ("mesa", "mesa")):
         sha = _short_sha(commits.get(key))
@@ -638,7 +705,7 @@ def _format_drivers(report: dict[str, Any]) -> str:
         svc = net.get("wifi_driver") or "Wifi"
         parts.append(f"{svc}={net['wifi_version']}")
     audio = subs["audio_speaker_guard"]
-    for adev in audio.get("audio_devices", []):
+    for adev in (audio.get("audio_devices") or []):
         if isinstance(adev, dict) and adev.get("service") and adev.get("driver_version"):
             parts.append(f"{adev['service']}={adev['driver_version']}")
             break
@@ -697,9 +764,12 @@ def _format_disk(report: dict[str, Any]) -> str:
 def _format_events(report: dict[str, Any]) -> str:
     stab = report["subsystems"]["stability_power"]
     win = "boot" if stab.get("window_mode") == "since_boot" else f"{stab.get('window_hours') or 24}h"
-    crit = int(stab.get("critical_bugcheck_count", 0))
-    whea = int(stab.get("whea_count", 0))
-    tdr = int(stab.get("display_tdr_count", 0))
+    id41 = int(stab.get("event_id_41_count") or 0)
+    id1001 = int(stab.get("event_id_1001_count") or 0)
+    id6008 = int(stab.get("event_id_6008_count") or 0)
+    crit = max(int(stab.get("critical_bugcheck_count") or 0), id41 + id1001 + id6008)
+    whea = int(stab.get("whea_count") or 0)
+    tdr = int(stab.get("display_tdr_count") or 0)
     return f"Events({win}): {crit} crit, {whea} WHEA, {tdr} TDR"
 
 
@@ -716,9 +786,9 @@ def render_tested_row(report: dict[str, Any]) -> str:
     """Render a single standardized Aurora Markdown '**Tested:**' row."""
     verdict = report["verdict"]["status"]
     pnp = report["pnp"]
-    ok_cnt = int(pnp.get("aurora_apple_ok_count", 0))
-    err_cnt = int(pnp.get("unwaived_problem_count", 0))
-    waived_cnt = int(pnp.get("waived_problem_count", 0))
+    ok_cnt = int(pnp.get("aurora_apple_ok_count") or 0)
+    err_cnt = int(pnp.get("unwaived_problem_count") or 0)
+    waived_cnt = int(pnp.get("waived_problem_count") or 0)
     pnp_str = f"{ok_cnt} ok, {err_cnt} err" + (f" ({waived_cnt} waived)" if waived_cnt else "")
 
     fields = [
@@ -750,7 +820,7 @@ def render_table(reports: list[dict[str, Any]]) -> str:
     ]
     for r in reports:
         pnp = r["pnp"]
-        pnp_str = f"{int(pnp.get('aurora_apple_ok_count', 0))} ok, {int(pnp.get('unwaived_problem_count', 0))} err"
+        pnp_str = f"{int(pnp.get('aurora_apple_ok_count') or 0)} ok, {int(pnp.get('unwaived_problem_count') or 0)} err"
         cols = [
             r["verdict"]["status"],
             _format_system_label(r),
@@ -921,16 +991,18 @@ def compute_diff(
     c_audio = candidate["subsystems"]["audio_speaker_guard"]
     b_sg = _format_speaker_guard(baseline)
     c_sg = _format_speaker_guard(candidate)
-    if c_audio.get("speaker_hardware_present") and not c_audio.get("speaker_guard_running"):
+    b_sg_ok = bool(b_audio.get("speaker_guard_running", False)) and str(b_audio.get("speaker_guard_status") or "").lower() == "running"
+    c_sg_ok = bool(c_audio.get("speaker_guard_running", False)) and str(c_audio.get("speaker_guard_status") or "").lower() == "running"
+    if c_audio.get("speaker_hardware_present") and not c_sg_ok:
         regressions.append(f"SpeakerGuard safety failure: {b_sg} -> {c_sg}")
-    elif b_audio.get("speaker_hardware_present") and not b_audio.get("speaker_guard_running") and c_audio.get("speaker_guard_running"):
+    elif b_audio.get("speaker_hardware_present") and not b_sg_ok and c_sg_ok:
         improvements.append(f"SpeakerGuard restored: {b_sg} -> {c_sg}")
 
     # 5. Storage dirty bit delta
     b_nvme = baseline["subsystems"]["storage_nvme"]
     c_nvme = candidate["subsystems"]["storage_nvme"]
-    b_dirty = b_nvme.get("dirty") is True or str(b_nvme.get("dirty_state", "")).lower() == "dirty"
-    c_dirty = c_nvme.get("dirty") is True or str(c_nvme.get("dirty_state", "")).lower() == "dirty"
+    b_dirty = b_nvme.get("dirty") is True or str(b_nvme.get("dirty_state") or "").lower() == "dirty"
+    c_dirty = c_nvme.get("dirty") is True or str(c_nvme.get("dirty_state") or "").lower() == "dirty"
     if c_dirty:
         regressions.append(f"System volume dirty: {_format_disk(baseline)} -> {_format_disk(candidate)}")
     elif b_dirty and not c_dirty:
@@ -939,9 +1011,21 @@ def compute_diff(
     # 6. Stability event deltas
     b_stab = baseline["subsystems"]["stability_power"]
     c_stab = candidate["subsystems"]["stability_power"]
-    crit_delta = int(c_stab.get("critical_bugcheck_count", 0)) - int(b_stab.get("critical_bugcheck_count", 0))
-    whea_delta = int(c_stab.get("whea_count", 0)) - int(b_stab.get("whea_count", 0))
-    tdr_delta = int(c_stab.get("display_tdr_count", 0)) - int(b_stab.get("display_tdr_count", 0))
+    b_crit = max(
+        int(b_stab.get("critical_bugcheck_count") or 0),
+        int(b_stab.get("event_id_41_count") or 0)
+        + int(b_stab.get("event_id_1001_count") or 0)
+        + int(b_stab.get("event_id_6008_count") or 0),
+    )
+    c_crit = max(
+        int(c_stab.get("critical_bugcheck_count") or 0),
+        int(c_stab.get("event_id_41_count") or 0)
+        + int(c_stab.get("event_id_1001_count") or 0)
+        + int(c_stab.get("event_id_6008_count") or 0),
+    )
+    crit_delta = c_crit - b_crit
+    whea_delta = int(c_stab.get("whea_count") or 0) - int(b_stab.get("whea_count") or 0)
+    tdr_delta = int(c_stab.get("display_tdr_count") or 0) - int(b_stab.get("display_tdr_count") or 0)
     if crit_delta > 0:
         regressions.append(f"Critical/BugCheck events increased by +{crit_delta}")
     if whea_delta > 0:
@@ -957,12 +1041,12 @@ def compute_diff(
 
     b_gpu = baseline["subsystems"]["display_gpu"]
     c_gpu = candidate["subsystems"]["display_gpu"]
-    if str(c_gpu.get("status", "")).upper() == "FAIL":
+    if str(c_gpu.get("status") or "").upper() == "FAIL":
         regressions.append(f"Display/GPU failed: {c_gpu.get('summary')}")
 
     # 8. Sleep states delta
-    b_sleep = set(b_stab.get("sleep_states", {}).get("available", []) or [])
-    c_sleep = set(c_stab.get("sleep_states", {}).get("available", []) or [])
+    b_sleep = set((b_stab.get("sleep_states") or {}).get("available") or [])
+    c_sleep = set((c_stab.get("sleep_states") or {}).get("available") or [])
     sleep_added = sorted(c_sleep - b_sleep)
     sleep_removed = sorted(b_sleep - c_sleep)
     if sleep_added:
@@ -1189,7 +1273,7 @@ def main(argv: list[str] | None = None) -> int:
                 output = json.dumps(diff_obj, indent=2) + "\n"
             else:
                 output = render_diff_markdown(diff_obj)
-                verify_rendered_clean(output, allow_commit_40hex=False, allow_version_quads=True)
+                verify_rendered_clean(output, allow_commit_40hex=False, is_version_field=False)
             if args.strict and diff_obj["verdict"] != "PASS":
                 exit_code = 1
         else:
@@ -1216,10 +1300,10 @@ def main(argv: list[str] | None = None) -> int:
                 output = json.dumps(payload, indent=2) + "\n"
             elif args.format == "table":
                 output = render_table(sanitized_reports)
-                verify_rendered_clean(output, allow_commit_40hex=False, allow_version_quads=True)
+                verify_rendered_clean(output, allow_commit_40hex=False, is_version_field=False)
             else:
                 output = "\n".join(render_tested_row(r) for r in sanitized_reports) + "\n"
-                verify_rendered_clean(output, allow_commit_40hex=False, allow_version_quads=True)
+                verify_rendered_clean(output, allow_commit_40hex=False, is_version_field=False)
 
             if args.strict and failed > 0:
                 exit_code = 1

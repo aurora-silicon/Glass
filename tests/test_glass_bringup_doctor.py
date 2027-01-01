@@ -626,6 +626,12 @@ class TestPowerShellDoctorStaticSafety(unittest.TestCase):
                 re.IGNORECASE,
             ),
             "C-style ternary ? ... :": re.compile(r"\)\s*\?\s*[^:\n]+\s*:\s*"),
+            "double-wrapped @(Get-CimSafe": re.compile(r"@\(\s*Get-CimSafe\b", re.IGNORECASE),
+            "double-wrapped @(Invoke-WinEventSafe": re.compile(r"@\(\s*Invoke-WinEventSafe\b", re.IGNORECASE),
+            "non-PS-PWD [System.IO.Path]::GetFullPath($OutJson)": re.compile(
+                r"\[System\.IO\.Path\]::GetFullPath\s*\(\s*\$OutJson\s*\)",
+                re.IGNORECASE,
+            ),
         }
         for label, pat in forbidden_patterns.items():
             m = pat.search(code)
@@ -686,8 +692,28 @@ class TestPowerShellDoctorStaticSafety(unittest.TestCase):
             "AppleProRes",
             "AppleScaler",
             "AppleAne",
+            "GetUnresolvedProviderPathFromPSPath",
+            "Microsoft-Windows-Kernel-Power",
+            "Microsoft-Windows-WER-SystemErrorReporting",
+            "BTHLE",
+            "BTHLEDEVICE",
+            "TrimEnd('\\')",
+            "1e15",
+            "\\(?!\\.(?:\\\\))",
+            "IPAddress",
         ):
             self.assertIn(required, text, f"missing required feature '{required}' in {PS1_PATH}")
+
+        # Verify virtual/Bluetooth NIC filter appears before Native802_11 wireless match
+        virt_pos = text.find("Bluetooth|Loopback|Virtual|WAN Miniport")
+        wifi_pos = text.find("Native802_11|Wireless")
+        self.assertGreater(virt_pos, 0, "missing virtual/Bluetooth NIC exclusion filter")
+        self.assertGreater(wifi_pos, 0, "missing Native802_11 wireless classifier")
+        self.assertLess(
+            virt_pos,
+            wifi_pos,
+            "virtual/Bluetooth NIC exclusion must run before Native802_11/Wireless classification",
+        )
 
 
 class TestHwRowE2E(unittest.TestCase):
@@ -863,6 +889,7 @@ class TestHwRowE2E(unittest.TestCase):
         # Dynamically construct sensitive test strings so this test file itself
         # never triggers repository personal-path grep gates.
         fake_serial_12 = "C02" + "ZR9X4MD6T"
+        fake_serial_12_lower = fake_serial_12.lower()
         fake_serial_10 = "K7M4Q9W2X8"
         fake_mac_colon = "aa:bb:cc:dd:ee:ff"
         fake_mac_dash = "12-34-56-78-9A-BC"
@@ -870,54 +897,71 @@ class TestHwRowE2E(unittest.TestCase):
         fake_ipv4 = "192.168.42.77"
         fake_ipv6 = "fe80::1a2b:3c4d:5e6f:7890"
         fake_posix_user_path = "/".join(["", "Users", "alice", "aurora-silicon", "report.json"])
+        fake_posix_user_lower = "/".join(["", "users", "bob", "logs", "trace.txt"])
         fake_posix_vol_path = "/".join(["", "Volumes", "Untitled", "aurora-silicon", "j813", "log.txt"])
         fake_win_user_path = "\\".join(["C:", "Users", "alice", "Desktop", "doctor.json"])
         fake_unc_path = "\\\\" + "\\".join(["fileserver01", "private_share", "dumps", "crash.dmp"])
         fake_email = "alice.engineer@example.invalid"
         fake_cal_blob = "deadbeef" * 8  # 64 hex chars (32-byte calibration blob)
         fake_ssid = "CorpSecretWiFi5G"
+        fake_multiword_ssid = "My Secret Office WiFi 6E"
+        fake_nested_ssid = "NestedProfileWifi99"
         fake_hostname = "ALICE-MACBOOK-PRO"
+        win32_device_path = "\\\\.\\AppleJpeg"
 
         report = make_report(
+            agx_version="1.0.0.1",
+            nvme_version="1.2.3.4",
             notes=(
-                f"serial={fake_serial_12} alt={fake_serial_10} mac={fake_mac_colon} "
-                f"bssid={fake_bssid} ip={fake_ipv4} v6={fake_ipv6} "
-                f"path1={fake_posix_user_path} path2={fake_posix_vol_path} "
+                f"serial={fake_serial_12} lower={fake_serial_12_lower} alt={fake_serial_10} "
+                f"mac={fake_mac_colon} ssid={fake_multiword_ssid}, bssid={fake_bssid} "
+                f"ip={fake_ipv4} v6={fake_ipv6} "
+                f"path1={fake_posix_user_path} path1b={fake_posix_user_lower} path2={fake_posix_vol_path} "
                 f"win={fake_win_user_path} unc={fake_unc_path} "
-                f"contact={fake_email} cal={fake_cal_blob}"
-            )
+                f"contact={fake_email} cal={fake_cal_blob} dev={win32_device_path}"
+            ),
         )
         report["redacted"] = False
+        report["system"]["firmware_version"] = "M4FW261226"
         report["system"]["serial_number"] = fake_serial_12
         report["system"]["hostname"] = fake_hostname
         report["system"]["username"] = "alice"
-        report["subsystems"]["networking"]["ssid"] = fake_ssid
+        report["subsystems"]["networking"]["ssid"] = {"profile": fake_nested_ssid, "name": fake_ssid}
         report["subsystems"]["networking"]["bssid"] = fake_bssid
         report["subsystems"]["networking"]["mac_address"] = fake_mac_dash
         report["subsystems"]["networking"]["adapters"][0]["mac_address"] = fake_mac_colon
         report["subsystems"]["networking"]["adapters"][0]["ipv4_address"] = fake_ipv4
         report["subsystems"]["networking"]["adapters"][0]["ipv6_address"] = fake_ipv6
-        report["pnp"]["devices"].append(
-            {
-                "instance_id": f"BTHENUM\\DEV_AABBCCDDEEFF\\8&1234567&0&{fake_serial_10}",
-                "friendly_name": f"Device ({fake_mac_dash}) at {fake_win_user_path}",
-                "class": "Bluetooth",
-                "status": "OK",
-                "problem_code": 0,
-                "problem_name": "OK",
-                "service": "AppleCentauriBluetooth",
-                "provider": "Aurora Silicon",
-                "driver_version": "0.2.7.0",
-                "driver_date": "2026-12-26",
-                "inf_name": "oem19.inf",
-                "is_aurora_apple": True,
-                "allowed_problem": False,
-                "calibration_hex": fake_cal_blob,
-            }
-        )
+        bt_instance_ids = [
+            f"BTHENUM\\DEV_AABBCCDDEEFF\\8&1234567&0&{fake_serial_10}",
+            "BTHENUM\\DEV_AABBCCDDEEFF\\8&1234567&0&AABBCCDDEEFF",
+            "BTHENUM\\{0000110b-0000-1000-8000-00805f9b34fb}_VID&0001004C_PID&2014\\8&1A2B3C4D&0&AABBCCDDEEFF",
+            "BTHLE\\DEV_AABBCCDDEEFF\\8&1A2B3C4D&0&AABBCCDDEEFF",
+            "BTHLEDEVICE\\{00001800-0000-1000-8000-00805f9b34fb}_DEV_VID&02004C_PID&0269_REV&0100_AABBCCDDEEFF\\9&1234ABCD&0&AABBCCDDEEFF",
+        ]
+        for idx, bt_iid in enumerate(bt_instance_ids):
+            report["pnp"]["devices"].append(
+                {
+                    "instance_id": bt_iid,
+                    "friendly_name": f"Device {idx} ({fake_mac_dash}) at {fake_win_user_path}",
+                    "class": "Bluetooth",
+                    "status": "OK",
+                    "problem_code": 0,
+                    "problem_name": "OK",
+                    "service": "AppleCentauriBluetooth",
+                    "provider": "Aurora Silicon",
+                    "driver_version": "0.2.7.0",
+                    "driver_date": "2026-12-26",
+                    "inf_name": "oem19.inf",
+                    "is_aurora_apple": True,
+                    "allowed_problem": False,
+                    "calibration_hex": fake_cal_blob,
+                }
+            )
 
         secrets = [
             fake_serial_12,
+            fake_serial_12_lower,
             fake_serial_10,
             fake_mac_colon,
             fake_mac_dash,
@@ -926,12 +970,15 @@ class TestHwRowE2E(unittest.TestCase):
             fake_ipv4,
             fake_ipv6,
             fake_posix_user_path,
+            fake_posix_user_lower,
             fake_posix_vol_path,
             fake_win_user_path,
             fake_unc_path,
             fake_email,
             fake_cal_blob,
             fake_ssid,
+            fake_multiword_ssid,
+            fake_nested_ssid,
             fake_hostname,
         ]
 
@@ -950,15 +997,20 @@ class TestHwRowE2E(unittest.TestCase):
                         f"LEAKED secret '{secret}' in --format {fmt} output:\n{res.stdout}",
                     )
 
-            # Verify legitimate driver versions, ACPI IDs, and commit SHAs survived!
+            # Verify legitimate driver versions (including 1.x.y.z in summaries),
+            # 10-char firmware_version, Win32 device paths, ACPI IDs, and SHAs survived!
             res_json = run_hw_row(str(p), "--format", "json")
             sanitized = json.loads(res_json.stdout)["reports"][0]
             self.assertTrue(sanitized["redacted"])
-            self.assertEqual(sanitized["subsystems"]["display_gpu"]["agx_version"], "0.1.992.0")
-            self.assertEqual(sanitized["subsystems"]["storage_nvme"]["nvme_version"], "0.27.13.1")
+            self.assertEqual(sanitized["system"]["firmware_version"], "M4FW261226")
+            self.assertEqual(sanitized["subsystems"]["display_gpu"]["agx_version"], "1.0.0.1")
+            self.assertIn("AppleAgxWddm 1.0.0.1", sanitized["subsystems"]["display_gpu"]["summary"])
+            self.assertEqual(sanitized["subsystems"]["storage_nvme"]["nvme_version"], "1.2.3.4")
+            self.assertIn("AppleNvmeSart3 1.2.3.4", sanitized["subsystems"]["storage_nvme"]["summary"])
             self.assertEqual(sanitized["subsystems"]["networking"]["wifi_version"], "0.2.7.0")
             self.assertEqual(sanitized["subsystems"]["audio_speaker_guard"]["audio_devices"][0]["driver_version"], "0.4.9.9")
             self.assertEqual(sanitized["metadata"]["commits"]["glass"], "4cef8cad")
+            self.assertIn(win32_device_path, sanitized["metadata"]["notes"])
             self.assertEqual(sanitized["pnp"]["devices"][0]["instance_id"], "ACPI\\AURA8171\\0")
 
             # Also test --reject-leaks fails non-zero when input claimed redacted=True but contained secrets
@@ -1005,7 +1057,16 @@ class TestHwRowE2E(unittest.TestCase):
                 speaker_guard_status="Missing",
                 speaker_guard_running=False,
             ),
+            "speaker_guard_status_stopped_despite_running_true": make_report(
+                speaker_hardware_present=True,
+                speaker_guard_status="Stopped",
+                speaker_guard_running=True,
+            ),
         }
+        # Forged critical_bugcheck_count=0 while individual event_id_1001_count=1
+        inconsistent_events = make_report(crit_events=0)
+        inconsistent_events["subsystems"]["stability_power"]["event_id_1001_count"] = 1
+        cases["inconsistent_event_id_1001"] = inconsistent_events
 
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
@@ -1047,6 +1108,25 @@ class TestHwRowE2E(unittest.TestCase):
             res_waived = run_hw_row(str(p_waived), "--strict")
             self.assertEqual(res_waived.returncode, 0, f"stderr={res_waived.stderr}")
             self.assertIn("**Tested:** PASS |", res_waived.stdout)
+
+            # Explicit JSON null optional fields must not crash row/table/diff rendering
+            nullable = make_report()
+            nullable["metadata"]["commits"] = None
+            nullable["pnp"]["aurora_apple_ok_count"] = None
+            nullable["pnp"]["unwaived_problem_count"] = None
+            nullable["pnp"]["waived_problem_count"] = None
+            nullable["subsystems"]["stability_power"]["critical_bugcheck_count"] = None
+            nullable["subsystems"]["stability_power"]["whea_count"] = None
+            nullable["subsystems"]["stability_power"]["display_tdr_count"] = None
+            nullable["subsystems"]["stability_power"]["sleep_states"] = None
+            p_null = tdir / "nullable.json"
+            p_null.write_text(json.dumps(nullable), encoding="utf-8")
+            res_null = run_hw_row(str(p_null), "--strict")
+            self.assertEqual(res_null.returncode, 0, f"stderr={res_null.stderr}")
+            self.assertIn("**Tested:** PASS |", res_null.stdout)
+            res_null_diff = run_hw_row("--baseline", str(p_null), "--candidate", str(p_null), "--strict")
+            self.assertEqual(res_null_diff.returncode, 0, f"stderr={res_null_diff.stderr}")
+            self.assertIn("**Tested (Diff):** PASS |", res_null_diff.stdout)
 
     def test_baseline_vs_candidate_diff_improvement_and_regressions(self) -> None:
         """E2E: Diff accurately reports RAM recovery / Problem=28 fixes and flags regressions as FAIL."""

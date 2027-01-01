@@ -214,19 +214,58 @@ function Protect-TextValue {
     $clean = [regex]::Replace($clean, '(?i)\b([0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b', '<redacted-mac>')
     $clean = [regex]::Replace($clean, '(?i)\b([0-9a-f]{4}\.){2}[0-9a-f]{4}\b', '<redacted-mac>')
 
-    # Scrub local user / volume / Windows user / UNC paths
-    $clean = [regex]::Replace($clean, '(?i)\b[a-z]:\\users\\[^\s"''<>|,;]+', '<redacted-path>')
-    $clean = [regex]::Replace($clean, '(?i)(?<![A-Za-z0-9_\\])\\\\[a-z0-9._-]+\\[^\s"''<>|,;]+', '<redacted-path>')
-    $clean = [regex]::Replace($clean, '(?<![A-Za-z0-9_])/(?:Users|Volumes|home)/[^\s"''<>|,;]+', '<redacted-path>')
+    # Scrub local user / volume / Windows user / UNC paths (preserving Win32 \\.\ device paths)
+    $clean = [regex]::Replace($clean, '(?i)\b[a-z]:\\(?:users|documents and settings)\\[^\s"''<>|,;)\]}]+', '<redacted-path>')
+    $clean = [regex]::Replace($clean, '(?i)(?<![A-Za-z0-9_\\])\\\\(?!\.(?:\\))[a-z0-9._-]+\\[^\s"''<>|,;)\]}]+', '<redacted-path>')
+    $clean = [regex]::Replace($clean, '(?i)(?<![A-Za-z0-9_])/(?:Users|Volumes|home|private/var)/[^\s"''<>|,;)\]}]+', '<redacted-path>')
 
     # Scrub email addresses
     $clean = [regex]::Replace($clean, '(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b', '<redacted-email>')
 
-    # Scrub labeled secrets (serial=..., bssid=..., ssid=..., mac=..., ip=...)
-    $clean = [regex]::Replace($clean, '(?i)\b(serial(?:_number)?|sn|bssid|ssid|mac|ip|ipv4|ipv6)\s*([:=])\s*[^\s,;''"<>|]+', '$1$2<redacted>')
+    # Scrub multi-word labeled SSID values and single-token labeled secrets
+    $clean = [regex]::Replace($clean, '(?i)\b(ssid)\s*([:=])\s*(?!<redacted)([^,;|"''\r\n]+?)(?=\s+[A-Za-z0-9_]+\s*[:=]|[,;|"''\r\n]|$)', '$1$2<redacted>')
+    $clean = [regex]::Replace($clean, '(?i)\b(serial(?:_number)?|sn|bssid|mac|ip|ipv4|ipv6)\s*([:=])\s*(?!<redacted)[^\s,;''"<>|]+', '$1$2<redacted>')
 
-    # Scrub classic 12-char Apple serial numbers
-    $clean = [regex]::Replace($clean, '\b(?:C02|C07|C1M|C2Q|DLX|DMP|FVF|FVG|FVH|FVW|FX[A-Z]|G0[A-Z]|G8[A-Z]|H0[A-Z]|H2[A-Z]|YM[0-9])[A-HJ-NP-Z0-9]{8,10}\b', '<redacted-serial>')
+    # Scrub bare IPv6 literals validated via System.Net.IPAddress
+    $v6Matches = [regex]::Matches($clean, '(?<![0-9A-Fa-f:])([0-9A-Fa-f:]{2,39}(?:%[A-Za-z0-9._-]+)?)(?![0-9A-Fa-f:])')
+    for ($mi = $v6Matches.Count - 1; $mi -ge 0; $mi--) {
+        $m = $v6Matches[$mi]
+        $tok = $m.Groups[1].Value
+        if ($tok.IndexOf(':') -lt 0) { continue }
+        $base = $tok.Split('%')[0]
+        if ($base.IndexOf('::') -ge 0) {
+            if ($base -notmatch '[0-9A-Fa-f]') { continue }
+        } else {
+            if (($base.Split(':').Length - 1) -lt 4) { continue }
+        }
+        [System.Net.IPAddress]$parsed = $null
+        if ([System.Net.IPAddress]::TryParse($base, [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+            $clean = $clean.Substring(0, $m.Groups[1].Index) + '<redacted-ip>' + $clean.Substring($m.Groups[1].Index + $m.Groups[1].Length)
+        }
+    }
+
+    # Scrub bare IPv4 literals while preserving driver/firmware/OS version quads
+    $verCtxPattern = '(?i)(?:\b(?:Apple[A-Za-z0-9_]*|Aurora[A-Za-z0-9_]*|AgxWddm|AicHal|Centauri[A-Za-z0-9_]*|DriverVer|version|ver|fw|firmware|build|win11|windows)\s*[=:\s]\s*(?:[0-9.]+\s*->\s*|none\s*->\s*)?|\bv)$'
+    $v4Matches = [regex]::Matches($clean, '(?<![\d.A-Za-z_])([1-9]\d{0,2}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?![\d.])')
+    for ($mi = $v4Matches.Count - 1; $mi -ge 0; $mi--) {
+        $m = $v4Matches[$mi]
+        $tok = $m.Groups[1].Value
+        [System.Net.IPAddress]$parsed = $null
+        if (-not ([System.Net.IPAddress]::TryParse($tok, [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork)) {
+            continue
+        }
+        $gIdx = $m.Groups[1].Index
+        $prefixStart = [Math]::Max(0, $gIdx - 48)
+        $prefix = $clean.Substring($prefixStart, $gIdx - $prefixStart)
+        if ($prefix -match $verCtxPattern -and $tok -notmatch '^(192\.168\.|169\.254\.)') {
+            continue
+        }
+        $clean = $clean.Substring(0, $gIdx) + '<redacted-ip>' + $clean.Substring($gIdx + $m.Groups[1].Length)
+    }
+
+    # Scrub classic 12-char Apple serial numbers (case-insensitive) and 10-char randomized Apple serials
+    $clean = [regex]::Replace($clean, '(?i)\b(?:C02|C07|C1M|C2Q|DLX|DMP|FVF|FVG|FVH|FVW|FX[A-Z]|G0[A-Z]|G8[A-Z]|H0[A-Z]|H2[A-Z]|YM[0-9])[A-HJ-NP-Z0-9]{8,10}\b', '<redacted-serial>')
+    $clean = [regex]::Replace($clean, '(?-i)\b(?!(?:WIN11ARM64|SMBIOSBIOS|APPLEAUDIO|AURORAGPU0)\b)(?=[A-Z0-9]{10}\b)(?=(?:[0-9]*[A-Z]){3})(?=(?:[A-Z]*[0-9]){2})[A-HJ-NP-Z0-9]{10}\b', '<redacted-serial>')
 
     # Scrub long hex calibration blobs (>= 32 contiguous hex chars)
     $clean = [regex]::Replace($clean, '(?i)\b[0-9a-f]{32,}\b', '<redacted-hex>')
@@ -248,22 +287,32 @@ function Protect-InstanceId {
     $clean = ConvertTo-AsciiSafe -Text $InstanceId
     if (-not $script:Redacted) { return $clean }
 
-    # Scrub Bluetooth 12-hex device MACs (DEV_AABBCCDDEEFF or _AABBCCDDEEFF)
-    $clean = [regex]::Replace($clean, '(?i)(DEV_|_)([0-9a-f]{12})(?=[\\&_]|$)', '$1<redacted-mac>')
+    # Scrub Bluetooth/BLE 12-hex device MACs (DEV_AABBCCDDEEFF, _AABBCCDDEEFF, &AABBCCDDEEFF)
+    $clean = [regex]::Replace($clean, '(?i)(DEV_|_|&)([0-9a-f]{12})(?=[\\&_]|$)', '$1<redacted-mac>')
     $clean = [regex]::Replace($clean, '(?i)\b([0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b', '<redacted-mac>')
 
-    # Scrub serial-bearing third segments on USB/USBSTOR/HID/BTH/BTHENUM/STORAGE/SCSI/DISPLAY
+    # Scrub serial-bearing third segments on USB/USBSTOR/HID/BTH/BTHENUM/BTHLE/BTHLEDEVICE/STORAGE/SCSI/DISPLAY
     $parts = $clean.Split([char[]]@('\'), [System.StringSplitOptions]::None)
     if ($parts.Length -ge 3) {
         $bus = $parts[0].ToUpperInvariant()
-        if ($bus -in @('USB', 'USBSTOR', 'HID', 'BTH', 'BTHENUM', 'STORAGE', 'SCSI', 'DISPLAY', 'WPD')) {
+        if ($bus -in @('USB', 'USBSTOR', 'HID', 'BTH', 'BTHENUM', 'BTHLE', 'BTHLEDEVICE', 'STORAGE', 'SCSI', 'DISPLAY', 'WPD')) {
             $tail = $parts[2]
-            # Keep deterministic bus-topology instance tokens like 4&1A2B3C4D&0&0000
-            if ($tail -notmatch '^[0-9A-Fa-f]+&[0-9A-Fa-f]+(&[0-9A-Fa-f]+)*$' -and $tail.Length -gt 4) {
+            if ($tail.IndexOf('&') -ge 0) {
+                $subParts = $tail.Split([char[]]@('&'), [System.StringSplitOptions]::None)
+                for ($i = 0; $i -lt $subParts.Length; $i++) {
+                    $sp = $subParts[$i]
+                    if ($sp.StartsWith('<redacted')) { continue }
+                    if ($sp -match '^(?i)[0-9a-f]{12}$') {
+                        $subParts[$i] = '<redacted-mac>'
+                    } elseif ($sp -match '(?i)^(?:C02|C07|C1M|C2Q|DLX|DMP|FVF|FVG|FVH|FVW|FX[A-Z]|G0[A-Z]|G8[A-Z]|H0[A-Z]|H2[A-Z]|YM[0-9])[A-HJ-NP-Z0-9]{8,10}$' -or
+                              $sp -cmatch '^(?!(?:WIN11ARM64|SMBIOSBIOS|APPLEAUDIO|AURORAGPU0)$)(?=[A-Z0-9]{10}$)(?=(?:[0-9]*[A-Z]){3})(?=(?:[A-Z]*[0-9]){2})[A-HJ-NP-Z0-9]{10}$') {
+                        $subParts[$i] = '<redacted-serial>'
+                    }
+                }
+                $parts[2] = ($subParts -join '&')
+            } elseif ($tail.Length -gt 4 -and (-not $tail.StartsWith('<redacted'))) {
                 $parts[2] = '<redacted-serial>'
             }
-            # Also scrub trailing MAC/serial suffix after & inside segment 2
-            $parts[2] = [regex]::Replace($parts[2], '(?i)([&_])([0-9a-f]{12})(?=$|[&_])', '$1<redacted-mac>')
             $clean = ($parts -join '\')
         }
     }
@@ -971,7 +1020,7 @@ function Get-StorageNvmeCheck {
     if ([string]::IsNullOrWhiteSpace($drive)) {
         $drive = if (-not [string]::IsNullOrWhiteSpace($env:SystemDrive)) { $env:SystemDrive } else { 'C:' }
     }
-    $drive = $drive.Trim()
+    $drive = $drive.Trim().TrimEnd('\')
     if ($drive.Length -eq 1) { $drive = "${drive}:" }
 
     $nvmeDev = $null
@@ -1118,17 +1167,18 @@ function Get-NetworkingCheck {
             $rawSpeed = Get-SafeProp -Obj $na -Name 'Speed' -Default $null
 
             $speedMbps = $null
-            if ($null -ne $rawSpeed -and [double]$rawSpeed -gt 0) {
+            if ($null -ne $rawSpeed -and [double]$rawSpeed -gt 0 -and [double]$rawSpeed -lt 1e15) {
                 $speedMbps = [Math]::Round(([double]$rawSpeed) / 1000000.0, 1)
             }
 
+            if ($desc -match '(?i)(Bluetooth|Loopback|Virtual|WAN Miniport)') {
+                continue
+            }
             $kind = 'ethernet'
             if ($mediaType -match '(?i)(Native802_11|Wireless)' -or $desc -match '(?i)(Wi-Fi|WiFi|Wireless|802\.11|Centauri|BCM)' -or $ifName -match '(?i)Wi-Fi') {
                 $kind = 'wifi'
             } elseif ($desc -match '(?i)(USB4|Thunderbolt)') {
                 $kind = 'usb4'
-            } elseif ($desc -match '(?i)(Bluetooth|Loopback|Virtual|WAN Miniport)') {
-                continue
             }
 
             $ipv4Up = $false
@@ -1183,10 +1233,13 @@ function Get-NetworkingCheck {
         }
         foreach ($nic in @($wmiNics)) {
             $desc = Protect-TextValue -Text ([string](Get-SafeProp -Obj $nic -Name 'Name' -Default ''))
+            if ($desc -match '(?i)(Bluetooth|Loopback|Virtual|WAN Miniport)') {
+                continue
+            }
             $idx = Get-SafeProp -Obj $nic -Name 'Index' -Default $null
             $netEnabled = [bool](Get-SafeProp -Obj $nic -Name 'NetEnabled' -Default $false)
             $rawSpeed = Get-SafeProp -Obj $nic -Name 'Speed' -Default $null
-            $speedMbps = if ($null -ne $rawSpeed -and [double]$rawSpeed -gt 0) {
+            $speedMbps = if ($null -ne $rawSpeed -and [double]$rawSpeed -gt 0 -and [double]$rawSpeed -lt 1e15) {
                 [Math]::Round(([double]$rawSpeed) / 1000000.0, 1)
             } else { $null }
             $kind = if ($desc -match '(?i)(Wi-Fi|WiFi|Wireless|802\.11|Centauri|BCM)') { 'wifi' } else { 'ethernet' }
@@ -1641,16 +1694,16 @@ function Get-StabilityPowerCheck {
             $ts = Format-DateUtc -DateObj (Get-SafeProp -Obj $ev -Name 'TimeCreated' -Default $null)
 
             $counted = $false
-            if ($eid -eq 41) {
+            if ($eid -eq 41 -and $prov -eq 'Microsoft-Windows-Kernel-Power') {
                 $id41++
                 $counted = $true
-            } elseif ($eid -eq 1001) {
+            } elseif ($eid -eq 1001 -and $prov -match '^(?i)(Microsoft-Windows-WER-SystemErrorReporting|BugCheck)$') {
                 $id1001++
                 $counted = $true
-            } elseif ($eid -eq 6008) {
+            } elseif ($eid -eq 6008 -and $prov -match '^(?i)(EventLog|Microsoft-Windows-EventLog)$') {
                 $id6008++
                 $counted = $true
-            } elseif ($eid -eq 4101) {
+            } elseif ($eid -eq 4101 -and $prov -eq 'Display') {
                 $id4101++
                 $counted = $true
             }
@@ -1868,7 +1921,8 @@ $pnp = Get-PnpInventory -AllowPatterns $AllowProblemIds
 
 # Query services and system drivers once into case-insensitive hashtables
 $serviceMap = @{}
-foreach ($svc in @(Get-CimSafe -ClassName 'Win32_Service')) {
+$services = Get-CimSafe -ClassName 'Win32_Service'
+foreach ($svc in $services) {
     $sname = [string](Get-SafeProp -Obj $svc -Name 'Name' -Default '')
     if (-not [string]::IsNullOrWhiteSpace($sname)) {
         $serviceMap[$sname] = $svc
@@ -1876,7 +1930,8 @@ foreach ($svc in @(Get-CimSafe -ClassName 'Win32_Service')) {
 }
 
 $sysDriverMap = @{}
-foreach ($drv in @(Get-CimSafe -ClassName 'Win32_SystemDriver')) {
+$sysDrivers = Get-CimSafe -ClassName 'Win32_SystemDriver'
+foreach ($drv in $sysDrivers) {
     $dname = [string](Get-SafeProp -Obj $drv -Name 'Name' -Default '')
     if (-not [string]::IsNullOrWhiteSpace($dname)) {
         $sysDriverMap[$dname] = $drv
@@ -1934,7 +1989,7 @@ $report = [ordered]@{
 }
 
 if (-not [string]::IsNullOrWhiteSpace($OutJson)) {
-    $outFull = [System.IO.Path]::GetFullPath($OutJson)
+    $outFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutJson)
     $parentDir = [System.IO.Path]::GetDirectoryName($outFull)
     if (-not [string]::IsNullOrWhiteSpace($parentDir) -and (-not (Test-Path -LiteralPath $parentDir))) {
         [void](New-Item -ItemType Directory -Path $parentDir -Force)
