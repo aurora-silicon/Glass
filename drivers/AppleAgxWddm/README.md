@@ -1,10 +1,11 @@
 # Apple AGX WDDM miniport
 
-Unified WDDM 2.1 display+render miniport (`AppleAgxWddm.sys`) for Apple Silicon
-AGX GPUs (`G13`–`G18`, M1–M6). It binds the canonical unified ACPI HID
-`ACPI\AURAAGX0` (with SoC-specific `ACPI\AURA*` `_CID`s) as well as the legacy
-`ACPI\NTAS0024` (+ `ACPI\NTAS6000`–`NTAS6022`) compatibility path on J414s/J416s
-and J316s, linking [`common/display/`](../../common/display/) and
+Unified WDDM 2.4 display+render miniport (`AppleAgxWddm.sys`, with opt-in
+WDDM 2.5 under `ASI_J416S_PANEL == 2`) for Apple Silicon AGX GPUs (`G13`–`G18`,
+M1–M6). It binds the canonical unified ACPI HID `ACPI\AURAAGX0` (with
+SoC-specific `ACPI\AURA*` `_CID`s) as well as the legacy `ACPI\NTAS0024` (+
+`ACPI\NTAS6000`–`NTAS6022`) compatibility path on J414s/J416s and J316s,
+linking [`common/display/`](../../common/display/) and
 [`common/dcp/`](../../common/dcp/) directly so one WDDM adapter owns both AGX
 render/compute and internal-panel DCP scanout.
 
@@ -33,13 +34,12 @@ HDMI displays are handled separately by `AppleDisplayExt` +
 
 ## DDI contract
 
-The miniport pins the WDDM 2.1 interface layout (`AGXW_DDI_INTERFACE_VERSION`
-0x6003) and implements device/context, allocation, paging, GPUVA submission,
-MPO3 composition/video overlays, render/compute translation, queue, completion,
-live-update handover, and capability paths. 2.1 rather than 2.0 because MPO3 —
-the multi-plane-overlay revision modern dxgkrnl calls for DWM flip-model
-composition — requires `DRIVER_INITIALIZATION_DATA` 2.1. The memory model is
-WDDM 2.0 GpuMmu.
+The miniport pins the WDDM 2.4 interface layout (`AGXW_DDI_INTERFACE_VERSION`
+`0x9006`, with opt-in WDDM 2.5 `0xA00B` under `ASI_J416S_PANEL == 2` for
+`HdrARGB10ScanoutSupport`) and implements device/context, allocation, paging,
+GPUVA submission, MPO3 composition/video overlays (which require WDDM >= 2.1),
+render/compute translation, queue, completion, live-update handover, and
+capability paths. The memory model remains WDDM 2.0 GpuMmu.
 
 User contexts use final GPU virtual addresses. Paging retains the legacy no-op
 patch callback required by the observed dxgkrnl sequence. Unsupported recovery
