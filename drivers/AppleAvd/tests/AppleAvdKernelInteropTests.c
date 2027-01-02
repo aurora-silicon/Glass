@@ -8,8 +8,8 @@
  *   - FM-SM1: SY/BA/AU/AC/LPAC DACL on FDO+PDO, NULL guard, caller-context
  *             admin enforcement + multi-handle busy rejection on IOCTL_AVD_RESET
  *   - FM-SM2: GUID_DEVINTERFACE_APPLE_AVD registration alongside \\.\AppleAvd
- *   - FM-SM3: Handle cap (64), per-handle DMA cap (256 MiB), global DMA cap
- *             (768 MiB), global buffer cap (1024), checkerboard IOVA coalescing
+ *   - FM-SM3: Handle cap (256), per-handle DMA cap (1024 MiB, 4K 10-bit 16-slot),
+ *             global DMA cap (2048 MiB), global buffer cap (1024), checkerboard IOVA coalescing
  *   - FM-SM4: HW-quiesced buffer teardown (HwLock -> DartLock), strict lock
  *             order verification, and no spurious wake of an idle decoder
  *   - FM-SM5: UserMode check, cross-process handle rejection, Closing flag race
@@ -21,6 +21,10 @@
  *             (no continuous-submit livelock), wedged MBOX0 recovery, T6041 permanent park
  *   - FM-SM9: T8110 v2.2+ CTC flush preservation + multi-SID fault ack +
  *             EXCEPTION0 W1C + DIAG_LOCK -> FLUSH_UNLOCK (0x400, no bit 15)
+ *   - FM-SM10: DART IOVA arena sizing (>= 2048 MiB + 12 MiB FIFO across all M3-M6 SoCs),
+ *             dynamic L2 table scaling without overflow, and VA-width bounds enforcement
+ *   - FM-SM11: M6 (T8152 dart,gen3) 42-bit PA PTE encoder selection (ntasi_dart_params_gen3)
+ *             and explicit DartPaLimit fail-closed checks on both map paths
  */
 
 #include <stdio.h>
@@ -86,12 +90,14 @@ struct _SHIM_WDF_REQUEST {
 
 typedef struct _SHIM_HW {
     uint32_t ChipId;
-    uint32_t PmgrRegs[0x1000 / 4];
+    uint32_t PmgrRegs[0x4000 / 4];
     uint32_t DartRegs[0x20000 / 4];
     uint32_t CodeRegs[0x14000 / 4];
     uint32_t SramRegs[0x14000 / 4];
     uint32_t MboxRegs[0x4000 / 4];
     uint32_t CtrlRegs[0x10000 / 4];
+    uint32_t WrapCtrlRegs[0x4000 / 4];
+    uint32_t PioDmaRegs[0x4000 / 4];
 
     /* Behavioral fault injection knobs */
     int FailFwBoot;
@@ -107,6 +113,7 @@ typedef struct _SHIM_HW {
     int WedgeMbox0;
     int ForceTimeout;
     int FailNextContigAlloc;
+    uint64_t ForceNextContigPhys;
     int PmgrResetCount;
     int PmgrPowerOnCount;
     int PmgrPowerOffCount;
@@ -330,6 +337,8 @@ PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Pa, SIZE_T Size, ULONG Protect)
     if (p == g_Avd.ActiveProfile.SramBase) return g_Hw.SramRegs;
     if (p == g_Avd.ActiveProfile.MboxBase) return g_Hw.MboxRegs;
     if (p == g_Avd.ActiveProfile.CtrlBase) return g_Hw.CtrlRegs;
+    if (p == g_Avd.ActiveProfile.WrapCtrlBase) return g_Hw.WrapCtrlRegs;
+    if (p == g_Avd.ActiveProfile.PioDmaBase) return g_Hw.PioDmaRegs;
     return NULL;
 }
 void MmUnmapIoSpace(PVOID Base, SIZE_T Size) { (void)Base; (void)Size; }
@@ -351,8 +360,14 @@ PVOID MmAllocateContiguousNodeMemory(SIZE_T Bytes, PHYSICAL_ADDRESS Low, PHYSICA
     void *va = NULL;
     if (posix_memalign(&va, align, Bytes) != 0)
         return NULL;
-    uint64_t phys = (g_NextPhys + align - 1ULL) & ~(uint64_t)(align - 1ULL);
-    g_NextPhys = phys + ((Bytes + AVD_DART_PAGE_SIZE - 1ULL) & ~(uint64_t)(AVD_DART_PAGE_SIZE - 1ULL));
+    uint64_t phys;
+    if (g_Hw.ForceNextContigPhys != 0ULL) {
+        phys = g_Hw.ForceNextContigPhys;
+        g_Hw.ForceNextContigPhys = 0ULL;
+    } else {
+        phys = (g_NextPhys + align - 1ULL) & ~(uint64_t)(align - 1ULL);
+        g_NextPhys = phys + ((Bytes + AVD_DART_PAGE_SIZE - 1ULL) & ~(uint64_t)(AVD_DART_PAGE_SIZE - 1ULL));
+    }
     for (size_t i = 0; i < sizeof(g_ContigRecs) / sizeof(g_ContigRecs[0]); ++i) {
         if (!g_ContigRecs[i].InUse) {
             g_ContigRecs[i].InUse = 1;
@@ -768,6 +783,12 @@ ULONG ShimReadRegisterUlong(const volatile ULONG *Addr)
     if (a >= (uintptr_t)g_Hw.CodeRegs && a < (uintptr_t)g_Hw.CodeRegs + sizeof(g_Hw.CodeRegs)) {
         return g_Hw.CodeRegs[(a - (uintptr_t)g_Hw.CodeRegs) / 4u];
     }
+    if (a >= (uintptr_t)g_Hw.WrapCtrlRegs && a < (uintptr_t)g_Hw.WrapCtrlRegs + sizeof(g_Hw.WrapCtrlRegs)) {
+        return g_Hw.WrapCtrlRegs[(a - (uintptr_t)g_Hw.WrapCtrlRegs) / 4u];
+    }
+    if (a >= (uintptr_t)g_Hw.PioDmaRegs && a < (uintptr_t)g_Hw.PioDmaRegs + sizeof(g_Hw.PioDmaRegs)) {
+        return g_Hw.PioDmaRegs[(a - (uintptr_t)g_Hw.PioDmaRegs) / 4u];
+    }
     CHECK(0, "MMIO read in valid aperture");
     return 0u;
 }
@@ -897,12 +918,21 @@ void ShimWriteRegisterUlong(volatile ULONG *Addr, ULONG Val)
         g_Hw.CodeRegs[(a - (uintptr_t)g_Hw.CodeRegs) / 4u] = Val;
         return;
     }
+    if (a >= (uintptr_t)g_Hw.WrapCtrlRegs && a < (uintptr_t)g_Hw.WrapCtrlRegs + sizeof(g_Hw.WrapCtrlRegs)) {
+        g_Hw.WrapCtrlRegs[(a - (uintptr_t)g_Hw.WrapCtrlRegs) / 4u] = Val;
+        return;
+    }
+    if (a >= (uintptr_t)g_Hw.PioDmaRegs && a < (uintptr_t)g_Hw.PioDmaRegs + sizeof(g_Hw.PioDmaRegs)) {
+        g_Hw.PioDmaRegs[(a - (uintptr_t)g_Hw.PioDmaRegs) / 4u] = Val;
+        return;
+    }
     CHECK(0, "MMIO write in valid aperture");
 }
 
 /* --------------------------------------------------------- Test Helpers */
 
-static void setup_driver(uint32_t chipId)
+static void setup_driver_ex(uint32_t chipId, uint32_t dartVersion,
+                            uint32_t dartVaWidth, uint32_t dartPaWidth)
 {
     memset(&g_Hw, 0, sizeof(g_Hw));
     memset(&g_DevInit, 0, sizeof(g_DevInit));
@@ -919,13 +949,13 @@ static void setup_driver(uint32_t chipId)
     g_HeldCtxLocks = g_HeldHwLocks = g_HeldDartLocks = 0;
 
     g_Hw.ChipId = chipId;
-    g_Hw.DomainDisabledOrInReset = 1;
-    /* T8110 v2.4 DART with CTC_FLUSH bit set (Glass#330) */
+    g_Hw.DomainDisabledOrInReset = (chipId == 0x8152u) ? 0 : 1;
     g_Hw.DartRegs[AVD_DART_PARAMS1 / 4u] = (14u << 24);
-    g_Hw.DartRegs[AVD_DART_PARAMS2 / 4u] = AVD_DART_PARAMS2_CTC_FLUSH;
-    g_Hw.DartRegs[AVD_DART_PARAMS3 / 4u] = (42u << 24) | (36u << 16) | 0x0204u;
+    g_Hw.DartRegs[AVD_DART_PARAMS2 / 4u] = (dartVersion < 0x0300u) ? AVD_DART_PARAMS2_CTC_FLUSH : 0u;
+    g_Hw.DartRegs[AVD_DART_PARAMS3 / 4u] =
+        ((dartPaWidth & 0x3fu) << 24) | ((dartVaWidth & 0x3fu) << 16) | (dartVersion & 0xffffu);
     g_Hw.DartRegs[AVD_DART_PARAMS4 / 4u] = 16u;
-    g_Hw.CtrlRegs[0] = 0x40020u;
+    g_Hw.CtrlRegs[0] = (chipId == 0x8152u) ? 0x40030u : 0x40020u;
     g_Hw.QpcTicks = 24000000ULL;
     g_Hw.InterruptTime = 10000000ULL;
 
@@ -940,6 +970,12 @@ static void setup_driver(uint32_t chipId)
     CHECK(dev != NULL, "WdfDevice populated");
     CHECK(NT_SUCCESS(AvdEvtDevicePrepareHardware(dev, NULL, NULL)), "PrepareHardware succeeds");
     CHECK(NT_SUCCESS(AvdEvtDeviceD0Entry(dev, WdfPowerDeviceD3Final)), "D0Entry succeeds");
+}
+
+static void setup_driver(uint32_t chipId)
+{
+    /* T8110 v2.4 DART with CTC_FLUSH bit set (Glass#330) */
+    setup_driver_ex(chipId, 0x0204u, 36u, 42u);
 }
 
 static void teardown_driver(void)
@@ -1133,37 +1169,100 @@ static void test_fm_sm3_caps_and_iova_coalescing(void)
         close_handle(&handles[i]);
     CHECK(g_Avd.OpenHandleCount == 0, "FM-SM3: OpenHandleCount returns to 0");
 
-    /* Per-handle 256 MiB cap + global 768 MiB cap across 4 handles */
-    struct _SHIM_WDF_FILEOBJECT h[4];
-    for (int i = 0; i < 4; ++i)
+    /* FM-SM3 / FM-SM10: 4K 10-bit 16-slot single-handle allocation (>256 MiB, <=1024 MiB),
+     * exact per-handle 1024 MiB cap, exact global 2048 MiB cap, and DART L2 / IOVA scaling */
+    uint64_t arenaBefore = g_Avd.FreeSpans[0].Size;
+    CHECK(g_Avd.IovaArenaSize >= (uint64_t)AVD_INST_FIFO_BYTES + AVD_MAX_DMA_BYTES_GLOBAL,
+          "FM-SM10: DART IOVA arena covers internal FIFO + full 2048 MiB global quota");
+    CHECK(g_Avd.FreeSpanCount == 1u && arenaBefore >= AVD_MAX_DMA_BYTES_GLOBAL,
+          "FM-SM10: free IOVA after 12 MiB FIFO covers full 2048 MiB global quota");
+
+    struct _SHIM_WDF_FILEOBJECT h[3];
+    for (int i = 0; i < 3; ++i)
         CHECK(NT_SUCCESS(open_handle(&h[i])), "open cap test handle");
 
-    AVD_ALLOC_BUF_IN ain = { .Size = 64ULL * 1024ULL * 1024ULL };
-    AVD_ALLOC_BUF_OUT aout;
-    for (int c = 0; c < 3; ++c) {
-        for (int b = 0; b < 4; ++b) {
-            CHECK(send_ioctl(&h[c], IOCTL_AVD_ALLOC_BUF, UserMode, &ain, sizeof(ain),
-                             &aout, sizeof(aout), NULL) == STATUS_SUCCESS,
-                  "FM-SM3: alloc 64 MiB within per-handle 256 MiB & global 768 MiB");
-        }
-        /* 5th buffer on same handle exceeds 256 MiB per-handle cap */
-        AVD_ALLOC_BUF_IN tiny = { .Size = 16384u };
-        CHECK(send_ioctl(&h[c], IOCTL_AVD_ALLOC_BUF, UserMode, &tiny, sizeof(tiny),
-                         &aout, sizeof(aout), NULL) == STATUS_INSUFFICIENT_RESOURCES,
-              "FM-SM3: per-handle 256 MiB cap enforced");
-    }
-    CHECK(g_Avd.TotalUserDmaBytes == AVD_MAX_DMA_BYTES_GLOBAL, "FM-SM3: global 768 MiB reached");
-
-    /* 4th handle MUST be blocked by global 768 MiB cap */
+    AVD_ALLOC_BUF_IN slot4k10 = { .Size = 52ULL * 1024ULL * 1024ULL };
+    AVD_ALLOC_BUF_IN chunk64m = { .Size = 64ULL * 1024ULL * 1024ULL };
     AVD_ALLOC_BUF_IN tiny = { .Size = 16384u };
-    CHECK(send_ioctl(&h[3], IOCTL_AVD_ALLOC_BUF, UserMode, &tiny, sizeof(tiny),
-                     &aout, sizeof(aout), NULL) == STATUS_INSUFFICIENT_RESOURCES,
-          "FM-SM3: global 768 MiB cap enforced across handles");
+    AVD_ALLOC_BUF_OUT aout;
+    AVD_ALLOC_BUF_OUT tracked[35];
+    uint32_t trackedCount = 0u;
 
-    for (int i = 0; i < 4; ++i)
+    /* 16 x 52 MiB = 832 MiB (full 4K 10-bit P010 16-slot DPB > 256 MiB, <= 1024 MiB) on h[0] */
+    for (int s = 0; s < 16; ++s) {
+        CHECK(send_ioctl(&h[0], IOCTL_AVD_ALLOC_BUF, UserMode, &slot4k10, sizeof(slot4k10),
+                         &aout, sizeof(aout), NULL) == STATUS_SUCCESS,
+              "FM-SM3: 4K 10-bit 16-slot DPB allocation succeeds on a single handle");
+        tracked[trackedCount++] = aout;
+    }
+    CHECK(h[0].Ctx.Handle->AllocatedBytes == 832ULL * 1024ULL * 1024ULL,
+          "FM-SM3: single handle holds 832 MiB (16x 52 MiB 4K 10-bit slots)");
+
+    /* Top up h[0] by 3 x 64 MiB = 192 MiB -> exactly 1024 MiB (AVD_MAX_DMA_BYTES_PER_HANDLE) */
+    for (int b = 0; b < 3; ++b) {
+        CHECK(send_ioctl(&h[0], IOCTL_AVD_ALLOC_BUF, UserMode, &chunk64m, sizeof(chunk64m),
+                         &aout, sizeof(aout), NULL) == STATUS_SUCCESS,
+              "FM-SM3: alloc up to 1024 MiB per-handle cap");
+        tracked[trackedCount++] = aout;
+    }
+    CHECK(h[0].Ctx.Handle->AllocatedBytes == AVD_MAX_DMA_BYTES_PER_HANDLE,
+          "FM-SM3: per-handle 1024 MiB reached cleanly");
+    CHECK(send_ioctl(&h[0], IOCTL_AVD_ALLOC_BUF, UserMode, &tiny, sizeof(tiny),
+                     &aout, sizeof(aout), NULL) == STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM3: >1024 MiB per-handle fails closed");
+
+    /* Fill h[1] with 16 x 64 MiB = 1024 MiB -> exactly 2048 MiB (AVD_MAX_DMA_BYTES_GLOBAL) */
+    for (int b = 0; b < 16; ++b) {
+        CHECK(send_ioctl(&h[1], IOCTL_AVD_ALLOC_BUF, UserMode, &chunk64m, sizeof(chunk64m),
+                         &aout, sizeof(aout), NULL) == STATUS_SUCCESS,
+              "FM-SM3: 2nd handle alloc up to 2048 MiB global cap");
+        tracked[trackedCount++] = aout;
+    }
+    CHECK(h[1].Ctx.Handle->AllocatedBytes == AVD_MAX_DMA_BYTES_PER_HANDLE,
+          "FM-SM3: 2nd handle reached 1024 MiB");
+    CHECK(g_Avd.TotalUserDmaBytes == AVD_MAX_DMA_BYTES_GLOBAL,
+          "FM-SM3: global 2048 MiB reached cleanly");
+
+    /* Both h[1] and a fresh 3rd handle h[2] MUST fail closed beyond 2048 MiB global cap */
+    CHECK(send_ioctl(&h[1], IOCTL_AVD_ALLOC_BUF, UserMode, &tiny, sizeof(tiny),
+                     &aout, sizeof(aout), NULL) == STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM3: 2nd handle blocked beyond 1024 MiB per-handle / 2048 MiB global cap");
+    CHECK(send_ioctl(&h[2], IOCTL_AVD_ALLOC_BUF, UserMode, &tiny, sizeof(tiny),
+                     &aout, sizeof(aout), NULL) == STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM3: 3rd handle blocked beyond 2048 MiB global cap");
+
+    /* FM-SM10: verify DART L2 tables and leaf PTEs cover the entire 2048 MiB allocation cleanly */
+    uint32_t l2Count = 0u;
+    ExAcquireFastMutex(&g_Avd.DartLock);
+    for (AVD_PT_NODE *n = g_Avd.PtNodes; n != NULL; n = n->Next) {
+        if (n->Level == 2u)
+            l2Count++;
+    }
+    CHECK(l2Count >= 64u, "FM-SM10: >= 64 L2 tables (32 MiB each) allocated across 2048 MiB quota");
+    uint64_t arenaBase = g_Avd.ActiveProfile.IovaBase;
+    uint64_t arenaEnd = arenaBase + g_Avd.IovaArenaSize;
+    for (uint32_t i = 0; i < trackedCount; ++i) {
+        uint64_t startIova = tracked[i].Iova;
+        uint64_t lastIova = tracked[i].Iova + tracked[i].Size - AVD_DART_PAGE_SIZE;
+        CHECK(startIova >= arenaBase && tracked[i].Iova + tracked[i].Size <= arenaEnd,
+              "FM-SM10: buffer IOVA lies within [IovaBase, IovaBase + IovaArenaSize)");
+        volatile uint64_t *l2Start = NULL;
+        volatile uint64_t *l2Last = NULL;
+        CHECK(NT_SUCCESS(AvdDartGetLeafTableLocked(&g_Avd, startIova, FALSE, &l2Start)) &&
+              ntasi_dart_pte_is_valid(l2Start[(startIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu]),
+              "FM-SM10: first page leaf PTE valid across full 2 GiB quota");
+        CHECK(NT_SUCCESS(AvdDartGetLeafTableLocked(&g_Avd, lastIova, FALSE, &l2Last)) &&
+              ntasi_dart_pte_is_valid(l2Last[(lastIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu]),
+              "FM-SM10: last page leaf PTE valid across full 2 GiB quota");
+    }
+    ExReleaseFastMutex(&g_Avd.DartLock);
+
+    for (int i = 0; i < 3; ++i)
         close_handle(&h[i]);
     CHECK(g_Avd.TotalUserDmaBytes == 0ULL && g_Avd.TotalUserDmaBufs == 0u,
           "FM-SM3: all DMA counters zeroed after close");
+    CHECK(g_Avd.FreeSpanCount == 1u && g_Avd.FreeSpans[0].Size == arenaBefore,
+          "FM-SM10: full 2048 MiB IOVA space coalesced cleanly with zero leak");
 
     /* Global 1024 buffer cap + checkerboard fragmentation (>512 disjoint free spans) */
     struct _SHIM_WDF_FILEOBJECT fh[5];
@@ -1537,12 +1636,216 @@ static void test_fm_sm7_sm8_sm9_idle_recovery_dart_unlock(void)
     teardown_driver();
 }
 
+static void test_fm_sm10_sm11_gen3_dart_pte_and_iova_bounds(void)
+{
+    /* Part A: Verify all 9 verified M3-M6 SoC profiles expand IovaSize to support >= 2048 MiB + 12 MiB FIFO */
+    static const uint32_t kAllSocs[] = {
+        0x8122u, 0x6030u, 0x6031u, 0x6034u, 0x6040u, 0x6041u, 0x8142u, 0x6050u, 0x8152u
+    };
+    for (size_t i = 0; i < sizeof(kAllSocs) / sizeof(kAllSocs[0]); ++i) {
+        const APPLE_AVD_ADT_PROFILE_DESC *desc = AppleAvdAdtLookupProfile(kAllSocs[i]);
+        CHECK(desc != NULL, "FM-SM10: verified SoC descriptor exists");
+        APPLE_AVD_MMIO_BASES bases;
+        AppleAvdAdtInitBasesFromDesc(desc, &bases);
+        AVD_SOC_PROFILE prof;
+        AvdPopulateProfileFromDesc(desc, &bases, &prof);
+        CHECK(prof.IovaSize >= AVD_MIN_IOVA_ARENA_SIZE &&
+              prof.IovaSize >= (uint64_t)AVD_INST_FIFO_BYTES + AVD_MAX_DMA_BYTES_GLOBAL,
+              "FM-SM10: every M3-M6 SoC profile sizes IOVA arena >= FIFO + 2048 MiB global quota");
+        uint32_t minVa = (kAllSocs[i] == 0x8152u) ? 42u : 32u;
+        CHECK(prof.IovaBase + prof.IovaSize <= (1ULL << minVa),
+              "FM-SM10: every M3-M6 SoC IOVA window fits cleanly inside its hardware DartVaWidth");
+    }
+
+    /* Part B: M6 (T8152 dart,gen3, DartVersion=0x0300, 42-bit VA, 42-bit PA, 4-level DART) */
+    setup_driver_ex(0x8152u, 0x0300u, 42u, 42u);
+    CHECK(g_Avd.DartVersion == 0x0300u && g_Avd.DartFourLevel == TRUE &&
+          g_Avd.DartPaLimit == (1ULL << 42) && g_Avd.DartVaWidth == 42u,
+          "FM-SM11: T8152 initialized with Gen3 4-level 42-bit PA/VA DART");
+    CHECK(g_Avd.IovaArenaSize == AVD_MIN_IOVA_ARENA_SIZE &&
+          g_Avd.ActiveProfile.IovaBase == APPLE_AVD_T8152_IOVA_BASE,
+          "FM-SM10: T8152 active IOVA arena is 4094 MiB at 1 TiB + 1 MiB");
+
+    /* Verify both AvdDartMapPagesLocked and AvdDartMapContigLocked encode exact
+     * ntasi_dart_params_gen3 leaf PTEs right up to the top of 42-bit PA space. */
+    ExAcquireFastMutex(&g_Avd.DartLock);
+    uint64_t testIova1 = 0ULL;
+    uint64_t testIova2 = 0ULL;
+    CHECK(NT_SUCCESS(AvdIovaAllocLocked(&g_Avd, 2ULL * AVD_DART_PAGE_SIZE, &testIova1)),
+          "FM-SM11: alloc IOVA1 on T8152 Gen3 DART");
+    CHECK(NT_SUCCESS(AvdIovaAllocLocked(&g_Avd, 2ULL * AVD_DART_PAGE_SIZE, &testIova2)),
+          "FM-SM11: alloc IOVA2 on T8152 Gen3 DART");
+
+    uint64_t hiPages[2] = {
+        (1ULL << 42) - 2ULL * AVD_DART_PAGE_SIZE,
+        (1ULL << 42) - 1ULL * AVD_DART_PAGE_SIZE
+    };
+    CHECK(NT_SUCCESS(AvdDartMapPagesLocked(&g_Avd, testIova1, hiPages, 2u)),
+          "FM-SM11: AvdDartMapPagesLocked accepts top valid 42-bit PAs on Gen3 DART");
+
+    for (uint32_t i = 0; i < 2u; ++i) {
+        uint64_t curIova = testIova1 + ((uint64_t)i << AVD_DART_PAGE_SHIFT);
+        volatile uint64_t *l2 = NULL;
+        CHECK(NT_SUCCESS(AvdDartGetLeafTableLocked(&g_Avd, curIova, FALSE, &l2)),
+              "FM-SM11: locate L2 leaf table on T8152 4-level DART");
+        uint64_t actualPte = l2[(curIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu];
+        uint64_t expectedPte = 0ULL;
+        CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_gen3, hiPages[i], 0ULL, &expectedPte) == NTASI_DART_OK,
+              "FM-SM11: reference ntasi_dart_params_gen3 encode succeeds");
+        CHECK(actualPte == expectedPte,
+              "FM-SM11: AvdDartMapPagesLocked leaf PTE matches ntasi_dart_params_gen3 bit-for-bit");
+        CHECK((actualPte & (3ULL << 38)) == 0ULL,
+              "FM-SM11: Gen3 PTE bits [39:38] remain zero (42-bit PA mask GENMASK(37,10))");
+        uint64_t decodedPa = 0ULL;
+        CHECK(ntasi_dart_pte_decode(&ntasi_dart_params_gen3, actualPte, &decodedPa) == NTASI_DART_OK &&
+              decodedPa == hiPages[i],
+              "FM-SM11: Gen3 PTE decodes back to exact 42-bit PA");
+    }
+
+    CHECK(NT_SUCCESS(AvdDartMapContigLocked(&g_Avd, testIova2, hiPages[0], 2ULL * AVD_DART_PAGE_SIZE)),
+          "FM-SM11: AvdDartMapContigLocked accepts top valid 42-bit PA range on Gen3 DART");
+    for (uint32_t i = 0; i < 2u; ++i) {
+        uint64_t curIova = testIova2 + ((uint64_t)i << AVD_DART_PAGE_SHIFT);
+        volatile uint64_t *l2 = NULL;
+        CHECK(NT_SUCCESS(AvdDartGetLeafTableLocked(&g_Avd, curIova, FALSE, &l2)),
+              "FM-SM11: locate contig L2 leaf table on T8152");
+        uint64_t actualPte = l2[(curIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu];
+        uint64_t expectedPte = 0ULL;
+        CHECK(ntasi_dart_pte_encode(&ntasi_dart_params_gen3, hiPages[i], 0ULL, &expectedPte) == NTASI_DART_OK,
+              "FM-SM11: reference Gen3 contig encode");
+        CHECK(actualPte == expectedPte,
+              "FM-SM11: AvdDartMapContigLocked leaf PTE matches ntasi_dart_params_gen3 bit-for-bit");
+    }
+    AvdDartUnmapLocked(&g_Avd, testIova1, 2ULL * AVD_DART_PAGE_SIZE);
+    AvdDartUnmapLocked(&g_Avd, testIova2, 2ULL * AVD_DART_PAGE_SIZE);
+
+    /* Reject PA >= 1ULL << 42 on BOTH AvdDartMapPagesLocked and AvdDartMapContigLocked,
+     * with complete rollback of earlier pages in the same map call. */
+    uint64_t oobPages[2] = { hiPages[1], (1ULL << 42) };
+    CHECK(AvdDartMapPagesLocked(&g_Avd, testIova1, oobPages, 2u) == STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: AvdDartMapPagesLocked rejects PA == 1ULL << 42 with STATUS_INSUFFICIENT_RESOURCES");
+    {
+        volatile uint64_t *l2 = NULL;
+        CHECK(NT_SUCCESS(AvdDartGetLeafTableLocked(&g_Avd, testIova1, FALSE, &l2)) &&
+              l2[(testIova1 >> AVD_DART_PAGE_SHIFT) & 0x7ffu] == 0ULL,
+              "FM-SM11: AvdDartMapPagesLocked rolled back page 0 PTE when page 1 exceeded 42-bit PA");
+    }
+
+    CHECK(AvdDartMapContigLocked(&g_Avd, testIova2, hiPages[1], 2ULL * AVD_DART_PAGE_SIZE) ==
+          STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: AvdDartMapContigLocked rejects span crossing 1ULL << 42");
+    {
+        volatile uint64_t *l2 = NULL;
+        CHECK(NT_SUCCESS(AvdDartGetLeafTableLocked(&g_Avd, testIova2, FALSE, &l2)) &&
+              l2[(testIova2 >> AVD_DART_PAGE_SHIFT) & 0x7ffu] == 0ULL,
+              "FM-SM11: AvdDartMapContigLocked rolled back page 0 PTE when page 1 crossed 1ULL << 42");
+    }
+
+    CHECK(AvdDartMapContigLocked(&g_Avd, testIova2, (1ULL << 42), AVD_DART_PAGE_SIZE) ==
+          STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: AvdDartMapContigLocked rejects PhysBase == 1ULL << 42");
+    CHECK(AvdDartMapContigLocked(&g_Avd, testIova2, 0xFFFFFFFFFFFFC000ULL, 2ULL * AVD_DART_PAGE_SIZE) ==
+          STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: AvdDartMapContigLocked rejects uint64 wraparound PhysBase");
+    /* Unaligned PA within 16 KiB of limit (phys < DartPaLimit, phys + pageSize > DartPaLimit) */
+    uint64_t straddlePa = (1ULL << 42) - 4096ULL;
+    CHECK(AvdDartMapPagesLocked(&g_Avd, testIova1, &straddlePa, 1u) == STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: AvdDartMapPagesLocked rejects phys + pageSize > DartPaLimit");
+    CHECK(AvdDartMapContigLocked(&g_Avd, testIova2, straddlePa, AVD_DART_PAGE_SIZE) ==
+          STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: AvdDartMapContigLocked rejects phys + pageSize > DartPaLimit");
+
+    /* Prove ntasi_dart_params_gen3 (42-bit) — NOT ntasi_dart_params_t8110 (44-bit) — is selected
+     * even if DartPaLimit were hypothetically widened to 1ULL << 44 while DartVersion == 0x0300. */
+    uint64_t savedPaLimit = g_Avd.DartPaLimit;
+    g_Avd.DartPaLimit = 1ULL << 44;
+    uint64_t pa42 = 1ULL << 42;
+    CHECK(AvdDartMapPagesLocked(&g_Avd, testIova1, &pa42, 1u) == STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: Gen3 PTE encoder itself rejects 1ULL << 42 (proving gen3 params, not t8110)");
+    CHECK(AvdDartMapContigLocked(&g_Avd, testIova2, pa42, AVD_DART_PAGE_SIZE) ==
+          STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: Gen3 contig PTE encoder itself rejects 1ULL << 42 (proving gen3 params, not t8110)");
+    g_Avd.DartPaLimit = savedPaLimit;
+
+    /* FM-SM10: Out-of-range IOVA (>= 1ULL << DartVaWidth) and unaligned IOVA fail closed */
+    volatile uint64_t *oobL2 = NULL;
+    CHECK(AvdDartGetLeafTableLocked(&g_Avd, (1ULL << 42), TRUE, &oobL2) == STATUS_INVALID_ADDRESS,
+          "FM-SM10: AvdDartGetLeafTableLocked rejects IOVA == 1ULL << DartVaWidth");
+    CHECK(AvdDartGetLeafTableLocked(&g_Avd, testIova1 + 4096ULL, TRUE, &oobL2) == STATUS_INVALID_ADDRESS,
+          "FM-SM10: AvdDartGetLeafTableLocked rejects non-16KiB-aligned IOVA");
+
+    /* FM-SM10: Full 2048 MiB IOVA allocation span on T8152 4-level DART (at 1 TiB + 1 MiB) */
+    uint64_t hiSpanIova = 0ULL;
+    CHECK(NT_SUCCESS(AvdIovaAllocLocked(&g_Avd, AVD_MAX_DMA_BYTES_GLOBAL, &hiSpanIova)),
+          "FM-SM10: T8152 allocates full 2048 MiB IOVA span cleanly");
+    uint64_t hiSpanLast = hiSpanIova + AVD_MAX_DMA_BYTES_GLOBAL - AVD_DART_PAGE_SIZE;
+    CHECK(NT_SUCCESS(AvdDartMapContigLocked(&g_Avd, hiSpanLast, hiPages[1], AVD_DART_PAGE_SIZE)),
+          "FM-SM10: T8152 maps leaf PTE at top of 2048 MiB span cleanly");
+    AvdDartUnmapLocked(&g_Avd, hiSpanLast, AVD_DART_PAGE_SIZE);
+    AvdIovaFreeLocked(&g_Avd, hiSpanIova, AVD_MAX_DMA_BYTES_GLOBAL);
+
+    /* Out-of-arena AvdIovaFreeLocked call is safely ignored */
+    uint32_t spansBeforeBadFree = g_Avd.FreeSpanCount;
+    AvdIovaFreeLocked(&g_Avd, APPLE_AVD_T8152_IOVA_BASE + g_Avd.IovaArenaSize, AVD_DART_PAGE_SIZE);
+    CHECK(g_Avd.FreeSpanCount == spansBeforeBadFree,
+          "FM-SM10: AvdIovaFreeLocked ignores out-of-arena IOVA");
+
+    AvdIovaFreeLocked(&g_Avd, testIova1, 2ULL * AVD_DART_PAGE_SIZE);
+    AvdIovaFreeLocked(&g_Avd, testIova2, 2ULL * AVD_DART_PAGE_SIZE);
+    ExReleaseFastMutex(&g_Avd.DartLock);
+
+    /* End-to-end IOCTL_AVD_ALLOC_BUF PA-limit fail-closed rollback (both contiguous & chunked) */
+    g_Avd.Ready = TRUE; /* simulate post-tunable ready state on T8152 */
+    struct _SHIM_WDF_FILEOBJECT hG3;
+    CHECK(NT_SUCCESS(open_handle(&hG3)), "open T8152 handle");
+    AVD_ALLOC_BUF_IN g3In = { .Size = 65536u };
+    AVD_ALLOC_BUF_OUT g3Out;
+    g_Hw.ForceNextContigPhys = (1ULL << 42);
+    CHECK(send_ioctl(&hG3, IOCTL_AVD_ALLOC_BUF, UserMode, &g3In, sizeof(g3In),
+                     &g3Out, sizeof(g3Out), NULL) == STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: IOCTL_AVD_ALLOC_BUF contig path fails closed on PA >= 1ULL << 42");
+    CHECK(g_Avd.TotalUserDmaBytes == 0ULL && g_Avd.TotalUserDmaBufs == 0u,
+          "FM-SM11: contig OOB PA rolled back global DMA counters completely");
+
+    g_Hw.FailNextContigAlloc = 1;
+    g_Hw.ForceNextContigPhys = (1ULL << 42);
+    CHECK(send_ioctl(&hG3, IOCTL_AVD_ALLOC_BUF, UserMode, &g3In, sizeof(g3In),
+                     &g3Out, sizeof(g3Out), NULL) == STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: IOCTL_AVD_ALLOC_BUF chunked path fails closed on PA >= 1ULL << 42");
+    CHECK(g_Avd.TotalUserDmaBytes == 0ULL && g_Avd.TotalUserDmaBufs == 0u,
+          "FM-SM11: chunked OOB PA rolled back global DMA counters completely");
+    close_handle(&hG3);
+    teardown_driver();
+
+    /* Part C: Narrower T8110 paWidth=36 and vaWidth=32 bounds verification */
+    setup_driver_ex(0x8142u, 0x0204u, 32u, 36u);
+    CHECK(g_Avd.DartPaLimit == (1ULL << 36) && g_Avd.DartVaWidth == 32u &&
+          g_Avd.IovaArenaSize == AVD_MIN_IOVA_ARENA_SIZE,
+          "FM-SM10/SM11: 32-bit VA / 36-bit PA T8110 still fits full 4094 MiB IOVA arena");
+    ExAcquireFastMutex(&g_Avd.DartLock);
+    uint64_t narrowIova = 0ULL;
+    CHECK(NT_SUCCESS(AvdIovaAllocLocked(&g_Avd, AVD_DART_PAGE_SIZE, &narrowIova)),
+          "alloc IOVA on 36-bit PA T8110");
+    uint64_t pa36 = 1ULL << 36;
+    CHECK(AvdDartMapPagesLocked(&g_Avd, narrowIova, &pa36, 1u) == STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: T8110 rejects PA >= DartPaLimit (1ULL << 36) even though t8110 mask is 44-bit");
+    CHECK(AvdDartMapContigLocked(&g_Avd, narrowIova, pa36, AVD_DART_PAGE_SIZE) ==
+          STATUS_INSUFFICIENT_RESOURCES,
+          "FM-SM11: T8110 contig rejects PA >= DartPaLimit (1ULL << 36)");
+    CHECK(AvdDartGetLeafTableLocked(&g_Avd, (1ULL << 32), TRUE, &oobL2) == STATUS_INVALID_ADDRESS,
+          "FM-SM10: 32-bit VA DART rejects IOVA == 4 GiB cleanly without L1 OOB");
+    AvdIovaFreeLocked(&g_Avd, narrowIova, AVD_DART_PAGE_SIZE);
+    ExReleaseFastMutex(&g_Avd.DartLock);
+    teardown_driver();
+}
+
 int main(void)
 {
     test_fm_sm1_and_sm2_dacl_interface_reset_auth();
     test_fm_sm3_caps_and_iova_coalescing();
     test_fm_sm4_sm5_sm6_sm7_userva_process_hwgen_hvci();
     test_fm_sm7_sm8_sm9_idle_recovery_dart_unlock();
+    test_fm_sm10_sm11_gen3_dart_pte_and_iova_bounds();
 
     printf("AppleAvd kernel interop tests: OK (%d checks)\n", g_checks);
     return 0;
