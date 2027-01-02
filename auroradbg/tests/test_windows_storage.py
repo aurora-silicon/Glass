@@ -71,7 +71,10 @@ class FakeHv:
 class WindowsStorageTests(unittest.TestCase):
     def test_install_hooks_only_boot_storage_controller(self):
         hv = FakeHv()
+        original_handle_msr = hv.handle_msr
         handoff = WindowsStorageHandoff(hv)
+        checkpoints = []
+        handoff._early_windows_checkpoint = lambda: checkpoints.append("msr")
         state = handoff.install()
 
         self.assertEqual(
@@ -82,6 +85,14 @@ class WindowsStorageTests(unittest.TestCase):
                 if label in XHCI_STREAM_GUARD_LABELS
             ],
         )
+        self.assertIsNot(hv.handle_msr, original_handle_msr)
+        self.assertEqual(hv.handle_msr("ctx", 0x42), ("ctx", 0x42))
+        self.assertEqual(checkpoints, ["msr"])
+
+        handoff.disable()
+        self.assertIs(hv.handle_msr, original_handle_msr)
+        self.assertEqual(hv.handle_msr("ctx2"), ("ctx2", None))
+        self.assertEqual(checkpoints, ["msr"])
 
     def test_public_status_is_json_friendly_and_read_only(self):
         hv = FakeHv()

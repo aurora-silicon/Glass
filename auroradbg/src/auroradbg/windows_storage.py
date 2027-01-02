@@ -178,8 +178,25 @@ class WindowsStorageHandoff:
         self.p = hv.p
         self.state = WindowsStorageState()
         self._prelinked_modules_cache = None
+        self._original_handle_msr = None
 
     def install(self) -> WindowsStorageState:
+        # Storport can materialize the provisional boot unit before xHCI's
+        # first capability read.  Use the same early Windows-only checkpoint
+        # as the qualified storage baseline: an AP's trapped ID-register/MSR
+        # access after NT installs a canonical VBAR.  The HCCPARAMS hook below
+        # refuses to continue unless this early patch actually landed.
+        original_handle_msr = self.hv.handle_msr
+        self._original_handle_msr = original_handle_msr
+
+        def handle_msr(ctx, iss=None):
+            if not getattr(self, "_disabled", False):
+                self._early_windows_checkpoint()
+            if iss is None:
+                return original_handle_msr(ctx)
+            return original_handle_msr(ctx, iss)
+
+        self.hv.handle_msr = handle_msr
         for label, guest, physical in XHCI_CONTROLLERS:
             if label not in XHCI_STREAM_GUARD_LABELS:
                 continue
@@ -279,6 +296,11 @@ class WindowsStorageHandoff:
                 return self.p.read32(_physical + HCCPARAMS1_OFFSET)
 
             self.hv.vm_hooks[index] = (passthrough, None, base, kwargs)
+
+        original_handle_msr = getattr(self, "_original_handle_msr", None)
+        if original_handle_msr is not None:
+            self.hv.handle_msr = original_handle_msr
+            self._original_handle_msr = None
 
         self._disabled = True
         return {"restored": restored, **self.status()}
@@ -518,6 +540,15 @@ class WindowsStorageHandoff:
                 f"unexpected {label} HCCPARAMS1 access "
                 f"{base + offset:#x}/w{width}"
             )
+        if self.state.storport is None:
+            if self._loaded_module_list_head() == 0:
+                self.prepare_prelinked_boot_guards()
+            else:
+                self._early_windows_checkpoint()
+        if self.state.storport is None:
+            raise RuntimeError(
+                "Storport Forwarded-I/O guard missed the pre-adapter checkpoint"
+            )
         self._ensure_uasp_full64()
         raw = self.p.read32(physical + HCCPARAMS1_OFFSET)
         masked = raw & ~HCCPARAMS1_MAX_PSA_MASK
@@ -710,6 +741,8 @@ class WindowsStorageHandoff:
         if self._loaded_module_list_head() != 0:
             raise RuntimeError("PsLoadedModuleList is already initialized")
         modules = self._scan_prelinked_modules()
+        if self.state.storport is None:
+            self._install_storport_guard(modules["storport.sys"])
         if self.state.uasp is None:
             self._ensure_uasp_full64()
         return {
