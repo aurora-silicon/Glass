@@ -37,6 +37,8 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     ULONG             PipeLen;
     volatile uint8_t *DrdCfg;     /* 0x402200000 + p*0x8000000 (0x4000) */
     ULONG             DrdCfgLen;
+    volatile uint8_t *Dwc3Global; /* DWC3 global page (usb-drd{p} reg[0] + 0xC000, 0x1000) */
+    ULONG             Dwc3GlobalLen;
 
     uint32_t        OverrideMode; /* APPLE_TYPEC_MODE_AUTO..USB4 */
     BOOLEAN         ForceFlip;
@@ -47,6 +49,7 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     BOOLEAN         ActiveDpTwoLane;
     BOOLEAN         ActiveUsb2Host;
     BOOLEAN         PlugWasPresent;
+    BOOLEAN         AttachSettlePending;
     ULONGLONG       PlugAttachQpc;
     uint32_t        PipeState;
     uint32_t        LastAceStatus;
@@ -150,7 +153,7 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     BOOLEAN     HasLioaAperture;     /* TRUE: 7 mem/port, FALSE: 6 mem/port */
     uint32_t    Usb2HostVbusForce;   /* USB2PHY_SIG bits 0-3 to force in host mode */
     uint32_t    Usb2HostSigMask;     /* USB2PHY_SIG host bits (0 => USB2PHY_SIG_HOST (7<<12); T8132 => (7<<4)) */
-    BOOLEAN     PowerOffUsb2WhenIdle; /* TRUE: isolate/reset USB2PHY on OFF and cycle on attach */
+    BOOLEAN     PowerOffUsb2WhenIdle; /* TRUE: quiesce USB2PHY_SIG on OFF and cycle on attach */
     BOOLEAN     IsT6050ComboPhy;      /* TRUE: T6050 combo-PHY backend (AppleTypeCT6050Phy.h) */
     /* DisplayPort Alt Mode & USB4 DP tunnel PHY + crossbar configuration */
     BOOLEAN                 SupportsDpAltMode;
@@ -165,6 +168,8 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     BOOLEAN     HasMagSafeHpm;
     uint8_t     MagSafeHpmBus;
     uint8_t     MagSafeHpmUsid;
+    /* Per-port DWC3 core base PA (/arm-io/usb-drd{p} reg[0]) from live ADT */
+    uint64_t    DrdDwc3Pa[APPLE_TYPEC_MAX_PORTS];
 } APPLE_TYPEC_SOC_PROFILE, *PAPPLE_TYPEC_SOC_PROFILE;
 
 typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {

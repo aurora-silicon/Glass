@@ -153,6 +153,70 @@ static void put_u64_le(uint8_t *dst, uint64_t value)
         dst[i] = (uint8_t)(value >> (i * 8));
 }
 
+static void verify_usb_drd_dwc3_discovery(void)
+{
+    uint8_t ranges[24];
+    uint8_t reg0[32], reg1[32], reg_small[16];
+    put_u64_le(ranges + 0,  0x0ULL);
+    put_u64_le(ranges + 8,  0x300000000ULL);
+    put_u64_le(ranges + 16, 0x200000000ULL);
+
+    /* Case 1: numbered /arm-io/usb-drd0 and /arm-io/usb-drd2 + too-small usb-drd1 */
+    put_u64_le(reg0 + 0,  0x102280000ULL);
+    put_u64_le(reg0 + 8,  0x10000ULL);
+    put_u64_le(reg0 + 16, 0x102200000ULL);
+    put_u64_le(reg0 + 24, 0x4000ULL);
+
+    put_u64_le(reg_small + 0, 0x10A280000ULL);
+    put_u64_le(reg_small + 8, 0x4000ULL); /* < 0xD000: must be rejected */
+
+    put_u64_le(reg1 + 0,  0x112280000ULL);
+    put_u64_le(reg1 + 8,  0x10000ULL);
+    put_u64_le(reg1 + 16, 0x112200000ULL);
+    put_u64_le(reg1 + 24, 0x4000ULL);
+
+    struct tree t = {0};
+    node(&t, 1, 2);
+    prop(&t, "name", "device-tree", sizeof("device-tree"));
+    chosen_node(&t, 0x6030u);
+    node(&t, 2, 3);
+    prop(&t, "name", "arm-io", sizeof("arm-io"));
+    prop(&t, "ranges", ranges, sizeof(ranges));
+    node(&t, 2, 0);
+    prop(&t, "name", "usb-drd0", sizeof("usb-drd0"));
+    prop(&t, "reg", reg0, sizeof(reg0));
+    node(&t, 2, 0);
+    prop(&t, "name", "usb-drd1", sizeof("usb-drd1"));
+    prop(&t, "reg", reg_small, sizeof(reg_small));
+    node(&t, 2, 0);
+    prop(&t, "name", "usb-drd2", sizeof("usb-drd2"));
+    prop(&t, "reg", reg1, sizeof(reg1));
+
+    APPLE_ADT_USB_TOPOLOGY topo = {0};
+    assert(AppleAdtQueryUsbTopology(t.bytes, t.length, &topo) == 1);
+    assert(topo.DrdDwc3ValidMask == 0x05u);
+    assert(topo.DrdDwc3Pa[0] == 0x402280000ULL);
+    assert(topo.DrdDwc3Pa[1] == 0ULL);
+    assert(topo.DrdDwc3Pa[2] == 0x412280000ULL);
+
+    /* Case 2: unnumbered /arm-io/usb-drd falls back to port 0 */
+    struct tree t2 = {0};
+    node(&t2, 1, 2);
+    prop(&t2, "name", "device-tree", sizeof("device-tree"));
+    chosen_node(&t2, 0x8140u);
+    node(&t2, 2, 1);
+    prop(&t2, "name", "arm-io", sizeof("arm-io"));
+    prop(&t2, "ranges", ranges, sizeof(ranges));
+    node(&t2, 2, 0);
+    prop(&t2, "name", "usb-drd", sizeof("usb-drd"));
+    prop(&t2, "reg", reg0, sizeof(reg0));
+
+    assert(AppleAdtQueryUsbTopology(t2.bytes, t2.length, &topo) == 1);
+    assert(topo.DrdDwc3ValidMask == 0x01u);
+    assert(topo.DrdDwc3Pa[0] == 0x402280000ULL);
+    puts("ADT usb-drd DWC3 base discovery: 2/2 cases passed");
+}
+
 static void verify_t8152_ane_mmio_discovery(void)
 {
     struct tree t = {0};
@@ -1167,6 +1231,7 @@ int main(void)
     /* The whole tree has to fit in the window a driver maps, or the walk fails at its end. J815: 0x7c290. */
     assert(AppleAdtMapBytesForChip(0x8142u) >= 0x7c290u);
     verify_magsafe_hpm5_discovery();
+    verify_usb_drd_dwc3_discovery();
     verify_t8152_ane_mmio_discovery();
     verify_sdxc_dart_discovery();
     verify_large_adt_sdxc_dart_and_truncation();
