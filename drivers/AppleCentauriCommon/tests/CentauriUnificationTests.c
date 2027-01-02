@@ -115,7 +115,8 @@ RunDartInit(uint32_t chip, uint32_t board, uint32_t profile, uint32_t dartVer,
     struct cen_core *c = (struct cen_core *)calloc(1u, sizeof(*c));
     struct cen_host host = {
         s, stub_alloc, stub_release, stub_read32, stub_write32,
-        stub_ok0, stub_delay, stub_quiet, stub_prepare, stub_ok0, stub_auth
+        stub_ok0, stub_delay, stub_quiet, stub_prepare, stub_ok0, stub_auth,
+        NULL
     };
     struct cen_config cfg = {
         chip, board, profile, { 0x100u, 0x101u, 0x102u }, 0u, 0x20000000u, 0u

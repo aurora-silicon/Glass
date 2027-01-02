@@ -1,14 +1,14 @@
 #!/bin/zsh
 # SPDX-License-Identifier: MIT
-# Cross-build and stage AppleDisplayExtIdd.dll (UMDF 2.33 / IddCx 1.8) for ARM64 Windows.
+# Cross-build and stage AppleDisplayExtIdd.dll (UMDF 2.33 / IddCx 1.10) for ARM64 Windows.
 set -euo pipefail
 
 source "${0:A:h:h:h}/tools/internal/driver/kmdf-build-common.sh"
 aurora_kmdf_init "${0:A:h}" apple-display-ext-idd
 umdf_include=$wdk/Include/wdf/umdf/2.33
-iddcx_include=$wdk_include/um/iddcx/1.8
+iddcx_include=$wdk_include/um/iddcx/1.10
 umdf_lib=$wdk/Lib/wdf/umdf/ARM64/2.33
-iddcx_lib=$wdk/Lib/10.0.26100.0/um/ARM64/iddcx/1.8
+iddcx_lib=$wdk/Lib/10.0.26100.0/um/ARM64/iddcx/1.10
 if [[ -n "${SDK_UM_LIB:-}" ]]; then
     sdk_lib=$SDK_UM_LIB
 elif [[ -n "${SDK_LIB_ROOT:-}" ]]; then
@@ -42,7 +42,7 @@ PY
 
 "$compiler" --target=aarch64-pc-windows-msvc /nologo /c /O2 /Z7 /W3 /GS- /Zl \
     /D_ARM64_ /DARM64 /D_WIN64 /DUMDF_VERSION_MAJOR=2 /DUMDF_VERSION_MINOR=33 \
-    /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=8 \
+    /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=10 \
     /I "$shim" /I "$umdf_include" /I "$iddcx_include" /I "$wdk_include/um" /I "$wdk_include/shared" \
     /I "$sdk_include/um" /I "$sdk_include/shared" /I "$wdk_include/km/crt" \
     /I "$driver" /I "$project_dir/drivers/AppleDisplayExt" \

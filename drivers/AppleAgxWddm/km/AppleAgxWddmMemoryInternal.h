@@ -435,6 +435,9 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     const UCHAR *SnapSrc;
     SIZE_T SnapPieceFrom;
     BOOLEAN SnapSwizzleRb;
+    BOOLEAN SnapRawActive;
+    PUCHAR SnapRawDst;
+    const UCHAR *SnapRawSrc;
     BOOLEAN SnapBltActive;
     PUCHAR SnapBltDst;
     const UCHAR *SnapBltSrc;
@@ -781,6 +784,52 @@ BOOLEAN AgxwStandardQuarantined(const AGXW_ALLOCATION *Allocation);
 NTSTATUS AgxwStandardSnapshotAcquireLocked(PAGXW_ADAPTER Adapter,
     PAGXW_ALLOCATION Allocation, SIZE_T Length,
     PAGXW_DISPLAY_PHYSICAL_REFERENCE References, SIZE_T Capacity, SIZE_T *Count);
+
+static __forceinline VOID AgxwCopyRangeFast128(
+    PUCHAR Dst, const UCHAR *Src, SIZE_T Bytes)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if ((((uintptr_t)Dst | (uintptr_t)Src) & 15u) == 0u && Bytes >= 128u) {
+        SIZE_T blocks = Bytes >> 7;
+        PUCHAR d = Dst;
+        const UCHAR *s = Src;
+        while (blocks-- != 0u) {
+            uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+            uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+            __asm__ __volatile__(
+                "ldp %0, %1, [%16, #0]\n\t"
+                "ldp %2, %3, [%16, #16]\n\t"
+                "ldp %4, %5, [%16, #32]\n\t"
+                "ldp %6, %7, [%16, #48]\n\t"
+                "ldp %8, %9, [%16, #64]\n\t"
+                "ldp %10, %11, [%16, #80]\n\t"
+                "ldp %12, %13, [%16, #96]\n\t"
+                "ldp %14, %15, [%16, #112]\n\t"
+                "stp %0, %1, [%17, #0]\n\t"
+                "stp %2, %3, [%17, #16]\n\t"
+                "stp %4, %5, [%17, #32]\n\t"
+                "stp %6, %7, [%17, #48]\n\t"
+                "stp %8, %9, [%17, #64]\n\t"
+                "stp %10, %11, [%17, #80]\n\t"
+                "stp %12, %13, [%17, #96]\n\t"
+                "stp %14, %15, [%17, #112]\n\t"
+                : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+                  "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
+                  "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
+                  "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
+                : "r"(s), "r"(d)
+                : "memory");
+            s += 128u;
+            d += 128u;
+        }
+        if ((Bytes & 127u) != 0u)
+            RtlCopyMemory(d, s, Bytes & 127u);
+        return;
+    }
+#endif
+    if (Bytes != 0u)
+        RtlCopyMemory(Dst, Src, Bytes);
+}
 
 static __forceinline VOID AgxwShadowCopy16K(PUCHAR Dst, const UCHAR *Src)
 {

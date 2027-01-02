@@ -472,7 +472,7 @@ static void check_synthetic_shifted(const char *t6030_path, const char *t8142_pa
     {
         const uint32_t ane_unsupported[] = {
             0x0000u, 0x6000u, 0x6001u, 0x6002u, 0x6020u, 0x6021u, 0x6022u,
-            0x6032u, 0x6040u, 0x6041u, 0x6050u, 0x6051u,
+            0x6032u, 0x6040u, 0x6041u,
             0x8103u, 0x8112u, 0x8122u, 0x8132u, 0x8140u, 0x9999u,
         };
         for (size_t i = 0; i < sizeof(ane_unsupported) / sizeof(ane_unsupported[0]); ++i) {
@@ -529,6 +529,15 @@ static void check_synthetic_shifted(const char *t6030_path, const char *t8142_pa
         /* T8142 itself still gets its exact H17 identity */
         assert(strcmp(AppleAneAdtArchNameAscii(0x8142u), "Apple M5 ANE (T8142 H17)") == 0);
         assert(strcmp(AppleAneAdtBiosNameAscii(0x8142u), "Apple H17 RTKit") == 0);
+
+        /* T6050 (M5 Pro / J714s) is supported for ANE, AVD, and AVE; T6051 maps to T6050 ANE */
+        assert(AppleAneAdtSelectSupportedSoc(0x6050u, 0x220u) == 0x6050u);
+        assert(AppleAneAdtSelectSupportedSoc(0x6051u, 0x220u) == 0x6050u);
+        assert(AppleAvdAdtSupportedSoc(0x6050u) == 0x6050u);
+        assert(AppleAveAdtSupportedSoc(0x6050u) == 0x6050u);
+        assert(strcmp(AppleAneAdtArchNameAscii(0x6050u), "Apple M5 Pro ANE (T6050 H17)") == 0);
+        assert(strcmp(AppleAneAdtArchNameAscii(0x6051u), "Apple M5 Max ANE (T6051 H17)") == 0);
+        assert(strcmp(AppleAneAdtBiosNameAscii(0x6050u), "Apple H17 RTKit") == 0);
     }
 }
 

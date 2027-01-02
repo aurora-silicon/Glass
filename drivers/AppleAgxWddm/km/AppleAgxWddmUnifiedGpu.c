@@ -289,9 +289,57 @@ static PUCHAR AgxwG17Reg(struct agxw_g17_platform *P, uint32_t Window, uint32_t 
     return P->windows[Window] + Offset;
 }
 
+static struct agxw_g17_platform *volatile g_AgxwG17Live;
+static volatile LONG g_AgxwG17LiveMmioTrace = 0;
+static ULONG g_AgxwG17LiveStage = 0xffffffffu;
+static ULONG g_AgxwG17LiveMmioCount = 0u;
+static ULONG g_AgxwG17LiveLastMmio = 0xffffffffu;
+
+static VOID AgxwG17LiveTraceMmio(struct agxw_g17_platform *P, uint32_t Window,
+                                 uint32_t Offset, BOOLEAN IsWrite)
+{
+    ULONG tag;
+    ULONG st;
+    ULONG step;
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+
+    if (!g_AgxwG17LiveMmioTrace || P == NULL || P != g_AgxwG17Live ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    tag = ((Window & 0xfu) << 28) | ((IsWrite ? 1u : 0u) << 27) | (Offset & 0x07ffffffu);
+    st = P->boot.trace.stage;
+    if (st != g_AgxwG17LiveStage ||
+        (tag != g_AgxwG17LiveLastMmio && g_AgxwG17LiveMmioCount < 64u))
+    {
+        g_AgxwG17LiveStage = st;
+        g_AgxwG17LiveLastMmio = tag;
+        g_AgxwG17LiveMmioCount++;
+        step = 100u + st;
+        if (NT_SUCCESS(IoOpenDeviceRegistryKey(P->adapter->PhysicalDeviceObject,
+                                               PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
+        {
+            RtlInitUnicodeString(&name, L"AgxwBootStep");
+            (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &step, sizeof(step));
+            RtlInitUnicodeString(&name, L"AgxwLastMmio");
+            (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &tag, sizeof(tag));
+            RtlInitUnicodeString(&name, L"AgxwMmioSeq");
+            (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &g_AgxwG17LiveMmioCount,
+                                sizeof(g_AgxwG17LiveMmioCount));
+            RtlInitUnicodeString(&name, L"AgxwBootTrace");
+            (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.trace,
+                                sizeof(P->boot.trace));
+            (VOID)ZwFlushKey(key);
+            ZwClose(key);
+        }
+    }
+}
+
 static uint32_t AgxwG17Read32(void *Context, uint32_t Window, uint32_t Offset)
 {
     PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 4);
+    if (reg)
+        AgxwG17LiveTraceMmio((struct agxw_g17_platform *)Context, Window, Offset, FALSE);
     return reg ? READ_REGISTER_ULONG((volatile ULONG *)reg) : 0xffffffffu;
 }
 
@@ -299,12 +347,17 @@ static void AgxwG17Write32(void *Context, uint32_t Window, uint32_t Offset, uint
 {
     PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 4);
     if (reg)
+    {
+        AgxwG17LiveTraceMmio((struct agxw_g17_platform *)Context, Window, Offset, TRUE);
         WRITE_REGISTER_ULONG((volatile ULONG *)reg, Value);
+    }
 }
 
 static uint64_t AgxwG17Read64(void *Context, uint32_t Window, uint32_t Offset)
 {
     PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 8);
+    if (reg)
+        AgxwG17LiveTraceMmio((struct agxw_g17_platform *)Context, Window, Offset, FALSE);
     return reg ? READ_REGISTER_ULONG64((volatile ULONG64 *)reg) : UINT64_MAX;
 }
 
@@ -312,7 +365,10 @@ static void AgxwG17Write64(void *Context, uint32_t Window, uint32_t Offset, uint
 {
     PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 8);
     if (reg)
+    {
+        AgxwG17LiveTraceMmio((struct agxw_g17_platform *)Context, Window, Offset, TRUE);
         WRITE_REGISTER_ULONG64((volatile ULONG64 *)reg, Value);
+    }
 }
 
 static VOID AgxwG17RawRead128(PUCHAR Reg, uint64_t *Lo, uint64_t *Hi)
@@ -1209,7 +1265,6 @@ static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn)
  * written and flushed at most every AGXW_G17_LIVE_PERIOD of interrupt time. A
  * probe that resets the machine then still leaves its last trace behind. */
 #define AGXW_G17_LIVE_PERIOD 1000000LL /* 100 ms in 100 ns units */
-static struct agxw_g17_platform *volatile g_AgxwG17Live;
 static LONGLONG g_AgxwG17LiveLast;
 static VOID AgxwG17PersistLive(struct agxw_g17_platform *P, ULONG Step);
 
@@ -1296,9 +1351,11 @@ static void AgxwG17Barrier(void *Context)
  * a hardware question this probe exists to answer. */
 static void AgxwG17TlbiAll(void *Context)
 {
-    AGXW_UNUSED(Context);
+    AgxwG17LiveTraceMmio((struct agxw_g17_platform *)Context, 0xfu, 0x71b1u, TRUE);
     __dsb(_ARM64_BARRIER_SY);
     __sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+    __sys(AGXW_ARM64_TLBI_ASIDE1OS, (__int64)((uint64_t)AGXW_VM_G17_FIRST_CONTEXT << 48));
+    __sys(AGXW_ARM64_TLBI_ASIDE1OS, (__int64)(63ull << 48));
     __dsb(_ARM64_BARRIER_SY);
     __isb(_ARM64_BARRIER_SY);
 }
@@ -2551,6 +2608,169 @@ static NTSTATUS AgxwG17ConsumeJobArm(PAGXW_ADAPTER Adapter)
     return NT_SUCCESS(status) ? STATUS_SUCCESS : AGXW_G17_STATUS_ARM_STUCK;
 }
 
+static VOID AgxwG17PersistFaultPostmortem(HANDLE Key, const struct agxw_g17_job *Job)
+{
+    UNICODE_STRING name;
+
+    if (Job == NULL || !Job->faulted || !Job->postmortem.taken)
+        return;
+    RtlInitUnicodeString(&name, L"AgxwPmTimestamps");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.timestamps, 64u);
+    RtlInitUnicodeString(&name, L"AgxwPmScheduler");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.scheduler, 256u);
+    RtlInitUnicodeString(&name, L"AgxwPmTaStatus");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.ta_status, 256u);
+    RtlInitUnicodeString(&name, L"AgxwPmFragStatus");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.fragment_status, 256u);
+    RtlInitUnicodeString(&name, L"AgxwPmPmState");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.pm_state, 256u);
+    RtlInitUnicodeString(&name, L"AgxwPmUscState");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.usc_state, 256u);
+    RtlInitUnicodeString(&name, L"AgxwPmViewStatus");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.view_status,
+                        sizeof(Job->postmortem.view_status));
+    RtlInitUnicodeString(&name, L"AgxwPmRecovery");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.recovery,
+                        sizeof(Job->postmortem.recovery));
+    RtlInitUnicodeString(&name, L"AgxwPmClassifier");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.classifier,
+                        sizeof(Job->postmortem.classifier));
+    RtlInitUnicodeString(&name, L"AgxwPmEventState");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.event_state,
+                        sizeof(Job->postmortem.event_state));
+    RtlInitUnicodeString(&name, L"AgxwPmEventRing0");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.event_ring[0], 256u);
+    RtlInitUnicodeString(&name, L"AgxwPmStatusB");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)Job->postmortem.status_b, 512u);
+    RtlInitUnicodeString(&name, L"AgxwPmStatusBRec");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY,
+                        (PVOID)(Job->postmortem.status_b + 0x4298u), 0x870u);
+    {
+        uint32_t *nz = (uint32_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 1024u, AGXW_G17_TAG);
+        if (nz != NULL)
+        {
+            uint32_t count = 0u;
+            for (uint32_t off = 0u; off + 4u <= sizeof(Job->postmortem.status_b) && count < 128u;
+                 off += 4u)
+            {
+                uint32_t val = 0u;
+                RtlCopyMemory(&val, Job->postmortem.status_b + off, sizeof(val));
+                if (val != 0u)
+                {
+                    nz[count * 2u] = off;
+                    nz[count * 2u + 1u] = val;
+                    count++;
+                }
+            }
+            RtlInitUnicodeString(&name, L"AgxwPmStatusBNz");
+            (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, nz, count * 8u);
+            ExFreePoolWithTag(nz, AGXW_G17_TAG);
+        }
+    }
+    if (Job->boot != NULL &&
+        Job->boot->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu != NULL &&
+        Job->boot->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].page_count >= 4u)
+    {
+        const uint8_t *priv =
+            (const uint8_t *)Job->boot->graph.buffers[AGXW_G17_PRIVATE_CLUSTER].cpu;
+        RtlInitUnicodeString(&name, L"AgxwPmStatusA");
+        (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)(priv + 0x0f240u), 256u);
+    }
+    RtlInitUnicodeString(&name, L"AgxwPmTaDescHead");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY,
+                        (PVOID)Job->postmortem.ta_descriptor, 0x7c0u);
+    {
+        const uint32_t tslot =
+            Job->active_target_slot < Job->target_cache_count ? Job->active_target_slot : 0u;
+        const struct agxw_g17_job_object *tgt =
+            tslot == 0u ? &Job->target : &Job->target_cache_extra[tslot - 1u].target;
+        if (tgt->memory.cpu != NULL && tgt->bytes >= 512u)
+        {
+            RtlInitUnicodeString(&name, L"AgxwPmTilemap");
+            (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)tgt->memory.cpu, 512u);
+        }
+    }
+    RtlInitUnicodeString(&name, L"AgxwPmFragDescHead");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY,
+                        (PVOID)Job->postmortem.fragment_descriptor, 0x7c0u);
+    RtlInitUnicodeString(&name, L"AgxwPmFragDescTail");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY,
+                        (PVOID)(Job->postmortem.fragment_descriptor + 0x1d00u), 0x540u);
+    RtlInitUnicodeString(&name, L"AgxwPmFragEntries");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY,
+                        (PVOID)Job->postmortem.entries[1], sizeof(Job->postmortem.entries[1]));
+    if (Job->vm != NULL)
+    {
+        const struct agxw_g17_render_parameters *rp = &Job->parameters;
+        const uint64_t checkVas[20] = {
+            rp->tilemap,
+            rp->layermeta,
+            rp->heapmeta,
+            rp->tpc,
+            rp->tpc + UINT64_C(0x18000),
+            rp->deflake_3,
+            rp->encoder,
+            rp->store_pipeline,
+            rp->load_pipeline,
+            rp->partial_store_pipeline,
+            rp->partial_load_pipeline,
+            rp->scissor_array,
+            rp->depth_bias_array,
+            rp->aux_fb,
+            rp->occlusion_query_base,
+            UINT64_C(0x7000300000),
+            UINT64_C(0x7000304000),
+            UINT64_C(0x70005f0000),
+            UINT64_C(0x7000610000),
+            rp->tpc + UINT64_C(0x1f8000),
+        };
+        uint64_t *uatOut = (uint64_t *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, 20u * 3u * sizeof(uint64_t), AGXW_G17_TAG);
+        if (uatOut != NULL)
+        {
+            for (uint32_t i = 0u; i < 20u; i++)
+            {
+                uint64_t pa = 0u, pte = 0u;
+                int tr = checkVas[i] != 0u
+                             ? agxw_kernel_uat_translate(Job->vm, checkVas[i], &pa, &pte)
+                             : -99;
+                uatOut[i * 3u] = checkVas[i];
+                uatOut[i * 3u + 1u] = (tr == 0) ? pa : (uint64_t)(int64_t)tr;
+                uatOut[i * 3u + 2u] = (tr == 0) ? pte : 0u;
+            }
+            RtlInitUnicodeString(&name, L"AgxwPmUatCheck");
+            (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, uatOut, 20u * 3u * sizeof(uint64_t));
+            if (Job->ops.read_physical != NULL)
+            {
+                uint8_t *plBuf = (uint8_t *)ExAllocatePool2(
+                    POOL_FLAG_NON_PAGED, 256u, AGXW_G17_TAG);
+                if (plBuf != NULL)
+                {
+                    const uint32_t plIdx[2] = {7u, 8u};
+                    for (uint32_t p = 0u; p < 2u; p++)
+                    {
+                        const uint64_t pa = uatOut[plIdx[p] * 3u + 1u];
+                        const uint64_t pte = uatOut[plIdx[p] * 3u + 2u];
+                        if (pte != 0u && ((pa & 0x3fffu) + 128u <= 0x4000u))
+                        {
+                            (VOID)Job->ops.read_physical(Job->ops.context, pa, plBuf + p * 128u, 48u);
+                            (VOID)Job->ops.read_physical(Job->ops.context, pa + 48u, plBuf + p * 128u + 48u, 48u);
+                            (VOID)Job->ops.read_physical(Job->ops.context, pa + 96u, plBuf + p * 128u + 96u, 32u);
+                        }
+                    }
+                    RtlInitUnicodeString(&name, L"AgxwPmPipelines");
+                    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, plBuf, 256u);
+                    ExFreePoolWithTag(plBuf, AGXW_G17_TAG);
+                }
+            }
+            ExFreePoolWithTag(uatOut, AGXW_G17_TAG);
+        }
+    }
+    RtlInitUnicodeString(&name, L"AgxwPmParams");
+    (VOID)ZwSetValueKey(Key, &name, 0, REG_BINARY, (PVOID)&Job->parameters,
+                        sizeof(Job->parameters));
+}
+
 static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform *P,
                               LONG Result)
 {
@@ -2579,6 +2799,13 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         ULONG applied = P->boot.perf_policy_applied;
         RtlInitUnicodeString(&name, L"AgxwPerfPolicyApplied");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &applied, sizeof(applied));
+    }
+    if (P->job != NULL && (P->job->compute_submits != 0u || P->job->compute_owner != 0u))
+    {
+        struct agxw_g17_compute_fault_info cf;
+        agxw_g17_job_read_compute_fault(P->job, &cf);
+        RtlInitUnicodeString(&name, L"AgxwComputeFault");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &cf, sizeof(cf));
     }
     if (P->job != NULL && P->job->c26.magic == AGXW_G17_JOB_C26_MAGIC)
     {
@@ -2623,6 +2850,7 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
             RtlInitUnicodeString(&name, L"AgxwFaultVdm");
             (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->word_scan_buf, 4096u);
         }
+        AgxwG17PersistFaultPostmortem(key, P->job);
     }
     if (P->job != NULL && P->job->generation_count != 0u)
     {
@@ -2939,10 +3167,20 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * so releasing the global override avoids pinning Windows to 2000 Hz ticks. */
     (VOID)ExSetTimerResolution(5000u, TRUE);
     AgxwG17PersistLive(p, 3u);
+    {
+        ULONG mmioTrace = 0u;
+        (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                     L"AgxwBootLiveMmioTrace", &mmioTrace);
+        g_AgxwG17LiveMmioTrace = mmioTrace != 0u ? 1 : 0;
+    }
+    g_AgxwG17LiveStage = 0xffffffffu;
+    g_AgxwG17LiveMmioCount = 0u;
+    g_AgxwG17LiveLastMmio = 0xffffffffu;
     g_AgxwG17LiveLast = (LONGLONG)KeQueryInterruptTime();
     g_AgxwG17Live = p;
     result = agxw_g17_boot_run(&p->boot, &bound, &p->config);
     g_AgxwG17Live = NULL;
+    g_AgxwG17LiveMmioTrace = 0;
     /* No more synchronous boot replies. Apply the existing runtime telemetry
      * policy before registry flushes, pool setup and display takeover, but
      * keep DPC delivery gated until AgxwG17BackendStart has a consumer. */
@@ -3091,7 +3329,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                                               0u,
                                               0u,
                                               1u,
-                                              p->render_doorbell_low};
+                                              p->render_doorbell_low,
+                                              0u};
             struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
             /* PMC items 1-7: capture always; raise only when asked, for the jobs. */
             agxw_g17_pmc_init(&p->pmc, (p->pmc_windows[0] && p->pmc_windows[1]) ? &pmcOps : NULL);

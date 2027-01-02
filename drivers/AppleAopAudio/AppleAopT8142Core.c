@@ -24,7 +24,8 @@ int ntasi_t8142_handoff_validate(const struct j804_audio_handoff *h,
     if (h->ext_board_id == J813_AUDIO_BOARD_ID)
         expected_amps = NTASI_T8142_AMP_COUNT;
     else if (h->ext_board_id == J815_AUDIO_BOARD_ID ||
-             h->ext_board_id == J704_AUDIO_BOARD_ID)
+             h->ext_board_id == J704_AUDIO_BOARD_ID ||
+             h->ext_board_id == J714S_AUDIO_BOARD_ID)
         expected_amps = NTASI_T8142_J815_AMP_COUNT;
     else
         return NTASI_AOP_ERR_MISMATCH;
@@ -139,6 +140,30 @@ bool ntasi_t8142_nub_gpio_can_write(uint32_t pin)
     return pin == NTASI_T8142_NUB_GPIO_JACK_RESET;
 }
 
+bool ntasi_t6050_ap_gpio_can_read(uint32_t pin)
+{
+    return pin == NTASI_T6050_GPIO_AMP_IRQ || pin == NTASI_T6050_GPIO_AMP_SDZ ||
+           pin == NTASI_T6050_GPIO_JACK_IRQ || pin == NTASI_T6050_GPIO_SPKR_ID0 ||
+           pin == NTASI_T6050_GPIO_SPKR_ID1;
+}
+
+bool ntasi_t6050_ap_gpio_can_write(uint32_t pin)
+{
+    return pin == NTASI_T6050_GPIO_AMP_SDZ;
+}
+
+bool ntasi_t6050_jack_reset_gpio_can_write(uint32_t pin)
+{
+    return pin == NTASI_T6050_GPIO_JACK_RESET;
+}
+
+bool ntasi_t6050_amp_uses_i2c1(uint8_t addr7)
+{
+    /* J714s left SN012776 amps (0x38 LW1, 0x39 LW2, 0x3a LT) live on I2C1;
+     * right amps (0x3b RW1, 0x3c RW2, 0x3d RT) live on I2C3. */
+    return addr7 >= 0x38u && addr7 <= 0x3Au;
+}
+
 /* ======================================================================== */
 /*  t8140 "evolved" ADMAC                                                   */
 /* ======================================================================== */
@@ -245,7 +270,8 @@ int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *
     if (params == NULL || out == NULL || out_count == NULL)
         return NTASI_TAS2764_ERR_ARGUMENT;
     if (params->amp_count == NTASI_T8142_J815_AMP_COUNT) {
-        table = (params->board_id == J704_AUDIO_BOARD_ID)
+        table = (params->board_id == J704_AUDIO_BOARD_ID ||
+                 params->board_id == J714S_AUDIO_BOARD_ID)
                     ? ntasi_t8142_j704_amps
                     : ntasi_t8142_j815_amps;
         limit = NTASI_T8142_J815_AMP_COUNT;

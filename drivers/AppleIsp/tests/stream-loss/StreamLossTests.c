@@ -968,6 +968,7 @@ static NTSTATUS ConfigureCapture(PNTASI_ISP_DEVICE Device, ULONG ModeIndex)
         AppleIspAdvancePhase(Device, NtasiIspPhaseConfigSelected);
     return st;
 }
+const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT6050 = {0};
 const NTASI_ISP_DIRECT_BACKEND g_AppleIspBackendT8142 = {
     .Name = "test", .FwIovaMask = 0xfffffffffull, .MetaPoolType = 0x0u, .CapMetaPoolType = 0x2u,
     .RenderedPoolType = 0x9u, .MetaStride = 0x8000u, .CapMetaBuffers = 8u, .CapMetaStride = 0x4000u,

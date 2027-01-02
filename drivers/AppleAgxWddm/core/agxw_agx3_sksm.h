@@ -191,6 +191,8 @@ int agxw_g17_encode_sksm_add_kicks_for(enum agxw_g17_data_master data_master, ui
 /* ---- submission.rs ---- */
 
 #define AGXW_G17_CHANNEL_STATE_RESET_SIZE 0xc0u
+#define AGXW_G17_M5_CHANNEL_STATE_SIZE 0x80u
+#define AGXW_G17_M5_NOTIFICATION_BYTES 24u
 
 /* M5ChannelStateResetValues */
 struct agxw_g17_channel_state_reset_values
@@ -205,6 +207,13 @@ struct agxw_g17_channel_state_reset_values
 /* encode_m5_25g76_channel_state_reset */
 void agxw_g17_encode_channel_state_reset(const struct agxw_g17_channel_state_reset_values *values,
                                          uint8_t out[AGXW_G17_CHANNEL_STATE_RESET_SIZE]);
+
+/* M5_GRAPH (g17/fw/m5/queue.rs) 0x80-byte QueueRecord and 24-byte tag-16 Notification. */
+void agxw_g17_encode_m5_channel_state(const struct agxw_g17_channel_state_reset_values *values,
+                                      uint8_t priority,
+                                      uint8_t out[AGXW_G17_M5_CHANNEL_STATE_SIZE]);
+int agxw_g17_encode_m5_notification(uint8_t queue_id, uint64_t timestamp,
+                                    uint8_t out[AGXW_G17_M5_NOTIFICATION_BYTES]);
 
 /* G17PRenderOrder (a plain value; no encoder). */
 struct agxw_g17_render_order

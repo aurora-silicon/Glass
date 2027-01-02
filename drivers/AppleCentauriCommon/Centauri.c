@@ -411,6 +411,13 @@ NTSTATUS CenRelease(CEN_DEVICE *C) {
 }
 
 VOID CenFifoInitialize(CEN_FIFO *Q) { RtlZeroMemory(Q, sizeof(*Q)); KeInitializeSpinLock(&Q->Lock); }
+BOOLEAN CenFifoHasData(CEN_FIFO *Q) {
+    KIRQL irql; BOOLEAN hasData;
+    KeAcquireSpinLock(&Q->Lock, &irql);
+    hasData = Q->Read != Q->Write;
+    KeReleaseSpinLock(&Q->Lock, irql);
+    return hasData;
+}
 BOOLEAN CenFifoPush(CEN_FIFO *Q, const VOID *P, ULONG Length) {
     KIRQL irql; ULONG next; BOOLEAN ok = FALSE;
     if (!Length || Length > CEN_MAX_PACKET) return FALSE;

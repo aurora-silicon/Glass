@@ -83,6 +83,14 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     BOOLEAN         DpHpdValid;
     BOOLEAN         DpHpdLevel;
 
+    /* USB4/Thunderbolt DisplayPort tunnel state (notified by AppleUsb4.sys) */
+    BOOLEAN         DpTunnelConnected;
+    BOOLEAN         DpTunnelHpdLevel;
+    uint32_t        DpTunnelDpIn;
+    uint32_t        DpTunnelMaxRateMbps;
+    uint32_t        DpTunnelMaxLanes;
+    uint32_t        DpTunnelRates[4]; /* Per-dpin0..3 active pixel clock rate in Mbps */
+
     /* Fixed built-in HDMI (dp2hdmi / atc-phyN port-type=6) state */
     BOOLEAN                   HdmiPowerRequested;
     BOOLEAN                   Hdmi5vWasOn;
@@ -144,8 +152,9 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     uint32_t    Usb2HostSigMask;     /* USB2PHY_SIG host bits (0 => USB2PHY_SIG_HOST (7<<12); T8132 => (7<<4)) */
     BOOLEAN     PowerOffUsb2WhenIdle; /* TRUE: isolate/reset USB2PHY on OFF and cycle on attach */
     BOOLEAN     IsT6050ComboPhy;      /* TRUE: T6050 combo-PHY backend (AppleTypeCT6050Phy.h) */
-    /* DisplayPort Alt Mode PHY + crossbar configuration */
+    /* DisplayPort Alt Mode & USB4 DP tunnel PHY + crossbar configuration */
     BOOLEAN                 SupportsDpAltMode;
+    BOOLEAN                 SupportsDpTunnel;
     APPLE_TYPEC_DPXBAR_KIND DpXbarKind;
     uint32_t                DpXbarOffset;
     uint8_t                 DpXbarState[APPLE_TYPEC_MAX_PORTS];
@@ -180,6 +189,10 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     PHYSICAL_ADDRESS  PmgrAtcPa;
     volatile uint8_t *PmgrAtcBase;
     ULONG             PmgrAtcLen;
+    volatile uint8_t *T6050PmgrNubPage;  /* Fallback 0x288300000 page if PmgrNubPa > 0x288300098 */
+    ULONG             T6050PmgrNubPageLen;
+    volatile uint8_t *T6050DpClkSrcPage; /* 0x280000000 page for dp-clock-source (+0x48..+0x77) */
+    ULONG             T6050DpClkSrcPageLen;
     uint8_t          *HandoffBase;   /* 0x10000 reserved memory ('AUCT') */
     ULONG             HandoffLen;
 

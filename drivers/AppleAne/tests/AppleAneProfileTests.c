@@ -56,6 +56,7 @@ static const ANE_SOC_PROFILE g_ProfileT8142 = { 0x8142u };
 static const ANE_SOC_PROFILE g_ProfileT6030 = { 0x6030u };
 static const ANE_SOC_PROFILE g_ProfileT6031 = { 0x6031u };
 static const ANE_SOC_PROFILE g_ProfileT6034 = { 0x6034u };
+static const ANE_SOC_PROFILE g_ProfileT6050 = { 0x6050u };
 static const ANE_SOC_PROFILE g_ProfileT8152 = { 0x8152u };
 
 /* Real functions cut from drivers/AppleAne/AppleAne.c by run-host-tests.sh */
@@ -78,6 +79,7 @@ static void test_crs_does_not_pin_profile(void)
         APPLE_ANE_ADT_LEGACY_T8142_ENGINE_PA,
         APPLE_ANE_ADT_LEGACY_T6030_ENGINE_PA,
         APPLE_ANE_ADT_LEGACY_T6031_ENGINE_PA,
+        APPLE_ANE_ADT_LEGACY_T6050_ENGINE_PA,
         APPLE_ANE_ADT_LEGACY_T8152_ENGINE_PA,
         0x500000000ULL,
     };
@@ -123,6 +125,13 @@ static void test_adt_first_and_fail_closed(void)
               1, 0x6034u, 0x0e0u, APPLE_ANE_ADT_LEGACY_T6031_ENGINE_PA) == 0x6034u &&
               AneLookupProfileBySoc(0x6034u) == &g_ProfileT6034,
           "A3: T6034 resolves directly from live ADT despite sharing T6031 base");
+    CHECK(AppleAneAdtResolveProfileSoc(
+              1, 0x6050u, 0x220u, APPLE_ANE_ADT_LEGACY_T8142_ENGINE_PA) == 0x6050u &&
+              AneLookupProfileBySoc(0x6050u) == &g_ProfileT6050,
+          "A3: T6050 resolves from live ADT even with conflicting _CRS base");
+    CHECK(AppleAneAdtResolveProfileSoc(1, 0x6051u, 0x220u, 0ULL) == 0x6050u &&
+              AneLookupProfileBySoc(0x6051u) == &g_ProfileT6050,
+          "A3: T6051 resolves from live ADT to g_ProfileT6050");
     CHECK(AppleAneAdtResolveProfileSoc(1, 0x8152u, 0x310u, 0x428000000ULL) == 0x8152u &&
               AneLookupProfileBySoc(0x8152u) == &g_ProfileT8152,
           "A3: T8152 resolves from live ADT even with shifted _CRS base");
@@ -136,7 +145,7 @@ static void test_adt_first_and_fail_closed(void)
         static const uint32_t kUnsupported[] = {
             0x8103u, 0x8112u, 0x8122u, 0x8132u, 0x8140u,
             0x6000u, 0x6001u, 0x6002u, 0x6020u, 0x6021u, 0x6022u,
-            0x6032u, 0x6040u, 0x6041u, 0x6050u, 0x6051u, 0x6052u,
+            0x6032u, 0x6040u, 0x6041u, 0x6052u,
             0x6060u, 0x6061u, 0x9999u,
         };
         for (size_t i = 0; i < sizeof(kUnsupported) / sizeof(kUnsupported[0]); ++i) {
@@ -158,6 +167,8 @@ static void test_adt_first_and_fail_closed(void)
           "A6: unknown ADT ane-type fails closed rather than falling back to _CRS");
     CHECK(AppleAneAdtResolveProfileSoc(1, 0u, 0x210u, 0ULL) == 0x8142u,
           "A6: known ADT ane-type works when ADT chip-id is absent");
+    CHECK(AppleAneAdtResolveProfileSoc(1, 0u, 0x220u, 0ULL) == 0x6050u,
+          "A6: T6050 ADT ane-type 0x220 resolves when ADT chip-id is absent");
 
     /* A4: Legacy _CRS engine-base fallback ONLY when live ADT is unavailable
      * (or carries neither chip-id nor ane-type), and unknown bases fail closed. */
@@ -165,6 +176,8 @@ static void test_adt_first_and_fail_closed(void)
           "A4: legacy fallback resolves T6030 when ADT unavailable");
     CHECK(AppleAneAdtResolveProfileSoc(0, 0u, 0u, APPLE_ANE_ADT_LEGACY_T6031_ENGINE_PA) == 0x6031u,
           "A4: legacy fallback resolves T6031 when ADT unavailable");
+    CHECK(AppleAneAdtResolveProfileSoc(0, 0u, 0u, APPLE_ANE_ADT_LEGACY_T6050_ENGINE_PA) == 0x6050u,
+          "A4: legacy fallback resolves T6050 when ADT unavailable");
     CHECK(AppleAneAdtResolveProfileSoc(0, 0u, 0u, APPLE_ANE_ADT_LEGACY_T8142_ENGINE_PA) == 0x8142u,
           "A4: legacy fallback resolves T8142 when ADT unavailable");
     CHECK(AppleAneAdtResolveProfileSoc(0, 0u, 0u, APPLE_ANE_ADT_LEGACY_T8152_ENGINE_PA) == 0x8152u,

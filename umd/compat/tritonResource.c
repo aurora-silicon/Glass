@@ -1144,6 +1144,14 @@ tritonRunDirectScanoutProbe(PTRITON_DEVICE pD,
     return pass ? S_OK : E_FAIL;
 }
 
+static BOOL
+tritonIsIndirectPrimary(const D3D11DDIARG_CREATERESOURCE *args)
+{
+    return args != NULL && args->pPrimaryDesc != NULL &&
+           ((args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_INDIRECT) != 0u ||
+            args->pPrimaryDesc->VidPnSourceId == D3DDDI_ID_UNINITIALIZED);
+}
+
 static HRESULT
 tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
                              const D3D11DDIARG_CREATERESOURCE *args,
@@ -1184,6 +1192,8 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     HRESULT import_hr = E_FAIL;
     HRESULT hr;
 
+    BOOL indirect_primary = tritonIsIndirectPrimary(args);
+
     /* SHAPE GATE.  This path can only represent a single-sample, single-mip,
      * single-slice, GPU-only 2D texture, because that is what a KMD-aliased
      * scanout-capable allocation is.  Anything else is a resource this path
@@ -1201,14 +1211,14 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         args->pMipInfoList == NULL ||
         (args->pInitialDataUP != NULL &&
          (pD->pCtx1 == NULL || args->pInitialDataUP[0].pSysMem == NULL ||
-          (args->pPrimaryDesc != NULL &&
+          (args->pPrimaryDesc != NULL && !indirect_primary &&
            (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u))) ||
         args->MipLevels != 1u || args->ArraySize != 1u ||
         args->SampleDesc.Count != 1u || args->SampleDesc.Quality != 0u ||
         usage != D3D11_USAGE_DEFAULT || cpu != 0u ||
         !tritonDxgiToD3dFormat(
             args->Format,
-            args->pPrimaryDesc != NULL &&
+            args->pPrimaryDesc != NULL && !indirect_primary &&
                 (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u,
             &d3d_format)) {
         TR_LOG("external: shape declined dim=%u mips=%u slices=%u "
@@ -1227,7 +1237,13 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         return E_NOTIMPL;
     }
 
-    primary = args->pPrimaryDesc != NULL &&
+    /* An indirect-display (IddCx) swapchain buffer carries pPrimaryDesc with
+     * DXGI_DDI_PRIMARY_INDIRECT (and/or VidPnSourceId == UNINITIALIZED).  It is
+     * never scanned out by this adapter's internal DCP VidPN source, so it must
+     * be allocated as an ordinary cross-process shareable GPU texture (without
+     * AGXW_ALLOC_PRIMARY or D3DDDI_ALLOCATIONINFO2.Flags.Primary, which dxgkrnl
+     * rejects with E_FAIL on indirect surfaces). */
+    primary = args->pPrimaryDesc != NULL && !indirect_primary &&
         (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u;
     presentable = primary;
 
@@ -2030,7 +2046,8 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
         return;
     }
     memset(r, 0, sizeof(*r));
-    r->CreatedAsPrimary = pArgs->pPrimaryDesc != NULL;
+    r->CreatedAsPrimary = pArgs->pPrimaryDesc != NULL &&
+                          !tritonIsIndirectPrimary(pArgs);
     r->hRTResource = hRTResource;
     r->Format = pArgs->Format;
     r->MipLevels = pArgs->MipLevels;
@@ -2060,13 +2077,19 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
             pD, pArgs, hRTResource, r, usage, cpu, bind, misc);
         if (pArgs->pPrimaryDesc != NULL)
             tritonFdLog("primary create: %ux%u fmt=%u bind=0x%x misc=0x%x "
+                        "pflags=0x%x vidpn=%u indirect=%u "
                         "hr=0x%08lx allocation=%u direct=%u",
                         (unsigned)r->Width, (unsigned)r->Height,
                         (unsigned)pArgs->Format, (unsigned)pArgs->BindFlags,
-                        (unsigned)pArgs->MiscFlags, (unsigned long)hr,
+                        (unsigned)pArgs->MiscFlags,
+                        (unsigned)pArgs->pPrimaryDesc->Flags,
+                        (unsigned)pArgs->pPrimaryDesc->VidPnSourceId,
+                        tritonIsIndirectPrimary(pArgs) ? 1u : 0u,
+                        (unsigned long)hr,
                         (unsigned)r->hKMAllocation,
                         r->IsLinearScanout ? 1u : 0u);
-        if (FAILED(hr) && hr != E_NOTIMPL && pArgs->pPrimaryDesc == NULL &&
+        if (FAILED(hr) && hr != E_NOTIMPL &&
+            (pArgs->pPrimaryDesc == NULL || tritonIsIndirectPrimary(pArgs)) &&
             tritonIsWidenedSharedFormat(pArgs->Format)) {
             /* A newly admitted shared format that the native path could not
              * build must not turn into a device error: keep the previous
@@ -2084,7 +2107,8 @@ tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
              * Only a resource that actually reaches the panel needs the alias. */
             TR_LOG("CreateResource: aliased path declined; ordinary create");
             memset(r, 0, sizeof(*r));
-            r->CreatedAsPrimary = pArgs->pPrimaryDesc != NULL;
+            r->CreatedAsPrimary = pArgs->pPrimaryDesc != NULL &&
+                                  !tritonIsIndirectPrimary(pArgs);
             r->hRTResource = hRTResource;
             r->Format = pArgs->Format;
             r->MipLevels = pArgs->MipLevels;
@@ -2507,6 +2531,99 @@ tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
            (unsigned)height, (unsigned)format);
 }
 
+static void
+tritonFormatBlockMetrics(DXGI_FORMAT fmt, UINT *blockDim, UINT *blockBytes)
+{
+    UINT dim = 1u;
+    UINT bytes = 4u;
+
+    switch (fmt) {
+    /* 16 bytes/pixel */
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+        bytes = 16u; break;
+    /* 12 bytes/pixel */
+    case DXGI_FORMAT_R32G32B32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32_FLOAT:
+    case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R32G32B32_SINT:
+        bytes = 12u; break;
+    /* 8 bytes/pixel */
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        bytes = 8u; break;
+    /* 2 bytes/pixel */
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+        bytes = 2u; break;
+    /* 1 byte/pixel */
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+    case DXGI_FORMAT_A8_UNORM:
+        bytes = 1u; break;
+    /* 4x4 block compressed, 8 bytes/block */
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+        dim = 4u; bytes = 8u; break;
+    /* 4x4 block compressed, 16 bytes/block */
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        dim = 4u; bytes = 16u; break;
+    default:
+        dim = 1u; bytes = 4u; break;
+    }
+
+    *blockDim = dim;
+    *blockBytes = bytes;
+}
+
 void APIENTRY
 tritonResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                   UINT subresource, D3D10_DDI_MAP map, UINT flags,
@@ -2527,7 +2644,7 @@ tritonResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                     D3D11_MAP_FLAG_DO_NOT_WAIT : 0;
     if (mapped != NULL)
         memset(mapped, 0, sizeof(*mapped));
-    if (pD == NULL || r == NULL || r->pResource == NULL || mapped == NULL)
+    if (pD == NULL || r == NULL || r->pResource == NULL)
         return;
     if (tritonCheckDeviceRemoved(pD))
         return;
@@ -2553,9 +2670,11 @@ tritonResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
         ID3D11DeviceContext1_Unmap(pD->pCtx1, r->pResource, subresource);
         return;
     }
-    mapped->pData = m.pData;
-    mapped->RowPitch = m.RowPitch;
-    mapped->DepthPitch = m.DepthPitch;
+    if (mapped != NULL) {
+        mapped->pData = m.pData;
+        mapped->RowPitch = m.RowPitch;
+        mapped->DepthPitch = m.DepthPitch;
+    }
 }
 
 void APIENTRY
@@ -2964,11 +3083,31 @@ tritonGetResourceLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
     UINT *transition, D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT *subresources)
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
-    (void)hDevice; (void)hResource;
-    if (allocation) *allocation = 0;
-    if (layout) *layout = D3DWDDM2_0DDI_TL_UNDEFINED;
-    if (transition) *transition = 0;
-    if (subresources) memset(subresources, 0, count * sizeof(*subresources));
+    (void)hDevice;
+    PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
+    if (allocation) *allocation = r ? r->hKMAllocation : 0u;
+    if (layout) *layout = D3DWDDM2_0DDI_TL_ROW_MAJOR;
+    if (transition) *transition = 0u;
+    if (subresources) {
+        memset(subresources, 0, count * sizeof(*subresources));
+        if (r != NULL) {
+            UINT blockDim = 1u, blockBytes = 4u;
+            UINT mipLevels = r->MipLevels ? r->MipLevels : 1u;
+            tritonFormatBlockMetrics(r->Format, &blockDim, &blockBytes);
+            for (UINT i = 0; i < count; ++i) {
+                UINT mip = i % mipLevels;
+                UINT w = r->Width  >> mip; if (w == 0u) w = 1u;
+                UINT h = r->Height >> mip; if (h == 0u) h = 1u;
+                UINT bx = (w + blockDim - 1u) / blockDim;
+                UINT by = (h + blockDim - 1u) / blockDim;
+                UINT64 rowPitch   = (UINT64)bx * (UINT64)blockBytes;
+                UINT64 depthPitch = rowPitch * (UINT64)by;
+                subresources[i].BaseOffset = 0u;
+                subresources[i].RowPitch   = rowPitch;
+                subresources[i].DepthPitch = depthPitch;
+            }
+        }
+    }
 }
 
 void APIENTRY tritonSetHardwareProtection(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, BOOL f)

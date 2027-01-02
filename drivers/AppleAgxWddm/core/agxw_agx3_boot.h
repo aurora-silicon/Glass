@@ -740,6 +740,7 @@ struct agxw_g17_boot {
      * suspend (not a permanent fail-stop). agxw_g17_boot_power_lost() treats
      * this as AGXW_G17_POWER_LOST_DOMAIN so D0 resume cold-restarts the GPU. */
     uint8_t suspended_off;
+    uint8_t m5_gating_held;
     uint32_t refused_after_off;
     /* A SoC sleep (agxw_g17_boot_soc_hold): no register or mailbox access
      * until the release, each one refused counted; warm while the release
@@ -987,9 +988,12 @@ int agxw_g17_boot_send_control(struct agxw_g17_boot *boot, uint32_t role, uint64
 int agxw_g17_boot_m5_host_port_render(struct agxw_g17_boot *boot, uint8_t frag_qid,
                                       uint64_t frag_va, uint8_t ta_qid, uint64_t ta_va,
                                       uint8_t priority, int configured);
+int agxw_g17_boot_m5_host_port_configure_compute(struct agxw_g17_boot *boot, uint8_t qid,
+                                                 uint64_t va, uint8_t priority);
 int agxw_g17_boot_m5_host_port_compute(struct agxw_g17_boot *boot, uint8_t qid, uint64_t va,
                                        uint8_t priority, int configure);
 int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *boot, uint8_t qid);
+void agxw_g17_boot_m5_gating_release(struct agxw_g17_boot *boot);
 /* One bounded polling step: service both mailboxes, drain report rings
  * (accumulating `signalled`), fail on a recovery report or crash. */
 int agxw_g17_boot_poll(struct agxw_g17_boot *boot);

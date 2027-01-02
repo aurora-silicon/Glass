@@ -864,6 +864,8 @@ AppleSmcGpioReadBoardDsd(
     Context->MtpResetMaskStatus = status;
     if (NT_SUCCESS(status)) {
         Context->MtpResetMask = mask;
+        Context->MtpAfePin = pin;
+        Context->MtpAfePinValid = TRUE;
         Context->AllowedPinMask |= mask;
     }
     if (NT_SUCCESS(evalStatus)) {
@@ -872,6 +874,8 @@ AppleSmcGpioReadBoardDsd(
                 output->Argument, argumentsSize, output->Count,
                 "ntasp,smc-gpio-pin-stm-reset", &stmPin) == NTASI_AGX_DSD_OK &&
             ntasi_smcgpio_pin_valid(stmPin)) {
+            Context->MtpStmPin = stmPin;
+            Context->MtpStmPinValid = TRUE;
             Context->AllowedPinMask |= (UINT64_C(1) << stmPin);
         }
     }
@@ -961,7 +965,65 @@ AppleSmcGpioReadLiveAdtFunctions(PAPPLE_SMCGPIO_CONTEXT Context)
         }
         ExFreePoolWithTag(info, APPLE_SMCGPIO_POOL_TAG);
     }
+    {
+        APPLE_ADT_MTP_RESET_INFO mtpInfo;
+
+        if (AppleAdtQueryMtpReset(full.Bytes, full.Size, &mtpInfo)) {
+            if (mtpInfo.AfeResetValid) {
+                Context->MtpAfeResetValid = TRUE;
+                Context->MtpAfeResetIs64  = (mtpInfo.AfeResetIs64 != 0u);
+                Context->MtpAfeResetKey   = mtpInfo.AfeResetKey;
+                Context->MtpAfeResetLo    = mtpInfo.AfeResetLo;
+                Context->MtpAfeResetHi    = mtpInfo.AfeResetHi;
+            }
+            if (mtpInfo.StmResetValid) {
+                Context->MtpStmResetValid = TRUE;
+                Context->MtpStmResetIs64  = (mtpInfo.StmResetIs64 != 0u);
+                Context->MtpStmResetKey   = mtpInfo.StmResetKey;
+                Context->MtpStmResetLo    = mtpInfo.StmResetLo;
+                Context->MtpStmResetHi    = mtpInfo.StmResetHi;
+            }
+            SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
+                        "mtp live ADT reset keys: afe=%08x(%s) stm=%08x(%s)\n",
+                        Context->MtpAfeResetKey,
+                        Context->MtpAfeResetIs64 ? "pKW8" : "pKW4",
+                        Context->MtpStmResetKey,
+                        Context->MtpStmResetIs64 ? "pKW8" : "pKW4");
+        }
+    }
     AppleAdtWinUnmap(&full);
+}
+
+static NTSTATUS
+AppleSmcGpioWritePinLevel(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    ULONG Pin,
+    BOOLEAN Level
+    )
+{
+    uint32_t key;
+    uint32_t command;
+
+    if (Context->MtpAfePinValid && Pin == Context->MtpAfePin &&
+        Context->MtpAfeResetValid && Context->MtpAfeResetIs64) {
+        /* AppleMtpHid uses active-low Level (0 = assert reset, 1 = release);
+         * SMC pKW8('pcIO', 0x10000, hi) encodes bit 0 = 1 as asserted and
+         * bit 0 = 0 as released. */
+        uint64_t val = ((uint64_t)Context->MtpAfeResetHi << 32) |
+                       (uint64_t)((Context->MtpAfeResetLo & ~1u) | (Level ? 0u : 1u));
+        return AppleSmcHwWriteU64(&Context->Hw, Context->MtpAfeResetKey, val);
+    }
+    if (Context->MtpStmPinValid && Pin == Context->MtpStmPin &&
+        Context->MtpStmResetValid && Context->MtpStmResetIs64) {
+        uint64_t val = ((uint64_t)Context->MtpStmResetHi << 32) |
+                       (uint64_t)((Context->MtpStmResetLo & ~1u) | (Level ? 0u : 1u));
+        return AppleSmcHwWriteU64(&Context->Hw, Context->MtpStmResetKey, val);
+    }
+    if (ntasi_smcgpio_key_for_pin_format((uint32_t)Pin, Context->KeyFormat,
+                                         &key) != NTASI_SMCGPIO_OK)
+        return STATUS_INVALID_PARAMETER;
+    command = ntasi_smcgpio_output_command(Level ? 1 : 0);
+    return AppleSmcHwWriteU32(&Context->Hw, key, command);
 }
 
 NTSTATUS
@@ -1734,25 +1796,12 @@ AppleSmcGpioWriteGpioPinsUsingMask(
     }
 
     for (index = 0; index < count; index++) {
-        uint32_t key;
-        uint32_t command;
-
-        if (ntasi_smcgpio_key_for_pin_format(ops[index].pin,
-                                             context->KeyFormat, &key) !=
-            NTASI_SMCGPIO_OK) {
-            context->StartTelemetry.last_write_status =
-                (int32_t)STATUS_INVALID_PARAMETER;
-            AppleSmcGpioPublishTelemetry(context, TRUE);
-            AppleSmcGpioUnlock();
-            return STATUS_INVALID_PARAMETER;
-        }
-        command = ntasi_smcgpio_output_command(ops[index].level);
-        status = AppleSmcHwWriteU32(&context->Hw, key, command);
+        status = AppleSmcGpioWritePinLevel(context, ops[index].pin,
+                                           ops[index].level != 0);
         if (!NT_SUCCESS(status)) {
             SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
-                        "SMC write pin %u key %08lX cmd %08lX failed "
-                        "(%08lX)\n",
-                        (unsigned)ops[index].pin, key, command,
+                        "SMC write pin %u level %u failed (%08lX)\n",
+                        (unsigned)ops[index].pin, (unsigned)ops[index].level,
                         (ULONG)status);
             context->StartTelemetry.last_write_status = (int32_t)status;
             context->StartTelemetry.terminal_status = (int32_t)status;
@@ -1765,8 +1814,8 @@ AppleSmcGpioWriteGpioPinsUsingMask(
         context->StartTelemetry.flags |=
             APPLE_SMC_GPIO_TELEMETRY_FLAG_PIN_WRITTEN;
         SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
-                    "pin %u -> key %08lX cmd %08lX\n",
-                    (unsigned)ops[index].pin, key, command);
+                    "pin %u -> level %u\n",
+                    (unsigned)ops[index].pin, (unsigned)ops[index].level);
     }
     context->StartTelemetry.last_write_status = (int32_t)STATUS_SUCCESS;
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
@@ -1831,6 +1880,24 @@ AppleSmcGpioFanKey(
     if (info.size != ExpectedSize)
         return STATUS_OBJECT_TYPE_MISMATCH;
     return STATUS_SUCCESS;
+}
+
+/*
+ * Resolve a fan's mode key: M1-M4 expose "F<n>Md", while M5 Pro / T6050
+ * (FVer=2) exposes lowercase "F<n>md" (ui8, size 1). Probe "Md" first and
+ * fail closed unless the matched key has firmware width 1.
+ */
+static NTSTATUS
+AppleSmcGpioFanModeKey(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    ULONG FanIndex,
+    uint32_t *KeyOut
+    )
+{
+    NTSTATUS status = AppleSmcGpioFanKey(Context, FanIndex, "Md", 1u, KeyOut);
+    if (NT_SUCCESS(status))
+        return status;
+    return AppleSmcGpioFanKey(Context, FanIndex, "md", 1u, KeyOut);
 }
 
 /* Pure-integer IEEE-754 binary32 decoders/encoders (/kernel build has no FP). */
@@ -2028,7 +2095,7 @@ AppleSmcGpioFanSetAutoLocked(
     UCHAR mode = APPLE_SMC_FAN_MODE_AUTO;
     NTSTATUS status;
 
-    status = AppleSmcGpioFanKey(Context, FanIndex, "Md", 1u, &mdKey);
+    status = AppleSmcGpioFanModeKey(Context, FanIndex, &mdKey);
     if (!NT_SUCCESS(status))
         return status;
     status = AppleSmcHwWriteSmall(&Context->Hw, mdKey, &mode, 1u);
@@ -2061,7 +2128,7 @@ AppleSmcGpioFanSetTargetBitsLocked(
     if (!ntasi_smc_fan_target_bits_valid(TargetRpmBits))
         return STATUS_INVALID_PARAMETER;
 
-    status = AppleSmcGpioFanKey(Context, FanIndex, "Md", 1u, &mdKey);
+    status = AppleSmcGpioFanModeKey(Context, FanIndex, &mdKey);
     if (!NT_SUCCESS(status))
         return status;
     status = AppleSmcGpioFanKey(Context, FanIndex, "Tg", 4u, &tgKey);
@@ -2893,9 +2960,7 @@ AppleSmcGpioDiagIo(
                 return AppleSmcGpioDiagResult(Context,
                                               STATUS_INVALID_PARAMETER,
                                               FALSE);
-            status = AppleSmcHwWriteU32(
-                &Context->Hw, smcKey,
-                ntasi_smcgpio_output_command(in.Key[0] != 0u));
+            status = AppleSmcGpioWritePinLevel(Context, pin, in.Key[0] != 0u);
             SMCGPIO_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL
                                            : DPFLTR_ERROR_LEVEL,
                         "mtp reset pin %lu -> %u (%08lX)\n", pin,

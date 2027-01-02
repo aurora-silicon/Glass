@@ -33,6 +33,14 @@
     CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_APPLE_USB4_NET_GET_IFACE \
     CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_USB4_APCIEC_DIAG \
+    CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_USB4_DP_SET_ACTIVE \
+    CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x80A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_USB4_GET_DP_STATUS \
+    CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x80B, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_USB4_DP_DIAG \
+    CTL_CODE(FILE_DEVICE_APPLE_USB4, 0x80C, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define APPLE_USB4_TBIP_OFF             0u
 #define APPLE_USB4_TBIP_DISCOVERING     1u
@@ -221,6 +229,137 @@ typedef struct _APPLE_USB4_NET_STATUS_RESPONSE {
     uint32_t Reserved;
     APPLE_USB4_PORT_NET_STATUS Ports[APPLE_USB4_MAX_PORTS];
 } APPLE_USB4_NET_STATUS_RESPONSE, *PAPPLE_USB4_NET_STATUS_RESPONSE;
+
+typedef struct _APPLE_USB4_APCIEC_DIAG {
+    uint32_t Present;
+    uint32_t PortIndex;
+    uint32_t ChipId;
+    uint32_t BringupRun;
+    uint32_t BringupStage;
+    uint32_t BringupError;
+    uint32_t Pmgr[4];
+    uint32_t Rc[8];
+    uint32_t Port0[16];
+    uint32_t Fabric[4];
+    uint32_t Ltssm[6];
+    uint32_t PcieAdp[6];
+    uint32_t Ecam0[8];
+    uint32_t Ecam0Link[4];
+    uint32_t Ecam0LnkCtl2;
+    uint32_t Ecam1[4];
+    uint32_t HostRouterCs5;
+    uint32_t HostRouterCs6;
+    uint32_t HostPcieCap;
+    uint32_t HostPcieCs0;
+    uint32_t HostPcieCs1;
+    uint32_t HostPcieAdpCs4;
+    uint32_t PeerPcieCap;
+    uint32_t PeerPcieCs0;
+    uint32_t PeerPcieCs1;
+    uint32_t PeerPcieAdpCs4;
+    uint32_t HostLaneAdpCs4;
+    uint32_t PeerLaneAdpCs4;
+    uint32_t PeerRouterCs5;
+    uint32_t PeerRouterCs6;
+    uint32_t HostPcieHop[2];
+    uint32_t PeerPcieHop[2];
+    uint32_t HostLaneHop[2];
+    uint32_t PeerLaneHop[2];
+    uint32_t PcieLinkUp;
+    uint32_t DiscoveredBdfCount;
+    uint16_t DiscoveredBdfs[16];
+    uint32_t DiscoveredIds[16];
+    uint32_t DiscoveredClass[16];
+    uint32_t DiscoveredExtra[16]; /* Type 1: bus numbers (0x18); Type 0: BAR0 (0x10) */
+    uint32_t D2Count;
+    struct {
+        uint64_t Route;
+        uint16_t VendorId;
+        uint16_t DeviceId;
+        uint8_t  Usb4Version;
+        uint8_t  ParentDownLane;
+        uint8_t  UpLane;
+        uint8_t  ParentPcieDown;
+        uint8_t  PcieUp;
+        uint8_t  ParentUsb3Down;
+        uint8_t  Usb3Up;
+        uint8_t  PcieTunnelActive;
+        uint8_t  Usb3TunnelActive;
+        uint8_t  LinkWidth;
+        uint16_t LinkSpeedGbps;
+    } D2[3];
+} APPLE_USB4_APCIEC_DIAG, *PAPPLE_USB4_APCIEC_DIAG;
+
+typedef struct _APPLE_USB4_DP_ACTIVE_REQUEST {
+    uint32_t PortIndex;
+    uint32_t DpInIndex; /* 0..3 -> atc{p}-dpin{DpInIndex} */
+    uint32_t Active;    /* 1=activate (clear DPTX_INACTIVE), 0=deactivate (set DPTX_INACTIVE) */
+} APPLE_USB4_DP_ACTIVE_REQUEST, *PAPPLE_USB4_DP_ACTIVE_REQUEST;
+
+typedef struct _APPLE_USB4_PORT_DP_STATUS {
+    uint32_t Present;
+    uint32_t TunnelActive;
+    uint32_t DpInIndex;
+    uint8_t  HostDpInPort;
+    uint8_t  PeerDpOutPort;
+    uint8_t  PeerDepth;
+    uint8_t  BwAllocMode;
+    uint64_t PeerRoute;
+    uint32_t HostDpInCount;
+    uint32_t PeerDpOutCount;
+    uint32_t MaxLinkRateMbps;
+    uint32_t MaxLanes;
+    uint32_t HostLocalCap;
+    uint32_t PeerLocalCap;
+    uint32_t CommonCap;
+    uint32_t DpinStatus;
+    uint32_t DpinCtrl;
+    uint32_t DpinAck;
+    uint32_t BwGranularityMbps;
+    uint32_t BwEstimatedUnits;
+    uint32_t BwAllocatedUnits;
+    uint32_t BwRequestsHandled;
+    uint32_t FailStage;
+    uint32_t LastError;
+} APPLE_USB4_PORT_DP_STATUS, *PAPPLE_USB4_PORT_DP_STATUS;
+
+typedef struct _APPLE_USB4_DP_STATUS_RESPONSE {
+    uint32_t Version;
+    uint32_t Reserved;
+    APPLE_USB4_PORT_DP_STATUS Ports[APPLE_USB4_MAX_PORTS];
+} APPLE_USB4_DP_STATUS_RESPONSE, *PAPPLE_USB4_DP_STATUS_RESPONSE;
+
+typedef struct _APPLE_USB4_DP_DIAG {
+    uint32_t Version;
+    uint32_t PortIndex;
+    uint32_t TunnelActive;
+    uint32_t Flags;
+    uint32_t DpinRegs[16];          /* atc{p}-dpin{k} MMIO 0x00..0x3C */
+    uint32_t HostTmuCs[4];          /* Host TMU_RTR_CS_0..3 */
+    uint32_t PeerTmuCs[4];          /* Peer TMU_RTR_CS_0..3 */
+    uint32_t HostTmuLocalTime[2];   /* Back-to-back Host CS_1, CS_2 */
+    uint32_t PeerTmuLocalTime[2];   /* Back-to-back Peer CS_1, CS_2 */
+    uint32_t HostVidHop[2];         /* Host DP IN Hop 9 [w0, w1] */
+    uint32_t PeerVidHop[2];         /* Peer Lane 1 Hop 10 [w0, w1] */
+    uint32_t HostVidCnt0[3];        /* Space 3 Counter 0 BEFORE 250ms (Host DP IN, read-only) */
+    uint32_t HostVidCnt1[3];        /* Space 3 Counter 0 AFTER  250ms (Host DP IN, read-only) */
+    uint32_t PeerVidCnt0[3];        /* Space 3 Counter 0 BEFORE 250ms (Peer Lane 1) */
+    uint32_t PeerVidCnt1[3];        /* Space 3 Counter 0 AFTER  250ms (Peer Lane 1) */
+    uint32_t HostDpCs[10];          /* Host DP IN DP_CS_0..9 */
+    uint32_t PeerDpCs[10];          /* Peer DP OUT DP_CS_0..9 */
+    uint32_t CounterEnableStatus[2];/* Peer Space 0 enable/restore status */
+    uint32_t CounterReadStatus[2];  /* Space 3 read status (Host, Peer) */
+    uint32_t HostRouterCs5;
+    uint32_t HostRouterCs6;
+    uint32_t PeerRouterCs5;
+    uint32_t PeerRouterCs6;
+    uint32_t PeerTmuOffset[4];      /* Peer TMU_RTR_CS_4..7 */
+    int32_t  RouterCfgRc;
+    uint32_t PeerPreCnt[3];         /* Peer Lane 1 Space 3 Counter 0 BEFORE enable/clear */
+    uint32_t CounterClearStatus;    /* Space 3 clear-write status on Peer */
+    uint32_t PdfErrCount;
+    uint32_t PdfErrLog[8][3];       /* Last 8 USB4_PDF_ERROR packets: {route_lo, word2, len|hi} */
+} APPLE_USB4_DP_DIAG, *PAPPLE_USB4_DP_DIAG;
 
 #pragma pack(pop)
 

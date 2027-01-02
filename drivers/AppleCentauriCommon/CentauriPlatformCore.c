@@ -28,15 +28,20 @@ static int write32(struct cen_core *c,enum cen_space s,unsigned f,uint32_t off,u
     return c->host.write32(c->host.context,s,f,off,v)?CEN_IO:CEN_OK;
 }
 static int fence(struct cen_core *c) {return c->host.barrier(c->host.context)?CEN_IO:CEN_OK;}
+static uint64_t now_us(struct cen_core *c) {return c->host.now_us?c->host.now_us(c->host.context):0;}
+static int wait_step(struct cen_core *c,uint64_t start_us,unsigned iter,unsigned ms) {
+    if(c->host.now_us && c->host.now_us(c->host.context)-start_us>=(uint64_t)ms*1000u)return CEN_TIMEOUT;
+    c->host.delay_ms(c->host.context,1);
+    return (!c->host.now_us && iter+1u>=ms)?CEN_TIMEOUT:CEN_OK;
+}
 static int idle(struct cen_core *c) {
-    unsigned i;uint32_t v;
+    unsigned i;uint32_t v;uint64_t start=now_us(c);
     if(c->dart_version>=0x300)return CEN_OK;
-    for(i=0;i<100;i++) {
+    for(i=0;;i++) {
         if(read32(c,CEN_DART,0,0x80,&v))return CEN_IO;
         if(!(v&0x80000000u))return CEN_OK;
-        c->host.delay_ms(c->host.context,1);
+        if(wait_step(c,start,i,100))return CEN_TIMEOUT;
     }
-    return CEN_TIMEOUT;
 }
 static int command(struct cen_core *c,uint32_t value) {
     int result=fence(c);
@@ -100,23 +105,21 @@ static int admit_fault_state(struct cen_core *c) {
     return command(c,0x400);
 }
 static int waitreg(struct cen_core *c,unsigned f,uint32_t reg,uint32_t want,unsigned ms,int stage) {
-    unsigned i;uint32_t v;
-    for(i=0;i<ms;i++) {
+    unsigned i;uint32_t v;uint64_t start=now_us(c);
+    for(i=0;;i++) {
         if(read32(c,CEN_BAR,f,reg,&v))return CEN_IO;
         if(v==want)return CEN_OK;
         if(v==UINT32_MAX || (stage && v==3))return CEN_PROTOCOL;
-        c->host.delay_ms(c->host.context,1);
+        if(wait_step(c,start,i,ms))return CEN_TIMEOUT;
     }
-    return CEN_TIMEOUT;
 }
 static int waitindex(struct cen_core *c,const void *p,uint16_t want) {
-    unsigned i;
-    for(i=0;i<2000;i++) {
+    unsigned i;uint64_t start=now_us(c);
+    for(i=0;;i++) {
         if(fence(c))return CEN_IO;
         if(get16(p)==want)return CEN_OK;
-        c->host.delay_ms(c->host.context,1);
+        if(wait_step(c,start,i,2000))return CEN_TIMEOUT;
     }
-    return CEN_TIMEOUT;
 }
 static int validmem(const struct cen_memory *m,size_t bytes) {
     /* Only the PA is DMA-visible; the CPU view needs natural alignment. */
@@ -301,20 +304,31 @@ int cen_core_boot(struct cen_core *c,const void *firmware,size_t size) {
     if(read32(c,CEN_BAR,0,0x8000,&stage) || stage!=0)return fail(c,CEN_STATE);
     c->phase=CEN_BOOTING;
 #define STEP(expr) do {result=(expr);if(result)return fail(c,result);} while(0)
+    c->boot_step=1;
     STEP(allocate(c,0,size,&image));memcpy(image.va,fw,size);
     STEP(allocate(c,0,CEN_CORE_PAGE,&desc));STEP(allocate(c,0,CEN_CORE_PAGE,&msi));
     put64(desc.va,image.iova);put32((uint8_t *)desc.va+8,(uint32_t)((size+4095)&~(size_t)4095));
+    c->boot_step=2;
     STEP(c->host.prepare(c->host.context,0,msi.iova)?CEN_IO:CEN_OK);
     STEP(write32(c,CEN_BAR,0,0x807c,(c->config.board<<16)|c->config.chip));STEP(write32(c,CEN_BAR,0,0x803c,0));
     STEP(address(c,CEN_BAR,0,0x8044,desc.iova));STEP(write32(c,CEN_BAR,0,0x804c,0x20));
     STEP(fence(c));STEP(write32(c,CEN_BAR,0,0x9000,1));
-    for(i=0;i<20000;i++) {
-        STEP(read32(c,CEN_BAR,0,0x8040,&stage));if(stage)break;c->host.delay_ms(c->host.context,1);
+    c->boot_step=3;
+    {
+        uint64_t start=now_us(c);
+        for(i=0;;i++) {
+            STEP(read32(c,CEN_BAR,0,0x8040,&stage));if(stage)break;
+            if(wait_step(c,start,i,20000))return fail(c,CEN_TIMEOUT);
+        }
     }
     if(!stage || stage==UINT32_MAX)return fail(c,CEN_TIMEOUT);
+    c->boot_step=4;
     STEP(waitreg(c,0,0x8000,4,20000,1));
+    c->boot_step=5;
     STEP(c->host.cycle(c->host.context)?CEN_IO:CEN_OK);
+    c->boot_step=6;
     STEP(waitreg(c,0,0x8000,1,2000,1));
+    c->boot_step=7;
     for(i=0;i<3;i++)STEP(c->host.prepare(c->host.context,i,msi.iova+0x400*i)?CEN_IO:CEN_OK);
     STEP(allocate(c,0,expanded,&sec));memcpy(sec.va,fw+seed.offset,seed.length);STEP(handoff(c,0,&sec,expanded));
     {
@@ -327,9 +341,13 @@ int cen_core_boot(struct cen_core *c,const void *firmware,size_t size) {
     STEP(allocate(c,0,0x8000,&ctx));STEP(allocate(c,0,0x4000,&messages));context_init(&ctx);
     STEP(address(c,CEN_BAR,0,0x8044,desc.iova));STEP(write32(c,CEN_BAR,0,0x804c,0x20));
     STEP(write32(c,CEN_BAR,0,0x8074,0x62746632));STEP(fence(c));STEP(write32(c,CEN_BAR,0,0x9070,1));
-    STEP(waitreg(c,0,0x8000,2,3000,1));STEP(write32(c,CEN_BAR,0,0x907c,1));
+    c->boot_step=8;
+    STEP(waitreg(c,0,0x8000,2,3000,1));
+    c->boot_step=9;
+    STEP(write32(c,CEN_BAR,0,0x907c,1));
     STEP(waitreg(c,0,0x8050,1,2000,0));STEP(address(c,CEN_BAR,0,0x8054,ctx.iova));
     STEP(fence(c));STEP(write32(c,CEN_BAR,0,0x907c,2));STEP(waitreg(c,0,0x8050,2,2000,0));STEP(fence(c));
+    c->boot_step=10;
     for(i=0;i<3;i++) {
         unsigned f=order[i];STEP(allocate(c,0,msw[f].length,&working));
         memcpy(working.va,(uint8_t *)sec.va+msw[f].offset,msw[f].length);
@@ -348,10 +366,12 @@ int cen_core_boot(struct cen_core *c,const void *firmware,size_t size) {
     STEP(fence(c));STEP(write32(c,CEN_BAR,0,0x900c,1));STEP(waitindex(c,(uint8_t *)ctx.va+0x82,1));
     b=rx.va;stage=get32(b)>>8;
     if(stage<8 || stage>1024 || b[18] || b[19])return fail(c,CEN_PROTOCOL);
+    c->boot_step=11;
     for(i=1;i<3;i++) {
         STEP(waitreg(c,i,i==1?8:0x18,2,2000,1));STEP(read32(c,CEN_BAR,i,i==1?12:0,&stage));
         if(stage)return fail(c,CEN_STATE);
     }
+    c->boot_step=12;
     c->phase=CEN_READY;return CEN_OK;
 #undef STEP
 }

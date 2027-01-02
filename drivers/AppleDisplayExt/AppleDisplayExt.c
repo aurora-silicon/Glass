@@ -20,6 +20,7 @@
 #include "AppleAdtWin.h"
 #include "AppleDisplayExtIoctl.h"
 #include "../AppleTypeC/AppleTypeCIoctl.h"
+#include "../AppleUsb4/AppleUsb4Ioctl.h"
 #include "../../common/display/AppleDisplayDartPlatform.h"
 #include "../AppleRtkit/AppleAscCore.h"
 #include "../AppleRtkit/AppleRtkitCore.h"
@@ -50,7 +51,7 @@
 #define DISPEXT_EP_DPTX_DESKTOP     0x2cu
 #define DISPEXT_EP_REMOTE_ALLOC     0x2du
 
-#define DISPEXT_MAX_AUX_AFK         8u
+#define DISPEXT_MAX_AUX_AFK         9u
 
 /* Byte of a raw timing mode that marks one the sink's EDID does not have */
 #define DISPEXT_TIMING_FLAGS        16u
@@ -163,6 +164,24 @@ typedef struct _DISPEXT_CONTEXT {
     uint32_t SysRxCount;
     uint32_t CtrlRxCount;
     uint32_t DptxRxCount;
+    uint32_t DptxOobCount;
+    uint32_t DptxOobOkCount;
+    uint32_t DptxOobFailCount;
+    uint32_t DptxRejectCount;
+    uint32_t DptxTraceCount;
+    uint32_t LastSetRateSt;
+    uint32_t LastXbarUpSt;
+    uint32_t LastUsb4ActSt;
+    uint32_t LastSetRateMbps;
+    struct {
+        uint16_t Group;
+        uint16_t Flags;    /* bit 0 = OOB, bit 1 = rejected, bit 2 = dart-fail */
+        uint32_t CallType;
+        uint32_t CallLen;
+        uint32_t ReplyLen;
+        uint32_t InArg;
+        uint32_t Status;
+    } DptxTrace[64];
     uint64_t FirstDptxHdr;
     uint64_t FirstCtrlHdr;
 
@@ -212,6 +231,9 @@ typedef struct _DISPEXT_CONTEXT {
     uint32_t ActiveLanes;
     uint32_t MaxLanes;
     BOOLEAN  IsDp2Hdmi;       /* built-in HDMI port behind a DP-to-HDMI converter */
+    BOOLEAN  IsTunneled;      /* DisplayPort tunneled over USB4/Thunderbolt */
+    uint32_t TunnelDpIn;      /* Host DP IN instance index (0..3 -> dpin0..3) */
+    uint32_t TunnelMaxRateMbps;
     uint8_t  DriveVolt[4];
     uint8_t  DrivePre[4];
     BOOLEAN  DownSpread;
@@ -576,20 +598,24 @@ static NTSTATUS DispExtWaitBackBufferRetiredLocked(
 static uint32_t DispExtRateEnumToMbps(uint32_t RateEnum)
 {
     switch (RateEnum) {
-    case ASI_DCPDPTX_LINK_RATE_RBR:  return 1620u;
-    case ASI_DCPDPTX_LINK_RATE_HBR:  return 2700u;
-    case ASI_DCPDPTX_LINK_RATE_HBR2: return 5400u;
-    case ASI_DCPDPTX_LINK_RATE_HBR3: return 8100u;
-    default:                         return 0u;
+    case ASI_DCPDPTX_LINK_RATE_RBR:    return 1620u;
+    case ASI_DCPDPTX_LINK_RATE_HBR:    return 2700u;
+    case ASI_DCPDPTX_LINK_RATE_HBR2:   return 5400u;
+    case ASI_DCPDPTX_LINK_RATE_HBR3:   return 8100u;
+    case ASI_DCPDPTX_LINK_RATE_UHBR10: return 10000u;
+    case ASI_DCPDPTX_LINK_RATE_UHBR20: return 20000u;
+    default:                           return 0u;
     }
 }
 
 static uint32_t DispExtMbpsToRateEnum(uint32_t Mbps)
 {
-    if (Mbps >= 8100u) return ASI_DCPDPTX_LINK_RATE_HBR3;
-    if (Mbps >= 5400u) return ASI_DCPDPTX_LINK_RATE_HBR2;
-    if (Mbps >= 2700u) return ASI_DCPDPTX_LINK_RATE_HBR;
-    if (Mbps >= 1620u) return ASI_DCPDPTX_LINK_RATE_RBR;
+    if (Mbps >= 20000u) return ASI_DCPDPTX_LINK_RATE_UHBR20;
+    if (Mbps >= 10000u) return ASI_DCPDPTX_LINK_RATE_UHBR10;
+    if (Mbps >= 8100u)  return ASI_DCPDPTX_LINK_RATE_HBR3;
+    if (Mbps >= 5400u)  return ASI_DCPDPTX_LINK_RATE_HBR2;
+    if (Mbps >= 2700u)  return ASI_DCPDPTX_LINK_RATE_HBR;
+    if (Mbps >= 1620u)  return ASI_DCPDPTX_LINK_RATE_RBR;
     return ASI_DCPDPTX_LINK_RATE_HBR2;
 }
 
@@ -1201,6 +1227,59 @@ static NTSTATUS DispExtCallTypeCIoctl(
     return Status;
 }
 
+static NTSTATUS DispExtCallUsb4DpActive(
+    _In_ uint32_t PortIndex,
+    _In_ uint32_t DpInIndex,
+    _In_ BOOLEAN Active)
+{
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Attr;
+    IO_STATUS_BLOCK Iosb;
+    HANDLE Handle = NULL;
+    NTSTATUS Status;
+    APPLE_USB4_DP_ACTIVE_REQUEST Req;
+
+    RtlInitUnicodeString(&Name, APPLE_USB4_DEVICE_NAME);
+    InitializeObjectAttributes(&Attr, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    Status = ZwCreateFile(
+        &Handle,
+        GENERIC_READ | GENERIC_WRITE,
+        &Attr,
+        &Iosb,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT,
+        NULL,
+        0);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    RtlZeroMemory(&Req, sizeof(Req));
+    Req.PortIndex = PortIndex;
+    Req.DpInIndex = DpInIndex;
+    Req.Active    = Active ? 1u : 0u;
+
+    RtlZeroMemory(&Iosb, sizeof(Iosb));
+    Status = ZwDeviceIoControlFile(
+        Handle,
+        NULL,
+        NULL,
+        NULL,
+        &Iosb,
+        IOCTL_APPLE_USB4_DP_SET_ACTIVE,
+        &Req,
+        sizeof(Req),
+        NULL,
+        0);
+
+    ZwClose(Handle);
+    return Status;
+}
+
 /* -------------------------------------------------------------------------
  * ASC / RTKit / AFK / iBoot callbacks
  * ------------------------------------------------------------------------- */
@@ -1381,6 +1460,9 @@ static int DispExtPumpOnce(void *Opaque);
 #define DISPEXT_AFKV2_HDR_SIZE      24u
 #define DISPEXT_AFKV2_CMD_SIZE      8u
 #define DISPEXT_AFKV2_OOB_SIZE      24u
+#define DISPEXT_AFKV2_OOB_MAX       16384u
+#define DISPEXT_AFKV2_SVCCALL_SIZE  64u
+#define DISPEXT_DPTX_TRACE_CAP      64u
 #define DISPEXT_AFKV2_CAT_REPORT    0u
 #define DISPEXT_AFKV2_CAT_COMMAND   1u
 #define DISPEXT_AFKV2_CAT_RESPONSE  2u
@@ -1508,27 +1590,363 @@ static BOOLEAN DispExtAfkV2RejectCmd(
  * EP 0x2a / 0x2c (dcpdptx-port-epic:0) AP callback handler + service call client
  * ------------------------------------------------------------------------- */
 
-static VOID DispExtHandleDptxApCall(
+static BOOLEAN DispExtPaIsOsOwned(_In_opt_ PPHYSICAL_MEMORY_RANGE Ranges, _In_ uint64_t Pa);
+
+static VOID DispExtRecordDptxTrace(
     _Inout_ PDISPEXT_CONTEXT Ctx,
-    _In_ uint32_t Channel,
-    _In_ uint16_t SubSeq,
-    _In_ BOOLEAN IsV2,
-    _In_ uint64_t V2Token,
-    _In_ uint8_t V2CmdId,
-    _In_reads_bytes_(PayloadLen) const uint8_t *Payload,
-    _In_ size_t PayloadLen)
+    _In_ uint16_t Group,
+    _In_ uint16_t Flags,
+    _In_ uint32_t CallType,
+    _In_ uint32_t CallLen,
+    _In_ uint32_t ReplyLen,
+    _In_ uint32_t InArg,
+    _In_ uint32_t Status)
 {
-    uint32_t Unk0 = 0, Unk1 = 0, CallType = 0, CallLen = 0, CallMagic = 0;
-    uint16_t Group = 0;
-    const uint8_t *CallBody;
-    size_t CallBodyLen;
-    uint8_t ReplyBody[256];
-    size_t ReplyBodyLen;
-    uint8_t ReplyPayload[384];
-    size_t ReplyPayloadLen = 0;
-    uint8_t AckBuf[512];
-    size_t AckLen = 0;
+    uint32_t Idx = Ctx->DptxTraceCount % DISPEXT_DPTX_TRACE_CAP;
+    Ctx->DptxTrace[Idx].Group    = Group;
+    Ctx->DptxTrace[Idx].Flags    = Flags;
+    Ctx->DptxTrace[Idx].CallType = CallType;
+    Ctx->DptxTrace[Idx].CallLen  = CallLen;
+    Ctx->DptxTrace[Idx].ReplyLen = ReplyLen;
+    Ctx->DptxTrace[Idx].InArg    = InArg;
+    Ctx->DptxTrace[Idx].Status   = Status;
+    Ctx->DptxTraceCount++;
+}
+
+/* Check whether [Dva, Dva + Size) lies inside a driver-owned DcpDart DMA buffer
+ * so we never create a duplicate mapping for an OS-owned page. */
+static uint8_t *DispExtDcpFindOwnedIova(
+    _In_ const DISPEXT_CONTEXT *Ctx,
+    _In_ uint64_t Dva,
+    _In_ size_t Size)
+{
+    const DISPEXT_DMA_BUF *DmaBufs[4];
+    uint32_t i;
+
+    DmaBufs[0] = &Ctx->DptxTxBuf;
+    DmaBufs[1] = &Ctx->DptxRxBuf;
+    DmaBufs[2] = &Ctx->IbootTxBuf;
+    DmaBufs[3] = &Ctx->IbootRxBuf;
+    for (i = 0u; i < ARRAYSIZE(DmaBufs); i++) {
+        const DISPEXT_DMA_BUF *B = DmaBufs[i];
+        if (B->Mapped && B->CpuVa != NULL && B->MappedLength >= Size &&
+            Dva >= B->Iova && (Dva - B->Iova) <= B->MappedLength - Size) {
+            return B->CpuVa + (size_t)(Dva - B->Iova);
+        }
+    }
+    for (i = 0u; i < ASI_DCP_RTKIT_BUFFER_COUNT; i++) {
+        const struct asi_dcp_rtkit_buffer *B = &Ctx->Rtkit.buffers[i];
+        if (B->mapping_owned && B->allocation.cpu_address != NULL &&
+            B->mapped_length >= Size &&
+            Dva >= B->iova && (Dva - B->iova) <= B->mapped_length - Size) {
+            return B->allocation.cpu_address + (size_t)(Dva - B->iova);
+        }
+    }
+    if (Ctx->Rtkit.application.mapping_owned &&
+        Ctx->Rtkit.application.allocation.cpu_address != NULL &&
+        Ctx->Rtkit.application.mapped_length >= Size &&
+        Dva >= Ctx->Rtkit.application.iova &&
+        (Dva - Ctx->Rtkit.application.iova) <= Ctx->Rtkit.application.mapped_length - Size) {
+        return Ctx->Rtkit.application.allocation.cpu_address +
+               (size_t)(Dva - Ctx->Rtkit.application.iova);
+    }
+    return NULL;
+}
+
+static BOOLEAN DispExtComputeRamBounds(
+    _In_opt_ PPHYSICAL_MEMORY_RANGE Ranges,
+    _In_ uint32_t PaWidth,
+    _Out_ uint64_t *OutMinPa,
+    _Out_ uint64_t *OutMaxPa)
+{
+    uint64_t MinBase = UINT64_MAX;
+    uint64_t MaxEnd = 0u;
+    uint64_t PaLimit;
+
+    if (Ranges == NULL) {
+        return FALSE;
+    }
+    for (; Ranges->BaseAddress.QuadPart != 0 || Ranges->NumberOfBytes.QuadPart != 0; Ranges++) {
+        uint64_t Base = (uint64_t)Ranges->BaseAddress.QuadPart;
+        uint64_t Len  = (uint64_t)Ranges->NumberOfBytes.QuadPart;
+        if (Len == 0u || Base > UINT64_MAX - Len) {
+            continue;
+        }
+        if (Base < MinBase) {
+            MinBase = Base;
+        }
+        if (Base + Len > MaxEnd) {
+            MaxEnd = Base + Len;
+        }
+    }
+    if (MinBase == UINT64_MAX || MaxEnd <= MinBase) {
+        return FALSE;
+    }
+    /* Apple Silicon DRAM starts at >= 0x800000000 (T8xxx) or 0x10000000000 (T6xxx);
+     * firmware carveouts sit directly above OS-managed RAM at the top of DRAM. */
+    MinBase &= ~UINT64_C(0x3FFFFFFF);
+    if (MinBase < UINT64_C(0x800000000)) {
+        return FALSE;
+    }
+    PaLimit = (PaWidth >= 63u) ? UINT64_MAX : (UINT64_C(1) << PaWidth);
+    MaxEnd = ((MaxEnd + UINT64_C(0x3FFFFFFF)) & ~UINT64_C(0x3FFFFFFF)) + UINT64_C(0x40000000);
+    if (MaxEnd > PaLimit) {
+        MaxEnd = PaLimit;
+    }
+    *OutMinPa = MinBase;
+    *OutMaxPa = MaxEnd;
+    return (MaxEnd > MinBase) ? TRUE : FALSE;
+}
+
+static BOOLEAN DispExtDcpDartTranslatePage(
+    _In_ const DISPEXT_CONTEXT *Ctx,
+    _In_ uint64_t PageDva,
+    _In_opt_ PPHYSICAL_MEMORY_RANGE Ranges,
+    _In_ uint64_t RamMinPa,
+    _In_ uint64_t RamMaxPa,
+    _Out_ uint64_t *OutPagePa)
+{
+    const struct ntasi_dart_params *Params;
+    uint64_t L1Pte = 0u;
+    uint64_t L2Pa = 0u;
+    uint64_t L2Pte = 0u;
+    uint64_t PagePa = 0u;
+    uint32_t L1Idx;
+    uint32_t L2Idx;
+    BOOLEAN FourLevel;
+    uint32_t w;
+
+    BOOLEAN DcpIsT8020;
+
+    if (!Ctx->DcpDart.Attached || Ctx->DcpDart.RootVa == NULL) {
+        return FALSE;
+    }
+    DcpIsT8020 = (Ctx->DcpDartKind == DispExtDartT8020) ? TRUE : FALSE;
+    if (DcpIsT8020) {
+        Params = &ntasi_dart_params_t8020;
+    } else if (Ctx->DcpDart.IsT6000) {
+        Params = &ntasi_dart_params_t6000;
+    } else {
+        Params = &ntasi_dart_params_t8110;
+    }
+    FourLevel = (!Ctx->DcpDart.IsT6000 && !DcpIsT8020 &&
+                 (Ctx->DcpDart.Snapshot.tcr & NTASI_DART_T8110_HANDOFF_TCR_FOUR_LEVELS) != 0u)
+                    ? TRUE : FALSE;
+
+    L1Idx = (uint32_t)((PageDva >> 25) & (DcpIsT8020 ? 0x7Fu : 0x7FFu));
+    L2Idx = (uint32_t)((PageDva >> 14) & 0x7FFu);
+
+    if (FourLevel) {
+        uint32_t L0Idx = (uint32_t)((PageDva >> 36) & 0x7FFu);
+        if (L0Idx == (uint32_t)(APPLE_DISPLAY_DCP_DVA_PREFIX >> 36)) {
+            L1Pte = READ_REGISTER_ULONG64(
+                (volatile ULONG64 *)&((uint64_t *)Ctx->DcpDart.RootVa)[L1Idx]);
+        } else {
+            uint64_t L0Pa = (uint64_t)((Ctx->DcpDart.Snapshot.ttbr &
+                                        NTASI_DART_T8110_HANDOFF_TTBR_ADDRESS_MASK) >> 2) << 14;
+            uint64_t L0Pte = 0u;
+            uint64_t L1Pa = 0u;
+            PHYSICAL_ADDRESS Pa;
+            uint64_t *Tbl;
+
+            if (L0Pa < RamMinPa || L0Pa > RamMaxPa - NTASI_DART_PAGE_SIZE ||
+                DispExtPaIsOsOwned(Ranges, L0Pa)) {
+                return FALSE;
+            }
+            Pa.QuadPart = (LONGLONG)L0Pa;
+            Tbl = (uint64_t *)MmMapIoSpaceEx(Pa, NTASI_DART_PAGE_SIZE,
+                                             PAGE_READONLY | PAGE_WRITECOMBINE);
+            if (Tbl == NULL) {
+                return FALSE;
+            }
+            L0Pte = READ_REGISTER_ULONG64((volatile ULONG64 *)&Tbl[L0Idx]);
+            MmUnmapIoSpace((PVOID)Tbl, NTASI_DART_PAGE_SIZE);
+            if (!ntasi_dart_pte_is_valid(L0Pte) ||
+                ntasi_dart_pte_decode(Params, L0Pte, &L1Pa) != NTASI_DART_OK ||
+                L1Pa < RamMinPa || L1Pa > RamMaxPa - NTASI_DART_PAGE_SIZE ||
+                DispExtPaIsOsOwned(Ranges, L1Pa)) {
+                return FALSE;
+            }
+            Pa.QuadPart = (LONGLONG)L1Pa;
+            Tbl = (uint64_t *)MmMapIoSpaceEx(Pa, NTASI_DART_PAGE_SIZE,
+                                             PAGE_READONLY | PAGE_WRITECOMBINE);
+            if (Tbl == NULL) {
+                return FALSE;
+            }
+            L1Pte = READ_REGISTER_ULONG64((volatile ULONG64 *)&Tbl[L1Idx]);
+            MmUnmapIoSpace((PVOID)Tbl, NTASI_DART_PAGE_SIZE);
+        }
+    } else {
+        L1Pte = READ_REGISTER_ULONG64(
+            (volatile ULONG64 *)&((uint64_t *)Ctx->DcpDart.RootVa)[L1Idx]);
+    }
+
+    if (!ntasi_dart_pte_is_valid(L1Pte) ||
+        ntasi_dart_pte_decode(Params, L1Pte, &L2Pa) != NTASI_DART_OK) {
+        return FALSE;
+    }
+
+    /* Check our own Runtime-owned L2 tables first to avoid remapping OS RAM. */
+    for (w = 0u; w < Ctx->DcpDart.Runtime.window_count; w++) {
+        if (Ctx->DcpDart.Runtime.tables[w].owned &&
+            Ctx->DcpDart.Runtime.tables[w].physical_address == L2Pa &&
+            Ctx->DcpDart.Runtime.tables[w].cpu_address != NULL) {
+            L2Pte = Ctx->DcpDart.Runtime.tables[w].cpu_address[L2Idx];
+            goto HaveL2Pte;
+        }
+    }
+
+    if (L2Pa < RamMinPa || L2Pa > RamMaxPa - NTASI_DART_PAGE_SIZE ||
+        DispExtPaIsOsOwned(Ranges, L2Pa)) {
+        return FALSE;
+    }
+    {
+        PHYSICAL_ADDRESS Pa;
+        uint64_t *L2Va;
+
+        Pa.QuadPart = (LONGLONG)L2Pa;
+        L2Va = (uint64_t *)MmMapIoSpaceEx(Pa, NTASI_DART_PAGE_SIZE,
+                                          PAGE_READONLY | PAGE_WRITECOMBINE);
+        if (L2Va == NULL) {
+            return FALSE;
+        }
+        L2Pte = READ_REGISTER_ULONG64((volatile ULONG64 *)&L2Va[L2Idx]);
+        MmUnmapIoSpace((PVOID)L2Va, NTASI_DART_PAGE_SIZE);
+    }
+
+HaveL2Pte:
+    if (!ntasi_dart_pte_is_valid(L2Pte) ||
+        ntasi_dart_pte_decode(Params, L2Pte, &PagePa) != NTASI_DART_OK) {
+        return FALSE;
+    }
+    if (PagePa < RamMinPa || PagePa > RamMaxPa - NTASI_DART_PAGE_SIZE ||
+        DispExtPaIsOsOwned(Ranges, PagePa)) {
+        return FALSE;
+    }
+    *OutPagePa = PagePa;
+    return TRUE;
+}
+
+/* Read from or write to an IOP-owned buffer mapped in DcpDart (AFKv2 OOB calls).
+ * Every 16 KiB page must resolve through the live DART tables into DRAM carveout
+ * (or a driver-owned DcpDart DMA buffer). Passing Buffer == NULL only validates. */
+static BOOLEAN DispExtDcpDartAccessRemote(
+    _In_ const DISPEXT_CONTEXT *Ctx,
+    _In_ uint64_t Dva,
+    _Inout_updates_bytes_opt_(Size) void *Buffer,
+    _In_ size_t Size,
+    _In_ BOOLEAN ToIop)
+{
+    uint8_t *OwnedVa;
+    PPHYSICAL_MEMORY_RANGE Ranges;
+    uint64_t RamMinPa = 0u, RamMaxPa = 0u;
+    uint32_t PaWidth;
+    size_t Offset;
+
+    if (Size == 0u || Size > DISPEXT_AFKV2_OOB_MAX || Dva > UINT64_MAX - (uint64_t)Size) {
+        return FALSE;
+    }
+
+    OwnedVa = DispExtDcpFindOwnedIova(Ctx, Dva, Size);
+    if (OwnedVa != NULL) {
+        if (Buffer != NULL) {
+            if (ToIop) {
+                RtlCopyMemory(OwnedVa, Buffer, Size);
+                DispExtDrainWriteCombine();
+            } else {
+                KeMemoryBarrier();
+                RtlCopyMemory(Buffer, OwnedVa, Size);
+            }
+        }
+        return TRUE;
+    }
+
+    Ranges = MmGetPhysicalMemoryRanges();
+    PaWidth = Ctx->DcpDart.Snapshot.pa_width ? Ctx->DcpDart.Snapshot.pa_width : 42u;
+    if (!DispExtComputeRamBounds(Ranges, PaWidth, &RamMinPa, &RamMaxPa)) {
+        if (Ranges != NULL) {
+            ExFreePool(Ranges);
+        }
+        return FALSE;
+    }
+
+    /* Pass 1: validate every page of the remote range before any copy. */
+    for (Offset = 0u; Offset < Size;) {
+        uint64_t Addr = Dva + (uint64_t)Offset;
+        uint64_t PageDva = Addr & ~((uint64_t)NTASI_DART_PAGE_SIZE - 1u);
+        size_t PageOff = (size_t)(Addr & ((uint64_t)NTASI_DART_PAGE_SIZE - 1u));
+        size_t Chunk = min(Size - Offset, (size_t)NTASI_DART_PAGE_SIZE - PageOff);
+        uint64_t PagePa = 0u;
+
+        if (!DispExtDcpDartTranslatePage(Ctx, PageDva, Ranges, RamMinPa, RamMaxPa, &PagePa)) {
+            ExFreePool(Ranges);
+            return FALSE;
+        }
+        Offset += Chunk;
+    }
+
+    if (Buffer == NULL) {
+        ExFreePool(Ranges);
+        return TRUE;
+    }
+
+    /* Pass 2: copy chunk-by-chunk through Normal-NC (PAGE_WRITECOMBINE) mappings. */
+    for (Offset = 0u; Offset < Size;) {
+        uint64_t Addr = Dva + (uint64_t)Offset;
+        uint64_t PageDva = Addr & ~((uint64_t)NTASI_DART_PAGE_SIZE - 1u);
+        size_t PageOff = (size_t)(Addr & ((uint64_t)NTASI_DART_PAGE_SIZE - 1u));
+        size_t Chunk = min(Size - Offset, (size_t)NTASI_DART_PAGE_SIZE - PageOff);
+        uint64_t PagePa = 0u;
+        PHYSICAL_ADDRESS Pa;
+        uint8_t *Mapped;
+
+        if (!DispExtDcpDartTranslatePage(Ctx, PageDva, Ranges, RamMinPa, RamMaxPa, &PagePa)) {
+            ExFreePool(Ranges);
+            return FALSE;
+        }
+        Pa.QuadPart = (LONGLONG)PagePa;
+        Mapped = (uint8_t *)MmMapIoSpaceEx(
+            Pa, NTASI_DART_PAGE_SIZE,
+            ToIop ? (PAGE_READWRITE | PAGE_WRITECOMBINE)
+                  : (PAGE_READONLY | PAGE_WRITECOMBINE));
+        if (Mapped == NULL) {
+            ExFreePool(Ranges);
+            return FALSE;
+        }
+        if (ToIop) {
+            RtlCopyMemory(Mapped + PageOff, (const uint8_t *)Buffer + Offset, Chunk);
+            DispExtDrainWriteCombine();
+        } else {
+            KeMemoryBarrier();
+            RtlCopyMemory((uint8_t *)Buffer + Offset, Mapped + PageOff, Chunk);
+        }
+        MmUnmapIoSpace(Mapped, NTASI_DART_PAGE_SIZE);
+        Offset += Chunk;
+    }
+
+    if (ToIop) {
+        DispExtDrainWriteCombine();
+    }
+    ExFreePool(Ranges);
+    return TRUE;
+}
+
+static uint32_t DispExtDispatchDptxApCall(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ BOOLEAN IsV2,
+    _In_ BOOLEAN IsOob,
+    _In_ uint16_t Group,
+    _In_ uint32_t CallType,
+    _In_reads_bytes_(CallBodyLen) const uint8_t *CallBody,
+    _In_ size_t CallBodyLen,
+    _Out_writes_bytes_(ReplyCap) uint8_t *ReplyBody,
+    _In_ size_t ReplyCap,
+    _Inout_ size_t *ReplyBodyLenOut)
+{
+    size_t ReplyBodyLen = *ReplyBodyLenOut;
     uint32_t RateEnum = 0;
+    uint32_t InArg = 0;
+    uint32_t RetStatus = 0u;
     APPLE_TYPEC_DP_STATE_REQUEST StateReq;
     APPLE_TYPEC_DP_STATE_RESPONSE StateResp;
     APPLE_TYPEC_DP_RATE_REQUEST RateReq;
@@ -1536,42 +1954,19 @@ static VOID DispExtHandleDptxApCall(
     APPLE_TYPEC_DP_XBAR_REQUEST XbarReq;
     NTSTATUS St;
 
-    if (IsV2) {
-        if (PayloadLen < 64u) {
-            return;
-        }
-        Group = DispExtGet16(Payload + 2u);
-        CallType = DispExtGet32(Payload + 4u);
-        CallLen = DispExtGet32(Payload + 8u);
-        CallMagic = DispExtGet32(Payload + 12u);
-        if (CallMagic != ASI_DCPDPTX_SVC_CALL_MAGIC) {
-            return;
-        }
-        CallBody = Payload + 64u;
-        CallBodyLen = PayloadLen - 64u;
-    } else {
-        if (PayloadLen < ASI_DCPDPTX_APCALL_HDR_SIZE) {
-            return;
-        }
-        if (asi_dcpdptx_apcall_hdr_parse(Payload, &Unk0, &Unk1, &CallType, &CallLen, &CallMagic) != ASI_DCPDPTX_OK) {
-            return;
-        }
-        CallBody = Payload + ASI_DCPDPTX_APCALL_HDR_SIZE;
-        CallBodyLen = PayloadLen - ASI_DCPDPTX_APCALL_HDR_SIZE;
-    }
-
     Ctx->Status.DptxApCallCount++;
-    if (CallLen > sizeof(ReplyBody)) {
-        CallLen = sizeof(ReplyBody);
+    if (ReplyBodyLen > ReplyCap) {
+        ReplyBodyLen = ReplyCap;
+    }
+    if (CallBodyLen >= 20u) {
+        InArg = DispExtGet32(CallBody + 16u);
+    } else if (CallBodyLen >= 4u) {
+        InArg = DispExtGet32(CallBody);
     }
 
     /* Default: echo request body with retcode=0 (matching m1n1 ECHO_ACK) */
-    RtlZeroMemory(ReplyBody, sizeof(ReplyBody));
-    ReplyBodyLen = (CallLen > 0) ? CallLen : CallBodyLen;
-    if (ReplyBodyLen > sizeof(ReplyBody)) {
-        ReplyBodyLen = sizeof(ReplyBody);
-    }
-    if (CallBodyLen > 0 && ReplyBodyLen > 0) {
+    RtlZeroMemory(ReplyBody, ReplyCap);
+    if (CallBodyLen > 0u && ReplyBodyLen > 0u) {
         size_t CopyLen = (CallBodyLen < ReplyBodyLen) ? CallBodyLen : ReplyBodyLen;
         RtlCopyMemory(ReplyBody, CallBody, CopyLen);
     }
@@ -1580,27 +1975,32 @@ static VOID DispExtHandleDptxApCall(
     }
 
     KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-               "AppleDisplayExt: DPTX AP call type=%u len=%u bodyLen=%Iu\n",
-               CallType, CallLen, CallBodyLen));
+               "AppleDisplayExt: DPTX AP call oob=%u grp=%u type=%u bodyLen=%Iu repLen=%Iu\n",
+               IsOob ? 1u : 0u, Group, CallType, CallBodyLen, ReplyBodyLen));
 
     /* Firmware 27 on EP 0x2c: commands 3 and 4 of group 1 are link records with firmware
      * pointers. On EP 0x2a they are the drive settings handled below. */
     if (IsV2 && Ctx->DptxEp == DISPEXT_EP_DPTX_DESKTOP && Group == 1u && (CallType == 3u || CallType == 4u)) {
+        size_t n = min(CallBodyLen, ReplyBodyLen);
         size_t ResultOff = (CallType == 3u) ? 0u : 16u;
 
-        if (CallBodyLen > 0u && ReplyBodyLen > 0u) {
-            RtlCopyMemory(ReplyBody, CallBody, min(CallBodyLen, ReplyBodyLen));
+        if (n < ResultOff + 4u) {
+            RetStatus = 0xE00002C2u; /* kIOReturnBadArgument */
+            goto Done;
         }
-        if (ReplyBodyLen >= ResultOff + 4u) {
-            RtlZeroMemory(ReplyBody + ResultOff, 4u);
+        RtlCopyMemory(ReplyBody, CallBody, n);
+        RtlZeroMemory(ReplyBody + ResultOff, 4u);
+        if (n > 32u) {
+            RtlZeroMemory(ReplyBody + 32u, n - 32u);
         }
-        if (ReplyBodyLen > 32u) {
-            RtlZeroMemory(ReplyBody + 32u, ReplyBodyLen - 32u);
-        }
-        goto SendReply;
+        goto Done;
+    }
+    if (IsV2 && Ctx->DptxEp == DISPEXT_EP_DPTX_DESKTOP && Group != 0u) {
+        RetStatus = 0xE00002C7u; /* kIOReturnUnsupported */
+        goto Done;
     }
 
-    /* Firmware 27 (AFKv2): bit 0 of Group flags variable-length payload on the same call table. */
+    /* Firmware 27 (AFKv2) on EP 0x2a: group 1 carries SET/GET_DRIVE_SETTINGS. */
     uint16_t EffGroup = IsV2 ? (uint16_t)(Group & ~1u) : Group;
 
     if (EffGroup == 0u) switch (CallType) {
@@ -1615,30 +2015,54 @@ static VOID DispExtHandleDptxApCall(
             &StateReq, sizeof(StateReq),
             &StateResp, sizeof(StateResp));
         if (NT_SUCCESS(St)) {
-            Ctx->MaxLanes = (StateResp.MaxLanes >= 2u && StateResp.MaxLanes <= 4u) ? StateResp.MaxLanes : 2u;
+            Ctx->IsTunneled        = (StateResp.IsTunneled != 0u) ? TRUE : FALSE;
+            Ctx->TunnelDpIn        = StateResp.TunnelDpIn;
+            Ctx->TunnelMaxRateMbps = StateResp.TunnelMaxRateMbps;
+            Ctx->MaxLanes = (StateResp.MaxLanes >= 1u && StateResp.MaxLanes <= 4u)
+                                ? StateResp.MaxLanes : (Ctx->IsTunneled ? 4u : 2u);
             Ctx->ActiveLanes = Ctx->MaxLanes;
             if (StateResp.LinkRateMbps != 0u) {
                 Ctx->LinkRateMbps = StateResp.LinkRateMbps;
                 Ctx->LinkRateEnum = DispExtMbpsToRateEnum(StateResp.LinkRateMbps);
             }
         }
-        /* Bring up DPXBAR + AUX + AUSPLL at initial rate */
-        RtlZeroMemory(&RateReq, sizeof(RateReq));
-        RateReq.PortIndex = Ctx->PortIndex;
-        RateReq.LinkRateMbps = (Ctx->LinkRateMbps != 0u) ? Ctx->LinkRateMbps : 5400u;
-        RateReq.BringXbarUp = 1u;
-        Ctx->Status.LinkRateMbps = RateReq.LinkRateMbps;
-        Ctx->Status.ActiveLanes  = Ctx->ActiveLanes ? Ctx->ActiveLanes : (Ctx->MaxLanes ? Ctx->MaxLanes : 2u);
-        (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RateReq, sizeof(RateReq), NULL, 0);
+        if (Ctx->IsTunneled) {
+            /* Tunneled DP: route DPXBAR (no clocks yet), then activate dpin. */
+            RtlZeroMemory(&XbarReq, sizeof(XbarReq));
+            XbarReq.PortIndex = Ctx->PortIndex;
+            XbarReq.Up = 2u;
+            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_XBAR_LINK, &XbarReq, sizeof(XbarReq), NULL, 0);
+            (VOID)DispExtCallUsb4DpActive(Ctx->PortIndex, Ctx->TunnelDpIn, TRUE);
+            Ctx->Status.ActiveLanes = Ctx->ActiveLanes ? Ctx->ActiveLanes : 4u;
+        } else {
+            /* Bring up DPXBAR + AUX + AUSPLL at initial rate */
+            RtlZeroMemory(&RateReq, sizeof(RateReq));
+            RateReq.PortIndex = Ctx->PortIndex;
+            RateReq.LinkRateMbps = (Ctx->LinkRateMbps != 0u) ? Ctx->LinkRateMbps : 5400u;
+            RateReq.BringXbarUp = 1u;
+            Ctx->Status.LinkRateMbps = RateReq.LinkRateMbps;
+            Ctx->Status.ActiveLanes  = Ctx->ActiveLanes ? Ctx->ActiveLanes : (Ctx->MaxLanes ? Ctx->MaxLanes : 2u);
+            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RateReq, sizeof(RateReq), NULL, 0);
+        }
         break;
 
     case ASI_DCPDPTX_APCALL_DEACTIVATE:
         RtlZeroMemory(Ctx->DriveVolt, sizeof(Ctx->DriveVolt));
         RtlZeroMemory(Ctx->DrivePre, sizeof(Ctx->DrivePre));
+        if (Ctx->IsTunneled) {
+            (VOID)DispExtCallUsb4DpActive(Ctx->PortIndex, Ctx->TunnelDpIn, FALSE);
+        }
         RtlZeroMemory(&XbarReq, sizeof(XbarReq));
         XbarReq.PortIndex = Ctx->PortIndex;
         XbarReq.Up = 0u;
         (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_XBAR_LINK, &XbarReq, sizeof(XbarReq), NULL, 0);
+        if (Ctx->IsTunneled) {
+            RtlZeroMemory(&RateReq, sizeof(RateReq));
+            RateReq.PortIndex = Ctx->PortIndex;
+            RateReq.LinkRateMbps = 0u;
+            RateReq.BringXbarUp = 0u;
+            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RateReq, sizeof(RateReq), NULL, 0);
+        }
         break;
 
     case ASI_DCPDPTX_APCALL_GET_MAX_DRIVE_SETTINGS:
@@ -1664,15 +2088,26 @@ static VOID DispExtHandleDptxApCall(
             if (!IsV2 && LaneCnt == 0u) {
                 LaneCnt = Ctx->ActiveLanes ? Ctx->ActiveLanes : 2u;
             }
-            if (LaneCnt > 4u) LaneCnt = 4u;
+            if (LaneCnt > 4u) {
+                if (IsV2) {
+                    RetStatus = 0xE00002C2u;
+                    goto Done;
+                }
+                LaneCnt = 4u;
+            }
             if (LaneCnt > 0u && CallBodyLen >= 32u + LaneCnt * 12u) {
                 RtlZeroMemory(&DriveReq, sizeof(DriveReq));
                 DriveReq.PortIndex = Ctx->PortIndex;
                 DriveReq.LaneCount = LaneCnt;
                 for (i = 0; i < LaneCnt; i++) {
-                    uint32_t Volt = 0, Pre = 0;
+                    uint32_t Fmt = 0, Volt = 0, Pre = 0;
+                    RtlCopyMemory(&Fmt,  CallBody + 32u + i * 12u + 0u, 4u);
                     RtlCopyMemory(&Volt, CallBody + 32u + i * 12u + 4u, 4u);
                     RtlCopyMemory(&Pre,  CallBody + 32u + i * 12u + 8u, 4u);
+                    if (IsV2 && (Fmt != 0u || Volt > 3u || Pre > 3u || (Volt + Pre) > 3u)) {
+                        RetStatus = 0xE00002C2u;
+                        goto Done;
+                    }
                     if (Volt > 3u) Volt = 3u;
                     if (Pre > 3u) Pre = 3u;
                     if (Volt + Pre > 3u) Pre = 3u - Volt;
@@ -1681,7 +2116,12 @@ static VOID DispExtHandleDptxApCall(
                     DriveReq.Voltage[i] = (uint8_t)Volt;
                     DriveReq.PreEmph[i] = (uint8_t)Pre;
                 }
-                (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_DRIVE, &DriveReq, sizeof(DriveReq), NULL, 0);
+                if (!Ctx->IsTunneled) {
+                    (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_DRIVE, &DriveReq, sizeof(DriveReq), NULL, 0);
+                }
+            } else if (IsV2 && LaneCnt > 0u) {
+                RetStatus = 0xE00002C2u;
+                goto Done;
             }
             if (IsV2 && ReplyBodyLen >= 32u + LaneCnt * 12u) {
                 RtlZeroMemory(ReplyBody, ReplyBodyLen);
@@ -1695,6 +2135,9 @@ static VOID DispExtHandleDptxApCall(
                     RtlCopyMemory(ReplyBody + 32u + i * 12u + 8u, &Pre,  4u);
                 }
             }
+        } else if (IsV2) {
+            RetStatus = 0xE00002C2u;
+            goto Done;
         }
         break;
 
@@ -1706,7 +2149,13 @@ static VOID DispExtHandleDptxApCall(
             if (IsV2 && CallBodyLen >= 4u) {
                 RtlCopyMemory(&LaneCnt, CallBody + 0u, 4u);
             }
-            if (LaneCnt > 4u) LaneCnt = 4u;
+            if (LaneCnt > 4u) {
+                if (IsV2) {
+                    RetStatus = 0xE00002C2u;
+                    goto Done;
+                }
+                LaneCnt = 4u;
+            }
             RtlZeroMemory(ReplyBody, ReplyBodyLen);
             RtlCopyMemory(ReplyBody + 0u, &LaneCnt, 4u);
             for (i = 0; i < LaneCnt && (32u + (i + 1u) * 12u) <= ReplyBodyLen; i++) {
@@ -1717,6 +2166,9 @@ static VOID DispExtHandleDptxApCall(
                 RtlCopyMemory(ReplyBody + 32u + i * 12u + 4u, &Volt, 4u);
                 RtlCopyMemory(ReplyBody + 32u + i * 12u + 8u, &Pre,  4u);
             }
+        } else if (IsV2) {
+            RetStatus = 0xE00002C2u;
+            goto Done;
         }
         break;
 
@@ -1728,18 +2180,40 @@ static VOID DispExtHandleDptxApCall(
         break;
 
     case ASI_DCPDPTX_APCALL_DID_CHANGE_LINK_CONFIG:
-        DispExtSleepMs(10u);
-        if (Ctx->LinkRateMbps != 0u) {
-            RtlZeroMemory(&XbarReq, sizeof(XbarReq));
-            XbarReq.PortIndex = Ctx->PortIndex;
-            XbarReq.Up = 1u;
-            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_XBAR_LINK, &XbarReq, sizeof(XbarReq), NULL, 0);
+        if (Ctx->IsTunneled) {
+            if (Ctx->LinkRateMbps != 0u) {
+                RtlZeroMemory(&XbarReq, sizeof(XbarReq));
+                XbarReq.PortIndex = Ctx->PortIndex;
+                XbarReq.Up = 1u;
+                Ctx->LastXbarUpSt = (uint32_t)DispExtCallTypeCIoctl(
+                    IOCTL_APPLE_TYPEC_DP_XBAR_LINK, &XbarReq, sizeof(XbarReq), NULL, 0);
+                DispExtSleepMs(5u);
+                Ctx->LastUsb4ActSt = (uint32_t)DispExtCallUsb4DpActive(Ctx->PortIndex, Ctx->TunnelDpIn, TRUE);
+            }
+        } else {
+            DispExtSleepMs(10u);
+            if (Ctx->LinkRateMbps != 0u) {
+                RtlZeroMemory(&XbarReq, sizeof(XbarReq));
+                XbarReq.PortIndex = Ctx->PortIndex;
+                XbarReq.Up = 1u;
+                Ctx->LastXbarUpSt = (uint32_t)DispExtCallTypeCIoctl(
+                    IOCTL_APPLE_TYPEC_DP_XBAR_LINK, &XbarReq, sizeof(XbarReq), NULL, 0);
+            }
         }
         break;
 
     case ASI_DCPDPTX_APCALL_GET_MAX_LINK_RATE:
         if (ReplyBodyLen >= ASI_DCPDPTX_APCALL_LINK_RATE_SIZE) {
-            asi_dcpdptx_apcall_link_rate_pack(0u, ASI_DCPDPTX_LINK_RATE_HBR3, ReplyBody);
+            uint32_t TunMbps = Ctx->TunnelMaxRateMbps ? Ctx->TunnelMaxRateMbps : 8100u;
+            /* Cap advertised max link rate at verified HBR3 (8100 Mbps x 4 = 32.4 Gbps,
+             * which supports 4K@144Hz with DSC) until DCP v27 UHBR wire codes are verified. */
+            if (TunMbps > 8100u) {
+                TunMbps = 8100u;
+            }
+            uint32_t MaxRate = Ctx->IsTunneled
+                ? DispExtMbpsToRateEnum(TunMbps)
+                : ASI_DCPDPTX_LINK_RATE_HBR3;
+            asi_dcpdptx_apcall_link_rate_pack(0u, MaxRate, ReplyBody);
             ReplyBodyLen = ASI_DCPDPTX_APCALL_LINK_RATE_SIZE;
         }
         break;
@@ -1755,6 +2229,7 @@ static VOID DispExtHandleDptxApCall(
         if (CallBodyLen >= 17u) {
             RateEnum = (uint32_t)CallBody[16u];
             uint32_t Mbps = DispExtRateEnumToMbps(RateEnum);
+            InArg = RateEnum;
             if (RateEnum == 0u || Mbps != 0u) {
                 Ctx->LinkRateEnum = RateEnum;
                 Ctx->LinkRateMbps = Mbps;
@@ -1768,8 +2243,10 @@ static VOID DispExtHandleDptxApCall(
                 RtlZeroMemory(&RateReq, sizeof(RateReq));
                 RateReq.PortIndex = Ctx->PortIndex;
                 RateReq.LinkRateMbps = Mbps;
-                RateReq.BringXbarUp = (Mbps != 0u) ? 1u : 0u;
-                (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RateReq, sizeof(RateReq), NULL, 0);
+                RateReq.BringXbarUp = ((!Ctx->IsTunneled || Ctx->ChipId == 0x6050u) && Mbps != 0u) ? 1u : 0u;
+                Ctx->LastSetRateMbps = Mbps;
+                Ctx->LastSetRateSt = (uint32_t)DispExtCallTypeCIoctl(
+                    IOCTL_APPLE_TYPEC_DP_SET_RATE, &RateReq, sizeof(RateReq), NULL, 0);
             }
         }
         if (ReplyBodyLen >= ASI_DCPDPTX_APCALL_LINK_RATE_SIZE) {
@@ -1796,6 +2273,7 @@ static VOID DispExtHandleDptxApCall(
         if (CallBodyLen >= 20u) {
             uint32_t LaneCnt = 0u;
             RtlCopyMemory(&LaneCnt, CallBody + 16u, 4u);
+            InArg = LaneCnt;
             if (LaneCnt <= 4u && LaneCnt != 3u) {
                 Ctx->ActiveLanes = LaneCnt;
                 Ctx->Status.ActiveLanes = LaneCnt;
@@ -1804,6 +2282,15 @@ static VOID DispExtHandleDptxApCall(
         if (ReplyBodyLen >= ASI_DCPDPTX_APCALL_LANE_COUNT_SIZE) {
             asi_dcpdptx_apcall_lane_count_pack(0u, (uint64_t)Ctx->ActiveLanes, ReplyBody);
             ReplyBodyLen = ASI_DCPDPTX_APCALL_LANE_COUNT_SIZE;
+        }
+        break;
+
+    case ASI_DCPDPTX_APCALL_SET_DOWN_SPREAD:
+        if (CallBodyLen < 17u) {
+            RetStatus = 0xE00002C2u;
+        } else {
+            InArg = (uint32_t)CallBody[16u];
+            RetStatus = (CallBody[16u] != 0u) ? 0xE00002C7u : 0u;
         }
         break;
 
@@ -1847,25 +2334,90 @@ static VOID DispExtHandleDptxApCall(
         break;
     }
 
-SendReply:
+Done:
+    *ReplyBodyLenOut = ReplyBodyLen;
+    DispExtRecordDptxTrace(
+        Ctx, Group, IsOob ? 1u : 0u, CallType,
+        (uint32_t)CallBodyLen, (uint32_t)ReplyBodyLen, InArg, RetStatus);
+    return RetStatus;
+}
+
+static VOID DispExtHandleDptxApCall(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ uint32_t Channel,
+    _In_ uint16_t SubSeq,
+    _In_ BOOLEAN IsV2,
+    _In_ uint64_t V2Token,
+    _In_ uint8_t V2CmdId,
+    _In_reads_bytes_(PayloadLen) const uint8_t *Payload,
+    _In_ size_t PayloadLen)
+{
+    uint32_t Unk0 = 0, Unk1 = 0, CallType = 0, CallLen = 0, CallMagic = 0;
+    uint16_t Group = 0;
+    const uint8_t *CallBody;
+    size_t CallBodyLen;
+    uint8_t ReplyBody[256];
+    size_t ReplyBodyLen;
+    uint8_t ReplyPayload[384];
+    size_t ReplyPayloadLen = 0;
+    uint8_t AckBuf[512];
+    size_t AckLen = 0;
+    uint32_t RetStatus;
+
     if (IsV2) {
-        uint8_t CmdReply[DISPEXT_AFKV2_CMD_SIZE + 64u + sizeof(ReplyBody)];
-        size_t OutBodyLen = (CallLen > 0 && CallLen <= sizeof(ReplyBody)) ? CallLen : ReplyBodyLen;
-        RtlZeroMemory(CmdReply, DISPEXT_AFKV2_CMD_SIZE + 64u + OutBodyLen);
+        if (PayloadLen < DISPEXT_AFKV2_SVCCALL_SIZE) {
+            return;
+        }
+        Group = DispExtGet16(Payload + 2u);
+        CallType = DispExtGet32(Payload + 4u);
+        CallLen = DispExtGet32(Payload + 8u);
+        CallMagic = DispExtGet32(Payload + 12u);
+        if (CallMagic != ASI_DCPDPTX_SVC_CALL_MAGIC) {
+            return;
+        }
+        CallBody = Payload + DISPEXT_AFKV2_SVCCALL_SIZE;
+        CallBodyLen = PayloadLen - DISPEXT_AFKV2_SVCCALL_SIZE;
+    } else {
+        if (PayloadLen < ASI_DCPDPTX_APCALL_HDR_SIZE) {
+            return;
+        }
+        if (asi_dcpdptx_apcall_hdr_parse(Payload, &Unk0, &Unk1, &CallType, &CallLen, &CallMagic) != ASI_DCPDPTX_OK) {
+            return;
+        }
+        CallBody = Payload + ASI_DCPDPTX_APCALL_HDR_SIZE;
+        CallBodyLen = PayloadLen - ASI_DCPDPTX_APCALL_HDR_SIZE;
+    }
+
+    if (CallLen > sizeof(ReplyBody)) {
+        CallLen = sizeof(ReplyBody);
+    }
+    ReplyBodyLen = (CallLen > 0u) ? CallLen : CallBodyLen;
+    if (ReplyBodyLen > sizeof(ReplyBody)) {
+        ReplyBodyLen = sizeof(ReplyBody);
+    }
+
+    RetStatus = DispExtDispatchDptxApCall(
+        Ctx, IsV2, FALSE, Group, CallType, CallBody, CallBodyLen,
+        ReplyBody, sizeof(ReplyBody), &ReplyBodyLen);
+
+    if (IsV2) {
+        uint8_t CmdReply[DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_SVCCALL_SIZE + sizeof(ReplyBody)];
+        size_t OutBodyLen = (CallLen > 0u && CallLen <= sizeof(ReplyBody)) ? CallLen : ReplyBodyLen;
+        RtlZeroMemory(CmdReply, DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_SVCCALL_SIZE + OutBodyLen);
         CmdReply[0] = 0u;
         CmdReply[1] = V2CmdId;
-        DispExtPut32(CmdReply + 4u, 0u);
-        RtlCopyMemory(CmdReply + DISPEXT_AFKV2_CMD_SIZE, Payload, 64u);
+        DispExtPut32(CmdReply + 4u, RetStatus);
+        RtlCopyMemory(CmdReply + DISPEXT_AFKV2_CMD_SIZE, Payload, DISPEXT_AFKV2_SVCCALL_SIZE);
         DispExtPut32(CmdReply + DISPEXT_AFKV2_CMD_SIZE + 8u, (uint32_t)OutBodyLen);
-        if (ReplyBodyLen > 0) {
+        if (RetStatus == 0u && ReplyBodyLen > 0u) {
             size_t CopyLen = (ReplyBodyLen < OutBodyLen) ? ReplyBodyLen : OutBodyLen;
-            RtlCopyMemory(CmdReply + DISPEXT_AFKV2_CMD_SIZE + 64u, ReplyBody, CopyLen);
+            RtlCopyMemory(CmdReply + DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_SVCCALL_SIZE, ReplyBody, CopyLen);
         }
         AckLen = DispExtAfkV2EncodeFrame(
             AckBuf, sizeof(AckBuf), (uint8_t)(Ctx->DptxSeq++), (uint16_t)Channel,
             V2Token, DISPEXT_AFKV2_TYPE_STD_SVC, DISPEXT_AFKV2_CAT_RESPONSE, 0u,
-            CmdReply, DISPEXT_AFKV2_CMD_SIZE + 64u + OutBodyLen);
-        if (AckLen > 0) {
+            CmdReply, DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_SVCCALL_SIZE + OutBodyLen);
+        if (AckLen > 0u) {
             (void)asi_dcp_afk_transport_tx(&Ctx->AfkDptx, 0u, 0u, AckBuf, (uint32_t)AckLen);
         }
         return;
@@ -1885,6 +2437,118 @@ SendReply:
 
     (void)asi_dcp_afk_transport_tx(
         &Ctx->AfkDptx, Channel, NTASI_EPIC_TYPE_NOTIFY_ACK, AckBuf, (uint32_t)AckLen);
+}
+
+/* Firmware 27 (e.g. T6050 EP 0x2c) out-of-band DPTX service calls (flags bit 0):
+ * request in firmware's txbuf, reply to firmware's rxbuf, both translated through DcpDart. */
+static VOID DispExtHandleDptxOobCall(
+    _Inout_ PDISPEXT_CONTEXT Ctx,
+    _In_ const DISPEXT_AFKV2_FRAME *Frame)
+{
+    uint8_t CmdId;
+    uint32_t CmdCap;
+    uint64_t RxBuf, TxBuf;
+    uint32_t RxLen, TxLen;
+    uint8_t *ReqBuf = NULL;
+    uint8_t *RespBuf = NULL;
+    uint32_t Status = 0xE00002C7u; /* kIOReturnUnsupported */
+    uint8_t RespPay[DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_OOB_SIZE];
+    uint8_t RespFrame[DISPEXT_AFKV2_HDR_SIZE + sizeof(RespPay)];
+    size_t FrameLen;
+
+    Ctx->DptxOobCount++;
+    if (Frame->PayloadSize != DISPEXT_AFKV2_CMD_SIZE + DISPEXT_AFKV2_OOB_SIZE ||
+        Frame->Payload[0] != 1u) {
+        Ctx->DptxOobFailCount++;
+        Ctx->DptxRejectCount++;
+        DispExtRecordDptxTrace(Ctx, 0u, 0x3u, 0xFFFFu, (uint32_t)Frame->PayloadSize, 0u, 0u, 0xE00002C7u);
+        (VOID)DispExtAfkV2RejectCmd(&Ctx->AfkDptx, &Ctx->DptxSeq, Frame);
+        return;
+    }
+
+    CmdId  = Frame->Payload[1];
+    CmdCap = DispExtGet32(Frame->Payload + 4u);
+    RxBuf  = DispExtGet64(Frame->Payload + 8u);
+    TxBuf  = DispExtGet64(Frame->Payload + 16u);
+    RxLen  = DispExtGet32(Frame->Payload + 24u);
+    TxLen  = DispExtGet32(Frame->Payload + 28u);
+
+    if (TxLen < DISPEXT_AFKV2_SVCCALL_SIZE ||
+        RxLen < DISPEXT_AFKV2_SVCCALL_SIZE ||
+        TxLen > DISPEXT_AFKV2_OOB_MAX ||
+        RxLen > DISPEXT_AFKV2_OOB_MAX ||
+        RxLen > CmdCap ||
+        !DispExtDcpDartAccessRemote(Ctx, RxBuf, NULL, RxLen, TRUE)) {
+        Ctx->DptxOobFailCount++;
+        Ctx->DptxRejectCount++;
+        DispExtRecordDptxTrace(Ctx, 0u, 0x7u, 0xFFFEu, TxLen, RxLen, CmdCap, 0xE00002C7u);
+        (VOID)DispExtAfkV2RejectCmd(&Ctx->AfkDptx, &Ctx->DptxSeq, Frame);
+        return;
+    }
+
+    ReqBuf  = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, TxLen, DISPEXT_TAG);
+    RespBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, RxLen, DISPEXT_TAG);
+    if (ReqBuf == NULL || RespBuf == NULL) {
+        if (ReqBuf != NULL) ExFreePoolWithTag(ReqBuf, DISPEXT_TAG);
+        if (RespBuf != NULL) ExFreePoolWithTag(RespBuf, DISPEXT_TAG);
+        Ctx->DptxOobFailCount++;
+        Ctx->DptxRejectCount++;
+        (VOID)DispExtAfkV2RejectCmd(&Ctx->AfkDptx, &Ctx->DptxSeq, Frame);
+        return;
+    }
+    RtlZeroMemory(RespBuf, RxLen);
+
+    if (DispExtDcpDartAccessRemote(Ctx, TxBuf, ReqBuf, TxLen, FALSE)) {
+        uint16_t Group     = DispExtGet16(ReqBuf + 2u);
+        uint32_t CallType  = DispExtGet32(ReqBuf + 4u);
+        uint32_t CallLen   = DispExtGet32(ReqBuf + 8u);
+        uint32_t CallMagic = DispExtGet32(ReqBuf + 12u);
+
+        if (CallMagic == ASI_DCPDPTX_SVC_CALL_MAGIC &&
+            CallLen == TxLen - DISPEXT_AFKV2_SVCCALL_SIZE) {
+            size_t OutBodyLen = RxLen - DISPEXT_AFKV2_SVCCALL_SIZE;
+            RtlCopyMemory(RespBuf, ReqBuf, DISPEXT_AFKV2_SVCCALL_SIZE);
+            DispExtPut32(RespBuf + 8u, (uint32_t)OutBodyLen);
+            Status = DispExtDispatchDptxApCall(
+                Ctx, TRUE, TRUE, Group, CallType,
+                ReqBuf + DISPEXT_AFKV2_SVCCALL_SIZE, CallLen,
+                RespBuf + DISPEXT_AFKV2_SVCCALL_SIZE, OutBodyLen, &OutBodyLen);
+            if (Status == 0u &&
+                !DispExtDcpDartAccessRemote(Ctx, RxBuf, RespBuf, RxLen, TRUE)) {
+                Status = 0xE00002BCu; /* kIOReturnError */
+            }
+        } else {
+            DispExtRecordDptxTrace(Ctx, Group, 0x3u, CallType, CallLen, RxLen, CallMagic, 0xE00002C7u);
+        }
+    } else {
+        DispExtRecordDptxTrace(Ctx, 0u, 0x5u, 0xFFFDu, TxLen, RxLen, 0u, 0xE00002C7u);
+    }
+
+    if (Status == 0u) {
+        Ctx->DptxOobOkCount++;
+    } else {
+        Ctx->DptxOobFailCount++;
+    }
+
+    RtlZeroMemory(RespPay, sizeof(RespPay));
+    RespPay[0] = 1u;
+    RespPay[1] = CmdId;
+    DispExtPut32(RespPay + 4u, Status);
+    DispExtPut64(RespPay + 8u, RxBuf);
+    DispExtPut64(RespPay + 16u, TxBuf);
+    DispExtPut32(RespPay + 24u, (Status == 0u) ? RxLen : 0u);
+    DispExtPut32(RespPay + 28u, TxLen);
+
+    FrameLen = DispExtAfkV2EncodeFrame(
+        RespFrame, sizeof(RespFrame), (uint8_t)(Ctx->DptxSeq++), Frame->Iface,
+        Frame->Token, Frame->Type, DISPEXT_AFKV2_CAT_RESPONSE, 0u,
+        RespPay, sizeof(RespPay));
+    if (FrameLen > 0u) {
+        (void)asi_dcp_afk_transport_tx(&Ctx->AfkDptx, 0u, 0u, RespFrame, (uint32_t)FrameLen);
+    }
+
+    ExFreePoolWithTag(ReqBuf, DISPEXT_TAG);
+    ExFreePoolWithTag(RespBuf, DISPEXT_TAG);
 }
 
 static VOID DispExtDrainSystemRx(_Inout_ PDISPEXT_CONTEXT Ctx)
@@ -1990,13 +2654,19 @@ static VOID DispExtDrainDptxRx(_Inout_ PDISPEXT_CONTEXT Ctx)
             } else if (Frame.Category == DISPEXT_AFKV2_CAT_COMMAND &&
                        Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC &&
                        Frame.PayloadSize > DISPEXT_AFKV2_CMD_SIZE &&
-                       (Frame.Payload[0] & 1u) == 0u) {
+                       Frame.Payload[0] == 0u) {
                 uint8_t CmdId = Frame.Payload[1];
                 DispExtHandleDptxApCall(
                     Ctx, Frame.Iface, Frame.Seq, TRUE, Frame.Token, CmdId,
                     Frame.Payload + DISPEXT_AFKV2_CMD_SIZE,
                     Frame.PayloadSize - DISPEXT_AFKV2_CMD_SIZE);
+            } else if (Frame.Category == DISPEXT_AFKV2_CAT_COMMAND &&
+                       Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC &&
+                       Frame.PayloadSize >= DISPEXT_AFKV2_CMD_SIZE &&
+                       Frame.Payload[0] == 1u) {
+                DispExtHandleDptxOobCall(Ctx, &Frame);
             } else if (Frame.Category == DISPEXT_AFKV2_CAT_COMMAND) {
+                Ctx->DptxRejectCount++;
                 (VOID)DispExtAfkV2RejectCmd(&Ctx->AfkDptx, &Ctx->DptxSeq, &Frame);
             } else if (Frame.Category == DISPEXT_AFKV2_CAT_RESPONSE &&
                        Frame.Type == DISPEXT_AFKV2_TYPE_STD_SVC &&
@@ -3470,6 +4140,15 @@ static VOID DispExtPublishHwTelemetry(_In_ PDISPEXT_CONTEXT Ctx)
         { L"CoprocPaHi",       (ULONG)(Ctx->CoprocPa >> 32) },
         { L"DcpDartSid",       Ctx->DcpDartSid },
         { L"DispDartSid",      Ctx->DispDartSid },
+        { L"DptxOobCount",     Ctx->DptxOobCount },
+        { L"DptxOobOkCount",   Ctx->DptxOobOkCount },
+        { L"DptxOobFailCount", Ctx->DptxOobFailCount },
+        { L"DptxRejectCount",  Ctx->DptxRejectCount },
+        { L"DptxTraceCount",   Ctx->DptxTraceCount },
+        { L"LastSetRateSt",    Ctx->LastSetRateSt },
+        { L"LastXbarUpSt",     Ctx->LastXbarUpSt },
+        { L"LastUsb4ActSt",    Ctx->LastUsb4ActSt },
+        { L"LastSetRateMbps",  Ctx->LastSetRateMbps },
         { L"AvAudioEp",        (ULONG)Ctx->AvAudioEp },
         { L"AvAudioUseCookie", Ctx->AvAudioUseCookie ? 1u : 0u },
         { L"AvAudioRxCount",   Ctx->AvAudioRxCount },
@@ -3506,6 +4185,16 @@ static VOID DispExtPublishHwTelemetry(_In_ PDISPEXT_CONTEXT Ctx)
         DECLARE_UNICODE_STRING_SIZE(Name, 48);
         if (NT_SUCCESS(RtlUnicodeStringPrintf(&Name, L"Port%u%ws", Ctx->PortIndex, Values[i].Name))) {
             (VOID)WdfRegistryAssignULong(Key, &Name, Values[i].Value);
+        }
+    }
+    if (Ctx->DptxTraceCount > 0u) {
+        DECLARE_UNICODE_STRING_SIZE(Name, 48);
+        ULONG Entries = min(Ctx->DptxTraceCount, DISPEXT_DPTX_TRACE_CAP);
+        if (NT_SUCCESS(RtlUnicodeStringPrintf(&Name, L"Port%uDptxTrace", Ctx->PortIndex))) {
+            (VOID)WdfRegistryAssignValue(
+                Key, &Name, REG_BINARY,
+                Entries * (ULONG)sizeof(Ctx->DptxTrace[0]),
+                (PVOID)Ctx->DptxTrace);
         }
     }
     if (Ctx->AvAudioWireName[0] != '\0') {
@@ -3634,12 +4323,25 @@ static BOOLEAN DispExtIsPortSinkConnected(
     _Out_opt_ BOOLEAN *OutQueryOk)
 {
     APPLE_TYPEC_STATUS_RESPONSE TcSt;
+    APPLE_TYPEC_DP_STATE_REQUEST DpReq;
+    APPLE_TYPEC_DP_STATE_RESPONSE DpSt;
 
     if (OutQueryOk != NULL) {
         *OutQueryOk = FALSE;
     }
     if (PortIndex >= APPLE_TYPEC_MAX_PORTS) {
         return FALSE;
+    }
+    RtlZeroMemory(&DpReq, sizeof(DpReq));
+    RtlZeroMemory(&DpSt, sizeof(DpSt));
+    DpReq.PortIndex = PortIndex;
+    if (NT_SUCCESS(DispExtCallTypeCIoctl(
+            IOCTL_APPLE_TYPEC_DP_GET_STATE, &DpReq, sizeof(DpReq), &DpSt, sizeof(DpSt))) &&
+        DpSt.IsTunneled != 0u) {
+        if (OutQueryOk != NULL) {
+            *OutQueryOk = TRUE;
+        }
+        return (DpSt.DpConn != 0u && (DpSt.HpdValid == 0u || DpSt.HpdLevel != 0u)) ? TRUE : FALSE;
     }
     RtlZeroMemory(&TcSt, sizeof(TcSt));
     if (!NT_SUCCESS(DispExtCallTypeCIoctl(
@@ -3673,8 +4375,21 @@ static VOID DispExtQueryEngineSink(
     }
     *OutSinkKnown = TRUE;
     for (i = 0u; i < APPLE_TYPEC_MAX_PORTS && i < DISPEXT_PORT_COUNT; i++) {
+        APPLE_TYPEC_DP_STATE_REQUEST DpReq;
+        APPLE_TYPEC_DP_STATE_RESPONSE DpSt;
+
         if ((Ctx->PortMask & (1u << i)) == 0u) {
             continue;
+        }
+        RtlZeroMemory(&DpReq, sizeof(DpReq));
+        RtlZeroMemory(&DpSt, sizeof(DpSt));
+        DpReq.PortIndex = i;
+        if (NT_SUCCESS(DispExtCallTypeCIoctl(
+                IOCTL_APPLE_TYPEC_DP_GET_STATE, &DpReq, sizeof(DpReq), &DpSt, sizeof(DpSt))) &&
+            DpSt.IsTunneled != 0u && DpSt.DpConn != 0u &&
+            (DpSt.HpdValid == 0u || DpSt.HpdLevel != 0u)) {
+            *OutSinkPresent = TRUE;
+            return;
         }
         if (ntasi_dext_port_has_dp_sink(
                 TcSt.Ports[i].Present,
@@ -4279,11 +4994,13 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
         (void)asi_dcp_afk_transport_init(&Ctx->AfkSystem, &Ctx->DcpDart.Runtime, DISPEXT_EP_SYSTEM, &AfkOps, Ctx);
         (void)asi_dcp_afk_transport_init(&Ctx->AfkIboot, &Ctx->DcpDart.Runtime, DISPEXT_EP_IBOOT, &AfkOps, Ctx);
         (void)asi_dcp_afk_transport_init(&Ctx->AfkDptxCtrl, &Ctx->DcpDart.Runtime, DISPEXT_EP_DPTX_CTRL, &AfkOps, Ctx);
-        /* DPTX is on EP 0x2a, on the desktop chips with firmware 27 on EP 0x2c. Where it moved,
-         * dcpav-audio-interface-epic is on EP 0x2b; elsewhere it is on EP 0x29 and 0x2b is HDCP. */
+        /* DPTX is on EP 0x2a, on T6050 and desktop chips with firmware 27 on EP 0x2c
+         * (on T6050 EP 0x2a is also advertised as DPAVSERV_ENDPOINT_V2). Where DPTX moved
+         * to 0x2c, dcpav-audio-interface-epic is on EP 0x2b; elsewhere it is on EP 0x29. */
         Ctx->DptxEp = DISPEXT_EP_DPTX;
-        if ((Ctx->Status.RtkitEndpointsMask & (UINT64_C(1) << DISPEXT_EP_DPTX)) == 0u &&
-            (Ctx->Status.RtkitEndpointsMask & (UINT64_C(1) << DISPEXT_EP_DPTX_DESKTOP)) != 0u) {
+        if ((Ctx->Status.RtkitEndpointsMask & (UINT64_C(1) << DISPEXT_EP_DPTX_DESKTOP)) != 0u &&
+            (Ctx->ChipId == 0x6050u ||
+             (Ctx->Status.RtkitEndpointsMask & (UINT64_C(1) << DISPEXT_EP_DPTX)) == 0u)) {
             Ctx->DptxEp = DISPEXT_EP_DPTX_DESKTOP;
         }
         (void)asi_dcp_afk_transport_init(&Ctx->AfkDptx, &Ctx->DcpDart.Runtime, Ctx->DptxEp, &AfkOps, Ctx);
@@ -4333,7 +5050,7 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
 
         /* The other advertised services: the firmware waits for their opens. */
         {
-            static const uint8_t AuxEps[] = { 0x21u, 0x22u, 0x25u, 0x26u, 0x27u, 0x28u, 0x29u, 0x2bu };
+            static const uint8_t AuxEps[] = { 0x21u, 0x22u, 0x25u, 0x26u, 0x27u, 0x28u, 0x29u, 0x2au, 0x2bu };
             uint32_t a;
 
             C_ASSERT(ARRAYSIZE(AuxEps) <= DISPEXT_MAX_AUX_AFK);
@@ -4342,6 +5059,7 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
                 uint32_t Idx = Ctx->AuxAfkCount;
 
                 if ((Ctx->Status.RtkitEndpointsMask & (UINT64_C(1) << AuxEps[a])) == 0u ||
+                    AuxEps[a] == Ctx->DptxEp ||
                     (Ctx->AvAudioEpStarted && AuxEps[a] == Ctx->AvAudioEp)) {
                     continue;
                 }
@@ -4496,10 +5214,29 @@ static NTSTATUS DispExtBootEngine(_Inout_ PDISPEXT_CONTEXT Ctx)
     return STATUS_SUCCESS;
 }
 
-/* First argument of the connection command (call 11): firmware 27 takes 0 for the built-in HDMI port */
-static uint32_t DispExtConnectArg(_In_ const DISPEXT_CONTEXT *Ctx)
+/* First argument of the connection command (calls 11 & 12):
+ * - Built-in HDMI on firmware 27 takes 0 for connect (11), 0x100 for validate (12).
+ * - USB4 tunneled DP sets bit 0 (DP IN role) and on T6050 encodes core (1 + dpin) in bits [15:13]. */
+static uint32_t DispExtConnectArg(_In_ const DISPEXT_CONTEXT *Ctx, _In_ BOOLEAN IsValidate)
 {
-    return (Ctx->DptxWireV2 && Ctx->IsDp2Hdmi) ? 0u : 0x100u;
+    if (Ctx->IsTunneled) {
+        uint32_t Core = 1u + Ctx->TunnelDpIn;
+        uint32_t Attrs = 0x101u;
+        if (Ctx->ChipId == 0x6050u && Core >= 1u && Core <= 4u) {
+            Attrs |= (Core << 13);
+        }
+        return Attrs;
+    }
+    if (!IsValidate && Ctx->DptxWireV2 && Ctx->IsDp2Hdmi) {
+        return 0u;
+    }
+    return 0x100u;
+}
+
+static uint32_t DispExtConnectTarget(_In_ const DISPEXT_CONTEXT *Ctx, _In_ bool Connected)
+{
+    uint8_t Core = Ctx->IsTunneled ? (uint8_t)(1u + Ctx->TunnelDpIn) : 0u;
+    return asi_dcpdptx_target(Core, (uint8_t)Ctx->PortIndex, 0u, Connected);
 }
 
 /* Steps 6-15: connect the sink on this port, read its modes and start scanout */
@@ -4519,33 +5256,53 @@ static NTSTATUS DispExtConnectSink(
     uint32_t BestScore = 0;
     uint32_t i;
 
-    /* Step 6: ATCPHY AUX + DPXBAR must be active before HPD is asserted to the firmware */
+    Ctx->IsDp2Hdmi         = (Sink->IsDp2Hdmi != 0u) ? TRUE : FALSE;
+    Ctx->IsTunneled        = (Sink->IsTunneled != 0u) ? TRUE : FALSE;
+    Ctx->TunnelDpIn        = Sink->TunnelDpIn;
+    Ctx->TunnelMaxRateMbps = Sink->TunnelMaxRateMbps;
+
+    /* Step 6: Verify sink is still present; for direct DP Alt Mode bring up AUX/DPXBAR/AUSPLL.
+     * For tunneled DP, DCP brings up DPXBAR/dpin/tunnel clocks via ACTIVATE/SET_LINK_RATE/DID_CHANGE. */
     {
         BOOLEAN StatusOk = FALSE;
         BOOLEAN SinkConnected = DispExtIsPortSinkConnected(Ctx->PortIndex, &StatusOk);
-        APPLE_TYPEC_DP_RATE_REQUEST RReq;
         if (StatusOk && !SinkConnected) {
             Ctx->Status.DpConnected = 0u;
             return STATUS_DEVICE_NOT_CONNECTED;
         }
-        RtlZeroMemory(&RReq, sizeof(RReq));
-        RReq.PortIndex = Ctx->PortIndex;
-        RReq.LinkRateMbps = (Sink->LinkRateMbps != 0u) ? Sink->LinkRateMbps : 5400u;
-        RReq.BringXbarUp = 1u;
-        (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
-        Ctx->LinkRateMbps = RReq.LinkRateMbps;
-        Ctx->Status.LinkRateMbps = RReq.LinkRateMbps;
-        Ctx->LinkRateEnum = DispExtMbpsToRateEnum(RReq.LinkRateMbps);
-        Ctx->MaxLanes = (Sink->MaxLanes >= 2u && Sink->MaxLanes <= 4u) ? Sink->MaxLanes : 2u;
+        Ctx->MaxLanes = (Sink->MaxLanes >= 1u && Sink->MaxLanes <= 4u)
+                            ? Sink->MaxLanes : (Ctx->IsTunneled ? 4u : 2u);
         Ctx->ActiveLanes = Ctx->MaxLanes;
         Ctx->Status.ActiveLanes = Ctx->ActiveLanes;
+        if (!Ctx->IsTunneled) {
+            APPLE_TYPEC_DP_RATE_REQUEST RReq;
+            RtlZeroMemory(&RReq, sizeof(RReq));
+            RReq.PortIndex = Ctx->PortIndex;
+            RReq.LinkRateMbps = (Sink->LinkRateMbps != 0u) ? Sink->LinkRateMbps : 5400u;
+            RReq.BringXbarUp = 1u;
+            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RReq, sizeof(RReq), NULL, 0);
+            Ctx->LinkRateMbps = RReq.LinkRateMbps;
+            Ctx->Status.LinkRateMbps = RReq.LinkRateMbps;
+            Ctx->LinkRateEnum = DispExtMbpsToRateEnum(RReq.LinkRateMbps);
+        } else {
+            APPLE_TYPEC_DP_XBAR_REQUEST XbarReq;
+            Ctx->LinkRateMbps = 0u;
+            Ctx->LinkRateEnum = 0u;
+            Ctx->Status.LinkRateMbps = 0u;
+            /* Ensure DPXBAR is routed and atc{p}-dpin{k} is active before DPTX CONNECT,
+             * including warm reconnects where dcpext does not re-issue APCALL_ACTIVATE. */
+            RtlZeroMemory(&XbarReq, sizeof(XbarReq));
+            XbarReq.PortIndex = Ctx->PortIndex;
+            XbarReq.Up = 2u;
+            (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_XBAR_LINK, &XbarReq, sizeof(XbarReq), NULL, 0);
+            Ctx->LastUsb4ActSt = (uint32_t)DispExtCallUsb4DpActive(Ctx->PortIndex, Ctx->TunnelDpIn, TRUE);
+        }
     }
-    Ctx->IsDp2Hdmi = (Sink->IsDp2Hdmi != 0u) ? TRUE : FALSE;
     Ctx->LinkAsserted = TRUE;
     Ctx->Status.LastStep = STEP_DPTX_CONNECT;
-    asi_dcpdptx_connection_cmd_pack(0x100u, asi_dcpdptx_target(0u, (uint8_t)Ctx->PortIndex, 0u, true), ConnCmd);
+    asi_dcpdptx_connection_cmd_pack(DispExtConnectArg(Ctx, TRUE), DispExtConnectTarget(Ctx, true), ConnCmd);
     (VOID)DispExtDptxSvcCall(Ctx, 0u, 12u, ConnCmd, sizeof(ConnCmd), 40u, sizeof(ConnCmd), 40u);
-    asi_dcpdptx_connection_cmd_pack(DispExtConnectArg(Ctx), asi_dcpdptx_target(0u, (uint8_t)Ctx->PortIndex, 0u, true), ConnCmd);
+    asi_dcpdptx_connection_cmd_pack(DispExtConnectArg(Ctx, FALSE), DispExtConnectTarget(Ctx, true), ConnCmd);
     Status = DispExtDptxSvcCall(Ctx, 0u, 11u, ConnCmd, sizeof(ConnCmd), 24u, sizeof(ConnCmd), 24u);
     if (NT_SUCCESS(Status)) {
         Ctx->Status.DpConnected = 1u;
@@ -4921,21 +5678,33 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     (VOID)DispExtDptxSvcCall(Ctx, Ctx->DptxWireV2 ? 8u : 0u, 7u, NULL, 0u, 16u, 0u, 16u);
 
-    asi_dcpdptx_connection_cmd_pack(DispExtConnectArg(Ctx), asi_dcpdptx_target(0u, (uint8_t)Ctx->PortIndex, 0u, false), ConnCmd);
+    asi_dcpdptx_connection_cmd_pack(DispExtConnectArg(Ctx, FALSE), DispExtConnectTarget(Ctx, false), ConnCmd);
     (VOID)DispExtDptxSvcCall(Ctx, 0u, 11u, ConnCmd, sizeof(ConnCmd), 24u, sizeof(ConnCmd), 24u);
 
     DispExtPumpWaitQuiet(Ctx, 60ULL, 15ULL);
+
+    if (Ctx->IsTunneled) {
+        APPLE_TYPEC_DP_XBAR_REQUEST XbarReq;
+        (VOID)DispExtCallUsb4DpActive(Ctx->PortIndex, Ctx->TunnelDpIn, FALSE);
+        RtlZeroMemory(&XbarReq, sizeof(XbarReq));
+        XbarReq.PortIndex = Ctx->PortIndex;
+        XbarReq.Up = 0u;
+        (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_XBAR_LINK, &XbarReq, sizeof(XbarReq), NULL, 0);
+    }
 
     /* Release DPXBAR + DP link in AppleTypeC so replug starts clean */
     RtlZeroMemory(&RateReq, sizeof(RateReq));
     RateReq.PortIndex = Ctx->PortIndex;
     RateReq.LinkRateMbps = 0u;
-    RateReq.BringXbarUp = 1u;
+    RateReq.BringXbarUp = Ctx->IsTunneled ? 0u : 1u;
     (VOID)DispExtCallTypeCIoctl(IOCTL_APPLE_TYPEC_DP_SET_RATE, &RateReq, sizeof(RateReq), NULL, 0);
 
     /* AvAudioAnnounced stays: only the firmware ends the service (Terminate). */
     Ctx->AvAudioNeedsProbe = FALSE;
     Ctx->LinkAsserted = FALSE;
+    Ctx->IsTunneled = FALSE;
+    Ctx->TunnelDpIn = 0u;
+    Ctx->TunnelMaxRateMbps = 0u;
     Ctx->HpdLowSinceMs = 0ULL;
     if (Ctx->Status.State == APPLE_DISPEXT_STATE_ERROR) {
         return;
@@ -5128,6 +5897,7 @@ static VOID DispExtHotplugLocked(_Inout_ PDISPEXT_CONTEXT Ctx)
             DispExtTimerResRelease(Ctx->Parent, TimerResHeld);
             Ctx->Status.LastError = LastError;
             Ctx->Status.LastStep = LastStep;
+            DispExtPublishHwTelemetry(Ctx);
             DispExtRetryLater(Ctx);
         }
     }
@@ -5747,9 +6517,11 @@ static VOID DispExtEvtIoDeviceControl(
                         (uint64_t)H * (uint64_t)Stride > (uint64_t)Ctx->Fb[Back].Size) {
                         Status = STATUS_DEVICE_NOT_READY;
                     } else {
+                        uint32_t BlankPx = (Ctx->LayerFmt == ASI_DCP_FMT_W30R)
+                            ? 0xC0000000u : 0xFF000000u;
                         for (y = 0; y < H; y++) {
                             uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Stride);
-                            for (x = 0; x < W; x++) Row[x] = 0xFF000000u;
+                            for (x = 0; x < W; x++) Row[x] = BlankPx;
                         }
                         DispExtDrainWriteCombine();
                         Status = DispExtSwapBuffer(Ctx, Back);
@@ -5946,7 +6718,8 @@ static VOID DispExtEvtIoDeviceControl(
                         if ((!StatusOk || SinkConnected) &&
                             NT_SUCCESS(DispExtCallTypeCIoctl(
                                 IOCTL_APPLE_TYPEC_DP_GET_STATE, &SReq, sizeof(SReq), &SResp, sizeof(SResp))) &&
-                            SResp.DpConn != 0u && (SResp.LinkRateMbps == 0u || SResp.XbarLinkUp == 0u)) {
+                            SResp.DpConn != 0u && SResp.IsTunneled == 0u &&
+                            (SResp.LinkRateMbps == 0u || SResp.XbarLinkUp == 0u)) {
                             APPLE_TYPEC_DP_RATE_REQUEST RReq;
                             RtlZeroMemory(&RReq, sizeof(RReq));
                             RReq.PortIndex = Ctx->PortIndex;
@@ -5959,9 +6732,11 @@ static VOID DispExtEvtIoDeviceControl(
                     if (Ctx->Fb[Back].CpuVa != NULL &&
                         (uint64_t)Ctx->Status.ActiveHeight * (uint64_t)Ctx->Status.ActiveStride <= Ctx->Fb[Back].Size) {
                         uint32_t y, x;
+                        uint32_t BlankPx = (Ctx->LayerFmt == ASI_DCP_FMT_W30R)
+                            ? 0xC0000000u : 0xFF000000u;
                         for (y = 0; y < Ctx->Status.ActiveHeight; y++) {
                             uint32_t *Row = (uint32_t *)(Ctx->Fb[Back].CpuVa + (size_t)y * Ctx->Status.ActiveStride);
-                            for (x = 0; x < Ctx->Status.ActiveWidth; x++) Row[x] = 0xFF000000u;
+                            for (x = 0; x < Ctx->Status.ActiveWidth; x++) Row[x] = BlankPx;
                         }
                         DispExtDrainWriteCombine();
                         Status = DispExtSwapBuffer(Ctx, Back);
@@ -6042,6 +6817,13 @@ static VOID DispExtEvtIoDeviceControl(
         if (!DispExtStreaming(Ctx, FilePort)) {
             Status = STATUS_DEVICE_NOT_READY;
         } else {
+            uint32_t OldLayerFmt = Ctx->LayerFmt;
+            uint32_t OldLayerColorspace = Ctx->LayerColorspace;
+            uint32_t OldLayerEotf = Ctx->LayerEotf;
+            uint32_t OldUseSetSurface = Ctx->UseSetSurface;
+            uint32_t OldColorIdx = Ctx->ActiveColorIdx;
+            BOOLEAN ColorModeChanged = FALSE;
+
             if (Cfg->LayerFmt != 0u)        Ctx->LayerFmt = Cfg->LayerFmt;
             if (Cfg->LayerColorspace != 0xFFFFFFFFu) {
                 if (!Ctx->LayerFmt) Ctx->LayerFmt = ASI_DCP_FMT_BGRA;
@@ -6050,7 +6832,8 @@ static VOID DispExtEvtIoDeviceControl(
             if (Cfg->LayerEotf != 0u)       Ctx->LayerEotf = Cfg->LayerEotf;
             Ctx->UseSetSurface = Cfg->UseSetSurface;
 
-            if (Cfg->ColorIdx != 0xFFFFFFFFu && Cfg->ColorIdx < Ctx->ColorModeCount) {
+            if (Cfg->ColorIdx != 0xFFFFFFFFu && Cfg->ColorIdx < Ctx->ColorModeCount &&
+                Cfg->ColorIdx != Ctx->ActiveColorIdx) {
                 uint8_t Req[128];
                 size_t ReqLen = asi_dcp_ib_set_mode_pack(
                     Ctx->RawTimingModes[Ctx->ActiveTimingIdx],
@@ -6061,11 +6844,44 @@ static VOID DispExtEvtIoDeviceControl(
                     Ctx->Status.LastError = rc;
                     Status = STATUS_IO_DEVICE_ERROR;
                 } else {
+                    ULONG Polls;
                     Ctx->ActiveColorIdx = Cfg->ColorIdx;
+                    ColorModeChanged = TRUE;
+                    for (Polls = 0; Polls < 25u; Polls++) {
+                        DispExtPumpOnce(Ctx);
+                        DispExtDrainAllRx(Ctx);
+                        DispExtSleepMs(2u);
+                    }
                 }
             }
             if (NT_SUCCESS(Status)) {
                 Status = DispExtSwapBuffer(Ctx, Ctx->FrontFb);
+            }
+            if (!NT_SUCCESS(Status)) {
+                /* Roll back atomically so a failed color/format switch never
+                 * strands the scanout pipe with an invalid surface tuple. */
+                Ctx->LayerFmt = OldLayerFmt;
+                Ctx->LayerColorspace = OldLayerColorspace;
+                Ctx->LayerEotf = OldLayerEotf;
+                Ctx->UseSetSurface = OldUseSetSurface;
+                if (ColorModeChanged && OldColorIdx < Ctx->ColorModeCount) {
+                    uint8_t Req[128];
+                    size_t ReqLen = asi_dcp_ib_set_mode_pack(
+                        Ctx->RawTimingModes[Ctx->ActiveTimingIdx],
+                        Ctx->RawColorModes[OldColorIdx],
+                        Req);
+                    if (DispExtIbootCmd(Ctx, ASI_DCP_IB_OP_SET_MODE, Req, ReqLen, NULL, 0u, NULL, TRUE) ==
+                        ASI_DCP_IBOOT_RUNTIME_OK) {
+                        ULONG Polls;
+                        Ctx->ActiveColorIdx = OldColorIdx;
+                        for (Polls = 0; Polls < 15u; Polls++) {
+                            DispExtPumpOnce(Ctx);
+                            DispExtDrainAllRx(Ctx);
+                            DispExtSleepMs(2u);
+                        }
+                        (VOID)DispExtSwapBuffer(Ctx, Ctx->FrontFb);
+                    }
+                }
             }
         }
         KeReleaseMutex(&Ctx->Lock, FALSE);
@@ -6407,7 +7223,7 @@ static VOID DispExtDropSessionLocked(_Inout_ PDISPEXT_CONTEXT Ctx, _In_ BOOLEAN 
  * driver (E1-E17 in AppleDisplayExtHandoverCore.h)
  * ------------------------------------------------------------------------- */
 
-C_ASSERT(DISPEXT_MAX_AUX_AFK == DISPEXT_HANDOVER_AUX_MAX);
+C_ASSERT(DISPEXT_HANDOVER_AUX_MAX <= DISPEXT_MAX_AUX_AFK);
 C_ASSERT(DISPEXT_FB_COUNT == DISPEXT_HANDOVER_FB_MAX);
 C_ASSERT(sizeof(((PDISPEXT_CONTEXT)0)->AvAudioWireName) <=
          sizeof(((struct dispext_handover_services *)0)->audio_wire_name));
@@ -6565,6 +7381,7 @@ static BOOLEAN DispExtCanHandOverLocked(_In_ const DISPEXT_CONTEXT *Ctx)
     return !Ctx->BootFailed && Ctx->Status.State >= APPLE_DISPEXT_STATE_DPTX_READY &&
            Ctx->Status.State != APPLE_DISPEXT_STATE_ERROR && !Ctx->Rtkit.rtkit.crashed &&
            Ctx->DcpDart.Runtime.faulted == 0u && Ctx->DispDart.Runtime.faulted == 0u &&
+           Ctx->AuxAfkCount <= DISPEXT_HANDOVER_AUX_MAX &&
            /* The first message format keeps calls and buffers of its own (AppleDcpIbootRuntimeCore). */
            !(Ctx->IbootAnnounced && !Ctx->IbootWireV2) && !Ctx->Iboot.service_ready;
 }

@@ -436,6 +436,7 @@ VOID WifiTimer(WDFTIMER Timer) {
     DECLARE_CONST_UNICODE_STRING(lateName, L"AppleCentauriWifiFaultLateV1");
     DECLARE_CONST_UNICODE_STRING(portName, L"AppleCentauriWifiPortV1");
     DECLARE_CONST_UNICODE_STRING(perfName, L"AppleCentauriWifiPerfV1");
+    DECLARE_CONST_UNICODE_STRING(diagName, L"AppleCentauriWifiDiagV1");
     DECLARE_CONST_UNICODE_STRING(powerName, L"AppleCentauriWifiPowerSaveV1");
     DECLARE_CONST_UNICODE_STRING(awdlName, L"AppleCentauriWifiAwdlV1");
     DECLARE_CONST_UNICODE_STRING(fillName, L"AppleCentauriWifiRxFillV1");
@@ -443,7 +444,8 @@ VOID WifiTimer(WDFTIMER Timer) {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     WIFI_DEVICE *w = WifiGet(device);
     BOOLEAN fault, capture = FALSE, late = FALSE, second = FALSE, kicked;
-    ULONG record[72], count = 0, port[WIFI_PORT_RECORD], portCount = 0, perf[WIFI_PERF_RECORD], perfCount = 0;
+    ULONG record[72], count = 0, port[WIFI_PORT_RECORD], portCount = 0;
+    ULONG perf[WIFI_PERF_RECORD], perfCount = 0, diag[WIFI_DIAG_RECORD], diagCount = 0;
     ULONG power[WIFI_POWER_SAVE_RECORD], awdl[WIFI_AWDL_RECORD];
     ULONG fill[WIFI_RX_FILL_RECORD], interrupts[WIFI_INTERRUPT_RECORD];
     if (InterlockedCompareExchange(&w->Stopping, 0, 0) ||
@@ -493,6 +495,7 @@ VOID WifiTimer(WDFTIMER Timer) {
     if (w->Connected && !fault && CenNow() >= w->PerfRecordNext) {
         w->PerfRecordNext = CenNow() + 10000;
         perfCount = WifiPerfSnapshot(w, perf); (void)WifiPowerSaveSnapshot(w, power);
+        diagCount = WifiDiagSnapshot(w, diag);
         (void)WifiRxFillSnapshot(w, fill); (void)WifiInterruptSnapshot(w, interrupts);
         second = w->Tune.Awdl != 0;
     }
@@ -512,6 +515,7 @@ VOID WifiTimer(WDFTIMER Timer) {
         WifiRecord(device, &interruptName, interrupts, WIFI_INTERRUPT_RECORD);
         if (w->Tune.PowerSave) WifiRecord(device, &powerName, power, WIFI_POWER_SAVE_RECORD);
     }
+    if (diagCount) WifiRecord(device, &diagName, diag, diagCount);
     if (second) WifiRecord(device, &awdlName, awdl, WIFI_AWDL_RECORD);
     if (capture) { WifiAwdlFault(w); WifiRecord(device, &faultName, record, count); }
     if (late) WifiRecord(device, &lateName, record, count);
@@ -543,12 +547,19 @@ VOID WifiDataTimer(WDFTIMER Timer) {
     WIFI_DEVICE *w = WifiGet(device);
     BOOLEAN moved, active, live = InterlockedCompareExchange(&w->IrqLive, 0, 0) != 0;
     UINT64 now, last;
+    ULONG64 now100 = KeQueryInterruptTime();
     if (InterlockedCompareExchange(&w->Stopping, 0, 0) || w->Bus.Faulted ||
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) != 0 ||
         (!live && InterlockedCompareExchange(&w->DisplayOff, 0, 0) != 0)) {
         InterlockedExchange(&w->DataTimerFast, 0);
         return;
     }
+    ++w->DataTimerTicks;
+    if (w->DataTimerLast100ns && now100 > w->DataTimerLast100ns) {
+        ULONG gapUs = (ULONG)((now100 - w->DataTimerLast100ns) / 10u);
+        if (gapUs > w->DataTimerMaxGapUs) w->DataTimerMaxGapUs = gapUs;
+    }
+    w->DataTimerLast100ns = now100;
     ++w->DataPasses;
     if (live) InterlockedExchange(&w->DataTimerFast, 0);
     /* Deferred (coalesced) data doorbells are rung here at the latest. */
@@ -573,6 +584,7 @@ VOID WifiDataTimer(WDFTIMER Timer) {
     }
     last = (UINT64)InterlockedCompareExchange64(&w->LastDataActivity, 0, 0);
     active = moved || (last && now >= last && now - last < w->Tune.DataHoldMs);
+    if (active) ++w->DataTimerFastTicks;
     if (!InterlockedCompareExchange(&w->Stopping, 0, 0) && !w->Bus.Faulted &&
         InterlockedCompareExchange(&w->Bus.StandbyQuiet, 0, 0) == 0 &&
         InterlockedCompareExchange(&w->DisplayOff, 0, 0) == 0) {
@@ -739,8 +751,9 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
         w->NormalTxOpened && w->DataReady && !w->Bus.Faulted) {
         KIRQL irql;
         BOOLEAN txDoorbell = FALSE;
-        ULONG frames = 0, unicast = 0;
+        ULONG txBatch = 0, frames = 0, unicast = 0;
         WifiDataLockAcquire(w, &irql);
+        ++w->TxAdvanceCalls;
         if (w->Port == CenPortOpen && w->NormalTxOpened && w->DataReady &&
             !w->Stopping && !w->Bus.StandbyQuiet && !w->Bus.Faulted && w->Bus.Window.Va && w->Bus.Context.Va) {
             if (NT_SUCCESS(WifiDataTxCompleteLocked(w, &txDoorbell))) {
@@ -800,10 +813,14 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
                                     RtlZeroMemory(d, 32); CenPut32(d, 3u | (length << 8));
                                     CenPut64(d + 4, w->Bus.Window.DeviceAddress + offset);
                                     CenPut16(d + 12, (USHORT)(post25 + 1u));
-                                    CenPut64(d + 16, (6ULL << 27) | (4ULL << 15)); CenPut64(d + 24, 2000000);
+                                    CenPut64(d + 16, ((ULONG64)(w->TxTid & 7u) << 27) | (w->TxMetaFlags & ~(7ULL << 27))); CenPut64(d + 24, 2000000);
                                     w->TxBusy[post25] = TRUE; w->TxLength[post25] = (USHORT)length;
                                     if (!w->FirstTxTime) w->FirstTxTime = CenNow();
-                                    ++w->TxSubmitted; ++frames; if (!(dst[0] & 1u)) ++unicast;
+                                    ++w->TxSubmitted; ++txBatch; ++frames; if (!(dst[0] & 1u)) ++unicast;
+                                    {
+                                        ULONG inflight = w->TxSubmitted - w->TxCompleted;
+                                        if (inflight > w->TxMaxInflight) w->TxMaxInflight = inflight;
+                                    }
                                     if (WifiIsEapol(dst, length)) {
                                         InterlockedIncrement(&w->Gate.EapolTxAccepted);
                                         (void)InterlockedCompareExchange64(&w->Gate.FirstEapolTxAcceptTime, (LONG64)CenNow(), 0);
@@ -814,6 +831,7 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
                         } else packet->Ignore = 1;
                         fragmentEnd = fi; index = NetRingIncrementIndex(packets, index);
                     }
+                    if (txBatch > w->TxMaxBatch) w->TxMaxBatch = txBatch;
                     if (directPosted) { CenPublish(&w->Bus, 3, 25, post25); txDoorbell = TRUE; }
                 } else (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
             }
@@ -955,8 +973,11 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
             USHORT head = CenIndex(&w->Bus, 0, 207), tail = CenIndex(&w->Bus, 2, 207);
             USHORT post = CenIndex(&w->Bus, 3, 12), consumed = CenIndex(&w->Bus, 1, 12);
             USHORT slots = (USHORT)WifiRxSlots(w);
+            ++w->RxAdvanceCalls;
             if (head < slots && tail < slots && post < slots && consumed < slots) {
+                ULONG depth = (head >= tail) ? (ULONG)(head - tail) : (ULONG)(slots - tail + head);
                 ULONG budget = slots - 1u;
+                if (depth > w->Cr207MaxDepth) w->Cr207MaxDepth = depth;
                 WifiRxFill(w, head, tail);
                 while (pi != packets->EndIndex && fi != fragments->EndIndex && tail != head && budget--) {
                     UCHAR *d = w->Bus.Window.Va + WIFI_CR207 + (ULONG)tail * 32u;
@@ -1036,6 +1057,7 @@ repost:
                     post = next; tail = (USHORT)((tail + 1u) % slots); ++directProcessed;
                 }
                 if (directProcessed) {
+                    if (directProcessed > w->RxMaxBatch) w->RxMaxBatch = directProcessed;
                     CenPublish(&w->Bus, 2, 207, tail); CenPublish(&w->Bus, 3, 12, post);
                     WifiDataDoorbell(w, 1, FALSE);
                 }
@@ -1183,12 +1205,23 @@ ULONG WifiPortSnapshot(WIFI_DEVICE *W, ULONG *R) {
 C_ASSERT(WIFI_PORT_RECORD == 41);
 VOID WifiPortRecord(WIFI_DEVICE *W) {
     DECLARE_CONST_UNICODE_STRING(portName, L"AppleCentauriWifiPortV1");
-    ULONG record[WIFI_PORT_RECORD], count;
+    DECLARE_CONST_UNICODE_STRING(eapolName, L"AppleCentauriWifiEapolV1");
+    ULONG record[WIFI_PORT_RECORD], count, er[8];
     PAGED_CODE();
     WdfWaitLockAcquire(W->Bus.Lock, NULL);
     count = WifiPortSnapshot(W, record);
+    er[0] = 0x31455743u;
+    er[1] = (W->LocalEapol.M1Sent & 0xffu) | ((W->LocalEapol.M2Seen & 0xffu) << 8) |
+            ((W->LocalEapol.M2BadMic & 0xffu) << 16) | ((W->LocalEapol.M3Sent & 0xffu) << 24);
+    er[2] = (W->LocalEapol.DiagPlainLen & 0xffffu) | ((W->LocalEapol.DiagFrameLen & 0xffffu) << 16);
+    er[3] = W->LocalEapol.DiagRsnHdr;
+    er[4] = W->LocalEapol.DiagPlain0;
+    er[5] = W->LocalEapol.DiagPlainMid;
+    er[6] = W->LocalEapol.DiagPlainEnd;
+    er[7] = (ULONG)W->LocalEapol.State | ((ULONG)W->LocalEapol.Active << 8) | ((W->LocalEapol.M4Seen & 0xffffu) << 16);
     WdfWaitLockRelease(W->Bus.Lock);
     WifiRecord(W->Bus.Device, &portName, record, count);
+    if (er[1] || er[2]) WifiRecord(W->Bus.Device, &eapolName, er, RTL_NUMBER_OF(er));
 }
 VOID WifiRxRelease(WIFI_DEVICE *W) {
     InterlockedExchange(&W->RxHold, 0);
@@ -1406,7 +1439,38 @@ VOID WifiTuneLoad(WIFI_DEVICE *W) {
             values[i] = value; fromRegistry |= 1u << i;
         }
     }
-    if (key) WdfRegistryClose(key);
+    W->TxTid = 0u;
+    W->PowerSaveOffMode = 3u;
+    W->TxMetaFlags = (4ULL << 15);
+    /* Match Linux t6050_centauri_wifi.c on T6050 (5-byte startInterface + TLV 304 join_mode=5),
+     * macOS 27 TLV 386 on T8152, and legacy TLV 385 + join_mode=0 on T8142. */
+    if (W->Bus.Platform.ChipId == 0x6050u) {
+        W->StartTlv = 0u;
+        W->JoinMode = 5u;
+    } else if (W->Bus.Platform.ChipId == 0x8152u) {
+        W->StartTlv = 386u;
+        W->JoinMode = 0u;
+    } else {
+        W->StartTlv = 385u;
+        W->JoinMode = 0u;
+    }
+    if (key) {
+        DECLARE_CONST_UNICODE_STRING(tidName, L"WifiTxTid");
+        DECLARE_CONST_UNICODE_STRING(psName, L"WifiPowerSaveMode");
+        DECLARE_CONST_UNICODE_STRING(startTlvName, L"WifiStartTlv");
+        DECLARE_CONST_UNICODE_STRING(joinModeName, L"WifiJoinMode");
+        DECLARE_CONST_UNICODE_STRING(fwAkmName, L"WifiFwAkmOverride");
+        DECLARE_CONST_UNICODE_STRING(localEapolName, L"WifiLocalEapol");
+        ULONG v = 0;
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &tidName, &v)) && v <= 7u) W->TxTid = (UCHAR)v;
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &psName, &v)) && v <= 3u) W->PowerSaveOffMode = (UCHAR)v;
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &startTlvName, &v)) &&
+            (v == 0u || v == 385u || v == 386u)) W->StartTlv = (USHORT)v;
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &joinModeName, &v)) && v <= 5u) W->JoinMode = (UCHAR)v;
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &fwAkmName, &v)) && v <= 15u) W->FwAkmOverride = (UCHAR)v;
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &localEapolName, &v)) && v <= 1u) W->LocalEapolEnabled = (UCHAR)v;
+        WdfRegistryClose(key);
+    }
     RtlCopyMemory(&W->Tune, values, sizeof(values));
     /* Windows' supplicant gets no EAPOL while the firmware runs the handshake,
      * and 802.1X needs it. */
@@ -1446,6 +1510,33 @@ ULONG WifiPerfSnapshot(WIFI_DEVICE *W, ULONG *R) {
     return n;
 }
 C_ASSERT(WIFI_PERF_RECORD == 24);
+ULONG WifiDiagSnapshot(WIFI_DEVICE *W, ULONG *R) {
+    ULONG n = 0;
+    R[n++] = 0x32585743u; /* 'CWX2' */
+    R[n++] = (ULONG)W->PowerOnStatus;
+    R[n++] = W->PowerOnReply;
+    R[n++] = (ULONG)W->PowerStartStatus;
+    R[n++] = W->PowerStartReply;
+    R[n++] = (ULONG)W->PowerOpenStatus;
+    R[n++] = W->PowerOpenReply;
+    R[n++] = (ULONG)W->HostStatus;
+    R[n++] = (ULONG)W->LifetimeStatus;
+    R[n++] = (ULONG)W->ProfileStatus;
+    R[n++] = (ULONG)InterlockedCompareExchange(&W->DisplayOff, 0, 0);
+    R[n++] = W->DataTimerTicks;
+    R[n++] = W->DataTimerMaxGapUs;
+    R[n++] = W->DataTimerFastTicks;
+    R[n++] = W->DataTimerWakeRx;
+    R[n++] = W->DataTimerWakeTx;
+    R[n++] = W->RxAdvanceCalls;
+    R[n++] = W->RxMaxBatch;
+    R[n++] = W->Cr207MaxDepth;
+    R[n++] = W->TxAdvanceCalls;
+    R[n++] = W->TxMaxBatch;
+    R[n++] = W->TxMaxInflight;
+    return n;
+}
+C_ASSERT(WIFI_DIAG_RECORD == 22);
 /* AppleCentauriWifiRxFillV1, ULONG[6], with the record above: CWB1; receive
  * buffers the firmware has; window in MiB; since the start of the radio: the
  * most buffers that waited for the driver at once, looks with half or more
@@ -1763,6 +1854,8 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     KeInitializeSpinLock(&w->QueueLock); KeInitializeSpinLock(&w->DataLock);
     /* Timer defaults until WifiTuneLoad (prepare-hardware) reads the registry. */
     w->Tune.DataPollUs = WIFI_DATA_ACTIVE_US; w->Tune.DataIdleUs = WIFI_DATA_IDLE_US; w->Tune.DataHoldMs = WIFI_DATA_HOLD_MS;
+    w->TxTid = 0u; w->PowerSaveOffMode = 3u;
+    w->TxMetaFlags = (4ULL << 15); w->StartTlv = 385u; w->JoinMode = 0u;
     w->RoamScanStatus = (NTSTATUS)MAXULONG;
     CenFifoInitialize(&w->Tx); CenFifoInitialize(&w->Rx);
     RtlCopyMemory(w->Address, address, sizeof(address));

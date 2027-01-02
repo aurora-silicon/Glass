@@ -16,7 +16,8 @@ aurora_kmdf_build_driver AppleUsb4 "$driver/AppleUsb4.inx" \
     "$driver/AppleUsb4.c" \
     "$driver/AppleUsb4RouterCore.c" \
     "$driver/AppleUsb4TunnelCore.c" \
-    "$driver/AppleUsb4PcieCore.c"
+    "$driver/AppleUsb4PcieCore.c" \
+    "$driver/AppleUsb4DpCore.c"
 
 aurora_kmdf_build_cli usb4-status.exe "$driver/usb4-status.c" \
     "kernel32:CreateFileA,DeviceIoControl,CloseHandle,GetLastError,GetStdHandle,WriteFile,GetCommandLineA,ExitProcess" \

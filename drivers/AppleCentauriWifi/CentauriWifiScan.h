@@ -25,7 +25,7 @@ typedef struct _CEN_SCAN_SSID {
 } CEN_SCAN_SSID;
 typedef struct _CEN_SCAN_STATE {
     CEN_SCAN_PHASE Phase;
-    ULONG Chunk, ChunkCount, ChunkChannels, ChannelsBase, DoneBase, InvalidFrames, DroppedEntries, Revision;
+    ULONG Chunk, ChunkCount, ChunkChannels, NextChannel, ChannelsBase, DoneBase, InvalidFrames, DroppedEntries, Revision;
     ULONGLONG CommandDeadline, ChunkDeadline, OverallDeadline;
     USHORT Sequence, PortId, AckStatus, TerminalStatus;
     ULONG TransactionId;

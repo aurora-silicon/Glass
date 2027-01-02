@@ -283,6 +283,65 @@ void agxw_g17_encode_channel_state_reset(const struct agxw_g17_channel_state_res
     put64(out, 0x9c, values->gpu_va_9c);
 }
 
+void agxw_g17_encode_m5_channel_state(const struct agxw_g17_channel_state_reset_values *values,
+                                      uint8_t priority,
+                                      uint8_t out[AGXW_G17_M5_CHANNEL_STATE_SIZE])
+{
+    memset(out, 0, AGXW_G17_M5_CHANNEL_STATE_SIZE);
+    put64(out, 0x00, values->uncached_state);
+    put64(out, 0x08, values->command_pointer_ring);
+    put64(out, 0x10, values->gpu_va_10);
+    put32(out, 0x24, UINT32_MAX);
+    put32(out, 0x28, (uint32_t)priority);
+    put32(out, 0x2c, (uint32_t)priority);
+    switch (priority)
+    {
+    case 0u:
+        memset(out + 0x32, 0xff, 4u);
+        out[0x36] = 0xffu;
+        out[0x37] = 0xffu;
+        put32(out, 0x38, 1u);
+        put32(out, 0x3c, 1u);
+        break;
+    case 1u:
+        out[0x34] = 0xffu;
+        out[0x35] = 0xffu;
+        out[0x36] = 0xffu;
+        out[0x37] = 0xffu;
+        put32(out, 0x38, 0u);
+        put32(out, 0x3c, 0u);
+        break;
+    case 2u:
+        out[0x36] = 0xffu;
+        out[0x37] = 0xffu;
+        put32(out, 0x38, 0u);
+        put32(out, 0x3c, 2u);
+        break;
+    default:
+        put32(out, 0x38, 0u);
+        put32(out, 0x3c, 0u);
+        break;
+    }
+    put32(out, 0x40, UINT32_MAX);
+    put32(out, 0x44, values->word_48);
+    put64(out, 0x70, values->gpu_va_9c);
+}
+
+int agxw_g17_encode_m5_notification(uint8_t queue_id, uint64_t timestamp,
+                                    uint8_t out[AGXW_G17_M5_NOTIFICATION_BYTES])
+{
+    int e;
+    if ((e = check_queue(queue_id, 0u, timestamp)) != 0)
+        return e;
+    memset(out, 0, AGXW_G17_M5_NOTIFICATION_BYTES);
+    put32(out, 0x00, 16u);
+    out[0x04] = queue_id;
+    out[0x05] = 0u;
+    put64(out, 0x06, timestamp);
+    put32(out, 0x0e, 0xfeu);
+    return AGXW_G17_SKSM_OK;
+}
+
 /* ---- completion.rs ---- */
 
 uint32_t agxw_g17_graphics_pointer_head(uint32_t generation)

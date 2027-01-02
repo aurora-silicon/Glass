@@ -101,7 +101,7 @@ extern "C" NTSTATUS WifiScanEncodeWindowsBss(const CEN_SCAN_BSS *Bss, USHORT Por
     *Message = nullptr;
     *Length = 0;
     if (!Bss || Bss->FrameLength < macHeader + 12 || Bss->FrameLength > CEN_SCAN_FRAME_MAX ||
-        Bss->Bss.Band > 1 || PortId == WDI_PORT_ID_ADAPTER || Cached > 1 ||
+        Bss->Bss.Band > 2 || PortId == WDI_PORT_ID_ADAPTER || Cached > 1 ||
         PeerVersion < WDI_VERSION_MIN_SUPPORTED || PeerVersion > WDI_VERSION_LATEST)
         return STATUS_INVALID_PARAMETER;
     /* WDI_TLV_BEACON_FRAME and WDI_TLV_PROBE_RESPONSE_FRAME carry the 802.11
@@ -129,8 +129,9 @@ extern "C" NTSTATUS WifiScanEncodeWindowsBss(const CEN_SCAN_BSS *Bss, USHORT Por
                                        ? 100
                                        : (ULONG)(2 * ((LONG)Bss->Bss.Rssi + 100));
     entry.ChannelInfo.ChannelNumber = Bss->Bss.Channel;
-    /* ACI band 0/1 is not the WDI numbering (0 is WDI_BAND_ID_UNKNOWN). */
-    entry.ChannelInfo.BandId = Bss->Bss.Band ? WDI_BAND_ID_5000 : WDI_BAND_ID_2400;
+    /* ACI band 0/1/2 is not the WDI numbering (0 is WDI_BAND_ID_UNKNOWN). */
+    entry.ChannelInfo.BandId = Bss->Bss.Band == 2 ? WDI_BAND_ID_6000
+                             : Bss->Bss.Band ? WDI_BAND_ID_5000 : WDI_BAND_ID_2400;
     entry.Optional.EntryAgeInfo_IsPresent = TRUE;
     entry.EntryAgeInfo.HostTimeStamp = Bss->SystemTime;
     entry.EntryAgeInfo.CachedInformation = Cached;

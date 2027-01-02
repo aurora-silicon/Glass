@@ -43,21 +43,26 @@
 /* ======================================================================== */
 
 #define NTASI_T8142_ASC_PHYS_BASE        0x390600000ULL
-/* Indices 0..11 keep J804's meaning; J813 adds the NUB GPIO window. */
-#define NTASI_T8142_RES_NUB_GPIO         12u /* 0x3881f0048 (4): jack reset pin 18 */
+#define NTASI_T6050_ASC_PHYS_BASE        0x290600000ULL
+/* Indices 0..11 keep J804's meaning; J813 adds the NUB GPIO window (12),
+ * and J714s/T6050 uses window 12 for gpio0 jack reset and adds I2C2 (13). */
+#define NTASI_T8142_RES_NUB_GPIO         12u /* J813: NUB pin 18; J714s: gpio0 pin 139 */
 #define NTASI_T8142_RES_COUNT            13u
+#define NTASI_T6050_RES_I2C2             13u /* 0x505018000 (0x4000): CS42L84 jack codec */
+#define NTASI_T6050_RES_COUNT            14u
 
 /* ======================================================================== */
 /*  Handoff extension (struct j804_audio_handoff ext_* fields)              */
 /* ======================================================================== */
 
 #define J813_AUDIO_EXT_MAGIC             0x5458334Au /* "J3XT" */
+#define J714S_AUDIO_BOARD_ID             0x08u
 #define J704_AUDIO_BOARD_ID              0x22u
 #define J813_AUDIO_BOARD_ID              0x24u
 #define J815_AUDIO_BOARD_ID              0x26u
 #define J813_AUDIO_FLAG_DCBLK_VALID      (1u << 8) /* ext_amp_dcblk from the ADT */
 
-/* Base validation plus: T8142 extension (J813 4-amp, J815/J704 6-amp), page-aligned leap DVA. */
+/* Base validation plus: T8142/T6050 extension (J813 4-amp, J815/J704/J714s 6-amp), page-aligned leap DVA. */
 int ntasi_t8142_handoff_validate(const struct j804_audio_handoff *h,
                                  uint64_t mapped_arena_size);
 
@@ -128,6 +133,11 @@ bool ntasi_t8142_setup_all_ready(const struct ntasi_t8142_setup_eps *s);
 #define NTASI_T8142_PMGR_G0_PS_I2C1      0x350u
 #define NTASI_T8142_PMGR_G0_PS_I2C3      0x360u
 
+/* T6050/J714s main PMGR page 0x280900000; _CRS window starts at +0x2C8. */
+#define NTASI_T6050_PMGR_G0_PS_I2C1      0x2C8u
+#define NTASI_T6050_PMGR_G0_PS_I2C2      0x2D0u
+#define NTASI_T6050_PMGR_G0_PS_I2C3      0x2D8u
+
 /* AOP PMGR page 0x388284000 (_CRS window 5). */
 #define NTASI_T8142_PMGR_AOP_BASE_NS_A   0x0F8u /* RO: the firmware raises it with pw0 */
 #define NTASI_T8142_PMGR_AOP_LEAP_MCA    0x100u
@@ -146,9 +156,22 @@ uint32_t ntasi_t8142_pmgr_mca_offset(uint32_t n);
 /* pinctrl_nub 0x3881f0000 (window +0x48) */
 #define NTASI_T8142_NUB_GPIO_JACK_RESET  18u  /* RW: CS42L84 reset */
 
+/* T6050/J714s gpio0 0x29c000000 (window 9: +0x1a8..+0x227; window 12: +0x22c).
+ * Pin 138 (+0x228, Touch ID Mesa IRQ) is deliberately excluded from both. */
+#define NTASI_T6050_GPIO_AMP_IRQ         106u /* RO */
+#define NTASI_T6050_GPIO_AMP_SDZ         107u /* RW: shared SN012776 shutdown */
+#define NTASI_T6050_GPIO_JACK_IRQ        134u /* RO */
+#define NTASI_T6050_GPIO_SPKR_ID0        136u /* RO */
+#define NTASI_T6050_GPIO_SPKR_ID1        137u /* RO */
+#define NTASI_T6050_GPIO_JACK_RESET      139u /* RW: CS42L84 reset (window 12) */
+
 bool ntasi_t8142_ap_gpio_can_read(uint32_t pin);
 bool ntasi_t8142_ap_gpio_can_write(uint32_t pin);
 bool ntasi_t8142_nub_gpio_can_write(uint32_t pin);
+bool ntasi_t6050_ap_gpio_can_read(uint32_t pin);
+bool ntasi_t6050_ap_gpio_can_write(uint32_t pin);
+bool ntasi_t6050_jack_reset_gpio_can_write(uint32_t pin);
+bool ntasi_t6050_amp_uses_i2c1(uint8_t addr7);
 
 /* ======================================================================== */
 /*  t8140 "evolved" ADMAC                                                   */

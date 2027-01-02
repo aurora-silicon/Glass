@@ -466,6 +466,16 @@ int agxw_g17_boot_m5_host_port_compute(struct agxw_g17_boot *boot, uint8_t qid, 
     return 0;
 }
 
+int agxw_g17_boot_m5_host_port_configure_compute(struct agxw_g17_boot *boot, uint8_t qid,
+                                                 uint64_t va, uint8_t priority)
+{
+    (void)boot;
+    (void)qid;
+    (void)va;
+    (void)priority;
+    return 0;
+}
+
 int agxw_g17_boot_m5_host_port_advance(struct agxw_g17_boot *boot, uint8_t qid)
 {
     (void)boot;
@@ -1510,12 +1520,121 @@ static void test_compute_matrix_descriptor_and_sksm(void)
               (rd64(sksm_mat.bytes, 0u) & (UINT64_C(1) << 63)) != 0u,
           "matrix desc: SKSM flag_bit63 set only when matrix_ops!=0");
 
+    /* M5 Shader Context Scratch (scs_layout): cliques=1, levels=2, depth=8, user=16, driver=32. */
+    {
+        const uint64_t layout = (UINT64_C(32) << 48) | (UINT64_C(16) << 32) |
+                                (UINT64_C(1) << 24) | (UINT64_C(2) << 16) | UINT64_C(8);
+        const uint64_t driver_end = UINT64_C(0x68000) + UINT64_C(32) * (UINT64_C(8) * 8u + 32u);
+        const uint64_t bytes = driver_end + UINT64_C(32) * 16u + UINT64_C(256) * 3u;
+        const uint64_t pages = (bytes + UINT64_C(0x1fff)) >> 12;
+        const uint64_t size_word = pages | (((pages + UINT64_C(255)) / UINT64_C(256)) << 16);
+        const uint64_t driver_word = driver_end | (UINT64_C(3) << 24);
+        const uint64_t window_word = (UINT64_C(1) << 24) | (UINT64_C(1) << 16);
+        uint8_t *graph_buf = (uint8_t *)calloc(1u, AGXW_G17_COMPUTE_GRAPH_OBJECT_BYTES);
+        uint8_t *entry_buf = (uint8_t *)calloc(1u, AGXW_G17_COMPUTE_ENTRY_OBJECT_BYTES);
+        uint8_t *list_buf = (uint8_t *)calloc(1u, AGXW_G17_COMPUTE_LIST_OBJECT_BYTES);
+        struct agxw_g17_compute_objects objs;
+
+        check(graph_buf != NULL && entry_buf != NULL && list_buf != NULL,
+              "scs desc: buffers allocated");
+        if (graph_buf != NULL && entry_buf != NULL && list_buf != NULL)
+        {
+            uint32_t ck[4];
+            uint64_t hdr, rce0;
+            memset(&objs, 0, sizeof(objs));
+            objs.descriptor = desc;
+            objs.graph = graph_buf;
+            objs.entry = entry_buf;
+            objs.list = list_buf;
+            objs.signals = sigs;
+
+            cmd.matrix_ops = 0u;
+            cmd.scs_layout = layout;
+            owner.m5_graph = 1u;
+            owner.num_clusters = 2u;
+            owner.cores_per_cluster = 10u;
+            memset(entry_buf, 0, AGXW_G17_COMPUTE_ENTRY_OBJECT_BYTES);
+            check(agxw_g17_compute_install_encode(&objs, &owner, &cmd) == 0,
+                  "scs desc: scratch-only install encode succeeded");
+            check(rd32(desc, 0x748u) == 42u, "scs desc: M5 register count is 42");
+            for (unsigned i = 0; i < 4u; i++)
+                ck[i] = rd32(desc, 0x18u + i * 2u) & 0xffffu;
+            check(ck[0] == 39u && ck[1] == 41u && ck[2] == 41u && ck[3] == 42u,
+                  "scs desc: scratch-only checkpoints [39,41,41,42]");
+            check(rd32(desc, 0x40u + 0u * 12u) == 0x17e1u &&
+                      rd64(desc, 0x40u + 0u * 12u + 4u) == 1u,
+                  "scs desc: prog[0] is {0x17e1, 1}");
+            check(rd32(desc, 0x40u + 34u * 12u) == 0x17d9u &&
+                      rd64(desc, 0x40u + 34u * 12u + 4u) == 1u,
+                  "scs desc: prog[34] is {0x17d9, 1}");
+            check(rd32(desc, 0x40u + 19u * 12u) == 0x101d1u &&
+                      rd64(desc, 0x40u + 19u * 12u + 4u) == size_word,
+                  "scs desc: 0x101d1 size_word matches");
+            check(rd32(desc, 0x40u + 21u * 12u) == 0x1a0e9u &&
+                      rd64(desc, 0x40u + 21u * 12u + 4u) == UINT64_C(8),
+                  "scs desc: 0x1a0e9 stack_word matches");
+            check(rd32(desc, 0x40u + 22u * 12u) == 0x1a141u &&
+                      rd64(desc, 0x40u + 22u * 12u + 4u) == driver_word,
+                  "scs desc: 0x1a141 driver_word matches");
+            check(rd32(desc, 0x40u + 23u * 12u) == 0x107a1u &&
+                      rd64(desc, 0x40u + 23u * 12u + 4u) == window_word,
+                  "scs desc: 0x107a1 window_word matches");
+            hdr = rd64(entry_buf + AGXW_G17_SKSM_ENTRY_BYTES, 0u);
+            rce0 = rd64(entry_buf + AGXW_G17_SKSM_ENTRY_BYTES, 0x150u);
+            check((hdr & (UINT64_C(1) << 61)) != 0u, "scs desc: KickEntry bit 61 set");
+            check((rce0 >> 43) == 39u, "scs desc: rce[0].tag == 39");
+            check(((rd64(entry_buf + AGXW_G17_SKSM_ENTRY_BYTES, 0x20u) >> 32) & 0xffu) == 3u,
+                  "scs desc: M5 compute qos_slot == 3");
+
+            /* Combined scratch + matrix_ops */
+            cmd.matrix_ops = 1u;
+            memset(graph_buf, 0, AGXW_G17_COMPUTE_GRAPH_OBJECT_BYTES);
+            memset(entry_buf, 0, AGXW_G17_COMPUTE_ENTRY_OBJECT_BYTES);
+            memset(list_buf, 0, AGXW_G17_COMPUTE_LIST_OBJECT_BYTES);
+            check(agxw_g17_compute_install_encode(&objs, &owner, &cmd) == 0,
+                  "scs+mat desc: install encode succeeded");
+            check(rd32(desc, 0x748u) == 44u, "scs+mat desc: M5 register count is 44");
+            for (unsigned i = 0; i < 4u; i++)
+                ck[i] = rd32(desc, 0x18u + i * 2u) & 0xffffu;
+            check(ck[0] == 41u && ck[1] == 43u && ck[2] == 43u && ck[3] == 44u,
+                  "scs+mat desc: checkpoints [41,43,43,44]");
+            check(rd32(desc, 0x40u + 0u * 12u) == 0x17e1u &&
+                      rd32(desc, 0x40u + 1u * 12u) == 0x17f1u,
+                  "scs+mat desc: prefix writes 0x17e1 then 0x17f1");
+            check(rd32(desc, 0x40u + 35u * 12u) == 0x17d9u &&
+                      rd32(desc, 0x40u + 36u * 12u) == 0x17e9u,
+                  "scs+mat desc: mid writes 0x17d9 then 0x17e9");
+            rce0 = rd64(entry_buf + AGXW_G17_SKSM_ENTRY_BYTES, 0x150u);
+            check((rce0 >> 43) == 41u, "scs+mat desc: rce[0].tag == 41");
+
+            /* Overflow driver_end > 0xffffff rejected cleanly */
+            cmd.scs_layout = (UINT64_C(0xffff) << 48) | (UINT64_C(0xff) << 24) | UINT64_C(0xffff);
+            check(agxw_g17_compute_install_encode(&objs, &owner, &cmd) != 0,
+                  "scs desc: invalid driver_end > 0xffffff rejected");
+            {
+                struct agxw_g17_compute_parameters bad_p;
+                struct agxw_g17_compute_register regs[AGXW_G17_COMPUTE_REGISTER_COUNT];
+                memset(&bad_p, 0, sizeof(bad_p));
+                bad_p.scs_layout = cmd.scs_layout;
+                check(agxw_g17_build_compute_registers(&bad_p, regs) != 0,
+                      "scs desc: build_compute_registers rejects overflow scs_layout");
+            }
+        }
+        free(list_buf);
+        free(entry_buf);
+        free(graph_buf);
+    }
+
     /* T8140 A18 Pro (g17p_regs=1, m5_graph=0) must NOT receive base-M5 single-cluster
      * descriptor extensions or event_mask[1] pool holds, while base M5 (g17p_regs=0,
      * m5_graph=0) keeps them. */
     {
         struct agxw_g17_compute_owner g17p_owner = owner;
         struct agxw_g17_sksm_prepared sksm_m5, sksm_g17p;
+        owner.m5_graph = 0u;
+        owner.num_clusters = 1u;
+        owner.cores_per_cluster = 10u;
+        g17p_owner = owner;
         g17p_owner.g17p_regs = 1u;
         g17p_owner.num_clusters = 1u;
         g17p_owner.cores_per_cluster = 6u;
@@ -2430,6 +2549,264 @@ static void test_recover_compute_install(void)
     recover_end(&c);
 }
 
+static uint64_t find_desc_reg(const uint8_t *raw, size_t off, size_t count, uint32_t num,
+                              unsigned occurrence)
+{
+    unsigned seen = 0u;
+    for (size_t i = 0; i < count; i++)
+    {
+        const size_t at = off + i * AGXW_G17_REGISTER_BYTES;
+        if (rd32(raw, at) == num)
+        {
+            if (seen == occurrence)
+                return rd64(raw, at + 4u);
+            seen++;
+        }
+    }
+    return UINT64_MAX;
+}
+
+static void test_m5_graph_fragment_parity(void)
+{
+    struct agxw_g17_render_parameters p;
+    struct agxw_g17_render_controls c;
+    struct agxw_g17_descriptor_objects objs;
+    struct agxw_g17_descriptor_metadata meta;
+    struct agxw_g17_register_write fr[AGXW_G17_FRAGMENT_REGISTER_COUNT];
+    uint8_t raw[AGXW_G17_FRAGMENT_DESCRIPTOR_SIZE];
+
+    memset(&p, 0, sizeof(p));
+    memset(&c, 0, sizeof(c));
+    memset(&objs, 0, sizeof(objs));
+    memset(&meta, 0, sizeof(meta));
+    agxw_g17_source_rsrc8(&p);
+    p.width = 3024u;
+    p.height = 1964u;
+    p.layers = 1u;
+    p.context_base = UINT64_C(0x1000000000);
+    p.tilemap = UINT64_C(0x1000260000);
+    p.layermeta = UINT64_C(0x1000269000);
+    p.heapmeta = UINT64_C(0x1000269000);
+    p.tpc = UINT64_C(0x1000280000);
+    p.deflake_3 = UINT64_C(0x1000068000);
+    p.deflake_2 = UINT64_C(0x10000680c0);
+    p.deflake_1 = UINT64_C(0x1000068980);
+    p.encoder = UINT64_C(0x1000018000);
+    p.tib_blocks = 4u;
+    p.tile_config = 0x10280u;
+    p.process_empty_tiles = 1u;
+    p.store_pipeline_bind = 0x8u;
+    p.store_pipeline = UINT64_C(0x10000170400);
+    p.partial_store_pipeline_bind = 0x4u;
+    p.partial_store_pipeline = UINT64_C(0x10000170800);
+
+    c.fragment_tile_flags = UINT64_C(0x200003717f);
+    c.fragment_raster_control = UINT64_C(0x200000ff0200);
+    c.store_pipeline_2_bind = p.store_pipeline_bind;
+    c.store_pipeline_2 = p.store_pipeline;
+    c.partial_store_pipeline_2_bind = p.partial_store_pipeline_bind;
+    c.partial_store_pipeline_2 = p.partial_store_pipeline;
+    c.partial_tile_flags = 0x200000u;
+    c.num_clusters = 2u;
+
+    /* 1. Non-M5_GRAPH preserves J813 0x3717f, 0x0a741=0, 0x10051=tib_blocks, unshifted 0x153b1. */
+    c.m5_graph = 0u;
+    check(agxw_g17_build_fragment_registers(&p, &c, fr) == 0,
+          "non-m5_graph 3024x1964 fragment registers build");
+    check((find_reg(fr, AGXW_G17_FRAGMENT_REGISTER_COUNT, 0x16068u) & UINT64_C(0x7ffff)) ==
+                  UINT64_C(0x3717f) &&
+              find_reg(fr, AGXW_G17_FRAGMENT_REGISTER_COUNT, 0x0a741u) == 0u &&
+              find_reg(fr, AGXW_G17_FRAGMENT_REGISTER_COUNT, 0x10051u) == 4u &&
+              find_reg(fr, AGXW_G17_FRAGMENT_REGISTER_COUNT, 0x153b1u) == 0x8u,
+          "non-m5_graph keeps J813 0x3717f / 0x0a741=0 / 0x10051=4 / unshifted 0x153b1");
+
+    /* 2. M5_GRAPH 3024x1964 CLEAR pass: 0x36011 tile flags, 0x0a741=0, 0x10051=0, shifted 0x153b1. */
+    c.m5_graph = 1u;
+    objs.record_a = UINT64_C(0xfffffc2000001000);
+    objs.shared = UINT64_C(0xfffffc2000002000);
+    objs.record_b = UINT64_C(0xfffffc2000003000);
+    objs.zero = UINT64_C(0xfffffc2000004000);
+    meta.context_id = 5u;
+    meta.ta_hardware_buffer_id = p.ta_hardware_buffer_id;
+    meta.submit_sequence = 1u;
+    check(agxw_g17_build_fragment_descriptor_base(&p, &c, &objs, &meta, UINT64_C(0x7000300000),
+                                                  raw, sizeof(raw)) == 0,
+          "m5_graph 3024x1964 CLEAR fragment descriptor builds");
+    check(find_desc_reg(raw, 0xa0u, AGXW_G17_M5_FRAGMENT_REGISTER_COUNT, 0x16068u, 0u) ==
+                  (UINT64_C(0x2000036011) | (UINT64_C(94) << 42) | (UINT64_C(61) << 52) |
+                   (UINT64_C(0xa000) << 26)) &&
+              find_desc_reg(raw, 0xa0u, AGXW_G17_M5_FRAGMENT_REGISTER_COUNT, 0x0a741u, 0u) == 0u &&
+              find_desc_reg(raw, 0xa0u, AGXW_G17_M5_FRAGMENT_REGISTER_COUNT, 0x0a741u, 1u) == 0u &&
+              find_desc_reg(raw, 0xa0u, AGXW_G17_M5_FRAGMENT_REGISTER_COUNT, 0x10051u, 0u) == 0u &&
+              find_desc_reg(raw, 0xa0u, AGXW_G17_M5_FRAGMENT_REGISTER_COUNT, 0x153b1u, 0u) ==
+                  (UINT64_C(0x8) << 32) &&
+              find_desc_reg(raw, 0xa0u, AGXW_G17_M5_FRAGMENT_REGISTER_COUNT, 0x10039u, 0u) ==
+                  0x10280u &&
+              rd64(raw, 0x1f38u) == 0u && rd64(raw, 0x1f58u) == 0x10280u &&
+              rd32(raw, 0x2124u) == 1u && rd32(raw, 0x2128u) == 1u && rd32(raw, 0x212cu) == 0u,
+          "m5_graph 3024x1964 CLEAR uses 0x36011, 0x0a741=0->0, 0x10051=0, shifted 0x153b1, ef=[1,1,0]");
+    check(find_desc_reg(raw, 0x7c0u, AGXW_G17_M5_PARTIAL_STORE_REGISTER_COUNT, 0x10039u, 0u) ==
+                  0x210280u &&
+              find_desc_reg(raw, 0x1600u, AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT, 0x10039u, 0u) ==
+                  0x200280u &&
+              find_desc_reg(raw, 0x1600u, AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT, 0x153b1u, 0u) ==
+                  (UINT64_C(0x8) << 32) &&
+              find_desc_reg(raw, 0x1600u, AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT, 0x153b9u, 0u) ==
+                  p.store_pipeline,
+          "m5_graph CLEAR partial store/load 0x10039 and load 0x153b1/0x153b9 match M5 policy");
+
+    /* 3. M5_GRAPH 3024x1964 LOAD + Depth/Stencil pass: 0x10039 bits 17..19, ZLS mirrors, ef=[0,0,0]. */
+    p.process_empty_tiles = 0u;
+    p.tile_config = 0x280u;
+    p.depth_buffer = UINT64_C(0x1000400000);
+    p.stencil_buffer = UINT64_C(0x1000500000);
+    p.depth_flags = (UINT64_C(1) << 15) | (UINT64_C(1) << 19); /* Z load+store, S no-store */
+    p.depth_dimensions = (3023u) | (1963u << 16);
+    p.stencil_clear_value = 0x5au;
+    check(agxw_g17_build_fragment_descriptor_base(&p, &c, &objs, &meta, UINT64_C(0x7000300000),
+                                                  raw, sizeof(raw)) == 0,
+          "m5_graph 3024x1964 LOAD+ZLS fragment descriptor builds");
+    check(find_desc_reg(raw, 0xa0u, AGXW_G17_M5_FRAGMENT_REGISTER_COUNT, 0x10039u, 0u) ==
+                  (UINT64_C(0x280) | (UINT64_C(7) << 17)) &&
+              rd64(raw, 0x1f58u) == (UINT64_C(0x280) | (UINT64_C(7) << 17)) &&
+              rd64(raw, 0x1eb8u) == p.depth_flags && rd64(raw, 0x1ec8u) == p.depth_buffer &&
+              rd64(raw, 0x1ee0u) == p.depth_buffer && rd64(raw, 0x1ef8u) == p.stencil_buffer &&
+              rd64(raw, 0x1fd0u) == p.depth_dimensions && rd32(raw, 0x1facu) == 0x35au &&
+              rd32(raw, 0x2124u) == 0u && rd32(raw, 0x2128u) == 0u && rd32(raw, 0x212cu) == 0u &&
+              (find_desc_reg(raw, 0x7c0u, AGXW_G17_M5_PARTIAL_STORE_REGISTER_COUNT, 0x10039u, 0u) &
+               UINT64_C(0x10000)) != 0u,
+          "m5_graph LOAD+ZLS sets 0x10039 bits 17..19, mirrors ZLS/0x1f58, sets partial store bit 16");
+
+    /* 4. M5_GRAPH 2x/4x MSAA isp_sample_control on 0x10051 and frag[0x1f38]. */
+    {
+        static const struct
+        {
+            uint8_t uw, uh, samples_log2;
+            uint32_t sample_size;
+            uint64_t want;
+        } cases[] = {
+            {16u, 16u, 0u, 8u, UINT64_C(0x0)},
+            {16u, 16u, 1u, 8u, UINT64_C(0x10000)},
+            {32u, 16u, 1u, 8u, UINT64_C(0x10000)},
+            {32u, 32u, 1u, 8u, UINT64_C(0x20000)},
+            {16u, 16u, 2u, 8u, UINT64_C(0x20000)},
+            {16u, 16u, 2u, 32u, UINT64_C(0x20000)},
+            {16u, 16u, 2u, 64u, UINT64_C(0x40000)},
+            {32u, 16u, 2u, 8u, UINT64_C(0x40000)},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        {
+            p.utile_width = cases[i].uw;
+            p.utile_height = cases[i].uh;
+            p.utile_config = ((uint64_t)(cases[i].uw / 16u) << 12) |
+                             ((uint64_t)(cases[i].uh / 16u) << 14) | cases[i].samples_log2;
+            p.tib_blocks = cases[i].samples_log2 != 0u
+                               ? ((UINT64_C(1) << cases[i].samples_log2) << 16)
+                               : 4u;
+            c.m5_graph = 1u;
+            c.sample_size = cases[i].sample_size;
+            check(agxw_g17_build_fragment_descriptor_base(&p, &c, &objs, &meta,
+                                                          UINT64_C(0x7000300000), raw,
+                                                          sizeof(raw)) == 0,
+                  "m5_graph MSAA fragment descriptor builds");
+            check(find_desc_reg(raw, 0xa0u, AGXW_G17_M5_FRAGMENT_REGISTER_COUNT, 0x10051u, 0u) ==
+                          cases[i].want &&
+                      rd64(raw, 0x1f38u) == cases[i].want,
+                  "m5_graph MSAA 0x10051 and frag[0x1f38] match isp_sample_control");
+        }
+    }
+}
+
+static void test_m5_graph_pipelining_gate(void)
+{
+    struct agxw_g17_boot *b = (struct agxw_g17_boot *)calloc(1u, sizeof(*b));
+    struct agxw_g17_job *j = (struct agxw_g17_job *)calloc(1u, sizeof(*j));
+    uint8_t dummy_buf[64] = {0};
+
+    check(b != NULL && j != NULL, "allocated m5 pipelining test buffers");
+    if (b == NULL || j == NULL)
+    {
+        free(b);
+        free(j);
+        return;
+    }
+
+    b->running = 1;
+    b->profile = AGXW_G17_PROFILE_J714_26B123;
+
+    /* M5_GRAPH pipelining gate admits render + compute when max_inflight != 1,
+     * and respects ops.max_inflight = 1 solo override. */
+    j->boot = b;
+    j->published = 1;
+    j->common_ready = 1;
+    j->graphics_ready = 1;
+    j->desc_ring.cpu = dummy_buf;
+    j->desc_ring.bytes = TEST_DESC_RING_BYTES;
+    j->generation = 1u;
+    j->submitted_generation = 1u;
+    j->inflight_count = 1u;
+    j->inflight[0].generation = 1u;
+    j->inflight[0].phase = AGXW_G17_JOB_PHASE_DRAW;
+    j->compute_owner = 1;
+    j->compute_installed = 1;
+    j->compute_descriptor.cpu = dummy_buf;
+    j->compute_desc_ring.cpu = dummy_buf;
+    j->compute_signals.cpu = dummy_buf;
+    j->compute_graph.cpu = dummy_buf;
+    j->compute_entry.cpu = dummy_buf;
+    j->compute_list.cpu = dummy_buf;
+    j->compute_generation = 1u;
+    j->compute_submitted_generation = 1u;
+
+    check(agxw_g17_job_can_pipeline(j, NULL, 0u) == 1 &&
+              agxw_g17_job_can_pipeline_compute(j) == 1,
+          "m5_graph enables render and compute pipelining by default");
+    j->ops.max_inflight = 1u;
+    check(agxw_g17_job_can_pipeline(j, NULL, 0u) == 0 &&
+              agxw_g17_job_can_pipeline_compute(j) == 0,
+          "m5_graph respects ops.max_inflight = 1 solo override");
+
+    free(j);
+    free(b);
+}
+
+static void test_m5_multicluster_4k_dual_target_slices(void)
+{
+    static const struct {
+        uint32_t w;
+        uint32_t h;
+        uint8_t uw;
+        uint8_t uh;
+        uint32_t clusters;
+    } cases[] = {
+        { 3024u, 1964u, 32u, 32u, 2u },
+        { 3840u, 2160u, 32u, 32u, 2u },
+        { 3840u, 2160u, 32u, 16u, 2u },
+        { 3840u, 2160u, 16u, 16u, 2u },
+        { 6864u, 2160u, 32u, 32u, 2u },
+        { 6864u, 2160u, 32u, 16u, 2u },
+        { 7680u, 4320u, 32u, 32u, 2u },
+    };
+    const uint64_t cap = (uint64_t)TEST_PAGE * (uint64_t)AGXW_G17_JOB_JOURNAL;
+    const uint64_t pb_bytes = (uint64_t)AGXW_G17_JOB_PB_BLOCKS_MAX * UINT64_C(0x80000);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct agxw_g17_target_layout l;
+        struct agxw_g17_m5_target_slices s;
+        uint64_t aligned;
+        check(agxw_g17_render_target_layout(cases[i].w, cases[i].h, 1u,
+                                            cases[i].uw, cases[i].uh, cases[i].clusters, &l) == 0,
+              "multi-cluster M5 target layout succeeds");
+        check(agxw_g17_m5_target_slices_new(l.tilemap_bytes, l.tpc_bytes, 1u,
+                                            cases[i].clusters, 64u, pb_bytes, &s) == 0,
+              "multi-cluster M5 target slices succeed");
+        aligned = (s.bytes + TEST_PAGE - 1u) & ~(uint64_t)(TEST_PAGE - 1u);
+        check(l.target_bytes <= cap && l.tpc_bytes <= cap && aligned <= cap,
+              "multi-cluster 4K/FP16/dual-display slices fit AGXW_G17_JOB_JOURNAL");
+    }
+}
+
 /* ---- A driver update without a restart (FAILURE-MODES-live-update.md) ---- */
 
 /* The updated driver: its own callbacks, address space and context. */
@@ -2609,6 +2986,9 @@ int main(void)
     test_recover_again();
     test_recover_compute_install();
     test_layered_render_and_zls();
+    test_m5_graph_fragment_parity();
+    test_m5_graph_pipelining_gate();
+    test_m5_multicluster_4k_dual_target_slices();
     test_handover_between_drivers();
     if (g_failures != 0)
     {

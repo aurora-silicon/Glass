@@ -17,9 +17,10 @@ static uint32_t stream_register(uint32_t base, uint32_t sid)
                       NTASI_DART_T8110_HANDOFF_REGISTER_STRIDE;
 }
 
-int ntasi_dart_t8110_handoff_attach(
+static int t8110_handoff_attach_internal(
     struct ntasi_dart_t8110_handoff_snapshot *snapshot,
-    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid)
+    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid,
+    int require_four_level)
 {
     uint32_t page_shift;
     uint32_t pa_width;
@@ -65,10 +66,20 @@ int ntasi_dart_t8110_handoff_attach(
         sid_count == 0 || sid_count <= sid) {
         return NTASI_DART_T8110_HANDOFF_MMIO_ERR_PARAMS;
     }
-    if ((snapshot->tcr &
-         NTASI_DART_T8110_HANDOFF_TCR_TRANSLATE_ENABLE) == 0 ||
-        (snapshot->tcr &
-         ~NTASI_DART_T8110_HANDOFF_TCR_ADOPT_ALLOWED_MASK) != 0) {
+    if (require_four_level != 0) {
+        const uint32_t required = NTASI_DART_T8110_HANDOFF_TCR_TRANSLATE_ENABLE |
+                                  NTASI_DART_T8110_HANDOFF_TCR_FOUR_LEVELS;
+        const uint32_t allowed = NTASI_DART_T8110_HANDOFF_TCR_ADOPT_ALLOWED_MASK |
+                                 NTASI_DART_T8110_HANDOFF_TCR_FOUR_LEVELS;
+
+        if ((snapshot->tcr & required) != required ||
+            (snapshot->tcr & ~allowed) != 0) {
+            return NTASI_DART_T8110_HANDOFF_MMIO_ERR_TCR;
+        }
+    } else if ((snapshot->tcr &
+                NTASI_DART_T8110_HANDOFF_TCR_TRANSLATE_ENABLE) == 0 ||
+               (snapshot->tcr &
+                ~NTASI_DART_T8110_HANDOFF_TCR_ADOPT_ALLOWED_MASK) != 0) {
         return NTASI_DART_T8110_HANDOFF_MMIO_ERR_TCR;
     }
     if ((snapshot->ttbr & NTASI_DART_T8110_HANDOFF_TTBR_VALID) == 0) {
@@ -93,6 +104,20 @@ int ntasi_dart_t8110_handoff_attach(
     snapshot->pa_width = (uint8_t)pa_width;
     snapshot->valid = 1;
     return NTASI_DART_T8110_HANDOFF_MMIO_OK;
+}
+
+int ntasi_dart_t8110_handoff_attach(
+    struct ntasi_dart_t8110_handoff_snapshot *snapshot,
+    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid)
+{
+    return t8110_handoff_attach_internal(snapshot, io, sid, 0);
+}
+
+int ntasi_dart_t8110_handoff_attach_four_level(
+    struct ntasi_dart_t8110_handoff_snapshot *snapshot,
+    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid)
+{
+    return t8110_handoff_attach_internal(snapshot, io, sid, 1);
 }
 
 int ntasi_dart_t8110_handoff_invalidate(

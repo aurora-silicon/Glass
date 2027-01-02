@@ -3129,7 +3129,8 @@ static NTSTATUS AgxwStandardNativeReadyLocked(PAGXW_ADAPTER Adapter,
             (r->Allocation != Allocation || r->PageIndex != i ? (1u << 6) : 0u) |
             (!r->Page.bound || r->Page.source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES ? (1u << 7) : 0u) |
             (r->Backing.CpuAddress == NULL || r->Backing.Mdl == NULL ? (1u << 8) : 0u) |
-            (r->Backing.CacheType != MmNonCached ? (1u << 9) : 0u) |
+            (r->Backing.CacheType != MmWriteCombined &&
+             r->Backing.CacheType != MmNonCached ? (1u << 9) : 0u) |
             (r->Alias.Mdl == NULL || r->Alias.CacheType != MmWriteCombined ? (1u << 10) : 0u) |
             (!AgxwMemorySourceAliasMatches(&r->Alias, r->Page.source_pa) ? (1u << 11) : 0u) |
             (!AgxwAllocationSourcePagesMapped(Adapter, Allocation, r->Page.source_pa) ? (1u << 12) : 0u);
@@ -3143,6 +3144,47 @@ static NTSTATUS AgxwStandardNativeReadyLocked(PAGXW_ADAPTER Adapter,
     }
     return STATUS_SUCCESS;
 }
+
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+static VOID AgxwStandardNativeCopyLinearLocked(
+    PAGXW_ADAPTER Adapter, PUCHAR Dst, const UCHAR *Src, SIZE_T Bytes)
+{
+    AGXW_G17_PRIMARY_POOL *pool = Adapter->G17PrimaryPool;
+
+    if (pool != NULL && pool->SnapHelperCount > 0u &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL && Bytes >= (512u << 10)) {
+        ULONG n_helpers = pool->SnapHelperCount;
+        ULONG n_threads = n_helpers + 1u;
+        SIZE_T slice_bytes = ((Bytes / n_threads) + 127u) & ~(SIZE_T)127u;
+        SIZE_T c_to = slice_bytes > Bytes ? Bytes : slice_bytes;
+
+        pool->SnapBltActive = FALSE;
+        pool->SnapRawActive = TRUE;
+        pool->SnapRawDst = Dst;
+        pool->SnapRawSrc = Src;
+        for (ULONG i = 0u; i < n_helpers; i++) {
+            SIZE_T s_from = (SIZE_T)(i + 1u) * slice_bytes;
+            SIZE_T s_to = (i + 1u == n_helpers) ? Bytes : (s_from + slice_bytes);
+            if (s_from > Bytes) s_from = Bytes;
+            if (s_to > Bytes) s_to = Bytes;
+            pool->SnapSliceFrom[i] = s_from;
+            pool->SnapSliceTo[i] = s_to;
+        }
+        (VOID)InterlockedExchange(&pool->SnapRemaining, (LONG)n_helpers);
+        KeMemoryBarrier();
+        for (ULONG i = 0u; i < n_helpers; i++)
+            (VOID)KeSetEvent(&pool->SnapWakeEvents[i], IO_NO_INCREMENT, FALSE);
+        AgxwCopyRangeFast128(Dst, Src, c_to);
+        _DataSynchronizationBarrier();
+        (VOID)KeWaitForSingleObject(&pool->SnapDoneEvent, Executive,
+                                    KernelMode, FALSE, NULL);
+        pool->SnapRawActive = FALSE;
+        return;
+    }
+    AgxwCopyRangeFast128(Dst, Src, Bytes);
+    _DataSynchronizationBarrier();
+}
+#endif
 
 static NTSTATUS AgxwStandardNativeCopyLocked(PAGXW_ADAPTER Adapter,
     PAGXW_ALLOCATION Allocation, BOOLEAN ToCpu)
@@ -3164,6 +3206,39 @@ static NTSTATUS AgxwStandardNativeCopyLocked(PAGXW_ADAPTER Adapter,
         if (run != 0u) {
             SIZE_T bytes = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
 
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+            if (ToCpu) {
+                if (batch.BackingAlias.CacheType == MmCached)
+                    AgxwCleanInvalDcachePoc(batch.BackingMapping, bytes);
+                else
+                    __dsb(_ARM64_BARRIER_SY);
+                AgxwStandardNativeCopyLinearLocked(
+                    Adapter, (PUCHAR)batch.Mapping,
+                    (const UCHAR *)batch.BackingMapping, bytes);
+                if (batch.Alias.CacheType == MmCached)
+                    AgxwCleanDcachePoc(batch.Mapping, bytes);
+                else
+                    __dsb(_ARM64_BARRIER_SY);
+                AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+                (VOID)InterlockedExchangeAdd64(
+                    &Adapter->AllocationShadowCopyOutBytes, (LONG64)bytes);
+            } else {
+                if (batch.Alias.CacheType == MmCached)
+                    __dmb(_ARM64_BARRIER_ISH);
+                else
+                    __dsb(_ARM64_BARRIER_SY);
+                AgxwStandardNativeCopyLinearLocked(
+                    Adapter, (PUCHAR)batch.BackingCpuAddress,
+                    (const UCHAR *)batch.Mapping, bytes);
+                if (batch.BackingAlias.CacheType == MmCached)
+                    AgxwCleanDcachePoc(batch.BackingCpuAddress, bytes);
+                else
+                    __dsb(_ARM64_BARRIER_SY);
+                AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+                (VOID)InterlockedExchangeAdd64(
+                    &Adapter->AllocationShadowCopyInBytes, (LONG64)bytes);
+            }
+#else
             if (ToCpu) {
                 KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
                 KeMemoryBarrier();
@@ -3192,6 +3267,7 @@ static NTSTATUS AgxwStandardNativeCopyLocked(PAGXW_ADAPTER Adapter,
                 (VOID)InterlockedExchangeAdd64(
                     &Adapter->AllocationShadowCopyInBytes, (LONG64)bytes);
             }
+#endif
             i += run;
             continue;
         }
@@ -8191,6 +8267,7 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
                 SIZE_T c_to = from + slice_bytes;
                 if (c_to > to) c_to = to;
 
+                pool->SnapRawActive = FALSE;
                 pool->SnapBltActive = FALSE;
                 pool->SnapTarget = snapshot;
                 pool->SnapSrc = whole.Bytes;
@@ -8455,7 +8532,8 @@ static NTSTATUS AgxwPrimaryCpuBeginLocked(PAGXW_ADAPTER Adapter,
             r->Page.bound == 0 || r->Backing.CpuAddress == NULL ||
             r->Backing.PhysicalPages == NULL || r->Backing.Mdl == NULL ||
             r->Backing.PageCount != 1 || r->Backing.Size != NTASI_AGX_BO_UAT_PAGE_SIZE ||
-            r->Backing.CacheType != MmNonCached ||
+            (r->Backing.CacheType != MmWriteCombined &&
+             r->Backing.CacheType != MmNonCached) ||
             r->Lookup.Allocation != Allocation || r->Lookup.PageIndex != i ||
             r->Lookup.Record != r || r->Lookup.Generation == 0 ||
             r->Lookup.PhysicalAddress != r->Backing.PhysicalPages[0] ||
@@ -8507,7 +8585,11 @@ static NTSTATUS AgxwPrimaryCpuRowLocked(PAGXW_ALLOCATION Allocation,
 
 static VOID AgxwPrimaryCpuEndLocked(PAGXW_ALLOCATION Allocation, NTSTATUS Status)
 {
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    _DataSynchronizationBarrier();
+#else
     KeMemoryBarrier();
+#endif
     if (NT_SUCCESS(Status)) Allocation->PrimaryCpuWriteCompleted = TRUE;
     else Allocation->PrimaryCpuWriteFailed = TRUE;
     Allocation->PrimaryCpuWriteActive = FALSE;
@@ -10539,6 +10621,7 @@ NTSTATUS AgxwExecuteUserBltPresent(
                                     : FALSE;
                             ULONG hi;
 
+                            pool->SnapRawActive = FALSE;
                             pool->SnapBltActive = TRUE;
                             pool->SnapBltDst = dst_ptr;
                             pool->SnapBltSrc = src_ptr;

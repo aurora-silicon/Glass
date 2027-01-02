@@ -183,6 +183,8 @@ typedef struct _WIFI_CREDENTIAL_STATE {
 } WIFI_CREDENTIAL_STATE;
 #define WIFI_CREDENTIAL_RECORD 10u
 
+#include "CentauriWifiLocalEapol.h"
+
 /* WiFiCx (native WLAN) owner state. Lock order: Cx.Lock (spin) may be taken
  * under Bus.Lock, never the reverse. Indications are sent with Bus.Lock held
  * only by the worker's scan loop, which no other WiFiCx path needs. */
@@ -212,7 +214,7 @@ typedef struct _WIFI_CX {
     UINT64 LinkRecordTime;
     ULONG BusyScansDeferred;
     /* Connection owned by Windows. */
-    BOOLEAN Associated, ConnectPending, ConnectAbort, DisconnectNotify;
+    BOOLEAN Associated, ConnectPending, ConnectRunning, ConnectAbort, DisconnectNotify, FirstConnectRecorded;
     USHORT ConnectPort, DisconnectPort, AssociatedPort;
     ULONG ConnectTransaction, DefaultKeyId;
     UCHAR Bssid[6], DisconnectBssid[6], Band, Channel;
@@ -323,11 +325,23 @@ typedef struct _WIFI_DEVICE {
     struct apple_wifi_reg_channel ScanChannels[APPLE_WIFI_MAX_SCAN_CHANNELS];
     ULONG ScanChannelCount;
     BOOLEAN ScanChannelsFromFw;
+    struct apple_wifi_reg_channel ActiveScanChannels[APPLE_WIFI_MAX_SCAN_CHANNELS];
+    ULONG ActiveScanChannelCount;
+    UCHAR Rnr6GhzChannels[16];
+    ULONG Rnr6GhzCount;
+    ULONG PscScanCursor;
     struct apple_wifi_country_votes CountryVotes;
     ULONG StartStep; /* Diagnostics: last WifiRadioStart step (see AppleCentauriWifiD0V1). */
     /* Linux-matched setup command results (non-fatal) and connect/data-path
      * diagnostics for AppleCentauriWifiConnectV1/FaultV1/FaultLateV1. */
     NTSTATUS PowerStatus, HostStatus, LifetimeStatus, ProfileStatus, PowerOnStatus;
+    NTSTATUS PowerStartStatus, PowerOpenStatus;
+    ULONG PowerOnReply, PowerStartReply, PowerOpenReply;
+    ULONG64 DataTimerLast100ns;
+    ULONG DataTimerTicks, DataTimerMaxGapUs, DataTimerFastTicks;
+    ULONG DataTimerWakeRx, DataTimerWakeTx;
+    ULONG RxAdvanceCalls, RxMaxBatch, Cr207MaxDepth;
+    ULONG TxAdvanceCalls, TxMaxBatch, TxMaxInflight;
     UINT64 ConnectEventTime, Tr25OpenTime, LinkUpTime, FirstTxTime, FirstTxDoneTime, FirstRxTime, LastRxTime;
     ULONG RxCompletions, RxBad, SettleDropped, SettleExec, EventNext;
     /* Monotonic 12-bit 802.11 sequence counter for RX frames indicated to nwifi.sys. */
@@ -403,6 +417,7 @@ typedef struct _WIFI_DEVICE {
      * WifiConnect, cleared by WifiPortClose. */
     BOOLEAN JoinKeyed;
     WIFI_CREDENTIAL_STATE Credential;
+    CEN_LOCAL_EAPOL LocalEapol;
     NTSTATUS RoamScanStatus;
     /* Link status (command 20) and station rate (0xb0001 TLV 0xf901), Bus.Lock.
      * Capture* hold the payload of the one reply being captured. */
@@ -418,6 +433,13 @@ typedef struct _WIFI_DEVICE {
      * 6 EHT; valid only while LinkTxMode is nonzero. LinkTxRateOff latches when
      * the firmware fetches the query and never answers it. */
     UCHAR LinkTxMode, LinkTxMcs, LinkTxNss;
+    UCHAR TxTid, PowerSaveOffMode, JoinMode, FwAkmOverride, LocalEapolEnabled;
+    USHORT StartTlv;
+    ULONG64 TxMetaFlags;
+    ULONG TxCoalesced, TxMaxCompCount;
+    ULONG TxSt0, TxSt83, TxStOther, TxLastOtherSt;
+    ULONG TxFlagsHist[4];
+    ULONG TxLastBad[4];
     CHAR LinkTxPowerDbm;
     BOOLEAN LinkTxRateOff;
     UINT64 LinkStatsNext, PerfRecordNext;
@@ -455,6 +477,7 @@ NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell);
  * interval; the data timer and the next drain ring a deferred one. */
 VOID WifiDataDoorbell(WIFI_DEVICE *W, ULONG Which, BOOLEAN Force);
 VOID WifiDataDoorbellFlush(WIFI_DEVICE *W);
+VOID WifiDataDoorbellFlushDue(WIFI_DEVICE *W);
 /* Locates the Ethernet frame inside an RX buffer of Length bytes (Linux
  * data_rx_frame): padding from footer bits 15:12, or, for footer bit 24 and
  * WIFI_TUNE.RxExtendedPrefix, the 16-bit offset at +2. FALSE = drop. */
@@ -484,9 +507,11 @@ BOOLEAN WifiDataHasAwdl(WIFI_DEVICE *W);
 /* AppleCentauriWifiInterruptV1 snapshot (Bus.Lock held). */
 #define WIFI_INTERRUPT_RECORD 7u
 ULONG WifiInterruptSnapshot(WIFI_DEVICE *W, ULONG *R);
-/* AppleCentauriWifiPerfV1 snapshot (Bus.Lock held). */
+/* AppleCentauriWifiPerfV1 / DiagV1 snapshots (Bus.Lock held). */
 #define WIFI_PERF_RECORD 24u
+#define WIFI_DIAG_RECORD 22u
 ULONG WifiPerfSnapshot(WIFI_DEVICE *W, ULONG *R);
+ULONG WifiDiagSnapshot(WIFI_DEVICE *W, ULONG *R);
 /* Sends the power-save mode that the traffic calls for, if it is another one
  * than the firmware has. Bus.Lock held, not during a join. */
 #define WIFI_PS_FAILED_LIMIT 3u
@@ -554,6 +579,7 @@ NTSTATUS WifiCredentialFetch(WIFI_DEVICE *W, const UCHAR *Ssid, UCHAR SsidLength
 VOID WifiCredentialWipe(WIFI_DEVICE *W);
 VOID WifiCredentialStop(WIFI_DEVICE *W);
 VOID WifiCredentialRecord(WIFI_DEVICE *W);
+/* Local WPA2-PSK 4-way EAPOL responder declared in CentauriWifiLocalEapol.h. */
 /* Zeroes every command slot of the DMA window (CentauriWifiRadio.c); only
  * after CenStop succeeded, when the device can no longer read them. */
 VOID WifiCommandScrub(WIFI_DEVICE *W);

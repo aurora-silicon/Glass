@@ -453,7 +453,14 @@ static inline BOOLEAN AtcT8122DpLinkStart(volatile uint8_t *Core, uint32_t LinkR
     return TRUE;
 }
 
-/* T8142 Display Crossbar (atcN-dpxbar at Core + 0x4C000, MUX_DPPHY = index 0) */
+/* T8142 / T6050 Display Crossbar (atcN-dpxbar)
+ * MuxIndex: 0 = MUX_DPPHY, 1 = MUX_DPIN0, 2 = MUX_DPIN1, 3 = MUX_DPIN2, 4 = MUX_DPIN3 */
+#define ATC_T8142_DPXBAR_MUX_DPPHY          0u
+#define ATC_T8142_DPXBAR_MUX_DPIN0          1u
+#define ATC_T8142_DPXBAR_MUX_DPIN1          2u
+#define ATC_T8142_DPXBAR_MUX_DPIN2          3u
+#define ATC_T8142_DPXBAR_MUX_DPIN3          4u
+
 static inline BOOLEAN AtcT8142DpxbarSettle(volatile uint8_t *Xbar, uint32_t Reg, uint32_t Mask) {
     for (uint32_t i = 0; i < 1000u; i++) {
         if ((DpRegRd(Xbar, Reg) & Mask) == 0u) {
@@ -464,21 +471,30 @@ static inline BOOLEAN AtcT8142DpxbarSettle(volatile uint8_t *Xbar, uint32_t Reg,
     return FALSE;
 }
 
-static inline void AtcT8142DpxbarRoute(volatile uint8_t *Xbar, uint32_t State) {
-    /* index 0 (MUX_DPPHY): select_shift=8, select_shift2=20, reg=0x44 */
-    uint32_t mask = (0xFu << 8) | (0xFu << 20);
-    uint32_t val  = ((State & 0xFu) << 8) | ((State & 0xFu) << 20);
+static inline void AtcT8142DpxbarRouteEx(volatile uint8_t *Xbar, uint32_t MuxIndex, uint32_t State) {
+    static const uint32_t kSelectShift[4]  = { 8u,  0u,  4u, 24u };
+    static const uint32_t kSelectShift2[4] = { 20u, 12u, 16u, 28u };
+    if (MuxIndex >= 4u) {
+        return;
+    }
+    uint32_t s1 = kSelectShift[MuxIndex];
+    uint32_t s2 = kSelectShift2[MuxIndex];
+    uint32_t mask = (0xFu << s1) | (0xFu << s2);
+    uint32_t val  = ((State & 0xFu) << s1) | ((State & 0xFu) << s2);
     DpRegMask(Xbar, 0x44u, mask, val);
 }
 
-static inline BOOLEAN AtcT8142DpxbarLinkUp(volatile uint8_t *Xbar, uint32_t State, uint32_t Pclk, BOOLEAN Uhbr) {
-    if (State >= 8u || Pclk == 0u || Pclk > 4u) {
+static inline BOOLEAN AtcT8142DpxbarLinkUpEx(volatile uint8_t *Xbar, uint32_t MuxIndex,
+                                             uint32_t State, uint32_t Pclk, BOOLEAN Uhbr) {
+    static const uint32_t kDestShift[5] = { 8u, 0u, 4u, 12u, 16u };
+    if (MuxIndex >= 5u || State >= 8u || Pclk == 0u || Pclk > 4u) {
         return FALSE;
     }
     uint32_t clock = Pclk - 1u;
     uint32_t select = 2u * clock + 1u;
+    uint32_t dShift = kDestShift[MuxIndex];
     uint32_t src = (1u << State);
-    uint32_t dst = (1u << 8); /* index 0 dest_shift = 8 */
+    uint32_t dst = (1u << dShift);
 
     DpRegClr(Xbar, 0x04u, src);
     DpRegClr(Xbar, 0x1Cu, src);
@@ -491,7 +507,7 @@ static inline BOOLEAN AtcT8142DpxbarLinkUp(volatile uint8_t *Xbar, uint32_t Stat
     }
     DpRegSet(Xbar, 0x08u, src);
     DpRegMask(Xbar, 0x20u, (7u << (3u * State)), (select << (3u * State)));
-    DpRegMask(Xbar, 0x38u, (7u << 8), (select << 8));
+    DpRegMask(Xbar, 0x38u, (7u << dShift), (select << dShift));
     DpRegMask(Xbar, 0x48u, (1u << clock), Uhbr ? (1u << clock) : 0u);
     DpRegSet(Xbar, 0x00u, src);
     DpRegSet(Xbar, 0x0Cu + 4u * clock, src);
@@ -501,13 +517,16 @@ static inline BOOLEAN AtcT8142DpxbarLinkUp(volatile uint8_t *Xbar, uint32_t Stat
     return TRUE;
 }
 
-static inline BOOLEAN AtcT8142DpxbarLinkDown(volatile uint8_t *Xbar, uint32_t State, uint32_t Pclk) {
-    if (State >= 8u || Pclk == 0u || Pclk > 4u) {
+static inline BOOLEAN AtcT8142DpxbarLinkDownEx(volatile uint8_t *Xbar, uint32_t MuxIndex,
+                                               uint32_t State, uint32_t Pclk) {
+    static const uint32_t kDestShift[5] = { 8u, 0u, 4u, 12u, 16u };
+    if (MuxIndex >= 5u || State >= 8u || Pclk == 0u || Pclk > 4u) {
         return FALSE;
     }
     uint32_t clock = Pclk - 1u;
+    uint32_t dShift = kDestShift[MuxIndex];
     uint32_t src = (1u << State);
-    uint32_t dst = (1u << 8);
+    uint32_t dst = (1u << dShift);
 
     DpRegClr(Xbar, 0x3Cu, src);
     DpRegClr(Xbar, 0x00u, src);
@@ -521,11 +540,23 @@ static inline BOOLEAN AtcT8142DpxbarLinkDown(volatile uint8_t *Xbar, uint32_t St
     }
     DpRegClr(Xbar, 0x08u, src);
     DpRegClr(Xbar, 0x20u, (7u << (3u * State)));
-    DpRegClr(Xbar, 0x38u, (7u << 8));
+    DpRegClr(Xbar, 0x38u, (7u << dShift));
     DpRegSet(Xbar, 0x04u, src);
     DpRegSet(Xbar, 0x1Cu, src);
     DpRegSet(Xbar, 0x34u, dst);
     return TRUE;
+}
+
+static inline void AtcT8142DpxbarRoute(volatile uint8_t *Xbar, uint32_t State) {
+    AtcT8142DpxbarRouteEx(Xbar, ATC_T8142_DPXBAR_MUX_DPPHY, State);
+}
+
+static inline BOOLEAN AtcT8142DpxbarLinkUp(volatile uint8_t *Xbar, uint32_t State, uint32_t Pclk, BOOLEAN Uhbr) {
+    return AtcT8142DpxbarLinkUpEx(Xbar, ATC_T8142_DPXBAR_MUX_DPPHY, State, Pclk, Uhbr);
+}
+
+static inline BOOLEAN AtcT8142DpxbarLinkDown(volatile uint8_t *Xbar, uint32_t State, uint32_t Pclk) {
+    return AtcT8142DpxbarLinkDownEx(Xbar, ATC_T8142_DPXBAR_MUX_DPPHY, State, Pclk);
 }
 
 /*

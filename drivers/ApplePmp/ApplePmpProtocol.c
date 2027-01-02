@@ -75,8 +75,8 @@ static const struct apple_pmp_soc_profile g_soc_profiles[] = {
     /* M5 (T8142) */
     { 0x8142u, "t8142", false, 42u, false, true,  false, false, true,  false, true,  false, false, false, false, 0u, 0u, 2u, true,  APPLE_PMP_AGX_GENERIC_PTD },
     /* M5 Pro / Max (T6050 / T6051) */
-    { 0x6050u, "t6050", false, 42u, false, false, false, false, true,  false, true,  false, false, false, false, 0u, 0u, 3u, false, APPLE_PMP_AGX_GENERIC_PTD },
-    { 0x6051u, "t6051", false, 42u, false, false, false, false, true,  false, true,  false, false, false, false, 0u, 0u, 3u, false, APPLE_PMP_AGX_GENERIC_PTD },
+    { 0x6050u, "t6050", false, 42u, false, true,  false, false, true,  false, true,  true,  true,  true,  false, 3u, 6u, 3u, false, APPLE_PMP_AGX_GENERIC_PTD },
+    { 0x6051u, "t6051", false, 42u, false, true,  false, false, true,  false, true,  true,  true,  true,  false, 3u, 6u, 3u, false, APPLE_PMP_AGX_GENERIC_PTD },
     /* M6 (T8152) */
     { 0x8152u, "t8152", false, 42u, true,  true,  false, false, true,  false, true,  false, false, false, false, 0u, 0u, 2u, true,  APPLE_PMP_AGX_GENERIC_PTD },
 };

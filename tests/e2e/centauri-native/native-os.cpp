@@ -269,6 +269,14 @@ KIRQL(NTAPI *__imp_KeAcquireSpinLockRaiseToDpc)(PKSPIN_LOCK) = KeRaise;
 VOID(NTAPI *__imp_KeReleaseSpinLock)(PKSPIN_LOCK, KIRQL) = KeRelease;
 KIRQL(NTAPI *__imp_KeGetCurrentIrql)(VOID) = KeIrql;
 VOID(NTAPI *__imp_KeInitializeSpinLock)(PKSPIN_LOCK) = KeInitLock;
+ULONGLONG ReplayInterruptTime(void);
+static LARGE_INTEGER NTAPI KeQpc(PLARGE_INTEGER Freq) {
+    LARGE_INTEGER out;
+    if (Freq) Freq->QuadPart = 10000000LL;
+    out.QuadPart = (LONGLONG)ReplayInterruptTime();
+    return out;
+}
+LARGE_INTEGER(NTAPI *__imp_KeQueryPerformanceCounter)(PLARGE_INTEGER) = KeQpc;
 NTSTATUS(NTAPI *__imp_ZwFlushKey)(HANDLE) = FlushKey;
 SIZE_T(NTAPI *__imp_RtlCompareMemory)(const VOID *, const VOID *, SIZE_T) = Compare;
 }

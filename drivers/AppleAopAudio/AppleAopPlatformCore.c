@@ -175,6 +175,15 @@ static int aop_adt_walk_cb(const char *const *path,
     if (depth == 3u) {
         if (AppleAdtStrEq(path[2], path_len[2], "i2c1")) {
             id->i2c1_seen = true;
+            if (AppleAdtStrEq(prop_name, 32u, "compatible")) {
+                if (AppleAdtCompatListContains(prop_val, prop_size, "audio-control,cs42l84")) {
+                    id->cs42l84_present = true;
+                } else if (AppleAdtCompatListContains(prop_val, prop_size, "audio-control,sn012776") ||
+                           AppleAdtCompatListContains(prop_val, prop_size, "audio-control,tas2764")) {
+                    id->sn012776_count++;
+                }
+            }
+        } else if (AppleAdtStrEq(path[2], path_len[2], "i2c2")) {
             if (AppleAdtStrEq(prop_name, 32u, "compatible") &&
                 AppleAdtCompatListContains(prop_val, prop_size, "audio-control,cs42l84")) {
                 id->cs42l84_present = true;
@@ -289,6 +298,14 @@ void ntasi_aop_select_backend(const struct ntasi_aop_adt_identity *adt,
             }
             break;
 
+        case NTASI_AOP_CHIP_T6050:
+            if (mem_count >= NTASI_T6050_RES_COUNT) {
+                backend = NTASI_AOP_BACKEND_T8152;
+                plat = NTASI_AOP_PLAT_T6050;
+                expect_ascwrap = 6u;
+            }
+            break;
+
         case NTASI_AOP_CHIP_T8142:
             if (mem_count >= NTASI_T8142_RES_COUNT) {
                 backend = NTASI_AOP_BACKEND_T8152;
@@ -333,6 +350,12 @@ void ntasi_aop_select_backend(const struct ntasi_aop_adt_identity *adt,
         mem_count >= NTASI_T8152_RES_COUNT) {
         out->backend = NTASI_AOP_BACKEND_T8152;
         out->t8152_platform = NTASI_AOP_PLAT_T8152;
+        return;
+    }
+    if (first_asc_pa == NTASI_AOP_LEGACY_T6050_ASC_PA &&
+        mem_count >= NTASI_T6050_RES_COUNT) {
+        out->backend = NTASI_AOP_BACKEND_T8152;
+        out->t8152_platform = NTASI_AOP_PLAT_T6050;
         return;
     }
     if (first_asc_pa == NTASI_AOP_LEGACY_T8142_ASC_PA &&
@@ -404,6 +427,34 @@ void ntasi_aop_t8152_resolve_board(const struct ntasi_aop_adt_identity *adt,
     }
 
     switch (out->platform) {
+    case NTASI_AOP_PLAT_T6050: {
+        bool target_j714s = adt->target_type_valid && aop_streq(adt->target_type, "j714s");
+        bool board_j714s = adt->board_id_valid && (adt->board_id == NTASI_AOP_BOARD_ID_J714S);
+
+        if (adt->target_type_valid && !target_j714s) {
+            out->fail_reason = "unverified T6050 target-type";
+            return;
+        }
+        if (adt->board_id_valid && !board_j714s) {
+            out->fail_reason = "unverified or conflicting T6050 board-id";
+            return;
+        }
+        if (!target_j714s && !board_j714s) {
+            out->fail_reason = "missing J714s target-type/board-id";
+            return;
+        }
+        if (!aop_codec_count_compatible(adt, NTASI_T8142_J815_AMP_COUNT)) {
+            out->fail_reason = "ADT speaker amp count disagrees with J714s (6)";
+            return;
+        }
+
+        out->board = NTASI_AOP_BOARD_J714S;
+        out->speaker_board_verified = true;
+        out->expected_amp_count = NTASI_T8142_J815_AMP_COUNT;
+        out->fail_reason = NULL;
+        return;
+    }
+
     case NTASI_AOP_PLAT_T8142: {
         bool target_j813 = adt->target_type_valid && aop_streq(adt->target_type, "j813");
         bool board_j813 = adt->board_id_valid && (adt->board_id == NTASI_AOP_BOARD_ID_J813);
@@ -474,6 +525,11 @@ bool ntasi_aop_t8152_handoff_matches_board(const struct ntasi_aop_board_decision
         return false;
 
     switch (dec->board) {
+    case NTASI_AOP_BOARD_J714S:
+        return ext_magic == J813_AUDIO_EXT_MAGIC &&
+               ext_board_id == J714S_AUDIO_BOARD_ID &&
+               ext_amp_count == NTASI_T8142_J815_AMP_COUNT;
+
     case NTASI_AOP_BOARD_J813:
         return ext_magic == J813_AUDIO_EXT_MAGIC &&
                ext_board_id == J813_AUDIO_BOARD_ID &&

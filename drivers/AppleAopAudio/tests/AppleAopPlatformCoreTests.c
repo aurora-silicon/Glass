@@ -551,7 +551,6 @@ static void test_multisoc_adt_first_dispatch(void)
     };
     static const uint32_t unsupported_chips[] = {
         0x8103u, /* M1: dart,t8020 4 KiB page not supported by legacy T8110/T6000 path */
-        0x6050u, /* M5 Pro: unverified */
         0x6051u, /* M5 Max: unverified */
         0x6052u, /* M5 Ultra: unverified */
         0x9999u, /* unknown silicon */

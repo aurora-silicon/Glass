@@ -21,6 +21,8 @@ AppleIspDirectBackendForKind(_In_ APPLE_ISP_BACKEND_KIND Kind)
         return &g_AppleIspBackendT6031;
     case APPLE_ISP_BACKEND_DIRECT_T6034:
         return &g_AppleIspBackendT6034;
+    case APPLE_ISP_BACKEND_DIRECT_T6050:
+        return &g_AppleIspBackendT6050;
     case APPLE_ISP_BACKEND_DIRECT_T8142:
         return &g_AppleIspBackendT8142;
     default:
@@ -292,7 +294,7 @@ NTSTATUS AppleIspDirectLoadAdtAndSnapshot(_Inout_ PNTASI_ISP_DEVICE Device)
         dataPa.QuadPart = (LONGLONG)s->Adt.IspData.Phys;
         s->FwDataMapSize = (SIZE_T)s->Adt.IspData.Size;
         s->FwDataMap = (PUCHAR)MmMapIoSpaceEx(dataPa, s->FwDataMapSize,
-                                              PAGE_READWRITE | PAGE_NOCACHE);
+                                              PAGE_READWRITE | PAGE_WRITECOMBINE);
         if (s->FwDataMap == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1634,8 +1636,14 @@ NTSTATUS AppleIspDirectStreamSubmit(_Inout_ PNTASI_ISP_DEVICE Device,
         mut->cursor = ntasi_isp_channel_next_cursor(mut->cursor, mut->num);
         Device->Telemetry.BuffersSubmitted += written;
     } else {
+        APPLE_ISP_DIRECT_STATE *s = &Device->Direct;
         Device->Telemetry.SubmitFailures++;
-        b->DartCaptureErrors(&Device->Direct);
+        b->DartCaptureErrors(s);
+        AppleIspDirectLogStr(s, "SUB_TO sl=0x"); AppleIspDirectLogHex(s, slot);
+        AppleIspDirectLogStr(s, " n=0x"); AppleIspDirectLogHex(s, written);
+        AppleIspDirectLogStr(s, " req0=0x"); AppleIspDirectLogHex(s, req.arg[0]);
+        AppleIspDirectLogStr(s, " rsp0=0x"); AppleIspDirectLogHex(s, rsp.arg[0]);
+        AppleIspDirectLogStr(s, "\n");
         KeAcquireSpinLock(&Device->StateLock, &irql);
         for (ULONG i = 0; i < nMeta; ++i)  Device->MetaSlot[metaIdx[i]].submitted = false;
         for (ULONG i = 0; i < nCap; ++i)   Device->CapMetaSlot[capIdx[i]].submitted = false;

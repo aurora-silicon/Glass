@@ -774,6 +774,58 @@ const struct asi_dcp_board_config asi_dcp_board_j616c = {
     .preferred_refresh_hz = ASI_J616_PREFERRED_REFRESH_HZ,
 };
 
+const struct asi_dcp_board_config asi_dcp_board_j714s = {
+    .board_id = ASI_DCP_BOARD_J714S,
+    .proto = ASI_DCP_PROTO_V27_2,
+    .windows = {
+        [ASI_DIRECT_DISP_0] = {ASI_J714S_DISP_0_BASE, ASI_J714S_DISP_0_LENGTH},
+        [ASI_DIRECT_DISP_1] = {ASI_J714S_DISP_1_BASE, ASI_J714S_DISP_1_LENGTH},
+        [ASI_DIRECT_DISP0_DART] = {ASI_J714S_DISP0_DART_BASE,
+                                 ASI_J714S_DISP0_DART_LENGTH},
+        [ASI_DIRECT_DCP_DART] = {ASI_J714S_DCP_DART_BASE, ASI_J714S_DCP_DART_LENGTH},
+        [ASI_DIRECT_DISP_2] = {ASI_J714S_DISP_2_BASE, ASI_J714S_DISP_2_LENGTH},
+        [ASI_DIRECT_DISP_3] = {ASI_J714S_DISP_3_BASE, ASI_J714S_DISP_3_LENGTH},
+        [ASI_DIRECT_DISP_4] = {ASI_J714S_DISP_4_BASE, ASI_J714S_DISP_4_LENGTH},
+    },
+    .asc_offset = ASI_J714S_ASC_OFFSET,
+    .mailbox_offset = ASI_J714S_MAILBOX_OFFSET,
+    .sid_dcp = ASI_J714S_DCP_SID,
+    .sid_piodma = ASI_J714S_PIODMA_SID,
+    .sid_scanout = ASI_J714S_SCANOUT_SID,
+    .require_range_inv = 1u,
+    .dva_base = ASI_J714S_DVA_BASE,
+    .arena_base = ASI_J714S_ARENA_BASE,
+    .arena_length = ASI_J714S_ARENA_LENGTH,
+    .d411_regs = {
+        {ASI_J714S_DISP_0_BASE, ASI_J714S_DISP_0_D411_LENGTH},
+        {ASI_J714S_DISP_1_BASE, ASI_J714S_DISP_1_LENGTH},
+        {ASI_J714S_DISP_2_BASE, ASI_J714S_DISP_2_LENGTH},
+        {ASI_J714S_DISP_3_BASE, ASI_J714S_DISP_3_LENGTH},
+        {ASI_J714S_DISP_4_BASE, ASI_J714S_DISP_4_LENGTH},
+        {ASI_J714S_BW_SCRATCH_BASE, 8u},
+        {0u, 0u},
+    },
+    .d411_reg_count = 6u,
+    .bw_scratch_addr = ASI_J714S_BW_SCRATCH_BASE,
+    .bw_doorbell_addr = 0u,
+    .clocks_hz = {UINT64_C(24000000), 0u},
+    .clock_count = 1u,
+    .primary_slot = ASI_J714S_PRIMARY_SLOT,
+    .cursor_slot = ASI_J714S_CURSOR_SLOT,
+    .panel_width = ASI_J714S_PANEL_WIDTH,
+    .panel_height = ASI_J714S_PANEL_HEIGHT,
+    .panel_stride = ASI_J714S_PANEL_STRIDE,
+    .panel_width_mm = ASI_J714S_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J714S_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J714S_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J714S_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J714S_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J714S_PREFERRED_REFRESH_HZ,
+    .crashlog_iova = 0u,
+    .crashlog_size = 0u,
+    .dart_four_level = 1u,
+};
+
 const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id)
 {
     if (board_id == ASI_DCP_BOARD_J813)
@@ -812,6 +864,8 @@ const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id)
         return &asi_dcp_board_j516m;
     if (board_id == ASI_DCP_BOARD_J704)
         return &asi_dcp_board_j704;
+    if (board_id == ASI_DCP_BOARD_J714S)
+        return &asi_dcp_board_j714s;
     return NULL;
 }
 
@@ -885,6 +939,7 @@ const struct asi_dcp_board_config *asi_dcp_board_lookup_by_target_type(
         { "j616s", &asi_dcp_board_j616s },
         { "j614c", &asi_dcp_board_j614c },
         { "j616c", &asi_dcp_board_j616c },
+        { "j714s", &asi_dcp_board_j714s },
     };
     size_t len;
     size_t i;
@@ -936,6 +991,9 @@ const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
     if (asi_direct_resources_validate_ex(&asi_dcp_board_j614s, memory,
                                        memory_count, 0, tmp) == ASI_DIRECT_OK)
         return &asi_dcp_board_j614s;
+    if (asi_direct_resources_validate_ex(&asi_dcp_board_j714s, memory,
+                                       memory_count, 0, tmp) == ASI_DIRECT_OK)
+        return &asi_dcp_board_j714s;
     return NULL;
 }
 
@@ -1611,6 +1669,12 @@ bool asi_dcp_board_synthesize_from_windows(
     cfg.dart_t8020 = is_t8020_mmio ? 1u : 0u;
     cfg.dart_t6000 = (dart_kind == ASI_DCP_DART_T6000) ? 1u : 0u;
     cfg.dart_gen3 = (dart_kind == ASI_DCP_DART_GEN3) ? 1u : 0u;
+    cfg.dart_four_level = (dart_kind == ASI_DCP_DART_T8110 &&
+                           (hints->chip_id == 0x6050u ||
+                            hints->chip_id == 0x6051u ||
+                            hints->chip_id == 0x6052u))
+                              ? 1u
+                              : 0u;
     cfg.asc_v8_postoffice = asc_v8;
     if (asc_v8 != 0u) {
         cfg.postoffice_mbox_pa = hints->postoffice_mbox_pa;
@@ -2057,6 +2121,36 @@ static void note_page(const struct asi_direct_probe_io *io,
     r->run_count++;
 }
 
+static int resolve_four_level_l1(const struct asi_dcp_board_config *b,
+                                 const struct asi_direct_probe_io *io,
+                                 uint64_t l0_pa, uint8_t pa_width,
+                                 uint64_t *l1_pa_out)
+{
+    uint64_t top_index = b->dva_base >> 36;
+    const uint64_t *l0 = NULL;
+    uint64_t pte;
+    uint64_t l1_pa = 0;
+
+    if (top_index >= 64u)
+        return ASI_DIRECT_ERR_UNSUPPORTED;
+    if (io->os_ram_overlaps(io->context, l0_pa, NTASI_DART_PAGE_SIZE) != 0)
+        return ASI_DIRECT_ERR_TABLE_IN_OS_RAM;
+    if (io->map_table(io->context, l0_pa, &l0) != 0 || l0 == NULL)
+        return ASI_DIRECT_ERR_MAP;
+    pte = l0[top_index];
+    io->unmap_table(io->context, l0, l0_pa);
+    if (!ntasi_dart_pte_is_valid(pte))
+        return ASI_DIRECT_ERR_NOT_FOUND;
+    if (ntasi_dart_pte_decode(&ntasi_dart_params_t8110, pte, &l1_pa) !=
+            NTASI_DART_OK ||
+        l1_pa == 0 || (l1_pa & (NTASI_DART_PAGE_SIZE - 1u)) != 0 ||
+        l1_pa >= ((uint64_t)1 << pa_width)) {
+        return ASI_DIRECT_ERR_WIRE;
+    }
+    *l1_pa_out = l1_pa;
+    return ASI_DIRECT_OK;
+}
+
 static int walk_stream(const struct asi_dcp_board_config *b,
                        const struct asi_direct_probe_io *io,
                        struct asi_direct_probe_result *r, uint8_t stream)
@@ -2258,8 +2352,11 @@ int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
                 : (b->dart_t8020
                        ? ntasi_dart_t8020_handoff_attach(&snap, &dart_io,
                                                          board_stream_sid(b, i))
-                       : ntasi_dart_t8110_handoff_attach(
-                             &snap, &dart_io, board_stream_sid(b, i)));
+                       : (b->dart_four_level != 0u
+                              ? ntasi_dart_t8110_handoff_attach_four_level(
+                                    &snap, &dart_io, board_stream_sid(b, i))
+                              : ntasi_dart_t8110_handoff_attach(
+                                    &snap, &dart_io, board_stream_sid(b, i))));
         s->tcr = snap.tcr;
         s->ttbr = snap.ttbr;
         if (s->attach_status == NTASI_DART_T8110_HANDOFF_MMIO_ERR_IO) {
@@ -2270,8 +2367,21 @@ int asi_direct_probe_collect_ex(const struct asi_dcp_board_config *board,
             s->walk_status = ASI_DIRECT_ERR_UNSUPPORTED;
             continue;
         }
-        s->root_physical = snap.root_physical;
         s->pa_width = snap.pa_width;
+        if (b->dart_four_level != 0u) {
+            uint64_t l1_pa = 0;
+            int l1_status = resolve_four_level_l1(b, io, snap.root_physical,
+                                                  snap.pa_width, &l1_pa);
+            if (l1_status != ASI_DIRECT_OK) {
+                s->root_physical = snap.root_physical;
+                s->walk_status = l1_status;
+                s->walked = 0u;
+                continue;
+            }
+            s->root_physical = l1_pa;
+        } else {
+            s->root_physical = snap.root_physical;
+        }
         s->walk_status = walk_stream(b, io, r, i);
         s->walked = s->walk_status == ASI_DIRECT_OK ? 1u : 0u;
     }

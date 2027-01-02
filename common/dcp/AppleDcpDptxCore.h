@@ -214,12 +214,14 @@ uint32_t asi_dcpdptx_target(uint8_t core, uint8_t dfp, uint8_t die, bool connect
 void asi_dcpdptx_target_parse(uint32_t target, uint8_t *core, uint8_t *dfp, uint8_t *die,
                                  bool *connected);
 
-/* DP link rate enum (dptx_port_ep.h:48-53). */
+/* DP link rate enum (dptx_port_ep.h:48-53 + USB4/DP 2.0 UHBR10/UHBR20). */
 enum asi_dcpdptx_link_rate {
     ASI_DCPDPTX_LINK_RATE_RBR = 0x06,
     ASI_DCPDPTX_LINK_RATE_HBR = 0x0a,
     ASI_DCPDPTX_LINK_RATE_HBR2 = 0x14,
     ASI_DCPDPTX_LINK_RATE_HBR3 = 0x1e,
+    ASI_DCPDPTX_LINK_RATE_UHBR10 = 0x81,
+    ASI_DCPDPTX_LINK_RATE_UHBR20 = 0x82,
 };
 
 /* =====================================================================

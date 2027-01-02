@@ -129,6 +129,54 @@ int AppleDisplayDartPlatformInvalidate(
         }
         return -1;
     }
+    if ((Platform->Snapshot.params3 & 0x0fffu) >= 0x0202u) {
+        uint32_t Params2 = 0;
+        uint32_t Command = 0;
+        uint32_t Poll;
+
+        if (AppleDisplayDartRead32(Platform, 0x0004u, &Params2) != 0)
+            return -1;
+        if ((Params2 & (1u << 4)) != 0u && Platform->RegisterLength >= 0x0604u) {
+            KeMemoryBarrier();
+            if (AppleDisplayDartWrite32(Platform, 0x0600u, 1u) != 0)
+                return -1;
+            KeMemoryBarrier();
+            for (Poll = 0u; Poll < NTASI_DART_T8110_HANDOFF_MAX_POLLS; Poll++) {
+                uint32_t Ctc = 0;
+                if (AppleDisplayDartRead32(Platform, 0x0600u, &Ctc) != 0)
+                    return -1;
+                if ((Ctc & 1u) == 0u)
+                    break;
+                KeStallExecutionProcessor(1);
+            }
+        }
+        for (Poll = 0u; Poll < NTASI_DART_T8110_HANDOFF_MAX_POLLS; Poll++) {
+            if (AppleDisplayDartRead32(Platform,
+                    NTASI_DART_T8110_HANDOFF_TLB_COMMAND_OFFSET, &Command) != 0)
+                return -1;
+            if ((Command & NTASI_DART_T8110_HANDOFF_TLB_BUSY) == 0u)
+                break;
+            KeStallExecutionProcessor(1);
+        }
+        if ((Command & NTASI_DART_T8110_HANDOFF_TLB_BUSY) != 0u)
+            return NTASI_DART_T8110_HANDOFF_MMIO_ERR_BUSY;
+        KeMemoryBarrier();
+        Command = NTASI_DART_T8110_HANDOFF_TLB_FLUSH_SID |
+                  (Platform->Sid & 0xffu) |
+                  NTASI_DART_T8110_HANDOFF_TLB_V2;
+        if (AppleDisplayDartWrite32(Platform,
+                NTASI_DART_T8110_HANDOFF_TLB_COMMAND_OFFSET, Command) != 0)
+            return -1;
+        for (Poll = 0u; Poll < NTASI_DART_T8110_HANDOFF_MAX_POLLS; Poll++) {
+            if (AppleDisplayDartRead32(Platform,
+                    NTASI_DART_T8110_HANDOFF_TLB_COMMAND_OFFSET, &Command) != 0)
+                return -1;
+            if ((Command & NTASI_DART_T8110_HANDOFF_TLB_BUSY) == 0u)
+                return NTASI_DART_T8110_HANDOFF_MMIO_OK;
+            KeStallExecutionProcessor(1);
+        }
+        return NTASI_DART_T8110_HANDOFF_MMIO_ERR_TIMEOUT;
+    }
     return ntasi_dart_t8110_handoff_invalidate(
         &Platform->Io, Platform->Sid,
         NTASI_DART_T8110_HANDOFF_MAX_POLLS, &PollReads);
@@ -160,7 +208,7 @@ static int AppleDisplayDartMapInheritedTable(
     }
     Physical.QuadPart = (LONGLONG)PhysicalAddress;
     Mapping = MmMapIoSpaceEx(Physical, NTASI_DART_PAGE_SIZE,
-                             PAGE_READONLY | PAGE_NOCACHE);
+                             PAGE_READONLY | PAGE_WRITECOMBINE);
     if (Mapping == NULL) {
         return -1;
     }
@@ -220,6 +268,86 @@ NTSTATUS AppleDisplayDartPlatformAttach(
     Platform->Io.barrier = AppleDisplayDartBarrier;
     CoreStatus = ntasi_dart_t8110_handoff_attach(
         &Platform->Snapshot, &Platform->Io, Sid);
+    if (CoreStatus == NTASI_DART_T8110_HANDOFF_MMIO_ERR_TCR) {
+        CoreStatus = ntasi_dart_t8110_handoff_attach_four_level(
+            &Platform->Snapshot, &Platform->Io, Sid);
+        if (CoreStatus == NTASI_DART_T8110_HANDOFF_MMIO_OK) {
+            uint64_t TopIndex = APPLE_DISPLAY_DCP_DVA_PREFIX >> 36;
+            PHYSICAL_ADDRESS L0Pa;
+            PVOID L0Map;
+            uint64_t Pte;
+            uint64_t L1Pa = 0;
+
+            L0Pa.QuadPart = (LONGLONG)Platform->Snapshot.root_physical;
+            L0Map = MmMapIoSpaceEx(L0Pa, NTASI_DART_PAGE_SIZE,
+                                   PAGE_READWRITE | PAGE_WRITECOMBINE);
+            if (L0Map == NULL) {
+                RtlZeroMemory(Platform, sizeof(*Platform));
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            Pte = ((const volatile uint64_t *)(const VOID *)L0Map)[TopIndex];
+            if (Pte == 0u) {
+                /*
+                 * External display DARTs (e.g. dart-dispext on T6050) inherit
+                 * an iBoot-locked 4-level L0 root with L0[TopIndex] empty when
+                 * no external monitor was active at iBoot. Allocate a clean
+                 * 16 KiB WriteCombined L1 table (matching RootVa attributes)
+                 * and publish the table PTE into L0[TopIndex].
+                 */
+                PHYSICAL_ADDRESS Lowest = {0};
+                PHYSICAL_ADDRESS Highest;
+                PHYSICAL_ADDRESS Boundary;
+                PHYSICAL_ADDRESS Phys;
+                PVOID L1Va;
+                uint64_t Encoded = 0;
+                uint64_t NewPte;
+
+                Highest.QuadPart = Platform->Snapshot.pa_width == 63u
+                                       ? (LONGLONG)(UINT64_MAX >> 1)
+                                       : (LONGLONG)((UINT64_C(1) <<
+                                                     Platform->Snapshot.pa_width) - 1u);
+                Boundary.QuadPart = NTASI_DART_PAGE_SIZE;
+                L1Va = MmAllocateContiguousMemorySpecifyCache(
+                    NTASI_DART_PAGE_SIZE, Lowest, Highest, Boundary, MmWriteCombined);
+                if (L1Va == NULL) {
+                    MmUnmapIoSpace(L0Map, NTASI_DART_PAGE_SIZE);
+                    RtlZeroMemory(Platform, sizeof(*Platform));
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                Phys = MmGetPhysicalAddress(L1Va);
+                L1Pa = (uint64_t)Phys.QuadPart;
+                if (Phys.QuadPart <= 0 ||
+                    (L1Pa & (NTASI_DART_PAGE_SIZE - 1u)) != 0u ||
+                    (L1Pa >> Platform->Snapshot.pa_width) != 0u ||
+                    ntasi_dart_pte_encode(&ntasi_dart_params_t8110, L1Pa, 0u,
+                                          &Encoded) != NTASI_DART_OK) {
+                    MmFreeContiguousMemory(L1Va);
+                    MmUnmapIoSpace(L0Map, NTASI_DART_PAGE_SIZE);
+                    RtlZeroMemory(Platform, sizeof(*Platform));
+                    return STATUS_DEVICE_CONFIGURATION_ERROR;
+                }
+                RtlZeroMemory(L1Va, NTASI_DART_PAGE_SIZE);
+                NewPte = (Encoded & ntasi_dart_params_t8110.offset_mask) |
+                         NTASI_DART_PTE_VALID;
+                KeMemoryBarrier();
+                ((volatile uint64_t *)L0Map)[TopIndex] = NewPte;
+                KeMemoryBarrier();
+                (void)AppleDisplayDartPlatformInvalidate(Platform);
+                Pte = NewPte;
+            }
+            MmUnmapIoSpace(L0Map, NTASI_DART_PAGE_SIZE);
+            if (!ntasi_dart_pte_is_valid(Pte) ||
+                ntasi_dart_pte_decode(&ntasi_dart_params_t8110, Pte, &L1Pa) !=
+                    NTASI_DART_OK ||
+                L1Pa == 0u ||
+                (L1Pa & (NTASI_DART_PAGE_SIZE - 1u)) != 0u ||
+                (L1Pa >> Platform->Snapshot.pa_width) != 0u) {
+                RtlZeroMemory(Platform, sizeof(*Platform));
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            Platform->Snapshot.root_physical = L1Pa;
+        }
+    }
     if (CoreStatus != NTASI_DART_T8110_HANDOFF_MMIO_OK) {
         RtlZeroMemory(Platform, sizeof(*Platform));
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -228,7 +356,7 @@ NTSTATUS AppleDisplayDartPlatformAttach(
         (LONGLONG)Platform->Snapshot.root_physical;
     Platform->RootVa = MmMapIoSpaceEx(
         Platform->RootPhysical, NTASI_DART_PAGE_SIZE,
-        PAGE_READWRITE | PAGE_NOCACHE);
+        PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (Platform->RootVa == NULL) {
         RtlZeroMemory(Platform, sizeof(*Platform));
         return STATUS_INSUFFICIENT_RESOURCES;

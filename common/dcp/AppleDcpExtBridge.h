@@ -55,6 +55,7 @@ typedef struct _AURORA_DCP_AV_AUDIO_CALLBACK_MSG {
 
 #define AURORA_DPAU_SEC_CED_TUNABLES 1u
 #define AURORA_DPAU_SEC_SSW_TUNABLES 2u
+#define AURORA_DPAU_SEC_PMGR_PA      3u /* uint64_t PMGR PS register PA (avoids _CRS overlap) */
 
 #define AURORA_DPAU_MAX_TUNABLES     128u
 

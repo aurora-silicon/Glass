@@ -47,7 +47,7 @@ static BOOL Scan(HANDLE Device, CEN_WIFI_SCAN_RESULT *Result) {
     if (!Control(Device, IOCTL_CEN_WIFI_SCAN, NULL, 0, Result, sizeof(*Result))) return FALSE;
     if (Result->Version != CEN_WIFI_ABI || Result->Count > CEN_BSS_LIMIT) return FALSE;
     for (i = 0; i < Result->Count; ++i)
-        if (Result->Entries[i].SsidLength > 32 || Result->Entries[i].Band > 1) return FALSE;
+        if (Result->Entries[i].SsidLength > 32 || Result->Entries[i].Band > 2) return FALSE;
     for (i = 0; i < Result->Count; ++i) {
         CEN_WIFI_BSS *b = &Result->Entries[i];
         if (b->SsidLength > sizeof(b->Ssid)) return FALSE;

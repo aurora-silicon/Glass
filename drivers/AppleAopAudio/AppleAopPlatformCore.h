@@ -53,10 +53,12 @@ extern "C" {
 #define NTASI_AOP_CHIP_T8132              0x8132u
 #define NTASI_AOP_CHIP_T6040              0x6040u
 #define NTASI_AOP_CHIP_T6041              0x6041u
+#define NTASI_AOP_CHIP_T6050              0x6050u
 #define NTASI_AOP_CHIP_T8142              0x8142u
 #define NTASI_AOP_CHIP_T8152              0x8152u
 
 /* Verified /chosen/board-id values for speaker-verified AOP audio boards. */
+#define NTASI_AOP_BOARD_ID_J714S          0x08u
 #define NTASI_AOP_BOARD_ID_J804           0x22u
 #define NTASI_AOP_BOARD_ID_J813           0x24u
 
@@ -66,6 +68,7 @@ extern "C" {
 #define NTASI_AOP_LEGACY_T6030_ASC_PA     UINT64_C(0x374400000)
 #define NTASI_AOP_LEGACY_T6031_ASC_PA     UINT64_C(0x2A8400000)
 #define NTASI_AOP_LEGACY_T604X_ASC_PA     UINT64_C(0x510600000)
+#define NTASI_AOP_LEGACY_T6050_ASC_PA     UINT64_C(0x290600000)
 #define NTASI_AOP_LEGACY_T8132_ASC_PA     UINT64_C(0x390600000)
 #define NTASI_AOP_LEGACY_T8142_ASC_PA     UINT64_C(0x390600000)
 #define NTASI_AOP_LEGACY_T8152_ASC_PA     UINT64_C(0x310600000)
@@ -83,6 +86,7 @@ enum ntasi_aop_t8152_platform {
     NTASI_AOP_PLAT_UNSUPPORTED = 0,
     NTASI_AOP_PLAT_T8152       = 1, /* counted-FIFO mbox, 12 _CRS windows, paged ADMAC */
     NTASI_AOP_PLAT_T8142       = 2, /* ASC v4 mbox, 13 _CRS windows, evolved ADMAC */
+    NTASI_AOP_PLAT_T6050       = 3, /* ASC v4 mbox, 14 _CRS windows, evolved ADMAC + 3-bus I2C */
 };
 
 /*
@@ -93,6 +97,7 @@ enum ntasi_aop_t8152_board {
     NTASI_AOP_BOARD_J804       = 0,
     NTASI_AOP_BOARD_J813       = 1,
     NTASI_AOP_BOARD_UNVERIFIED = 2,
+    NTASI_AOP_BOARD_J714S      = 3,
 };
 
 struct ntasi_aop_adt_identity {

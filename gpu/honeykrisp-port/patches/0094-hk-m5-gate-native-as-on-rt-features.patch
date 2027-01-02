@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatality <86081900+owosky@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:25:00 -0800
+Subject: [PATCH] hk/m5: gate native M5 AS state on ray-tracing features
+
+hk_m5_backend_device_init_accel_struct_state() unconditionally enabled
+dev->m5_native_as on M5 (G17S) devices and allocated the 4 GiB
+HK_M5_AS_TABLE_SIZE GPU VA reservation on every vkCreateDevice(), even
+when no ray-tracing or acceleration-structure feature was enabled.
+
+On Windows D3DKMT, AuroraD3D11 devices share a 16 GiB main_heap bridge
+VMA partition. Reserving 4 GiB per device capped non-RT processes such as
+Windows 11 desktop explorer.exe (which creates 4+ concurrent D3D11
+devices for taskbar, shell, and File Explorer WinUI 3 composition) at
+three live devices, causing the fourth vkCreateDevice() to fail with
+VK_ERROR_OUT_OF_DEVICE_MEMORY and leaving File Explorer content blank.
+
+Gate dev->m5_native_as on hk_rt_features_enabled(&dev->vk.enabled_features)
+to match Gen1 (hk_acceleration_structure.c), and guard agx_va_free() in
+hk_device_finish_accel_struct_state() on dev->m5_as_table_va != NULL.
+
+Signed-off-by: fatality <86081900+owosky@users.noreply.github.com>
+---
+ src/aurora/vulkan/hk_agx3c_acceleration_structure.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/aurora/vulkan/hk_agx3c_acceleration_structure.c b/src/aurora/vulkan/hk_agx3c_acceleration_structure.c
+--- a/src/aurora/vulkan/hk_agx3c_acceleration_structure.c
++++ b/src/aurora/vulkan/hk_agx3c_acceleration_structure.c
+@@ -2096,8 +2096,13 @@ hk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
+ VkResult
+ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
+ {
++   /* Native M5 AS state reserves a 4 GiB table VA per device. Gate it on
++    * ray-tracing features just like Gen1 (hk_acceleration_structure.c) so
++    * non-RT graphics clients (e.g. multi-device D3D11/WinUI hosts sharing a
++    * 16 GiB bridge VMA partition) do not exhaust GPU VA after 3 devices. */
+    dev->m5_native_as =
+-      hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5;
++      hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5 &&
++      hk_rt_features_enabled(&dev->vk.enabled_features);
+    dev->accel_struct_args = (struct vk_acceleration_structure_build_args){
+       .subgroup_size = 32,
+       .bvh_bounds_offset = dev->m5_native_as ? 0x50 :
+@@ -2166,7 +2171,7 @@ hk_device_finish_accel_struct_state(struct hk_device *dev)
+       ++page;
+    }
+    /* Never recycle the reservation if an alias failed to unbind. */
+-   if (table_unmapped)
++   if (table_unmapped && dev->m5_as_table_va)
+       agx_va_free(&dev->dev, dev->m5_as_table_va, false);
+    util_dynarray_fini(&dev->m5_pending_as_ids);
+    util_dynarray_fini(&dev->m5_as_table_pages);
+-- 
+2.47.0

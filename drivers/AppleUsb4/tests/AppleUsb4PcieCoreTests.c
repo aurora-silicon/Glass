@@ -88,6 +88,7 @@ typedef struct _SIM_DART_HW {
     uint32_t CtcFlushCount;
     uint32_t EnabledStreamsLo;
     uint32_t EnabledStreamsHi;
+    uint32_t EnabledStreams7;
 } SIM_DART_HW;
 
 static void sim_dart_init(SIM_DART_HW *hw, uint8_t ver_maj, uint8_t ver_min,
@@ -143,6 +144,20 @@ static void sim_dart_write32(void *ctx, uint32_t off, uint32_t val)
         hw->EnabledStreamsHi &= ~val;
         return;
     }
+    if (off == USB4_DART_REG_ENABLE_STREAMS(7u)) {
+        hw->EnabledStreams7 |= val;
+        hw->Regs[off / 4u] = hw->EnabledStreams7;
+        return;
+    }
+    if (off == USB4_DART_REG_DISABLE_STREAMS(7u)) {
+        hw->EnabledStreams7 &= ~val;
+        hw->Regs[USB4_DART_REG_ENABLE_STREAMS(7u) / 4u] = hw->EnabledStreams7;
+        return;
+    }
+    if (off == 0x401Cu || off == 0xBF40u || off == 0xBFC0u) {
+        hw->Regs[off / 4u] &= ~val;
+        return;
+    }
     if (off == USB4_DART_REG_V24_ERR_IRQ_STATUS) {
         hw->Regs[off / 4u] &= ~val;
         return;
@@ -151,7 +166,7 @@ static void sim_dart_write32(void *ctx, uint32_t off, uint32_t val)
         hw->Regs[off / 4u] &= ~val;
         return;
     }
-    if (off >= USB4_DART_REG_TCR(0u) && off < USB4_DART_REG_TCR(USB4_DART_APCIEC_MAX_SIDS)) {
+    if (off >= USB4_DART_REG_TCR(0u) && off < USB4_DART_REG_TCR(256u)) {
         if (!hw->AllowBypass) {
             val &= ~(USB4_DART_REG_TCR_BYPASS_DART | USB4_DART_REG_TCR_BYPASS_DAPF);
         }
@@ -661,6 +676,200 @@ static void test_egpu_rebar_negotiation(void)
     assert(res.EgpuRebarSupported == 0u);
     assert(res.EgpuRebarActive == 0u);
     assert(res.EgpuRebarBarSizeMiB == 256u);
+    /* DiscoveredBdfs records endpoints first (03:00.0, 03:00.1) then bridges */
+    assert(res.DiscoveredBdfCount == 5u);
+    assert(res.DiscoveredBdfs[0] == ((3u << 8) | 0u));
+    assert(res.DiscoveredBdfs[1] == ((3u << 8) | 1u));
+}
+
+typedef struct _SIM_PORT0_HW {
+    uint32_t Regs[0x4000u / 4u];
+} SIM_PORT0_HW;
+
+static uint32_t sim_port0_read32(void *ctx, uint32_t offset)
+{
+    SIM_PORT0_HW *hw = (SIM_PORT0_HW *)ctx;
+    assert((offset & 3u) == 0u && offset < sizeof(hw->Regs));
+    return hw->Regs[offset / 4u];
+}
+
+static void sim_port0_write32(void *ctx, uint32_t offset, uint32_t value)
+{
+    SIM_PORT0_HW *hw = (SIM_PORT0_HW *)ctx;
+    assert((offset & 3u) == 0u && offset < sizeof(hw->Regs));
+    hw->Regs[offset / 4u] = value;
+}
+
+static void test_t6050_policy_and_rid2sid(void)
+{
+    static const APPLE_USB4_MMIO_OPS kPort0Ops = {
+        sim_port0_read32, sim_port0_write32
+    };
+
+    /* Verify J714s T6050 policy defaults cover all 3 ports (apciec0, apciec1, apciec2) */
+    AURA_USB4_PCIE_POLICY pol;
+    apple_usb4_pcie_policy_init_defaults(0x6050u, &pol);
+    assert(pol.Ports[0].EcamBase   == 0x0000001C50000000ULL);
+    assert(pol.Ports[0].Mmio64Base == 0x0000000800000000ULL);
+    assert(pol.Ports[0].Mmio64Size == 0x0000000200000000ULL);
+    assert(pol.Ports[0].Mmio32Base == 0x0000000A00100000ULL);
+    assert(pol.Ports[1].EcamBase   == 0x0000001C60000000ULL);
+    assert(pol.Ports[1].Mmio64Base == 0x0000000C00000000ULL);
+    assert(pol.Ports[2].EcamBase   == 0x0000001C70000000ULL);
+    assert(pol.Ports[2].Mmio64Base == 0x0000001000000000ULL);
+
+    SIM_PORT0_HW hw;
+    memset(&hw, 0xAA, sizeof(hw));
+
+    /* Short aperture rejected fail-closed */
+    uint16_t bdfs[] = { 0x0300u, 0x0301u, 0x0300u, 0x0100u };
+    uint32_t programmed = 99u;
+    assert(apple_usb4_apciec_program_rid2sid(&kPort0Ops, &hw, 0x3000u, bdfs, 4u, 0u, &programmed) ==
+           USB4_PCIE_ERR_RANGE_UNSUPPORTED);
+    assert(programmed == 0u);
+
+    /* Out-of-range SID rejected fail-closed */
+    assert(apple_usb4_apciec_program_rid2sid(&kPort0Ops, &hw, 0x4000u, bdfs, 4u, 64u, &programmed) ==
+           USB4_PCIE_ERR_INVALID_PARAM);
+
+    /* Valid programming: clears all 16 slots, deduplicates 0x0300, maps to SID 3 */
+    assert(apple_usb4_apciec_program_rid2sid(&kPort0Ops, &hw, 0x4000u, bdfs, 4u, 3u, &programmed) ==
+           USB4_PCIE_OK);
+    assert(programmed == 3u);
+    assert(hw.Regs[(USB4_APCIEC_REG_PORT_RID2SID + 0u) / 4u] == (USB4_APCIEC_REG_PORT_RID2SID_VALID | (3u << 16) | 0x0300u));
+    assert(hw.Regs[(USB4_APCIEC_REG_PORT_RID2SID + 4u) / 4u] == (USB4_APCIEC_REG_PORT_RID2SID_VALID | (3u << 16) | 0x0301u));
+    assert(hw.Regs[(USB4_APCIEC_REG_PORT_RID2SID + 8u) / 4u] == (USB4_APCIEC_REG_PORT_RID2SID_VALID | (3u << 16) | 0x0100u));
+    for (uint32_t i = 3u; i < USB4_APCIEC_PORT_RID2SID_SLOTS; i++) {
+        assert(hw.Regs[(USB4_APCIEC_REG_PORT_RID2SID + 4u * i) / 4u] == 0u);
+    }
+
+    /* Clear helper zeroes all 16 slots */
+    apple_usb4_apciec_clear_rid2sid(&kPort0Ops, &hw, 0x4000u);
+    for (uint32_t i = 0u; i < USB4_APCIEC_PORT_RID2SID_SLOTS; i++) {
+        assert(hw.Regs[(USB4_APCIEC_REG_PORT_RID2SID + 4u * i) / 4u] == 0u);
+    }
+}
+
+static void test_sibling_bridge_disjoint_1mib_windows(void)
+{
+    static const APPLE_USB4_MMIO_OPS kEcamOps = {
+        sim_ecam_read32, sim_ecam_write32
+    };
+
+    AURA_USB4_PCIE_POLICY pol;
+    apple_usb4_pcie_policy_init_defaults(0x6050u, &pol);
+    const AURA_USB4_PORT_PCI_WINDOWS *j714_p1 = &pol.Ports[1];
+
+    /* Model Barlow Ridge -> Titan Ridge switch with two sibling downstream bridges:
+     *   05:01.0 -> Bus 6 -> 06:00.0 (16 KiB 64-bit NonPref NVMe BAR0)
+     *   05:02.0 -> Bus 7 -> 07:00.0 (64 KiB 32-bit NonPref xHCI BAR0)
+     * Sibling bridges MUST receive strictly disjoint 1 MiB MEM_BASE_LIMIT windows! */
+    SIM_ECAM ecam;
+    memset(&ecam, 0, sizeof(ecam));
+    (void)sim_add_bridge(&ecam, 0u, 0u, 0u, 0x106Bu, 0x101Au);
+    (void)sim_add_bridge(&ecam, 1u, 0u, 0u, 0x8086u, 0x5786u);
+    (void)sim_add_bridge(&ecam, 2u, 1u, 0u, 0x8086u, 0x5786u);
+    (void)sim_add_bridge(&ecam, 3u, 0u, 0u, 0x8086u, 0x15EFu);
+    SIM_PCI_DEV *br_nvme = sim_add_bridge(&ecam, 4u, 1u, 0u, 0x8086u, 0x15EFu);
+    SIM_PCI_DEV *br_xhci = sim_add_bridge(&ecam, 4u, 2u, 0u, 0x8086u, 0x15EFu);
+
+    SIM_PCI_DEV *nvme = &ecam.Devs[ecam.DevCount++];
+    memset(nvme, 0, sizeof(*nvme));
+    nvme->Present = 1u;
+    nvme->Bus = 5u; nvme->Dev = 0u; nvme->Func = 0u;
+    nvme->Cfg[USB4_PCI_REG_VENDOR_DEVICE / 4u] = (0x8201u << 16) | 0x1CC1u;
+    nvme->Cfg[USB4_PCI_REG_CLASS_REV / 4u]     = 0x01080203u;
+    nvme->Bars[0].Implemented  = 1u;
+    nvme->Bars[0].Is64         = 1u;
+    nvme->Bars[0].Prefetchable = 0u;
+    nvme->Bars[0].Size         = 16ULL * 1024ULL;
+
+    SIM_PCI_DEV *xhci = &ecam.Devs[ecam.DevCount++];
+    memset(xhci, 0, sizeof(*xhci));
+    xhci->Present = 1u;
+    xhci->Bus = 6u; xhci->Dev = 0u; xhci->Func = 0u;
+    xhci->Cfg[USB4_PCI_REG_VENDOR_DEVICE / 4u] = (0x15F0u << 16) | 0x8086u;
+    xhci->Cfg[USB4_PCI_REG_CLASS_REV / 4u]     = 0x0C033006u;
+    xhci->Bars[0].Implemented  = 1u;
+    xhci->Bars[0].Is64         = 0u;
+    xhci->Bars[0].Prefetchable = 0u;
+    xhci->Bars[0].Size         = 64ULL * 1024ULL;
+
+    APPLE_USB4_PCIE_ENUM_RESULT res;
+    assert(apple_usb4_pcie_enumerate_and_configure(&kEcamOps, &ecam, 0x1000000u,
+                                                   j714_p1, 1u, &res) == USB4_PCIE_OK);
+    assert(res.EndpointCount == 2u);
+    assert(nvme->Bars[0].Base == 0x00100000ULL);
+    assert(xhci->Bars[0].Base == 0x00200000ULL);
+
+    uint32_t m_nvme = br_nvme->Cfg[USB4_PCI_REG_MEM_BASE_LIMIT / 4u];
+    uint32_t m_xhci = br_xhci->Cfg[USB4_PCI_REG_MEM_BASE_LIMIT / 4u];
+    uint32_t base_n = (m_nvme & 0xFFF0u) << 16;
+    uint32_t lim_n  = ((m_nvme >> 16) & 0xFFF0u) << 16 | 0xFFFFFu;
+    uint32_t base_x = (m_xhci & 0xFFF0u) << 16;
+    uint32_t lim_x  = ((m_xhci >> 16) & 0xFFF0u) << 16 | 0xFFFFFu;
+    assert(base_n == 0x00100000u && lim_n == 0x001FFFFFu);
+    assert(base_x == 0x00200000u && lim_x == 0x002FFFFFu);
+    assert(lim_n < base_x);
+
+    SIM_PCI_DEV *br_up = sim_ecam_find(&ecam, 3u, 0u, 0u);
+    assert(br_up->Cfg[USB4_PCI_REG_MEM_BASE_LIMIT / 4u] == 0x00200010u);
+}
+
+static void test_t6050_dart_bypass_sids(void)
+{
+    static const APPLE_USB4_DART_TABLE_OPS kTableOps = {
+        sim_alloc_table, sim_pa_to_va, sim_flush_cache
+    };
+    static const APPLE_USB4_MMIO_OPS kMmioOps = {
+        sim_dart_read32, sim_dart_write32
+    };
+
+    SIM_DART_POOL pool;
+    memset(&pool, 0, sizeof(pool));
+    APPLE_USB4_DART_DOMAIN id_dom;
+    assert(apple_usb4_dart_build_identity_domain(&kTableOps, &pool,
+                                                 0x10000000000ULL, 64ULL * 1024ULL * 1024ULL,
+                                                 42u, 42u, &id_dom) == USB4_PCIE_OK);
+
+    /* T6050 256-SID DART v2.4 (48 KiB): cold reset leaves TCR[253/255]=TRANSLATE,
+     * ENABLE_STREAMS[7]=0, and a latched SID 255 fault in 0x401C/0xBFC0. */
+    SIM_DART_HW hw;
+    sim_dart_init(&hw, 2u, 4u, 256u, 0xC000u, 0);
+    hw.Regs[USB4_DART_REG_TCR(253u) / 4u]  = USB4_DART_REG_TCR_TRANSLATE;
+    hw.Regs[USB4_DART_REG_TCR(255u) / 4u]  = USB4_DART_REG_TCR_TRANSLATE;
+    hw.Regs[USB4_DART_REG_TTBR(253u) / 4u] = 0x3F7DFFF8u;
+    hw.Regs[USB4_DART_REG_TTBR(255u) / 4u] = 0x3ADCFFB8u;
+    hw.Regs[0x401Cu / 4u]                  = 0x80000000u;
+    hw.Regs[0xBFC0u / 4u]                  = 0x00000100u;
+
+    APPLE_USB4_DART_APCIEC_STATE st;
+    assert(apple_usb4_dart_apciec_configure(&kMmioOps, &hw, hw.ApertureLen,
+                                            AURA_USB4_IOMMU_IDENTITY, &id_dom, NULL, &st) == USB4_PCIE_OK);
+    assert(st.Active == 1u && st.ActiveMode == AURA_USB4_IOMMU_IDENTITY);
+    assert(hw.EnabledStreamsLo == 0xFFFFFFFFu && hw.EnabledStreamsHi == 0xFFFFFFFFu);
+    /* Bypass SIDs 253 & 255 MUST be enabled with TCR=0 (no TRANSLATE) and TTBR=0, faults cleared. */
+    assert(hw.EnabledStreams7 == ((1u << 29) | (1u << 31)));
+    assert(hw.Regs[USB4_DART_REG_TCR(253u) / 4u] == 0u);
+    assert(hw.Regs[USB4_DART_REG_TCR(255u) / 4u] == 0u);
+    assert(hw.Regs[USB4_DART_REG_TTBR(253u) / 4u] == 0u);
+    assert(hw.Regs[USB4_DART_REG_TTBR(255u) / 4u] == 0u);
+    assert(hw.Regs[0x401Cu / 4u] == 0u && hw.Regs[0xBFC0u / 4u] == 0u);
+
+    /* apple_usb4_dart_apciec_disable() MUST disable word 7 and zero SID 253/255 too. */
+    apple_usb4_dart_apciec_disable(&kMmioOps, &hw, hw.ApertureLen, &st);
+    assert(st.Active == 0u && hw.EnabledStreams7 == 0u);
+    assert(hw.Regs[USB4_DART_REG_TCR(253u) / 4u] == 0u && hw.Regs[USB4_DART_REG_TCR(255u) / 4u] == 0u);
+
+    /* Re-enable, then DISABLED mode MUST disable word 7 too. */
+    assert(apple_usb4_dart_apciec_configure(&kMmioOps, &hw, hw.ApertureLen,
+                                            AURA_USB4_IOMMU_IDENTITY, &id_dom, NULL, &st) == USB4_PCIE_OK);
+    assert(hw.EnabledStreams7 == ((1u << 29) | (1u << 31)));
+    assert(apple_usb4_dart_apciec_configure(&kMmioOps, &hw, hw.ApertureLen,
+                                            AURA_USB4_IOMMU_DISABLED, &id_dom, NULL, &st) == USB4_PCIE_OK);
+    assert(st.Active == 0u && hw.EnabledStreams7 == 0u);
+
+    sim_pool_free(&pool);
 }
 
 int main(void)
@@ -668,6 +877,9 @@ int main(void)
     test_handoff_policy_parsing();
     test_dart_apciec_all_four_modes();
     test_egpu_rebar_negotiation();
-    printf("AppleUsb4PcieCoreTests: ALL PASSED (AUCT v1 policy, 4x dart-apciec IOMMU modes, eGPU ReBAR Cap 0x0015)\n");
+    test_t6050_policy_and_rid2sid();
+    test_sibling_bridge_disjoint_1mib_windows();
+    test_t6050_dart_bypass_sids();
+    printf("AppleUsb4PcieCoreTests: ALL PASSED (AUCT v1 policy, 4x dart-apciec IOMMU modes, eGPU ReBAR Cap 0x0015, T6050 RID2SID, disjoint 1MiB bridges, T6050 bypass SIDs 253/255)\n");
     return 0;
 }

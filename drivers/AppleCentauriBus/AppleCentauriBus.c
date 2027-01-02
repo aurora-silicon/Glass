@@ -628,6 +628,23 @@ static VOID RecordStart(WDFDEVICE Device,BUS_CONTEXT *b,ULONG Phase,NTSTATUS Sta
         for(i=0;i<4;i++)relink[i+2]=b->Pcie.relink_info[i];
         (void)WdfRegistryAssignValue(key,&relinkName,REG_BINARY,sizeof(relink),relink);
     }
+    if(Phase==5 || b->Provider.Core.phase==CEN_FAILED) {
+        DECLARE_CONST_UNICODE_STRING(bootName,L"AppleCentauriBusBootV1");
+        ULONG boot[12];uint32_t v;
+        boot[0]=0x31424243u;
+        boot[1]=b->Provider.Core.boot_step;
+        v=0xffffffffu;(void)ReadCore(b,CEN_BAR,0,0x8000,&v);boot[2]=v;
+        v=0xffffffffu;(void)ReadCore(b,CEN_BAR,0,0x8040,&v);boot[3]=v;
+        v=0xffffffffu;(void)ReadCore(b,CEN_DART,0,0x100,&v);boot[4]=v;
+        v=0xffffffffu;(void)ReadCore(b,CEN_DART,0,0x4000,&v);boot[5]=v;
+        v=0xffffffffu;(void)ReadCore(b,CEN_DART,0,0x8000,&v);boot[6]=v;
+        v=0xffffffffu;(void)ReadCore(b,CEN_DART,0,0x8008,&v);boot[7]=v;
+        v=0xffffffffu;(void)ReadCore(b,CEN_DART,0,0x800c,&v);boot[8]=v;
+        v=0xffffffffu;(void)ReadPcie(b,CEN_PORT,0,0x3000,4,&v);boot[9]=v;
+        v=0xffffffffu;(void)ReadPcie(b,CEN_PORT,0,0x3004,4,&v);boot[10]=v;
+        v=0xffffffffu;(void)ReadPcie(b,CEN_PORT,0,0x3008,4,&v);boot[11]=v;
+        (void)WdfRegistryAssignValue(key,&bootName,REG_BINARY,sizeof(boot),boot);
+    }
     WdfRegistryClose(key);
 }
 /* Power saving on the idle N1 link (BUS.md L1-L7): DWORD
@@ -949,7 +966,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR irqRaw=NULL,irq=NULL;
     NTSTATUS status;
     struct cen_pcie_io io={b,ReadPcie,WritePcie,DelayUs,NowUs,Relink};
-    struct cen_host host={b,Allocate,Free,ReadCore,WriteCore,Barrier,DelayMs,Quiet,PrepareRadio,Cycle,Authenticate};
+    struct cen_host host={b,Allocate,Free,ReadCore,WriteCore,Barrier,DelayMs,Quiet,PrepareRadio,Cycle,Authenticate,NowUs};
     struct cen_config config={0,0,CEN_CORE_PROFILE,{0x100,0x101,0x102},0,0x20000000,0};
     if(b->ResourcesHeld || b->Children[0] || b->Children[1])return STATUS_INVALID_DEVICE_STATE;
     /* A completed stop (resources released) may be followed by a new start on
@@ -1018,6 +1035,7 @@ NTSTATUS BusPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
         (void)outBoard;
         b->ChipId=outChip;
         b->Pcie.t8152=outIsT8152;
+        b->Pcie.t6050=(outChip==0x6050u || outChip==0x6051u)?1u:0u;
         config.chip=outChip;
         if(outIsT8152!=0u)config.profile|=CEN_CORE_PROFILE_GEN3;
     }

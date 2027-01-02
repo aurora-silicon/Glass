@@ -99,6 +99,13 @@ static void test_handoff_extension(void)
     assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) ==
            NTASI_AOP_ERR_UNSUPPORTED);
     make_j813_handoff(&h);
+    h.ext_board_id = J714S_AUDIO_BOARD_ID;
+    h.ext_amp_count = NTASI_T8142_J815_AMP_COUNT;
+    assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) == NTASI_AOP_OK);
+    h.ext_amp_count = NTASI_T8142_AMP_COUNT;
+    assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) ==
+           NTASI_AOP_ERR_UNSUPPORTED);
+    make_j813_handoff(&h);
     h.arena_size = 0u; /* Aura's failure page */
     assert(ntasi_t8142_handoff_validate(&h, NTASI_T8152_ARENA_MIN_SIZE) != NTASI_AOP_OK);
 }
@@ -216,6 +223,24 @@ static void test_gpio_allowlist(void)
         assert(ntasi_t8142_nub_gpio_can_write(pin) == (pin == 18u));
     assert(ntasi_t8152_gpio_offset(NTASI_T8142_GPIO_AMP_SDZ) == 0x25Cu);
     assert(ntasi_t8152_gpio_offset(NTASI_T8142_NUB_GPIO_JACK_RESET) == 0x48u);
+
+    /* T6050/J714s gpio0 allowlist: pin 138 (Touch ID Mesa IRQ) MUST be denied. */
+    for (pin = 0u; pin < 224u; pin++) {
+        bool r = (pin == 106u || pin == 107u || pin == 134u || pin == 136u || pin == 137u);
+        bool w = (pin == 107u);
+        assert(ntasi_t6050_ap_gpio_can_read(pin) == r);
+        assert(ntasi_t6050_ap_gpio_can_write(pin) == w);
+        assert(ntasi_t6050_jack_reset_gpio_can_write(pin) == (pin == 139u));
+    }
+    assert(!ntasi_t6050_ap_gpio_can_read(138u));
+    assert(!ntasi_t6050_ap_gpio_can_write(138u));
+    assert(!ntasi_t6050_jack_reset_gpio_can_write(138u));
+    assert(ntasi_t6050_amp_uses_i2c1(0x38u));
+    assert(ntasi_t6050_amp_uses_i2c1(0x39u));
+    assert(ntasi_t6050_amp_uses_i2c1(0x3Au));
+    assert(!ntasi_t6050_amp_uses_i2c1(0x3Bu));
+    assert(!ntasi_t6050_amp_uses_i2c1(0x3Cu));
+    assert(!ntasi_t6050_amp_uses_i2c1(0x3Du));
 
     assert(ntasi_t8142_pmgr_mca_offset(0u) == 0x108u);
     assert(ntasi_t8142_pmgr_mca_offset(5u) == 0x130u);
@@ -392,6 +417,26 @@ static void test_j815_amps(void)
                 sawSlot = true;
         }
         assert(sawSlot);
+    }
+
+    /* J714s uses the 6-amp MBP layout (LW1, RW1, LW2, RW2, LT, RT). */
+    for (i = 0u; i < NTASI_T8142_J815_AMP_COUNT; i++) {
+        struct ntasi_t8142_amp_init_params p;
+        struct ntasi_tas2764_write script[NTASI_T8152_AMP_MAX_INIT_WRITES];
+        size_t count = 0u;
+        memset(&p, 0, sizeof(p));
+        p.amp_index = i;
+        p.amp_count = NTASI_T8142_J815_AMP_COUNT;
+        p.board_id = J714S_AUDIO_BOARD_ID;
+        p.amp_gain = 15u;
+        p.dvc = 0u;
+        p.bop_config = bop;
+        p.dc_blk_valid = true;
+        p.dc_blk[0] = 0x01u;
+        p.dc_blk[1] = 0x41u;
+        assert(ntasi_t8142_build_amp_init_script(&p, script, NTASI_T8152_AMP_MAX_INIT_WRITES,
+                                                 &count) == NTASI_TAS2764_OK);
+        assert(ntasi_tas2764_audit_script(script, count) == NTASI_TAS2764_OK);
     }
 
     {

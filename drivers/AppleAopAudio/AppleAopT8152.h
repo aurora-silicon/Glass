@@ -68,13 +68,14 @@ typedef enum _NTASI_T8152_STREAM_KIND {
     NtasiT8152StreamCount = 4,
 } NTASI_T8152_STREAM_KIND;
 
-/* Largest _CRS any board publishes (J813: J804's 12 + the NUB GPIO window). */
-#define NTASI_T8152_RES_MAX              NTASI_T8142_RES_COUNT
+/* Largest _CRS any board publishes (J714s/T6050: 14 windows including I2C2). */
+#define NTASI_T8152_RES_MAX              NTASI_T6050_RES_COUNT
 
 typedef enum _NTASI_AOP_BOARD {
     NtasiAopBoardJ804       = NTASI_AOP_BOARD_J804,       /* T8152 J804, verified 6-amp */
     NtasiAopBoardJ813       = NTASI_AOP_BOARD_J813,       /* T8142 J813, verified 4-amp */
     NtasiAopBoardUnverified = NTASI_AOP_BOARD_UNVERIFIED, /* Unverified board: speakers fail closed */
+    NtasiAopBoardJ714s      = NTASI_AOP_BOARD_J714S,      /* T6050 J714s, verified 6-amp 3-bus I2C */
 } NTASI_AOP_BOARD;
 
 /*
@@ -97,16 +98,20 @@ typedef struct _NTASI_T8152_MBOX {
 typedef struct _NTASI_T8152_BOARD_PROFILE {
     enum ntasi_aop_t8152_platform Platform;
     NTASI_AOP_BOARD Board;
-    BOOLEAN IsEvolvedPlatform;  /* T8142: ASC v4 mbox, 13 windows, evolved ADMAC */
-    BOOLEAN SpeakerBoardVerified; /* TRUE only on verified J813 or J804 */
+    BOOLEAN IsEvolvedPlatform;  /* T8142/T6050: ASC v4 mbox, evolved ADMAC */
+    BOOLEAN IsT6050;            /* J714s/T6050: 14 windows, 3-bus I2C + gpio0 audio pins */
+    BOOLEAN SpeakerBoardVerified; /* TRUE only on verified J813, J804, or J714s */
     ULONG   ResCount;
     /* GPIO (pin numbers on pinctrl_ap unless noted) */
     ULONG   GpioAmpSdz;
     ULONG   GpioJackReset;
-    BOOLEAN JackResetOnNub;     /* J813: NUB GPIO window (_CRS 12) */
+    BOOLEAN JackResetOnNub;     /* J813/J714s: reset lives in _CRS window 12 */
     /* PMGR */
     ULONG   PmgrPsI2c1;         /* main PMGR page offsets */
+    ULONG   PmgrPsJackI2c;      /* CS42L84 I2C PMGR offset (I2C1 J804/J813, I2C2 J714s) */
     ULONG   PmgrPsI2c3;
+    ULONG   ResJackI2c;         /* _CRS window for CS42L84 (I2C1 J804/J813, I2C2 J714s) */
+    BOOLEAN AmpsSplitI2c1I2c3;  /* J714s: left amps on I2C1, right amps on I2C3 */
     ULONG   PmgrBaseNsA;        /* AOP PMGR page (_CRS 5), read-only */
     ULONG   LeapLeaves[3];      /* raised in order after hpai pw0 */
     ULONG   LeapLeafCount;
@@ -388,8 +393,8 @@ typedef struct _NTASI_AOP_T8152_STATE {
     ULONG              SleepColdWakes;
     NTSTATUS           SleepAmpsStatus;    /* S11: the amps' last boot init after a wake */
     NTSTATUS           SleepJackStatus;    /* S16: the codec's */
-    uint32_t           I2cCtlKept[2];      /* S18: the loader's control words, I2C1 and I2C3 */
-    ULONG              I2cCtlFound[2];     /* as found at the last power-up */
+    uint32_t           I2cCtlKept[3];      /* S18: loader control words: [0]=jack bus, [1]=I2C3, [2]=I2C1 (T6050 split) */
+    ULONG              I2cCtlFound[3];     /* as found at the last power-up */
     ULONG              I2cCtlRestores;
 
     /* ACX circuits, jacks & active stream hooks */

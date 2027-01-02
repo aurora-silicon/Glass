@@ -795,21 +795,122 @@ static int usc_state_valid(const struct agxw_g17_usc_state *state)
            (state->allocated_bytes & 0xfff) == 0;
 }
 
+int agxw_g17_apply_usc_submission_state_ex(uint8_t *ta, size_t ta_len, uint8_t *fragment,
+                                           size_t fragment_len,
+                                           const struct agxw_g17_usc_state *ta_state,
+                                           const struct agxw_g17_usc_state *fragment_state,
+                                           uint32_t m5_graph)
+{
+    const size_t ta_off = m5_graph != 0u ? 0x92eu : 0x934u;
+    const size_t fr_off = m5_graph != 0u ? 0x21c8u : 0x21ceu;
+    if (ta_len < AGXW_G17_TA_DESCRIPTOR_SIZE || fragment_len < AGXW_G17_FRAGMENT_DESCRIPTOR_SIZE)
+        return AGXW_G17_RENDER_BUFFER_TOO_SMALL;
+    if (!usc_state_valid(ta_state) || !usc_state_valid(fragment_state))
+        return AGXW_G17_RENDER_INVALID_USC_STATE;
+    put_u64(ta, ta_off, ta_state->control);
+    put_u64(ta, ta_off + 0x09u, ta_state->required_bytes);
+    put_u64(ta, ta_off + 0x11u, ta_state->statistics);
+    put_u64(fragment, fr_off, fragment_state->control);
+    put_u64(fragment, fr_off + 0x09u, fragment_state->required_bytes);
+    put_u64(fragment, fr_off + 0x11u, fragment_state->statistics);
+    return AGXW_G17_RENDER_OK;
+}
+
 int agxw_g17_apply_usc_submission_state(uint8_t *ta, size_t ta_len, uint8_t *fragment,
                                         size_t fragment_len,
                                         const struct agxw_g17_usc_state *ta_state,
                                         const struct agxw_g17_usc_state *fragment_state)
 {
-    if (ta_len < AGXW_G17_TA_DESCRIPTOR_SIZE || fragment_len < AGXW_G17_FRAGMENT_DESCRIPTOR_SIZE)
-        return AGXW_G17_RENDER_BUFFER_TOO_SMALL;
-    if (!usc_state_valid(ta_state) || !usc_state_valid(fragment_state))
-        return AGXW_G17_RENDER_INVALID_USC_STATE;
-    put_u64(ta, 0x934, ta_state->control);
-    put_u64(ta, 0x93d, ta_state->required_bytes);
-    put_u64(ta, 0x945, ta_state->statistics);
-    put_u64(fragment, 0x21ce, fragment_state->control);
-    put_u64(fragment, 0x21d7, fragment_state->required_bytes);
-    put_u64(fragment, 0x21df, fragment_state->statistics);
+    return agxw_g17_apply_usc_submission_state_ex(ta, ta_len, fragment, fragment_len, ta_state,
+                                                  fragment_state, 0u);
+}
+
+static int checked_add(uint64_t a, uint64_t b, uint64_t *r);
+static int checked_mul(uint64_t a, uint64_t b, uint64_t *r);
+static int checked_align(uint64_t value, uint64_t alignment, uint64_t *r);
+
+uint64_t agxw_g17_m5_min_parameter_buffer_pages(uint32_t clusters)
+{
+    return UINT64_C(32) + UINT64_C(16) * (uint64_t)clusters;
+}
+
+int agxw_g17_m5_cluster_control(uint32_t groups, uint64_t pb_pages, uint64_t out[3])
+{
+    uint64_t diff;
+    if (out == NULL)
+        return AGXW_G17_RENDER_TARGET_REFUSED;
+    switch (groups)
+    {
+    case 1u:
+        out[0] = 1u;
+        out[1] = 0u;
+        out[2] = pb_pages;
+        return AGXW_G17_RENDER_OK;
+    case 2u:
+        diff = 4u;
+        break;
+    case 4u:
+        diff = 5u;
+        break;
+    case 8u:
+        diff = 6u;
+        break;
+    default:
+        return AGXW_G17_RENDER_TARGET_REFUSED;
+    }
+    out[0] = UINT64_C(0x40) | (diff << 8) | (diff << 19);
+    out[1] = 4u;
+    out[2] = pb_pages;
+    return AGXW_G17_RENDER_OK;
+}
+
+int agxw_g17_m5_target_slices_new(uint64_t tilemap_bytes, uint64_t tpc_used_bytes, uint16_t layers,
+                                  uint32_t kind, uint32_t segments, uint64_t pb_bytes,
+                                  struct agxw_g17_m5_target_slices *out)
+{
+    uint64_t alignments[8] = {0x40u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    uint64_t bytes = 0u;
+
+    if (out == NULL || tilemap_bytes == 0u || tpc_used_bytes == 0u || layers == 0u || kind == 0u)
+        return AGXW_G17_RENDER_TARGET_REFUSED;
+    memset(out, 0, sizeof(*out));
+    out->sizes[0] = tpc_used_bytes;
+    if (kind >= 2u)
+    {
+        uint64_t pages = 0u, groups = 0u, t = 0u;
+        if (segments == 0u || pb_bytes == 0u)
+            return AGXW_G17_RENDER_TARGET_REFUSED;
+        if (!checked_mul(tilemap_bytes, segments, &out->sizes[1]) ||
+            !checked_mul(UINT64_C(0x100), segments, &out->sizes[2]) ||
+            !checked_mul(kind, UINT64_C(0x300), &t) || !checked_add(t, UINT64_C(0x680), &out->sizes[4]) ||
+            !checked_mul(kind, UINT64_C(0x5c0), &out->sizes[5]) ||
+            !checked_add(pb_bytes, UINT64_C(0x7fff), &pages))
+            return AGXW_G17_RENDER_TARGET_REFUSED;
+        pages /= UINT64_C(0x8000);
+        if (!checked_add(pages, UINT64_C(0x17ff), &groups))
+            return AGXW_G17_RENDER_TARGET_REFUSED;
+        groups = (groups / UINT64_C(0x1800)) + 1u;
+        if (!checked_mul(groups, 8u, &t) || !checked_mul(t, segments, &out->sizes[6]))
+            return AGXW_G17_RENDER_TARGET_REFUSED;
+        out->sizes[7] = UINT64_C(0x80);
+        alignments[0] = 0x40u;
+        alignments[1] = 0x40u;
+        alignments[2] = 0x100u;
+        alignments[3] = 0u;
+        alignments[4] = 0x40u;
+        alignments[5] = 0x40u;
+        alignments[6] = 0x80u;
+        alignments[7] = 0x40u;
+    }
+    for (size_t i = 0; i < 8u; i++)
+    {
+        if (alignments[i] != 0u && !checked_align(bytes, alignments[i], &bytes))
+            return AGXW_G17_RENDER_TARGET_REFUSED;
+        out->offsets[i] = bytes;
+        if (!checked_add(bytes, out->sizes[i], &bytes))
+            return AGXW_G17_RENDER_TARGET_REFUSED;
+    }
+    out->bytes = bytes;
     return AGXW_G17_RENDER_OK;
 }
 
@@ -988,6 +1089,37 @@ int agxw_g17_build_ta_registers(const struct agxw_g17_render_parameters *p,
     return list_finish(&list);
 }
 
+/* ISP sample allocation in M5 register units (Linux m5/render_registers.rs). */
+static uint64_t m5_isp_sample_control(const struct agxw_g17_render_parameters *p,
+                                      uint32_t sample_size)
+{
+    const uint32_t samples = UINT32_C(1) << (uint32_t)(p->utile_config & 3u);
+    uint32_t sample_bytes, groups, units, value;
+
+    if (samples <= 1u)
+        return 0u;
+    sample_bytes = ((sample_size < 8u ? 8u : sample_size) + 7u) & ~UINT32_C(7);
+    groups = (sample_bytes + 31u) / 32u;
+    units = ((uint32_t)(p->utile_width >> 3) * (uint32_t)(p->utile_height >> 2)) * groups;
+    switch (samples)
+    {
+    case 2u:
+        value = (units < 8u ? 8u : units) >> 3;
+        break;
+    case 4u:
+        value = units >> 1;
+        break;
+    case 8u:
+        value = units;
+        break;
+    default:
+        return 0u;
+    }
+    if (!(samples == 2u && p->utile_width == 16u && p->utile_height == 16u))
+        value >>= 1;
+    return ((uint64_t)(value & 0x1fu)) << 16;
+}
+
 int agxw_g17_build_fragment_registers(
     const struct agxw_g17_render_parameters *p, const struct agxw_g17_render_controls *controls,
     struct agxw_g17_register_write out[AGXW_G17_FRAGMENT_REGISTER_COUNT])
@@ -998,13 +1130,20 @@ int agxw_g17_build_fragment_registers(
     uint64_t geometry_bits;
     unsigned dispatch_writes = 0, tile_writes = 0;
     const int g17p = controls->g17p_regs != 0u;
+    const int is_m5 = controls->m5_graph != 0u;
     const uint64_t topo_term = controls->num_clusters > 4u ? UINT64_C(0x9c) : 0u;
+    uint64_t tile_flags = controls->fragment_tile_flags;
     int e;
 
     common_parameters.layermeta = p->layermeta != 0u ? p->layermeta : p->heapmeta;
     if ((e = agxw_g17_desc_build_fragment_registers(&common_parameters, common)) != 0)
         return e;
-    if ((e = m5_tile_state(p, controls->fragment_tile_flags, &geometry_bits)) != 0)
+    /* M5 multi-cluster (M5_GRAPH / 25G83) requires low tile-state bits 0x36011
+     * rather than A18 Pro / J813 0x3717f; with 0x3717f any pass >80 tiles wide
+     * and >4096 tiles total (e.g. 3024x1964 = 95x62 = 5890 tiles) hangs Fragment. */
+    if (is_m5)
+        tile_flags = (tile_flags & ~UINT64_C(0x7ffff)) | UINT64_C(0x36011);
+    if ((e = m5_tile_state(p, tile_flags, &geometry_bits)) != 0)
         return e;
     list.values = out;
     list.count = 0;
@@ -1025,6 +1164,25 @@ int agxw_g17_build_fragment_registers(
         case 0x15101:
             if (!g17p)
                 skip = 1;
+            break;
+        case 0x10039:
+            if (is_m5)
+            {
+                if (!p->process_empty_tiles)
+                    r.value |= UINT64_C(1) << 17;
+                if (p->depth_buffer != 0u &&
+                    ((p->depth_flags & (UINT64_C(1) << 15)) != 0u ||
+                     (p->depth_flags & (UINT64_C(1) << 19)) == 0u))
+                    r.value |= UINT64_C(1) << 18;
+                if (p->stencil_buffer != 0u &&
+                    ((p->depth_flags & (UINT64_C(1) << 14)) != 0u ||
+                     (p->depth_flags & (UINT64_C(1) << 18)) == 0u))
+                    r.value |= UINT64_C(1) << 19;
+            }
+            break;
+        case 0x10051:
+            if (is_m5)
+                r.value = m5_isp_sample_control(p, controls->sample_size);
             break;
         case 0x100b1:
             if (!g17p)
@@ -1068,6 +1226,9 @@ int agxw_g17_build_fragment_registers(
                 return e;
             break;
         case 0x10211:
+            /* Keep fragment_event_control=0: Glass does not publish separate
+             * TA->Fragment event commands, and setting 0x0a741=3 parks Fragment
+             * indefinitely waiting on an event that never arrives. */
             if ((e = list_push(&list, 0x0a741, 0)) != 0)
                 return e;
             r.value = controls->fragment.work_key;
@@ -1086,7 +1247,9 @@ int agxw_g17_build_fragment_registers(
         if ((e = list_push(&list, r.number, r.value)) != 0)
             return e;
         if (!g17p && r.number == 0x15381 &&
-            ((e = list_push(&list, 0x153b1, controls->store_pipeline_2_bind)) != 0 ||
+            ((e = list_push(&list, 0x153b1,
+                            is_m5 ? (controls->store_pipeline_2_bind << 32)
+                                  : controls->store_pipeline_2_bind)) != 0 ||
              (e = list_push(&list, 0x153b9, controls->store_pipeline_2)) != 0))
             return e;
         if (r.number == 0x01731 && (e = list_push(&list, 0x0a741, 0)) != 0)
@@ -1098,11 +1261,18 @@ int agxw_g17_build_fragment_registers(
 }
 
 static int partial_registers(const struct agxw_g17_register_write *common, size_t count,
-                             uint32_t insert_after,
+                             uint32_t insert_after, int is_load,
                              const struct agxw_g17_render_controls *controls,
                              struct agxw_g17_register_write *out, size_t capacity)
 {
     const int g17p = controls->g17p_regs != 0u;
+    const int is_m5 = controls->m5_graph != 0u;
+    const uint64_t bind_val =
+        is_m5 ? ((is_load ? controls->store_pipeline_2_bind
+                          : controls->partial_store_pipeline_2_bind) << 32)
+              : controls->partial_store_pipeline_2_bind;
+    const uint64_t pipe_val =
+        (is_m5 && is_load) ? controls->store_pipeline_2 : controls->partial_store_pipeline_2;
     struct register_list list;
     int e;
 
@@ -1118,8 +1288,8 @@ static int partial_registers(const struct agxw_g17_register_write *common, size_
         if ((e = list_push(&list, common[i].number, common[i].value | bits)) != 0)
             return e;
         if (!g17p && common[i].number == insert_after &&
-            ((e = list_push(&list, 0x153b1, controls->partial_store_pipeline_2_bind)) != 0 ||
-             (e = list_push(&list, 0x153b9, controls->partial_store_pipeline_2)) != 0))
+            ((e = list_push(&list, 0x153b1, bind_val)) != 0 ||
+             (e = list_push(&list, 0x153b9, pipe_val)) != 0))
             return e;
     }
     return list_finish(&list);
@@ -1131,7 +1301,7 @@ int agxw_g17_build_partial_store_registers(
 {
     struct agxw_g17_register_write common[AGXW_G17_DESC_PARTIAL_STORE_REGISTER_COUNT];
     agxw_g17_desc_partial_store_registers(p, common);
-    return partial_registers(common, AGXW_G17_DESC_PARTIAL_STORE_REGISTER_COUNT, 0x15381,
+    return partial_registers(common, AGXW_G17_DESC_PARTIAL_STORE_REGISTER_COUNT, 0x15381, 0,
                              controls, out, AGXW_G17_PARTIAL_STORE_REGISTER_COUNT);
 }
 
@@ -1141,7 +1311,7 @@ int agxw_g17_build_partial_resume_registers(
 {
     struct agxw_g17_register_write common[AGXW_G17_DESC_PARTIAL_RESUME_REGISTER_COUNT];
     agxw_g17_desc_partial_resume_registers(p, common);
-    return partial_registers(common, AGXW_G17_DESC_PARTIAL_RESUME_REGISTER_COUNT, 0x15381,
+    return partial_registers(common, AGXW_G17_DESC_PARTIAL_RESUME_REGISTER_COUNT, 0x15381, 0,
                              controls, out, AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT);
 }
 
@@ -1151,7 +1321,7 @@ int agxw_g17_build_partial_load_registers(
 {
     struct agxw_g17_register_write common[AGXW_G17_DESC_PARTIAL_LOAD_REGISTER_COUNT];
     agxw_g17_desc_partial_load_registers(p, common);
-    return partial_registers(common, AGXW_G17_DESC_PARTIAL_LOAD_REGISTER_COUNT, 0x15309,
+    return partial_registers(common, AGXW_G17_DESC_PARTIAL_LOAD_REGISTER_COUNT, 0x15309, 1,
                              controls, out, AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT);
 }
 
@@ -1178,6 +1348,87 @@ static int alias_offset(uint64_t alias, uint64_t offset, uint64_t *address)
     return AGXW_G17_RENDER_OK;
 }
 
+static int m5_expand_ta_registers(const struct agxw_g17_register_write in[AGXW_G17_TA_REGISTER_COUNT],
+                                  const struct agxw_g17_m5_ta_extra *e,
+                                  struct agxw_g17_register_write out[AGXW_G17_M5_TA_REGISTER_COUNT])
+{
+    struct register_list list = {out, 0u, AGXW_G17_M5_TA_REGISTER_COUNT};
+    int deflake = 0, err;
+
+    for (size_t i = 0; i < AGXW_G17_TA_REGISTER_COUNT; i++)
+    {
+        const struct agxw_g17_register_write r = in[i];
+        if (r.number == 0x01748u || r.number == 0x01740u)
+            continue;
+        if ((err = list_push(&list, r.number, r.value)) != 0)
+            return err;
+        if (r.number == 0x1c9c8u)
+        {
+            if ((err = list_push(&list, 0x1c041u, e->gtp1)) != 0 ||
+                (err = list_push(&list, 0x1c9d0u, e->gtp1)) != 0)
+                return err;
+        }
+        else if (r.number == 0x1c880u && !deflake)
+        {
+            deflake = 1;
+            if ((err = list_push(&list, 0x1c948u, e->gtp4)) != 0 ||
+                (err = list_push(&list, 0x1c888u, e->gtp5)) != 0 ||
+                (err = list_push(&list, 0x1c890u, e->segment_control)) != 0 ||
+                (err = list_push(&list, 0x1c918u, e->segment_index)) != 0)
+                return err;
+        }
+        else if (r.number == 0x1c9d8u)
+        {
+            if ((err = list_push(&list, 0x1c089u, e->gtp2)) != 0 ||
+                (err = list_push(&list, 0x1c9e0u, e->gtp2)) != 0 ||
+                (err = list_push(&list, 0x16c41u, e->gtp6 & ~UINT64_C(0x7f))) != 0 ||
+                (err = list_push(&list, 0x1ca40u, e->gtp6 & ~UINT64_C(0x7f))) != 0 ||
+                (err = list_push(&list, 0x1c9a8u, e->min_free_tvb_pages)) != 0 ||
+                (err = list_push(&list, 0x1c920u, e->gtp7 & ~UINT64_C(0x3f))) != 0)
+                return err;
+        }
+    }
+    return list_finish(&list);
+}
+
+static size_t m5_strip_15359(struct agxw_g17_register_write *regs, size_t count)
+{
+    size_t dst = 0u;
+    for (size_t i = 0; i < count; i++)
+    {
+        if (regs[i].number == 0x15359u)
+            continue;
+        regs[dst++] = regs[i];
+    }
+    return dst;
+}
+
+static int m5_expand_fragment_registers(
+    const struct agxw_g17_register_write in[AGXW_G17_FRAGMENT_REGISTER_COUNT],
+    struct agxw_g17_register_write out[AGXW_G17_M5_FRAGMENT_REGISTER_COUNT])
+{
+    struct register_list list = {out, 0u, AGXW_G17_M5_FRAGMENT_REGISTER_COUNT};
+    int tile = 0, err;
+
+    for (size_t i = 0; i < AGXW_G17_FRAGMENT_REGISTER_COUNT; i++)
+    {
+        const struct agxw_g17_register_write r = in[i];
+        if (r.number == 0x16068u)
+        {
+            if (tile >= 2)
+                return AGXW_G17_RENDER_SHARED_REGISTER_LAYOUT;
+            if ((err = list_push(&list, 0x160a8u, tile == 0 ? 0u : 0x20u)) != 0)
+                return err;
+            tile++;
+        }
+        if ((err = list_push(&list, r.number, r.value)) != 0)
+            return err;
+    }
+    if (tile != 2)
+        return AGXW_G17_RENDER_SHARED_REGISTER_LAYOUT;
+    return list_finish(&list);
+}
+
 int agxw_g17_build_ta_descriptor_base(const struct agxw_g17_render_parameters *p,
                                       const struct agxw_g17_render_controls *controls,
                                       const struct agxw_g17_descriptor_objects *objects,
@@ -1185,23 +1436,44 @@ int agxw_g17_build_ta_descriptor_base(const struct agxw_g17_render_parameters *p
                                       uint64_t low_alias, uint8_t *raw, size_t raw_len)
 {
     struct agxw_g17_render_controls c = *controls;
-    struct agxw_g17_register_write registers[AGXW_G17_TA_REGISTER_COUNT];
-    const size_t reg_count =
-        c.g17p_regs != 0u ? AGXW_G17_G17P_TA_REGISTER_COUNT : AGXW_G17_TA_REGISTER_COUNT;
+    struct agxw_g17_register_write base_regs[AGXW_G17_TA_REGISTER_COUNT];
+    struct agxw_g17_register_write m5_regs[AGXW_G17_M5_TA_REGISTER_COUNT];
+    const struct agxw_g17_register_write *registers = base_regs;
+    const size_t reg_count = c.m5_graph != 0u
+                                 ? AGXW_G17_M5_TA_REGISTER_COUNT
+                                 : (c.g17p_regs != 0u ? AGXW_G17_G17P_TA_REGISTER_COUNT
+                                                      : AGXW_G17_TA_REGISTER_COUNT);
     uint64_t program, unused;
     int e;
 
     if ((e = work_key(p, metadata, &c.ta.work_key)) != 0 ||
         (e = alias_offset(low_alias, 0x60, &program)) != 0 ||
         (e = alias_offset(low_alias, AGXW_G17_TA_DESCRIPTOR_SIZE, &unused)) != 0 ||
-        (e = agxw_g17_build_ta_registers(p, &c, registers)) != 0 ||
-        (e = agxw_g17_desc_build_ta_descriptor_base(p, objects, metadata, registers,
+        (e = agxw_g17_build_ta_registers(p, &c, base_regs)) != 0)
+        return e;
+    if (c.m5_graph != 0u)
+    {
+        if ((e = m5_expand_ta_registers(base_regs, &c.m5_extra, m5_regs)) != 0)
+            return e;
+        registers = m5_regs;
+    }
+    if ((e = agxw_g17_desc_build_ta_descriptor_base(p, objects, metadata, registers,
                                                     reg_count, raw, raw_len)) != 0)
         return e;
     put_u16(raw, 0x38, (uint16_t)(reg_count - 3));
     put_u16(raw, 0x3a, (uint16_t)reg_count);
     put_u16(raw, 0x3c, (uint16_t)reg_count);
     put_u64(raw, 0x760, program);
+    if (c.m5_graph != 0u)
+    {
+        const uint64_t gen = p->context_generation != 0u ? (uint64_t)p->context_generation : 1u;
+        put_u32(raw, 0x0768, (uint32_t)reg_count);
+        put_u8(raw, 0x932u, 0u);
+        put_u8(raw, 0x93cu, 0u);
+        put_u8(raw, 0x94du, 0u);
+        put_u8(raw, 0x936u, 1u);
+        put_u64(raw, 0x947u, ((uint64_t)metadata->context_id << 58) | gen);
+    }
     return AGXW_G17_RENDER_OK;
 }
 
@@ -1262,19 +1534,64 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
         (e = agxw_g17_build_partial_load_registers(&load_p, &c, load)) != 0)
         return e;
     const int g17p = c.g17p_regs != 0u;
-    const size_t store_count = g17p ? AGXW_G17_G17P_PARTIAL_STORE_REGISTER_COUNT
-                                    : AGXW_G17_PARTIAL_STORE_REGISTER_COUNT;
-    const size_t resume_count = g17p ? AGXW_G17_G17P_PARTIAL_RESUME_REGISTER_COUNT
-                                     : AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT;
+    const int is_m5 = c.m5_graph != 0u;
+    const uint32_t samples_log2 = (uint32_t)(p->utile_config & 3u);
+    const uint32_t ef0 = p->process_empty_tiles ? 1u : 0u;
+    const uint32_t ef1 = (samples_log2 == 0u)
+                             ? ef0
+                             : ((p->process_empty_tiles &&
+                                 (p->load_pipeline_bind & (UINT64_C(1) << 6)) != 0u)
+                                    ? 1u
+                                    : 0u);
+    const uint32_t ef2 = (samples_log2 == 0u) ? 0u : ef0;
+    struct agxw_g17_register_write m5_main[AGXW_G17_M5_FRAGMENT_REGISTER_COUNT];
+    size_t main_count = AGXW_G17_FRAGMENT_REGISTER_COUNT;
+    size_t store_count = g17p ? AGXW_G17_G17P_PARTIAL_STORE_REGISTER_COUNT
+                              : AGXW_G17_PARTIAL_STORE_REGISTER_COUNT;
+    size_t resume_count = g17p ? AGXW_G17_G17P_PARTIAL_RESUME_REGISTER_COUNT
+                               : AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT;
     const size_t load_count = g17p ? AGXW_G17_G17P_PARTIAL_LOAD_REGISTER_COUNT
                                    : AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT;
-    for (size_t i = 0; i < load_count; i++)
-    {
-        if (load[i].number == 0x10039u && empty.partial_load != 0u)
-            load[i].value |= TILE_EMPTY;
-    }
+    uint64_t main_tile_cfg = p->tile_config;
+
     programs.main = main_program;
-    programs.main_count = AGXW_G17_FRAGMENT_REGISTER_COUNT;
+    if (is_m5)
+    {
+        if ((e = m5_expand_fragment_registers(main_program, m5_main)) != 0)
+            return e;
+        programs.main = m5_main;
+        main_count = AGXW_G17_M5_FRAGMENT_REGISTER_COUNT;
+        if (register_value(m5_main, main_count, 0x10039u, &main_tile_cfg) != 0)
+            main_tile_cfg = p->tile_config;
+        store_count = m5_strip_15359(store, store_count);
+        resume_count = m5_strip_15359(resume, resume_count);
+        if (store_count != AGXW_G17_M5_PARTIAL_STORE_REGISTER_COUNT ||
+            resume_count != AGXW_G17_M5_PARTIAL_RESUME_REGISTER_COUNT)
+            return AGXW_G17_RENDER_SHARED_REGISTER_LAYOUT;
+        for (size_t i = 0; i < store_count; i++)
+        {
+            if (store[i].number == 0x10039u)
+            {
+                const uint64_t empty_store =
+                    (ef1 != 0u || p->depth_buffer != 0u || p->stencil_buffer != 0u) ? 1u : 0u;
+                store[i].value = (store[i].value & ~UINT64_C(0x10000)) | (empty_store << 16);
+            }
+        }
+        for (size_t i = 0; i < load_count; i++)
+        {
+            if (load[i].number == 0x10039u)
+                load[i].value = (load[i].value & ~UINT64_C(0x10000)) | ((uint64_t)ef2 << 16);
+        }
+    }
+    else
+    {
+        for (size_t i = 0; i < load_count; i++)
+        {
+            if (load[i].number == 0x10039u && empty.partial_load != 0u)
+                load[i].value |= TILE_EMPTY;
+        }
+    }
+    programs.main_count = main_count;
     programs.store = store;
     programs.store_count = store_count;
     programs.resume = resume;
@@ -1285,10 +1602,58 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
                                                           raw, raw_len)) != 0)
         return e;
     put_u32(raw, 0x90, 1);
-    put_u16(raw, 0x80, (uint16_t)(AGXW_G17_FRAGMENT_REGISTER_COUNT - 3));
-    put_u16(raw, 0x82, (uint16_t)(AGXW_G17_FRAGMENT_REGISTER_COUNT - 1));
-    put_u16(raw, 0x84, (uint16_t)(AGXW_G17_FRAGMENT_REGISTER_COUNT - 1));
-    put_u16(raw, 0x88, (uint16_t)AGXW_G17_FRAGMENT_REGISTER_COUNT);
+    if (is_m5)
+    {
+        const uint64_t gen = p->context_generation != 0u ? (uint64_t)p->context_generation : 1u;
+        put_u32(raw, 0x50, UINT32_C(1) << samples_log2);
+        put_u16(raw, 0x80, (uint16_t)(main_count - 4u));
+        put_u16(raw, 0x82, (uint16_t)(main_count - 2u));
+        put_u16(raw, 0x84, (uint16_t)(main_count - 2u));
+        put_u16(raw, 0x88, (uint16_t)main_count);
+        put_u32(raw, 0x07a8, (uint32_t)main_count);
+        put_u32(raw, 0x0ec8, (uint32_t)store_count);
+        put_u32(raw, 0x15e8, (uint32_t)resume_count);
+        put_u32(raw, 0x1d08, (uint32_t)load_count);
+        put_u64(raw, 0x1eb8, p->depth_flags);
+        put_u64(raw, 0x1ec8, p->depth_buffer);
+        put_u64(raw, 0x1ed0, p->depth_stride);
+        put_u64(raw, 0x1ed8, p->depth_aux_stride);
+        put_u64(raw, 0x1ee0, p->depth_buffer);
+        put_u64(raw, 0x1ee8, p->depth_buffer);
+        put_u64(raw, 0x1ef0, p->depth_aux_buffer);
+        put_u64(raw, 0x1ef8, p->stencil_buffer);
+        put_u64(raw, 0x1f00, p->stencil_stride);
+        put_u64(raw, 0x1f08, p->stencil_aux_stride);
+        put_u64(raw, 0x1f10, p->stencil_buffer);
+        put_u64(raw, 0x1f18, p->stencil_buffer);
+        put_u64(raw, 0x1f20, p->stencil_aux_buffer);
+        put_u64(raw, 0x1f38, m5_isp_sample_control(p, c.sample_size));
+        put_u64(raw, 0x1f58, main_tile_cfg);
+        put_u32(raw, 0x1fac, p->stencil_clear_value | 0x300u);
+        put_u64(raw, 0x1fd0, p->depth_dimensions);
+        put_u32(raw, 0x2124, ef0);
+        put_u32(raw, 0x2128, ef1);
+        put_u32(raw, 0x212c, ef2);
+        put_u32(raw, 0x2130, 0u);
+        put_u8(raw, 0x21ccu, 0u);
+        put_u8(raw, 0x21d6u, 0u);
+        put_u8(raw, 0x21e7u, 0u);
+        put_u8(raw, 0x2208u, 0u);
+        put_u8(raw, 0x220cu, 0u);
+        put_u8(raw, 0x222du, 0u);
+        put_u8(raw, 0x21d0u, 1u);
+        put_u64(raw, 0x21e1u, ((uint64_t)metadata->context_id << 58) | gen);
+        put_u32(raw, 0x2209u, 1u);
+        put_u8(raw, 0x220du, 1u);
+    }
+    else
+    {
+        put_u32(raw, 0x50, 1);
+        put_u16(raw, 0x80, (uint16_t)(AGXW_G17_FRAGMENT_REGISTER_COUNT - 3));
+        put_u16(raw, 0x82, (uint16_t)(AGXW_G17_FRAGMENT_REGISTER_COUNT - 1));
+        put_u16(raw, 0x84, (uint16_t)(AGXW_G17_FRAGMENT_REGISTER_COUNT - 1));
+        put_u16(raw, 0x88, (uint16_t)AGXW_G17_FRAGMENT_REGISTER_COUNT);
+    }
     for (size_t i = 0; i < 4; i++)
     {
         if ((e = alias_offset(low_alias, pointers[i][1], &address)) != 0)

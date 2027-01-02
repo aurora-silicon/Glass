@@ -21,14 +21,52 @@
 #define T6050_ATC_MBOX_OFF          0x148000u
 #define T6050_ATC_RESET_OFF         0x200000u
 #define T6050_ATC_FABRIC_OFF        0x244000u
+#define T6050_ATC_DPXBAR_OFF        0x24C000u
 #define T6050_ATC_COMMON_CFG_OFF    0x250000u
 
+/* Bank 39 (Core + T6050_ATC_RESET_OFF) DP tunnel clock switch/enable/status registers */
+#define T6050_ATC_DP_SWITCH_OFF     0x14u
+#define T6050_ATC_DP_ENABLE_OFF     0x18u
+#define T6050_ATC_DP_STATUS_OFF     0x1Cu
+#define T6050_ATC_DP_SWITCH_MASK(k) ((7u << (3u * (k) - 3u)) | (1u << (11u + (k))))
+#define T6050_ATC_DP_SWITCH_PARK(k) (7u << (3u * (k) - 3u))
+#define T6050_ATC_DP_SWITCH_VAL(k, uhbr) \
+    (((k) << (3u * (k) - 3u)) | ((uhbr) ? (1u << (11u + (k))) : 0u))
+#define T6050_ATC_DP_EN_BIT(k)      (1u << (7u * (k) - 6u))
+
 /* PMGR power domain physical addresses on T6050:
- * - ATC{p}_USB_AON/USB/PHYMXWRAP sit in ps_group[2] (NUB PMGR base 0x288300000).
- * - ATC{p}_COMMON sits in ps_group[0] (SOC PMGR base 0x280600000). */
+ * - ATC{p}_COMMON_DP_{0..3} and ATC{p}_USB_AON/USB/PHYMXWRAP sit in ps_group[2] (NUB PMGR 0x288300000).
+ * - ATC{p}_COMMON sits in ps_group[0] (SOC PMGR base 0x280600000).
+ * - DP tunnel pixel clock source selects sit at 0x280000048 + p*0x10 + i*4 (i = 0..3). */
+#define T6050_PMGR_NUB_PAGE_PA      0x288300000ULL
+#define T6050_PMGR_COMMON_DP_PA(p, i) (0x288300098ULL + (uint64_t)(p) * 0x20ULL + (uint64_t)(i) * 0x8ULL)
 #define T6050_PMGR_USB_AON_PA(p)    (0x288300148ULL + (uint64_t)(p) * 0x18ULL)
 #define T6050_PMGR_USB_PA(p)        (0x288300150ULL + (uint64_t)(p) * 0x18ULL)
 #define T6050_PMGR_PHYMXWRAP_PA(p)  (0x288300158ULL + (uint64_t)(p) * 0x18ULL)
+#define T6050_DP_CLK_SRC_PAGE_PA    0x280000000ULL
+#define T6050_DP_CLK_SRC_OFF(p, i)  (0x48u + (p) * 0x10u + (i) * 4u)
+#define T6050_DP_CLK_SRC_SEL_SHIFT  24u
+#define T6050_DP_CLK_SRC_SEL_MASK   (0xFu << 24)
+#define T6050_DP_CLK_SRC_BUSY       (1u << 30)
+
+static inline uint32_t AppleTypeCT6050DpClkSourceCode(uint32_t LinkRateMbps, uint32_t *OutUhbr)
+{
+    uint32_t uhbr = 0u;
+    uint32_t code = 0u;
+    switch (LinkRateMbps) {
+    case 1620u:  code = 10u; break;
+    case 2700u:  code = 9u;  break;
+    case 5400u:  code = 8u;  break;
+    case 8100u:  code = 7u;  break;
+    case 10000u: code = 6u;  uhbr = 1u; break;
+    case 20000u: code = 5u;  uhbr = 1u; break;
+    default:     code = 0u;  break;
+    }
+    if (OutUhbr != NULL) {
+        *OutUhbr = uhbr;
+    }
+    return code;
+}
 
 static inline uint64_t AppleTypeCT6050CommonPmgrPa(uint32_t port)
 {

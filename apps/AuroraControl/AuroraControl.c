@@ -1294,14 +1294,14 @@ PollTelemetry(void)
             (void)SmcReadFloat("F0Tg", &gSnap.FanTarget);
             (void)SmcReadFloat("F0Mn", &gSnap.FanMin);
             (void)SmcReadFloat("F0Mx", &gSnap.FanMax);
-            if (SmcReadU8("F0Md", &fmode))
+            if (SmcReadU8("F0Md", &fmode) || SmcReadU8("F0md", &fmode))
                 gSnap.FanMode = fmode;
             if (gSnap.FanCount >= 2u) {
                 (void)SmcReadFloat("F1Ac", &gSnap.Fan1Rpm);
                 (void)SmcReadFloat("F1Tg", &gSnap.Fan1Target);
                 (void)SmcReadFloat("F1Mn", &gSnap.Fan1Min);
                 (void)SmcReadFloat("F1Mx", &gSnap.Fan1Max);
-                if (SmcReadU8("F1Md", &f1mode))
+                if (SmcReadU8("F1Md", &f1mode) || SmcReadU8("F1md", &f1mode))
                     gSnap.Fan1Mode = f1mode;
             }
         }

@@ -69,6 +69,9 @@ struct cen_pcie {
     /* Nonzero on T8152 (J804): selects T8152 port+0x130 tunable (0x208) and
      * T8152 Apple root port ID range. Zero preserves J813 (T8142) verbatim. */
     unsigned t8152;
+    /* Nonzero on T6050/T6051 (J714s): preserves port+0x3000 RID2SID entries
+     * across cen_pcie_cycle() while keeping the standard port+0x130 tunable. */
+    unsigned t6050;
     /* Set by the owner before init: the function whose vectors all raise the
      * port's first interrupt, 0 for none. irq_on: the port took that routing
      * the last time the function was prepared (BUS.md I1-I5). */

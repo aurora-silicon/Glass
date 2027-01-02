@@ -45,7 +45,8 @@ def strip_comments(text):
 # hand-over, the join that puts it into the command, and the user-mode helper
 # with its profile parser. The WiFiCx owner, the datapath and the records are
 # not among them.
-SECRET_FILES = {"CentauriWifiIoctl.h", "CentauriWifiCredential.c", "CentauriWifiRadio.c", "CentauriWifiHelper.c",
+SECRET_FILES = {"CentauriWifiIoctl.h", "CentauriWifiCredential.c", "CentauriWifiLocalEapol.c",
+                "CentauriWifiLocalEapol.h", "CentauriWifiRadio.c", "CentauriWifiHelper.c",
                 "CentauriWifiProfile.c", "CentauriWifiProfile.h"}
 SECRET_FUNCTIONS = {"WifiKeyedAkm", "WifiConnect"}
 
@@ -177,7 +178,8 @@ def main():
                   ("CentauriAwdl.c", "CentauriWifiCredential.c", "CentauriWifiPowerSave.c", "CentauriWifiProfile.c", "CentauriWifiCx.cpp",
                    "CentauriWifiWdi.cpp", "CentauriWifiScanTlv.cpp")] + [
                   driver / "AppleWifiCommon/WifiCountry.c"]
-    included = [driver / "AppleCentauriWifi/AppleCentauriWifi.c", driver / "AppleCentauriWifi/CentauriWifiRadio.c", driver / "AppleCentauriCommon/Centauri.c"]
+    included = [driver / "AppleCentauriWifi/AppleCentauriWifi.c", driver / "AppleCentauriWifi/CentauriWifiLocalEapol.c",
+                driver / "AppleCentauriWifi/CentauriWifiRadio.c", driver / "AppleCentauriCommon/Centauri.c"]
     wifi = driver / "AppleCentauriWifi"
     bound = (set(rig + production + included + [pathlib.Path(__file__).resolve(), HERE / "native.h",
                                                 HERE / "native-interrupts.inc", HERE / "native-keyed.inc",

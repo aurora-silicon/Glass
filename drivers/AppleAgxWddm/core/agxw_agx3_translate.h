@@ -343,6 +343,10 @@ struct agxw_g17_render_resource_plan
 int agxw_g17_render_plan_resources(const uint8_t *payload, size_t bytes,
                                    uint64_t usc_capacity_bytes,
                                    struct agxw_g17_render_resource_plan *out);
+int agxw_g17_render_plan_resources_ex(const uint8_t *payload, size_t bytes,
+                                      uint64_t usc_capacity_bytes,
+                                      uint32_t clusters, uint32_t cores_per_cluster,
+                                      struct agxw_g17_render_resource_plan *out);
 
 int agxw_g17_translate_render_detail(const uint8_t *payload, size_t bytes,
                                      const struct agxw_g17_attachment_list *vertex_attachments,

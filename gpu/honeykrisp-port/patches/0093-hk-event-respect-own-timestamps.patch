@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatality <86081900+owosky@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:10:00 -0800
+Subject: [PATCH] hk/event: skip kernel render-timestamp stamping when hk_own_timestamps is active
+
+hk_query_pool.c already skips agx_bind_timestamps() when hk_own_timestamps(dev)
+is true (Windows D3DKMT when the KMD does not publish kernel timestamp objects),
+but hk_event_slab_create() still called agx_bind_timestamps(), obtained the
+stub identity handle from d3dkmt_bo_bind_object(), and attached ts_vtx.end to
+render commands on vkCmdSetEvent2. The Windows AGX KMD refuses render commands
+with non-zero ts_vtx/ts_frag handles (AGXW_G17_TRANSLATE_REFERENCE_REFUSED),
+causing D3D11_QUERY_EVENT users to hit DXGI_ERROR_DEVICE_HUNG (0x887a0006).
+
+Guard want_stamp with !hk_own_timestamps(dev) so events fall back to the
+compute-write status path without kernel timestamp bindings.
+
+Signed-off-by: fatality <86081900+owosky@users.noreply.github.com>
+---
+--- a/src/aurora/vulkan/hk_event.c
++++ b/src/aurora/vulkan/hk_event.c
+@@ -75,6 +75,7 @@ hk_event_slab_create(struct hk_device *dev)
+     * elsewhere a timestamp binding would only add HK_SYNC_STAMP ordering and
+     * query access to every event write. */
+    const bool want_stamp =
++      !hk_own_timestamps(dev) &&
+       hk_oq_render_stamps_supported(&dev->dev) &&
+       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
+    enum agx_bo_flags flags = AGX_BO_WRITEBACK;

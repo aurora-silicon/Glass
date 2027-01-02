@@ -183,12 +183,15 @@ AvePopulateProfileFromDesc(
 /* T8110/T8142 DART registers */
 #define AVE_DART_PARAMS1               0x0000u
 #define AVE_DART_PARAMS2               0x0004u
+#define AVE_DART_PARAMS2_CTC_FLUSH     (1u << 4)
 #define AVE_DART_PARAMS3               0x0008u
 #define AVE_DART_PARAMS4               0x000cu
 #define AVE_DART_TLB_CMD               0x0080u
 #define AVE_DART_TLB_CMD_BUSY          (1u << 31)
 #define AVE_DART_TLB_CMD_V2            (1u << 15)
 #define AVE_DART_TLB_CMD_FLUSH_SID     (1u << 8)
+#define AVE_DART_CTC_FLUSH             0x0600u
+#define AVE_DART_CTC_FLUSH_BUSY        1u
 #define AVE_DART_ERROR                 0x0100u
 #define AVE_DART_ERROR_FLAG            (1u << 31)
 #define AVE_DART_ERROR_ADDR_LO         0x0170u
@@ -453,6 +456,7 @@ struct _AVE_DEVICE_STATE {
     uint32_t DartPageSize;
     uint32_t DartNumSids;
     BOOLEAN DartFourLevel;
+    BOOLEAN DartHasCtcFlush;
     uint64_t DartPaLimit;
     volatile uint64_t *DartRoot;
     uint64_t DartRootPhys;
@@ -1019,9 +1023,17 @@ AveDartTableDesc(_In_ uint64_t Phys)
 }
 
 static void
-AveDartFlushOne(_In_ PUCHAR Dart, _In_ uint32_t Version)
+AveDartFlushOne(_In_ PUCHAR Dart, _In_ uint32_t Version, _In_ BOOLEAN HasCtcFlush)
 {
     static const uint32_t sids[2] = { AVE_DART_SID0, AVE_DART_SID12 };
+    if (HasCtcFlush) {
+        AveWrite32(Dart, AVE_DART_CTC_FLUSH, AVE_DART_CTC_FLUSH_BUSY);
+        for (uint32_t t = 0; t < 2000u; ++t) {
+            if ((AveRead32(Dart, AVE_DART_CTC_FLUSH) & AVE_DART_CTC_FLUSH_BUSY) == 0u)
+                break;
+            KeStallExecutionProcessor(1);
+        }
+    }
     uint32_t v2Flag = (Version >= 0x0202u) ? AVE_DART_TLB_CMD_V2 : 0u;
     for (uint32_t k = 0; k < 2u; ++k) {
         for (uint32_t t = 0; t < 2000u; ++t) {
@@ -1051,9 +1063,9 @@ AveDartFlushAllLocked(_Inout_ AVE_DEVICE_STATE *Dev)
         return;
     }
     if (Dev->Dart0)
-        AveDartFlushOne(Dev->Dart0, Dev->DartVersion);
+        AveDartFlushOne(Dev->Dart0, Dev->DartVersion, Dev->DartHasCtcFlush);
     if (Dev->Dart1)
-        AveDartFlushOne(Dev->Dart1, Dev->DartVersion);
+        AveDartFlushOne(Dev->Dart1, Dev->DartVersion, Dev->DartHasCtcFlush);
 }
 
 static void
@@ -1410,6 +1422,7 @@ static NTSTATUS
 AveDartInit(_Inout_ AVE_DEVICE_STATE *Dev)
 {
     uint32_t p1 = AveRead32(Dev->Dart0, AVE_DART_PARAMS1);
+    uint32_t p2 = AveRead32(Dev->Dart0, AVE_DART_PARAMS2);
     uint32_t p3 = AveRead32(Dev->Dart0, AVE_DART_PARAMS3);
     uint32_t p4 = AveRead32(Dev->Dart0, AVE_DART_PARAMS4);
 
@@ -1431,6 +1444,7 @@ AveDartInit(_Inout_ AVE_DEVICE_STATE *Dev)
     Dev->DartVersion = version;
     Dev->DartNumSids = numSids;
     Dev->DartFourLevel = TRUE;
+    Dev->DartHasCtcFlush = ((p2 & AVE_DART_PARAMS2_CTC_FLUSH) != 0u) ? TRUE : FALSE;
     Dev->DartPaLimit = 1ULL << paWidth;
 
     PHYSICAL_ADDRESS low, high, boundary;

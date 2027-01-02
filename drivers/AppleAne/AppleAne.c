@@ -105,7 +105,10 @@
 #define ANE_DART_STREAM_DISABLE       0x0c20u
 #define ANE_DART_TCR_BASE             0x1000u
 #define ANE_DART_TCR_TRANSLATE        (1u << 0)
+#define ANE_DART_TCR_BYPASS_DART      (1u << 1)
+#define ANE_DART_TCR_BYPASS_DAPF      (1u << 2)
 #define ANE_DART_TCR_FOUR_LEVEL       (1u << 3)
+#define ANE_DART_TCR_BYPASS_ALL       (ANE_DART_TCR_BYPASS_DART | ANE_DART_TCR_BYPASS_DAPF)
 #define ANE_DART_TTBR_BASE            0x1400u
 #define ANE_DART_TTBR_VALID           (1u << 0)
 #define ANE_DART_V2_EXCEPTION0        0x4000u
@@ -256,6 +259,9 @@ static const ANE_BRIDGE_OP g_T8142BridgeOps[] = {
 #define ANE_T6031_ENGINE_BASE_PHYS    APPLE_ANE_ADT_LEGACY_T6031_ENGINE_PA
 #define ANE_T6031_PMGR_BASE_PHYS      0x292280000ULL
 #define ANE_T6031_PMGR_MAP_SIZE       0x10000u
+#define ANE_T6050_ENGINE_BASE_PHYS    APPLE_ANE_ADT_LEGACY_T6050_ENGINE_PA
+#define ANE_T6050_PMGR_BASE_PHYS      0x280900000ULL
+#define ANE_T6050_PMGR_MAP_SIZE       0x18000u
 #define ANE_CUSTOM_BAR_STRIDE         24u
 
 typedef struct _ANE_SOC_PROFILE {
@@ -309,12 +315,13 @@ typedef struct _ANE_SOC_PROFILE {
     uint32_t PeerDoorbellOff;
     uint32_t PeerDoorbellValue;
     uint32_t PeerSpillDsid;
-
     /*
      * Power the engine off after this long without work; 0 keeps it on. Linux'
      * autosuspend delay: the next request waits 10-18 ms for a cold boot.
      */
     uint32_t IdleOffMs;
+    /* Bitmask of bypass SIDs (e.g. T6050 bypass-10/13) lost when ANE_SYS is power-gated. */
+    uint32_t BypassSidMask;
 } ANE_SOC_PROFILE;
 
 static const ANE_SOC_PROFILE g_ProfileT8142 = {
@@ -338,7 +345,7 @@ static const ANE_SOC_PROFILE g_ProfileT8142 = {
     L"Apple H17 RTKit",
     L"Apple M5 ANE (T8142 H17)",
     0x1660000u, 1u, 0x0eu,
-    2000u,
+    2000u, 0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6030 = {
@@ -362,7 +369,7 @@ static const ANE_SOC_PROFILE g_ProfileT6030 = {
     L"Apple H15 RTKit",
     L"Apple M3 Pro ANE (T6030 H15)",
     0u, 0u, 0u,
-    0u,
+    0u, 0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6031 = {
@@ -386,7 +393,7 @@ static const ANE_SOC_PROFILE g_ProfileT6031 = {
     L"Apple H15 RTKit",
     L"Apple M3 Max ANE (T6031 H15)",
     0u, 0u, 0u,
-    0u,
+    0u, 0u,
 };
 
 static const ANE_SOC_PROFILE g_ProfileT6034 = {
@@ -410,7 +417,31 @@ static const ANE_SOC_PROFILE g_ProfileT6034 = {
     L"Apple H15 RTKit",
     L"Apple M3 Max ANE (T6034 H15)",
     0u, 0u, 0u,
-    0u,
+    0u, 0u,
+};
+
+static const ANE_SOC_PROFILE g_ProfileT6050 = {
+    0x6050u, 17u, 0x220u, 9u,
+    ANE_T6050_ENGINE_BASE_PHYS, ANE_ENGINE_MAP_SIZE, ANE_T6050_PMGR_BASE_PHYS, ANE_T6050_PMGR_MAP_SIZE,
+    FALSE, 0ULL, 0u,
+    3u, { 0x1800000u, 0x1820000u, 0x1840000u, 0u },
+    ANE_DAPF_BASE_OFF, ~0ULL,
+    ANE_WRAPPER_CTRL_OFF, ANE_WRAPPER_STATUS_OFF, 0x1608000u,
+    ANE_SCRATCH_OFF, ANE_DOORBELL_OFF, ANE_IRQ_STATUS_OFF, ANE_IRQ_ACK_OFF,
+    TRUE, TRUE, TRUE, TRUE, FALSE, FALSE, FALSE, FALSE,
+    0x03a8u, 0x03c8u, 0x03c0u, 0u, 0x03d0u,
+    5u,
+    {
+        { 0x2809003a8ULL, 0x2809003abULL },
+        { 0x2809003c0ULL, 0x2809003d3ULL },
+        { 0x581668000ULL, 0x581668003ULL },
+        { 0x2302668000ULL, 0x2302668003ULL },
+        { 0x6302668000ULL, 0x6302668003ULL },
+    },
+    L"Apple H17 RTKit",
+    L"Apple M5 Pro ANE (T6050 H17)",
+    0u, 0u, 0u,
+    0u, (1u << 10) | (1u << 13),
 };
 
 static const ANE_SOC_PROFILE g_ProfileT8152 = {
@@ -434,7 +465,7 @@ static const ANE_SOC_PROFILE g_ProfileT8152 = {
     L"Apple H18 RTKit",
     L"Apple M6 ANE (T8152 H18)",
     0u, 0u, 0u,
-    0u,
+    0u, 0u,
 };
 
 typedef struct _ANE_RTK_TX {
@@ -540,6 +571,8 @@ typedef struct _ANE_DEVICE_STATE {
     PUCHAR Pwgate;
     PUCHAR Dart[ANE_DART_MAX_COUNT];
     BOOLEAN DartOwnedMap[ANE_DART_MAX_COUNT];
+    uint32_t SavedBypassTcr[ANE_DART_MAX_COUNT][16];
+    BOOLEAN BypassTcrCaptured[ANE_DART_MAX_COUNT];
 
     /* Runtime _CRS / live-ADT MMIO bases & mapped sizes */
     uint64_t EnginePhys;
@@ -1087,6 +1120,15 @@ AneDartFlushSid0(_Inout_ ANE_DEVICE_STATE *Dev)
         if (!dart)
             continue;
         BOOLEAN isV2 = (Dev->DartVer[d] >= 0x0202u);
+        if (isV2 && (AneRd32(dart, ANE_DART_PARAMS2) & (1u << 4)) != 0u) {
+            AneWr32(dart, ANE_DART_CTC_FLUSH, 1u);
+            KeMemoryBarrier();
+            for (uint32_t t = 0; t < 2000u; ++t) {
+                if ((AneRd32(dart, ANE_DART_CTC_FLUSH) & 1u) == 0u)
+                    break;
+                KeStallExecutionProcessor(1);
+            }
+        }
         uint32_t cmd = isV2 ? (ANE_DART_TLB_CMD_FLUSH_SID | ANE_DART_TLB_CMD_V2 | 0u)
                             : (ANE_DART_TLB_CMD_FLUSH_SID | 0u);
         for (uint32_t t = 0; t < 2000u; ++t) {
@@ -1100,9 +1142,6 @@ AneDartFlushSid0(_Inout_ ANE_DEVICE_STATE *Dev)
                 break;
             KeStallExecutionProcessor(1);
         }
-        /* DART rev >= 0x202 with PARAMS2.CTC (bit 4): V2 SID flush leaves CTC stale. */
-        if (isV2 && (AneRd32(dart, ANE_DART_PARAMS2) & (1u << 4)) != 0u)
-            AneWr32(dart, ANE_DART_CTC_FLUSH, 0u);
     }
 }
 
@@ -1306,13 +1345,31 @@ AneDartAttachSid0(_Inout_ ANE_DEVICE_STATE *Dev)
             Dev->FailStep = 30u + d;
             return STATUS_ACCESS_DENIED;
         }
-        /* SID 0 ONLY: never modify SIDs 1..15 (Exclave / bypass streams). */
+        /* Restore ADT bypass SIDs (e.g. T6050 bypass-10/13) wiped when ANE_SYS is power-gated.
+         * Never touch Exclave SIDs 1..7. */
+        uint32_t enableMask = 1u;
+        if (prof->BypassSidMask != 0u && (AneRd32(dart, ANE_DART_PARAMS2) & 1u) != 0u) {
+            for (uint32_t sid = 0; sid < 16u; ++sid) {
+                if ((prof->BypassSidMask & (1u << sid)) == 0u)
+                    continue;
+                if (!Dev->BypassTcrCaptured[d]) {
+                    uint32_t curTcr = AneRd32(dart, ANE_DART_TCR_BASE + 4u * sid);
+                    Dev->SavedBypassTcr[d][sid] =
+                        (curTcr & ANE_DART_TCR_BYPASS_ALL) ? curTcr : ANE_DART_TCR_BYPASS_ALL;
+                }
+                AneWr32(dart, ANE_DART_TTBR_BASE + 4u * sid, 0u);
+                AneWr32(dart, ANE_DART_TCR_BASE + 4u * sid, Dev->SavedBypassTcr[d][sid]);
+                enableMask |= (1u << sid);
+            }
+            Dev->BypassTcrCaptured[d] = TRUE;
+        }
+        /* SID 0 ONLY (+ ADT bypass SIDs): never modify Exclave SIDs 1..7. */
         AneWr32(dart, ANE_DART_STREAM_DISABLE, 1u);
         KeMemoryBarrier();
         AneWr32(dart, ANE_DART_TTBR_BASE + 0u, ttbr);
         AneWr32(dart, ANE_DART_TCR_BASE + 0u, tcr);
         KeMemoryBarrier();
-        AneWr32(dart, ANE_DART_STREAM_ENABLE, AneRd32(dart, ANE_DART_STREAM_ENABLE) | 1u);
+        AneWr32(dart, ANE_DART_STREAM_ENABLE, AneRd32(dart, ANE_DART_STREAM_ENABLE) | enableMask);
     }
     Dev->DartReady = TRUE;
     AneDartFlushSid0(Dev);
@@ -1705,6 +1762,20 @@ AnePowerDown(_Inout_ ANE_DEVICE_STATE *Dev)
         AneWr32(Dev->Pwgate, ANE_PWGATE_ACK_OFF, 0u);
         (void)AnePoll32(Dev->Pwgate, ANE_PWGATE_ACK_OFF, 1u, 0u, 1u, 100000ULL);
 
+        AnePmgrOff(Dev->Pmgr, prof->PmgrCpuOff);
+        AnePmgrOff(Dev->Pmgr, prof->PmgrSysOff);
+    } else if (prof->HasH17Telemetry) {
+        /* T6050: AneCleanStop took the H17 telemetry branch and did not drop
+         * child PMGR domains. Halt wrapper CPU and reverse AnePowerUp(). */
+        AneWr32(Dev->Engine, prof->WrapperCtrlOff, 0u);
+        (void)AneRd32(Dev->Engine, prof->WrapperCtrlOff);
+        AneSleepUs(100u);
+
+        AnePmgrOff(Dev->Pmgr, prof->PmgrSubOff);
+        if (prof->PmgrTdOff != 0u)
+            AnePmgrOff(Dev->Pmgr, prof->PmgrTdOff);
+        if (prof->PmgrMpmOff != 0u)
+            AnePmgrOff(Dev->Pmgr, prof->PmgrMpmOff);
         AnePmgrOff(Dev->Pmgr, prof->PmgrCpuOff);
         AnePmgrOff(Dev->Pmgr, prof->PmgrSysOff);
     } else {
@@ -3492,6 +3563,8 @@ AneLookupProfileBySoc(_In_ uint32_t SocId)
     case 0x6030u: return &g_ProfileT6030;
     case 0x6031u: return &g_ProfileT6031;
     case 0x6034u: return &g_ProfileT6034;
+    case 0x6050u:
+    case 0x6051u: return &g_ProfileT6050;
     case 0x8142u: return &g_ProfileT8142;
     case 0x8152u: return &g_ProfileT8152;
     default:      return NULL;

@@ -29,6 +29,8 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_PMP,
 /* The PMP's own die temperatures. Nothing is written. STATUS_DEVICE_BUSY: ask again. */
 #define IOCTL_APPLE_PMP_QUERY_TEMPS \
     CTL_CODE(APPLE_PMP_DEVICE_TYPE, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_PMP_PMC_CTL \
+    CTL_CODE(APPLE_PMP_DEVICE_TYPE, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #else
 #define IOCTL_APPLE_PMP_QUERY_STATUS       0x8A502000u
 #define IOCTL_APPLE_PMP_AGX_HANDSHAKE      0x8A502004u
@@ -36,6 +38,7 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_PMP,
 #define IOCTL_APPLE_PMP_SET_FLOOR_OVERRIDE 0x8A50200Cu
 #define IOCTL_APPLE_PMP_QUERY_FAST_DIE     0x8A502010u
 #define IOCTL_APPLE_PMP_QUERY_TEMPS        0x8A502014u
+#define IOCTL_APPLE_PMP_PMC_CTL            0x8A502018u
 #endif
 
 #define APPLE_PMP_FLOOR_OVERRIDE_AUTO  0u
@@ -135,6 +138,27 @@ typedef struct _APPLE_PMP_FLOOR_OVERRIDE_IN {
     uint32_t Class25; /* Optional override when non-zero */
     uint32_t Reserved;
 } APPLE_PMP_FLOOR_OVERRIDE_IN, *PAPPLE_PMP_FLOOR_OVERRIDE_IN;
+
+#define APPLE_PMP_PMC_OP_QUERY   0u
+#define APPLE_PMP_PMC_OP_RAISE   1u
+#define APPLE_PMP_PMC_OP_RESTORE 2u
+
+typedef struct _APPLE_PMP_PMC_CTL_IN {
+    uint32_t Op;        /* APPLE_PMP_PMC_OP_* */
+    uint32_t Agent;     /* 0=PMP, 1=CLPC, 2=GFX, 3=AP, 4=PMP1 */
+    uint32_t RailMask;  /* bit0=DCS, bit1=SOC, bit2=DISP, bit3=DISP2 */
+    uint32_t FloorWord; /* 4-bit nibble per rail (bits 3:0=DCS, 7:4=SOC, 11:8=DISP, 15:12=DISP2) */
+} APPLE_PMP_PMC_CTL_IN, *PAPPLE_PMP_PMC_CTL_IN;
+
+typedef struct _APPLE_PMP_PMC_CTL_OUT {
+    uint32_t Mapped;
+    uint32_t Raised;
+    int32_t  Result;
+    uint32_t Reserved;
+    uint32_t Floor[5];
+    uint32_t State[5];
+    uint32_t Enable[4];
+} APPLE_PMP_PMC_CTL_OUT, *PAPPLE_PMP_PMC_CTL_OUT;
 
 #pragma pack(pop)
 

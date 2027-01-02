@@ -333,6 +333,9 @@ static int cycle(struct cen_pcie *p,int (*reset_held)(void *)) {
     p->step=51;DO(change(p,CEN_PHY,0,0,0x80000000u,0));
     for(i=0;i<sizeof(reset)/sizeof(reset[0]);i++)DO(wr(p,CEN_PORT,0,reset[i][0],4,reset[i][1]));
     for(i=0;i<16;i++)DO(wr(p,CEN_PORT,0,0x3000+4*i,4,0));
+    if(p->t6050) {
+        for(i=0;i<3;i++)DO(wr(p,CEN_PORT,0,0x3000+4*i,4,0x80000100u+i));
+    }
     for(i=0;i<256;i++)DO(wr(p,CEN_PORT,0,0x3800+4*i,4,0));
     for(i=0;i<sizeof(tune)/sizeof(tune[0]);i++) {
         uint32_t val=(p->t8152 && tune[i][0]==0x130)?0x208u:tune[i][1];

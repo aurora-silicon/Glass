@@ -720,6 +720,33 @@ AppleWifiCountryBuildBandPlan(const char *Alpha2, int ForCapabilities,
     return n;
 }
 
+size_t
+AppleWifiCountryBuild6GhzBandPlan(int ForCapabilities,
+                                  struct apple_wifi_reg_channel *Out,
+                                  size_t Capacity)
+{
+    size_t n = 0u;
+    uint16_t start = ForCapabilities ? 1u : 5u;
+    uint16_t step = ForCapabilities ? 4u : 16u;
+    uint16_t ch;
+
+    if (Out == NULL || Capacity == 0u) {
+        return 0u;
+    }
+
+    for (ch = start; ch <= 233u && n < Capacity; ch = (uint16_t)(ch + step)) {
+        Out[n].channel = (uint8_t)ch;
+        Out[n].band = APPLE_WIFI_REG_BAND_6GHZ;
+        Out[n].flags = 0u;
+        Out[n].widths = APPLE_WIFI_WIDTH_20 | APPLE_WIFI_WIDTH_40 |
+                        APPLE_WIFI_WIDTH_80 | APPLE_WIFI_WIDTH_160;
+        Out[n].center_mhz = AppleWifiChannelCenterMhz(APPLE_WIFI_REG_BAND_6GHZ, (uint8_t)ch);
+        n++;
+    }
+
+    return n;
+}
+
 static int
 CentauriHasCoveringWidth(const uint8_t *Payload, size_t Count, uint8_t Band,
                          uint8_t WidthCode, uint8_t Channel)

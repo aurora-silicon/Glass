@@ -10,6 +10,7 @@
  *   - T6020 (0x6020): LEGACY_T6020 (gated by ntasi_isp_t6020_legacy_allowed)
  *   - T6030 (0x6030): DIRECT_T6030 (ISP15, isp,t8101/h13-generic, dart,t8110, >=9 _CRS)
  *   - T6031 / T6034 (0x6031 / 0x6034): DIRECT_T6031 / DIRECT_T6034 (ISP15, >=9 _CRS)
+ *   - T6050 (0x6050): DIRECT_T6050 (ISP17c, isp,isp-generic-ex, dart,t8110; J714s parity)
  *   - T8142 (0x8142): DIRECT_T8142 (ISP17a, isp,isp-generic-ex, dart,t8110; J813 parity)
  *   - T8152 (0x8152): T8152 (iop-isp,ascwrap-v8, dart,gen3, 12 _CRS windows)
  *   - All other M1-M6 SoCs, desktop chassis missing /arm-io/isp*, incompatible
@@ -26,6 +27,7 @@
 
 #define APPLE_ISP_ADT_T6030_COPROC_PA   0x2c8000000ULL
 #define APPLE_ISP_ADT_T6031_COPROC_PA   0x38c000000ULL
+#define APPLE_ISP_ADT_T6050_COPROC_PA   0x580000000ULL
 #define APPLE_ISP_ADT_T8142_COPROC_PA   0x4a0000000ULL
 #define APPLE_ISP_ADT_T8152_RES_COUNT   12u
 #define APPLE_ISP_ADT_T6031_RES_MIN     9u
@@ -43,6 +45,7 @@ typedef enum _APPLE_ISP_BACKEND_KIND {
     APPLE_ISP_BACKEND_DIRECT_T6034 = 4u,
     APPLE_ISP_BACKEND_DIRECT_T8142 = 5u,
     APPLE_ISP_BACKEND_T8152        = 6u,
+    APPLE_ISP_BACKEND_DIRECT_T6050 = 7u,
 } APPLE_ISP_BACKEND_KIND;
 
 typedef enum _APPLE_ISP_COMPAT_KIND {
@@ -160,6 +163,13 @@ static const APPLE_ISP_SOC_RULE g_AppleIspSocRules[] = {
         .ExpectedDartGen = APPLE_ISP_DART_T8110,
         .AllowedCompatMask = APPLE_ISP_COMPAT_BIT(APPLE_ISP_COMPAT_H13_GENERIC),
         .DefaultCoprocPa = APPLE_ISP_ADT_T6031_COPROC_PA,
+    },
+    {
+        .ChipId = 0x6050u,
+        .Backend = APPLE_ISP_BACKEND_DIRECT_T6050,
+        .ExpectedDartGen = APPLE_ISP_DART_T8110,
+        .AllowedCompatMask = APPLE_ISP_COMPAT_BIT(APPLE_ISP_COMPAT_GENERIC_EX),
+        .DefaultCoprocPa = APPLE_ISP_ADT_T6050_COPROC_PA,
     },
     {
         .ChipId = 0x8142u,
@@ -321,7 +331,7 @@ AppleIspAdtQueryMmio(const uint8_t *buf, uint32_t size, APPLE_ISP_ADT_MMIO *out)
                                            pmgrPas, pmgrSizes, 4u);
     for (uint32_t i = 0u; i < w.IspRegCount && out->PmgrPa == 0ULL; ++i) {
         uint64_t sz = w.IspRegSize[i];
-        if (sz < 0x1000ULL || sz > 0x100000ULL)
+        if (sz < 0x100ULL || sz > 0x100000ULL)
             continue;
         uint64_t pa = AppleAdtTranslateArmIoAddr(w.Root.Ranges, w.Root.RangeCount, w.IspRegBus[i], sz);
         if (pa == 0ULL || (pa & 0x3FFFULL) != 0ULL)
@@ -329,7 +339,7 @@ AppleIspAdtQueryMmio(const uint8_t *buf, uint32_t size, APPLE_ISP_ADT_MMIO *out)
         for (uint32_t k = 0u; k < pmgrCount; ++k) {
             if (pmgrPas[k] == pa) {
                 out->PmgrPa = pa;
-                out->PmgrSize = sz;
+                out->PmgrSize = pmgrSizes[k];
                 out->ValidMask |= APPLE_ISP_ADT_RES_PMGR;
                 break;
             }
@@ -440,9 +450,10 @@ AppleIspAdtResolveBackend(
             return;
         }
 
+        case APPLE_ISP_BACKEND_DIRECT_T6050:
         case APPLE_ISP_BACKEND_DIRECT_T8142: {
-            /* T8142 supports resource-less ACPI\AURAISP0 (crsMemCount == 0) AND
-             * explicit _CRS matching live-ADT / canonical coproc PA. */
+            /* T8142 and T6050 support resource-less ACPI\AURAISP0 (crsMemCount == 0)
+             * AND explicit _CRS matching live-ADT / canonical coproc PA. */
             if (crsMemCount > 0u) {
                 uint64_t wantBase = ((adt->ValidMask & APPLE_ISP_ADT_RES_COPROC) != 0u)
                                         ? adt->IspCoprocPa
@@ -452,7 +463,7 @@ AppleIspAdtResolveBackend(
                     return;
                 }
             }
-            out->Backend = APPLE_ISP_BACKEND_DIRECT_T8142;
+            out->Backend = rule->Backend;
             return;
         }
 
@@ -488,6 +499,10 @@ AppleIspAdtResolveBackend(
     if (crsMemCount >= APPLE_ISP_ADT_T6031_RES_MIN &&
         crsMemBases[0] == APPLE_ISP_ADT_T6031_COPROC_PA) {
         out->Backend = APPLE_ISP_BACKEND_DIRECT_T6031;
+        return;
+    }
+    if (crsMemBases[0] == APPLE_ISP_ADT_T6050_COPROC_PA) {
+        out->Backend = APPLE_ISP_BACKEND_DIRECT_T6050;
         return;
     }
     if (crsMemBases[0] == APPLE_ISP_ADT_T8142_COPROC_PA) {

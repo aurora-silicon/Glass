@@ -1071,6 +1071,7 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
     case APPLE_ISP_BACKEND_DIRECT_T6030:
     case APPLE_ISP_BACKEND_DIRECT_T6031:
     case APPLE_ISP_BACKEND_DIRECT_T6034:
+    case APPLE_ISP_BACKEND_DIRECT_T6050:
     case APPLE_ISP_BACKEND_DIRECT_T8142:
         device->Backend = AppleIspDirectBackendForKind(route.Backend);
         if (device->Backend == NULL) {

@@ -704,6 +704,18 @@ apple_dart_tlb_flush_sid(const struct apple_dart_hw_info *info,
         rc = dart_io_barrier(io);
         if (rc != APPLE_DART_OK)
             return rc;
+        if (info->has_ctc_flush) {
+            rc = dart_io_write32(io, APPLE_DART_T8110_REG_CTC_FLUSH, 1u);
+            if (rc != APPLE_DART_OK)
+                return rc;
+            rc = dart_io_barrier(io);
+            if (rc != APPLE_DART_OK)
+                return rc;
+            rc = dart_poll_mask_clear(io, APPLE_DART_T8110_REG_CTC_FLUSH,
+                                      1u, poll_attempts, poll_reads_out);
+            if (rc != APPLE_DART_OK)
+                return rc;
+        }
         rc = dart_poll_mask_clear(io, APPLE_DART_T8110_REG_TLB_CMD,
                                   APPLE_DART_T8110_TLB_BUSY, poll_attempts,
                                   poll_reads_out);

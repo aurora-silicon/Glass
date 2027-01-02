@@ -158,12 +158,15 @@ AvdPopulateProfileFromDesc(
 /* T8110 / T8142 DART registers */
 #define AVD_DART_PARAMS1              0x0000u
 #define AVD_DART_PARAMS2              0x0004u
+#define AVD_DART_PARAMS2_CTC_FLUSH    (1u << 4)
 #define AVD_DART_PARAMS3              0x0008u
 #define AVD_DART_PARAMS4              0x000cu
 #define AVD_DART_TLB_CMD              0x0080u
 #define AVD_DART_TLB_CMD_BUSY         (1u << 31)
 #define AVD_DART_TLB_CMD_V2           (1u << 15)
 #define AVD_DART_TLB_CMD_FLUSH_SID    (1u << 8)
+#define AVD_DART_CTC_FLUSH            0x0600u
+#define AVD_DART_CTC_FLUSH_BUSY       1u
 #define AVD_DART_ERROR                0x0100u
 #define AVD_DART_ERROR_FLAG           (1u << 31)
 #define AVD_DART_ERROR_ADDR_LO        0x0170u
@@ -355,6 +358,7 @@ typedef struct _AVD_DEVICE_STATE {
     uint32_t DartPageSize;
     uint32_t DartNumSids;
     BOOLEAN DartFourLevel;
+    BOOLEAN DartHasCtcFlush;
     uint64_t DartPaLimit;
     volatile uint64_t *DartRoot;
     uint64_t DartRootPhys;
@@ -439,6 +443,7 @@ AvdResetHwFields(_Inout_ AVD_DEVICE_STATE *Dev)
     Dev->DartPageSize = 0u;
     Dev->DartNumSids = 0u;
     Dev->DartFourLevel = FALSE;
+    Dev->DartHasCtcFlush = FALSE;
     Dev->DartPaLimit = 0ULL;
     Dev->DartRoot = NULL;
     Dev->DartRootPhys = 0ULL;
@@ -808,6 +813,15 @@ AvdDartFlushTlbLocked(_Inout_ AVD_DEVICE_STATE *Dev)
         return;
     }
 
+    if (Dev->DartHasCtcFlush) {
+        AvdWrite32(Dev->Dart, AVD_DART_CTC_FLUSH, AVD_DART_CTC_FLUSH_BUSY);
+        for (uint32_t t = 0; t < 2000u; ++t) {
+            if ((AvdRead32(Dev->Dart, AVD_DART_CTC_FLUSH) & AVD_DART_CTC_FLUSH_BUSY) == 0u)
+                break;
+            KeStallExecutionProcessor(1);
+        }
+    }
+
     uint32_t v2Flag = (Dev->DartVersion >= 0x0202u) ? AVD_DART_TLB_CMD_V2 : 0u;
     for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
         for (uint32_t t = 0; t < 2000u; ++t) {
@@ -1137,6 +1151,7 @@ static NTSTATUS
 AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
 {
     uint32_t p1 = AvdRead32(Dev->Dart, AVD_DART_PARAMS1);
+    uint32_t p2 = AvdRead32(Dev->Dart, AVD_DART_PARAMS2);
     uint32_t p3 = AvdRead32(Dev->Dart, AVD_DART_PARAMS3);
     uint32_t p4 = AvdRead32(Dev->Dart, AVD_DART_PARAMS4);
 
@@ -1157,6 +1172,7 @@ AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
     Dev->DartVersion = version;
     Dev->DartNumSids = numSids;
     Dev->DartFourLevel = (vaWidth > 36u) ? TRUE : FALSE;
+    Dev->DartHasCtcFlush = ((p2 & AVD_DART_PARAMS2_CTC_FLUSH) != 0u) ? TRUE : FALSE;
     Dev->DartPaLimit = 1ULL << paWidth;
 
     /* Allocate 16 KiB root table. */

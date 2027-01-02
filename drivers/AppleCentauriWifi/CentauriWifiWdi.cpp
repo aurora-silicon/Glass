@@ -24,9 +24,12 @@ static bool PeerOk(ULONG PeerVersion) {
 static UCHAR BandFromWdi(WDI_BAND_ID Band, UCHAR Channel) {
     if (Band == WDI_BAND_ID_2400) return 0;
     if (Band == WDI_BAND_ID_5000) return 1;
+    if (Band == WDI_BAND_ID_6000) return 2;
     return Channel && Channel <= 14 ? 0 : 1;
 }
-static WDI_BAND_ID BandToWdi(UCHAR Band) { return Band ? WDI_BAND_ID_5000 : WDI_BAND_ID_2400; }
+static WDI_BAND_ID BandToWdi(UCHAR Band) {
+    return Band == 2 ? WDI_BAND_ID_6000 : Band ? WDI_BAND_ID_5000 : WDI_BAND_ID_2400;
+}
 
 extern "C" NTSTATUS WifiWdiParseConnect(const UCHAR *Message, ULONG Length, ULONG PeerVersion,
                                         CEN_WDI_CONNECT *Out) {
@@ -300,7 +303,7 @@ extern "C" NTSTATUS WifiWdiEncodeAssociation(const CEN_WDI_ASSOCIATION *A, USHOR
         return STATUS_INVALID_PARAMETER;
     *Message = nullptr;
     *Length = 0;
-    if (!A || !PeerOk(PeerVersion) || PortId == WDI_PORT_ID_ADAPTER || A->Band > 1 ||
+    if (!A || !PeerOk(PeerVersion) || PortId == WDI_PORT_ID_ADAPTER || A->Band > 2 ||
         (!A->Frame && A->FrameLength) || (A->Frame && (A->FrameLength < macHeader + 12 || A->FrameLength > 4096)) ||
         (!A->Request && A->RequestLength) || (A->Request && (A->RequestLength < 4 || A->RequestLength > 4096)))
         return STATUS_INVALID_PARAMETER;
@@ -349,7 +352,7 @@ extern "C" NTSTATUS WifiWdiEncodeAssociation(const CEN_WDI_ASSOCIATION *A, USHOR
         entry.AssociationRequestFrame.pElements = const_cast<UCHAR *>(A->Request);
         entry.AssociationRequestFrame.MemoryInternallyAllocated = FALSE;
     }
-    WDI_PHY_TYPE active[1] = {A->Band ? phy5[0] : phy24[0]};
+    WDI_PHY_TYPE active[1] = {A->Band == 2 ? WDI_PHY_TYPE_HE : A->Band ? phy5[0] : phy24[0]};
     if (A->Phy == WDI_PHY_TYPE_HT || A->Phy == WDI_PHY_TYPE_VHT || A->Phy == WDI_PHY_TYPE_HE ||
         A->Phy == WDI_PHY_TYPE_EHT)
         active[0] = (WDI_PHY_TYPE)A->Phy;
@@ -375,7 +378,7 @@ extern "C" NTSTATUS WifiWdiEncodeLinkState(const CEN_WDI_LINK_STATE *L, USHORT P
         return STATUS_INVALID_PARAMETER;
     *Message = nullptr;
     *Length = 0;
-    if (!L || !PeerOk(PeerVersion) || PortId == WDI_PORT_ID_ADAPTER || L->Band > 1 || L->Quality > 100 ||
+    if (!L || !PeerOk(PeerVersion) || PortId == WDI_PORT_ID_ADAPTER || L->Band > 2 || L->Quality > 100 ||
         !L->Channel || !L->BandwidthMhz)
         return STATUS_INVALID_PARAMETER;
     WDI_INDICATION_LINK_STATE_CHANGE_PARAMETERS link;

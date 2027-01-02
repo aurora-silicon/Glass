@@ -2120,7 +2120,14 @@ static VOID AgxwMemoryCopyShadowBytesCommittedLocked(
         KeFlushWriteBuffer();
         KeFlushIoBuffers(Record->Alias.Mdl, TRUE, TRUE);
     } else {
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+        if (AgxwNeedsUatTableClean(Adapter))
+            AgxwCleanDcachePoc(source_mapping, NTASI_AGX_BO_UAT_PAGE_SIZE);
+        else
+            KeFlushIoBuffers(Record->Alias.Mdl, FALSE, TRUE);
+#else
         KeFlushIoBuffers(Record->Alias.Mdl, FALSE, TRUE);
+#endif
     }
     KeMemoryBarrier();
     AgxwMemorySourceAliasUnmapLocked(
@@ -4117,8 +4124,20 @@ NTSTATUS AgxwFlushDirectPhysicalForDeviceLocked(
         NormalPagePriority | MdlMappingNoExecute);
     if (mapped_address == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (AgxwNeedsUatTableClean(Adapter)) {
+        if (DeviceWritesMemory)
+            AgxwCleanInvalDcachePoc(mapped_address, NTASI_AGX_BO_UAT_PAGE_SIZE);
+        else
+            AgxwCleanDcachePoc(mapped_address, NTASI_AGX_BO_UAT_PAGE_SIZE);
+    } else {
+        KeFlushIoBuffers(mdl, DeviceWritesMemory, TRUE);
+        KeMemoryBarrier();
+    }
+#else
     KeFlushIoBuffers(mdl, DeviceWritesMemory, TRUE);
     KeMemoryBarrier();
+#endif
     MmUnmapLockedPages(mapped_address, mdl);
     return STATUS_SUCCESS;
 }
@@ -4355,8 +4374,21 @@ static NTSTATUS AgxwDirectFlushRunPublishLocked(
         Run->Usable = FALSE;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (AgxwNeedsUatTableClean(Adapter)) {
+        SIZE_T flush_bytes = (SIZE_T)Run->PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE;
+        if (Run->DeviceWritesMemory)
+            AgxwCleanInvalDcachePoc(mapped_address, flush_bytes);
+        else
+            AgxwCleanDcachePoc(mapped_address, flush_bytes);
+    } else {
+        KeFlushIoBuffers(mdl, Run->DeviceWritesMemory, TRUE);
+        KeMemoryBarrier();
+    }
+#else
     KeFlushIoBuffers(mdl, Run->DeviceWritesMemory, TRUE);
     KeMemoryBarrier();
+#endif
     MmUnmapLockedPages(mapped_address, mdl);
     mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
     if (measure) {
@@ -6151,6 +6183,22 @@ NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
      * the GPU-owned cached shadow only after invalidation, copy into the
      * cache-class-correct VidMm alias, then clean it for all CPU consumers.
      * The only change is one map/flush/unmap per run instead of per page. */
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (batch.BackingAlias.CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanInvalDcachePoc(batch.BackingMapping, byte_count);
+    } else {
+        __dsb(_ARM64_BARRIER_SY);
+    }
+    AgxwCopyRangeFast128(
+        (PUCHAR)batch.Mapping, (const UCHAR *)batch.BackingMapping, byte_count);
+    if (batch.Alias.CacheType == MmCached) {
+        if (!AgxwSkipDirectFlush(Adapter))
+            AgxwCleanDcachePoc(batch.Mapping, byte_count);
+    } else {
+        __dsb(_ARM64_BARRIER_SY);
+    }
+#else
     if (batch.BackingAlias.CacheType == MmCached) {
         if (!AgxwSkipDirectFlush(Adapter))
             AgxwCleanInvalDcachePoc(batch.BackingMapping, byte_count);
@@ -6169,6 +6217,7 @@ NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
         KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
     }
     KeMemoryBarrier();
+#endif
     AgxwMemorySourceAliasBatchUnmapLocked(&batch);
     for (SIZE_T p = 0u; p < run; p++) {
         allocation->FallbackRecords[first_page + p].ShadowDigestValid = FALSE;
@@ -7884,9 +7933,16 @@ static NTSTATUS AgxwCreateAllocationImpl(
             (private_data->flags & AGXW_ALLOC_SHAREABLE) != 0u;
         /* Explicit private CPU-cached (WRITEBACK / VK HOST_CACHED) allocations
          * stay on Aperture Segment 1 so they retain real MmCached CPU readback
-         * speed instead of being downgraded to MmWriteCombined on Local Seg 2. */
+         * speed instead of being downgraded to MmWriteCombined on Local Seg 2.
+         * When AgxwM5AllowCachedAperture=0 (AgxwG17RenderM5ForceWcLocal), force
+         * private non-CDD allocations write-combined even in dynamic UMA mode. */
+        BOOLEAN force_wc_private = AgxwG17RenderM5ForceWcLocal(adapter);
         BOOLEAN private_cached_alloc =
-            plan.cached != 0u && plan.shareable == 0u;
+            plan.cached != 0u && plan.shareable == 0u && !force_wc_private;
+        if (force_wc_private && !g17_standard_kernel_alloc &&
+            plan.shareable == 0u && plan.primary == 0u) {
+            plan.cached = 0u;
+        }
 
         if (((AgxwG17LocalPoolReady(adapter) && !g17_standard_kernel_alloc &&
               !private_cached_alloc)

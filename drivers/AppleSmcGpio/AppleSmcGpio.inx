@@ -87,7 +87,9 @@ Provider = %ProviderName%
 ; 0.7.16.0: replaced while Windows runs, the driver goes on with the running SMC,
 ;   which says HELLO only once.
 ; 0.7.17.0: report SMC log cool-down requests via diagnostic function GET_COOLDOWN.
-DriverVer = 01/01/2027,0.7.17.0
+; 0.7.17.1: support T6050 (M5 Pro, FVer=2) lowercase fan mode keys ("F<n>md")
+;   alongside legacy "F<n>Md" and trackpad AFE/STM reset via live-ADT SMC pcIO.
+DriverVer = 01/01/2027,0.7.17.1
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

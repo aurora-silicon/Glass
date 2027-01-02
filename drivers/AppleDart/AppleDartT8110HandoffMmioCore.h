@@ -84,6 +84,11 @@ int ntasi_dart_t8110_handoff_attach(
     struct ntasi_dart_t8110_handoff_snapshot *snapshot,
     const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid);
 
+/* Opt-in four-level (three-table) variant requiring TCR_FOUR_LEVELS. */
+int ntasi_dart_t8110_handoff_attach_four_level(
+    struct ntasi_dart_t8110_handoff_snapshot *snapshot,
+    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid);
+
 /* Publish page-table writes, issue FLUSH_SID, and poll BUSY with a bound. */
 int ntasi_dart_t8110_handoff_invalidate(
     const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid,

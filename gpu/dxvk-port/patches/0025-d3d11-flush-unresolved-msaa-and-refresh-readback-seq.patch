@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Tue, 22 Dec 2026 18:58:00 -0800
+Subject: [PATCH] d3d11: refresh readback sequenceNumber after ReadbackImageBuffer
+
+MapImage called ReadbackImageBuffer() for D3D11_USAGE_DEFAULT mapped buffers
+without refreshing the local sequenceNumber afterwards, so the subsequent wait
+checked the pre-readback sequence number instead of the newly emitted readback
+chunk.
+
+Refresh sequenceNumber from pResource->GetSequenceNumber(Subresource)
+immediately after ReadbackImageBuffer().
+
+Signed-off-by: fatality <86081900+owosky@users.noreply.github.com>
+---
+ src/d3d11/d3d11_context_imm.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -537,8 +537,10 @@ namespace dxvk {
+           needsReadback |= MapType == D3D11_MAP_READ
+                         || MapType == D3D11_MAP_READ_WRITE;
+ 
+-          if (needsReadback)
++          if (needsReadback) {
+             ReadbackImageBuffer(pResource, Subresource);
++            sequenceNumber = pResource->GetSequenceNumber(Subresource);
++          }
+         }
+       }
+ 
+--
+2.50.1

@@ -3969,6 +3969,7 @@ static NTSTATUS AppleDisplayValidatePathForSource(
         return STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED;
     }
     if (Path->VidPnTargetColorBasis != D3DKMDT_CB_SCRGB &&
+        Path->VidPnTargetColorBasis != D3DKMDT_CB_SRGB &&
         Path->VidPnTargetColorBasis != D3DKMDT_CB_UNINITIALIZED) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     }
@@ -4373,10 +4374,13 @@ static NTSTATUS AppleDisplayRecommendFunctionalVidPn(
     Path->ContentTransformation.RotationSupport.Identity = 1;
     Path->ContentTransformation.RotationSupport.Offset0 = 1;
     Path->VidPnTargetColorBasis = D3DKMDT_CB_SCRGB;
-    Path->VidPnTargetColorCoeffDynamicRanges.FirstChannel = g_J416sTenBit ? 10 : 8;
-    Path->VidPnTargetColorCoeffDynamicRanges.SecondChannel = g_J416sTenBit ? 10 : 8;
-    Path->VidPnTargetColorCoeffDynamicRanges.ThirdChannel = g_J416sTenBit ? 10 : 8;
-    Path->VidPnTargetColorCoeffDynamicRanges.FourthChannel = 0;
+    {
+        UINT bpc = (g_AppleDisplayHdrEdidValid || g_J416sTenBit) ? 10u : 8u;
+        Path->VidPnTargetColorCoeffDynamicRanges.FirstChannel = bpc;
+        Path->VidPnTargetColorCoeffDynamicRanges.SecondChannel = bpc;
+        Path->VidPnTargetColorCoeffDynamicRanges.ThirdChannel = bpc;
+        Path->VidPnTargetColorCoeffDynamicRanges.FourthChannel = 0;
+    }
     Path->Content = D3DKMDT_VPPC_GRAPHICS;
     Path->CopyProtection.CopyProtectionType = D3DKMDT_VPPMT_NOPROTECTION;
     Path->CopyProtection.CopyProtectionSupport.NoProtection = 1;
@@ -4583,6 +4587,12 @@ static NTSTATUS AppleDisplayAddSingleTargetMode(
         Mode->WireFormatAndPreference.Rgb = D3DKMDT_BITS_PER_COMPONENT_10;
     }
     Mode->Preference = D3DKMDT_MP_PREFERRED;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    if (g_AppleDisplayHdrEdidValid) {
+        Mode->WireFormatAndPreference.Rgb =
+            D3DKMDT_BITS_PER_COMPONENT_08 | D3DKMDT_BITS_PER_COMPONENT_10;
+    }
+#endif
     Status = ModeSetInterface->pfnAddMode(hModeSet, Mode);
     if (!NT_SUCCESS(Status)) {
         (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);

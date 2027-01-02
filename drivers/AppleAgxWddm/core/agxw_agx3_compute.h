@@ -165,7 +165,7 @@ int agxw_g17_translate_compute(const uint8_t *payload, size_t bytes,
 
 #define AGXW_G17_COMPUTE_REGISTER_COUNT 40u
 #define AGXW_G17_G17P_COMPUTE_REGISTER_COUNT 36u
-#define AGXW_G17_COMPUTE_REGISTER_MAX_COUNT 42u
+#define AGXW_G17_COMPUTE_REGISTER_MAX_COUNT 44u
 #define AGXW_G17_COMPUTE_REGISTER_BYTES (12u * AGXW_G17_COMPUTE_REGISTER_COUNT)
 #define AGXW_G17_COMPUTE_DESCRIPTOR_BYTES 0x1000u
 #define AGXW_G17_COMPUTE_MAX_INFLIGHT 8u
@@ -207,6 +207,8 @@ struct agxw_g17_compute_parameters
     uint32_t m5_graph;
     uint32_t num_clusters;
     uint32_t cores_per_cluster;
+    uint64_t auxiliary_control;
+    uint64_t scs_layout;
 };
 
 /* M5ComputeDescriptor */
@@ -251,6 +253,7 @@ int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor 
 #define AGXW_G17_COMPUTE_POINTERS 0x4000u
 #define AGXW_G17_COMPUTE_ITEMS 0x8000u
 #define AGXW_G17_COMPUTE_CONFIG (AGXW_G17_COMPUTE_ITEMS + AGXW_G17_GRAPHICS_POINTER_COUNT * 8u)
+#define AGXW_G17_COMPUTE_STEADY_CONFIG_OFFSET 0x600u
 #define AGXW_G17_COMPUTE_CONTROL 0xc000u
 #define AGXW_G17_COMPUTE_LIST (AGXW_G17_COMPUTE_GRAPH + UINT64_C(0x10000))
 #define AGXW_G17_COMPUTE_ENTRY UINT64_C(0xfffffc20003d0000)
@@ -273,6 +276,7 @@ int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor 
     (AGXW_G17_COMPUTE_DESC_RING_SLOTS * AGXW_G17_COMPUTE_DESC_SLOT_BYTES)
 #define AGXW_G17_COMPUTE_DESC_RING UINT64_C(0xfffffc20c0420000)
 #define AGXW_G17_COMPUTE_DESC_RING_LOW UINT64_C(0x7000420000)
+#define AGXW_G17_COMPUTE_USAGE_FW (AGXW_G17_COMPUTE_DESC_RING + AGXW_G17_COMPUTE_DESC_RING_BYTES)
 /* Object sizes and protections (MappedObject::new_wc_at / map_alias_at):
  * descriptor FW_PRIV_RW at DESC with a GPU_SHARED_RW alias at DESC_LOW;
  * desc_ring FW_PRIV_RW at DESC_RING with a GPU_SHARED_RW alias at DESC_RING_LOW;
@@ -318,6 +322,9 @@ struct agxw_g17_compute_owner
     uint32_t m5_graph;
     uint32_t num_clusters;
     uint32_t cores_per_cluster;
+    uint64_t auxiliary_control;
+    uint32_t usc_hardware_id; /* 0 defaults to AGXW_G17_COMPUTE_USC_HARDWARE_ID (1u) */
+    uint64_t usage_fw_va;     /* 0 defaults to AGXW_G17_COMPUTE_ZERO */
 };
 
 /* FirmwareDataView::queue_registration(12): five slot words and the
@@ -344,6 +351,7 @@ struct agxw_g17_compute_objects
 /* compute_generation_admitted, compute_pointer_head, queue_address */
 int agxw_g17_compute_generation_admitted(uint32_t generation);
 uint32_t agxw_g17_compute_pointer_head(uint32_t generation);
+uint32_t agxw_g17_compute_pointer_head_ex(uint32_t generation, uint32_t m5_graph);
 uint64_t agxw_g17_compute_queue_address(void);
 
 /* Depth-8 compute pipeline slot addresses and offsets inside DESC, DESC_RING,
@@ -432,6 +440,9 @@ int agxw_g17_compute_publish_dispatch(uint8_t *graph, uint32_t generation,
                                       const struct agxw_g17_compute_registration *registration);
 int agxw_g17_compute_publish_dispatch_ex(uint8_t *graph, uint32_t generation, int pipelined,
                                          const struct agxw_g17_compute_registration *registration);
+int agxw_g17_compute_publish_dispatch_m5(uint8_t *graph, uint32_t generation, int pipelined,
+                                         uint32_t m5_graph,
+                                         const struct agxw_g17_compute_registration *registration);
 /* completion(signalled) from the objects; complete(signalled, generation):
  * returns EINVAL for an inadmissible generation, else 0 with *done set. */
 void agxw_g17_compute_read_completion(const struct agxw_g17_compute_objects *objects,
@@ -445,6 +456,9 @@ int agxw_g17_compute_complete(const struct agxw_g17_compute_objects *objects,
 int agxw_g17_compute_complete_slot(const struct agxw_g17_compute_objects *objects,
                                    const uint64_t signalled[2], uint32_t generation,
                                    uint32_t slot, int pipelined, int *done);
+int agxw_g17_compute_complete_slot_m5(const struct agxw_g17_compute_objects *objects,
+                                      const uint64_t signalled[2], uint32_t generation,
+                                      uint32_t slot, int pipelined, uint32_t m5_graph, int *done);
 int agxw_g17_compute_read_timestamps_slot(const struct agxw_g17_compute_objects *objects,
                                           uint32_t slot, uint64_t *start_out,
                                           uint64_t *end_out);
@@ -468,6 +482,8 @@ int agxw_g17_compute_install_record_ready(const uint8_t *graph);
  * (compute_pointer_head(dispatch ? generation : 0)), queue 12, 1. */
 int agxw_g17_compute_outer_record(uint8_t dispatch, uint32_t generation,
                                   uint8_t out[AGXW_G17_COMPUTE_OUTER_RECORD_BYTES]);
+int agxw_g17_compute_outer_record_m5(uint8_t dispatch, uint32_t generation, uint32_t m5_graph,
+                                     uint8_t out[AGXW_G17_COMPUTE_OUTER_RECORD_BYTES]);
 
 #if defined(__cplusplus)
 }

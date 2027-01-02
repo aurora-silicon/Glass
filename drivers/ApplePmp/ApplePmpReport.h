@@ -119,6 +119,7 @@ struct apple_pmp_report {
     struct apple_pmp_cpu_client cpu_clients[APPLE_PMP_MAX_CPU_CLIENTS];
     uint32_t cpu_client_count;
     int32_t  pacc0_client_idx;
+    uint32_t cpu_c21_domain;  /* Domain ID driven by class 0x21 on CPU clients (e.g. 2 or 3 = SOC) */
 
     /* Floor governor state */
     bool     floor_supported;
@@ -140,6 +141,7 @@ struct apple_pmp_report {
     uint32_t hold_ticks;
     uint32_t cooldown_ticks;
     bool     gpu_busy;
+    bool     cpu_busy;
     bool     ps_claimed;
 
     /* Cached live telemetry */
@@ -181,6 +183,9 @@ int apple_pmp_report_agx_handshake(struct apple_pmp_report *rep,
 
 /* Feed GPU busy/idle edge from AppleAgxWddm. */
 void apple_pmp_report_set_gpu_busy(struct apple_pmp_report *rep, bool busy);
+
+/* Feed CPU busy/idle hint from kernel processor-performance sampling. */
+void apple_pmp_report_set_cpu_busy(struct apple_pmp_report *rep, bool busy);
 
 /* Optional E2E override (auto / force raise / force drop; extra_classes packs c22/c23/c24). */
 void apple_pmp_report_set_floor_override(struct apple_pmp_report *rep,

@@ -43,9 +43,11 @@ extern "C" {
 
 #define AGXW_G17_JOB_CONTEXT 5u
 #define AGXW_G17_JOB_MAX_RUNS 64u
-#define AGXW_G17_JOB_JOURNAL 256u
-/* Each cached target/TPC can grow geometrically up to 4 MiB; prior backing
- * remains owned and participates in scrub/rebind. */
+#define AGXW_G17_JOB_JOURNAL 2048u
+#define AGXW_G17_JOB_COMPUTE_USC_BLOCKS 16u
+/* Each cached target/TPC can grow geometrically up to 32 MiB (2048 x 16 KiB
+ * pages) so multi-cluster M5 Pro/Max 64-segment tilemap slices fit 4K FP16 and
+ * dual-display render targets; prior backing remains owned for scrub/rebind. */
 #define AGXW_G17_JOB_RETIRED_TARGETS 40u
 /* 64-slot LRU target-geometry cache (slot 0 = target/tpc/deflake; slots 1..63
  * lazily allocated on geometry-switch misses to eliminate WC memset +
@@ -156,6 +158,11 @@ struct agxw_g17_job_ops {
      * form 0xa (priority 2, pipe 2); otherwise 0x8..0xb (priority 2, any pipe),
      * anything else is refused at the open. */
     uint32_t doorbell_low;
+    /* M5 multi-cluster TA mode override:
+     *   0 = default (clustered TA using hardware cluster count)
+     *   1 = single-cluster TA (0x1c890=1, 0x1c918=0, gtp1..gtp7=0)
+     *   2 = G18 2-cluster TA (0x1c890=0x40, 0x1c918=4, 0x1c9a8=0x80, gtp2=0 for layers==1) */
+    uint32_t m5_ta_mode;
 };
 #define AGXW_G17_JOB_GPC_PERF 0x1u
 /* Item 87: allocate only ever returns memory that is already zero and was
@@ -611,6 +618,8 @@ struct agxw_g17_job {
     uint32_t run_count;
     uint32_t context;
     struct agxw_g17_job_object usc_directory, usc_freelist, usc_blocks[19];
+    struct agxw_g17_job_object compute_usc_directory, compute_usc_freelist,
+        compute_usc_blocks[AGXW_G17_JOB_COMPUTE_USC_BLOCKS];
     struct agxw_g17_job_object pb_blocks[AGXW_G17_JOB_PB_BLOCKS_MAX], page_list, metrics, scene, discard;
     struct agxw_g17_job_object target, tpc, deflake, ta_status, fragment_status, auxiliary;
     struct agxw_g17_job_object compute;
@@ -699,8 +708,13 @@ struct agxw_g17_job {
     uint32_t compute_polls;      /* service calls in the compute phase in flight */
     uint64_t compute_since;      /* ops counter at that phase's doorbell */
     uint8_t word_scan_buf[4096]; /* scratch buffer for 4 KiB linear CDM stream validation */
+    uint32_t compute_cdm_head[16]; /* first 16 dwords of the last validated CDM stream */
     uint32_t compute_submits;    /* computes published */
     uint32_t compute_retired;    /* computes retired */
+    uint32_t m5_qos_queue_sub[3];
+    uint32_t m5_qos_owner_sub[4];
+    uint64_t m5_qos_dm_sub[3];
+    uint64_t m5_qos_intervals;
     uint32_t common_ready;      /* real context/USC/storage/control owner */
     uint32_t graphics_prepared; /* PB/target/descriptors exist */
     uint32_t graphics_ready;    /* both graphics installs acknowledged */
@@ -1196,6 +1210,42 @@ void agxw_g17_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
  * expect->output_sha256. Returns an agxw_g17_job_result otherwise; after
  * publication the session is faulted. Nothing is ever freed. */
 /* Cold compute never fabricates a graphics generation. */
+#define AGXW_G17_COMPUTE_FAULT_MAGIC UINT32_C(0x46433731) /* '17CF' */
+#define AGXW_G17_COMPUTE_FAULT_VERSION 1u
+struct agxw_g17_compute_fault_info {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t compute_generation;
+    uint32_t compute_submitted_generation;
+    uint32_t compute_submits;
+    uint32_t compute_retired;
+    uint32_t compute_installed;
+    uint32_t matrix_ops;
+    uint32_t resource_valid;
+    uint32_t resource_pressure;
+    uint32_t attachments_count;
+    uint32_t sampler_count;
+    uint64_t cdm_base;
+    uint64_t cdm_end;
+    uint64_t scs_layout;
+    uint64_t resource_flags;
+    uint64_t resource_min_bytes;
+    uint32_t graph_counters[3];
+    uint32_t sched_completed;
+    uint32_t sched_linked;
+    uint32_t sig_submitted;
+    uint32_t sig_stamp_a;
+    uint32_t sig_stamp_b;
+    uint64_t sig_status[2];
+    uint64_t sig_timestamps[2];
+    uint64_t list[2];
+    uint32_t usc_submitted;
+    uint32_t usc_completed;
+    uint32_t cdm_words[16];
+};
+void agxw_g17_job_read_compute_fault(const struct agxw_g17_job *job,
+                                     struct agxw_g17_compute_fault_info *out);
+
 int agxw_g17_job_open_compute(struct agxw_g17_job *, struct agxw_g17_boot *,
                                const struct agxw_g17_job_ops *, const uint8_t *,
                                const struct agxw_g17_job_vm *, const void *, size_t);

@@ -16,7 +16,8 @@ import sys
 REPO = Path(__file__).resolve().parents[3]
 COMPONENTS = {
     "AppleCentauriWifi": ["AppleCentauriWifi.c", "CentauriAwdl.c", "CentauriWifiRadio.c", "CentauriWifiCredential.c",
-                          "CentauriWifiPowerSave.c", "CentauriWifiScanTlv.cpp", "CentauriWifiWdi.cpp", "CentauriWifiCx.cpp"],
+                          "CentauriWifiLocalEapol.c", "CentauriWifiPowerSave.c",
+                          "CentauriWifiScanTlv.cpp", "CentauriWifiWdi.cpp", "CentauriWifiCx.cpp"],
     "AppleCentauriBluetooth": ["AppleCentauriBluetooth.c", "CentauriBluetoothHci.c"],
     "AppleCentauriBus": ["AppleCentauriBus.c"],
 }
