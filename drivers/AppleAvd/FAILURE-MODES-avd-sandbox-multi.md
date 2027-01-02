@@ -51,7 +51,7 @@ Scope: production hardening of `AppleAvd.sys` for sandboxed Windows browsers (Mi
 - **Required behavior:**
   - Bind `ctx->OwnerProcess` (`ObReferenceObject(PsGetCurrentProcess())`) at `EvtDeviceFileCreate` and release at `EvtFileClose`.
   - Reject `WdfRequestGetRequestorMode(Request) != UserMode` and `PsGetCurrentProcess() != ctx->OwnerProcess` with `STATUS_ACCESS_DENIED` on `ALLOC_BUF` and `FREE_BUF`.
-  - Set `ctx->Closing = TRUE` under `ctx->Lock` in `EvtFileCleanup`; reject new `ALLOC_BUF` and `SUBMIT` with `STATUS_FILE_CLOSED`.
+  - Set `ctx->Closing = TRUE` under `ctx->Lock` in `EvtFileCleanup`; reject new `ALLOC_BUF` and `SUBMIT` with `STATUS_FILE_CLOSED`, AND re-check `ctx->Closing` under `g_Avd.HwLock` inside `IOCTL_AVD_SUBMIT` (closing parallel-dispatch TOCTOU between pre-lock check and `HwLock` acquisition, while `AvdDrainHandleBufs` acquires/releases `HwLock` even for 0-buffer handles).
   - Perform `MmUnmapLockedPages` under `ctx->Lock` when `PsGetCurrentProcess() == MappedProcess` so zero user mappings can survive `IRP_MJ_CLEANUP`; if a duplicated handle closes last in another process while `MappedProcess` is still alive (`PsGetProcessExitStatus == STATUS_PENDING`), attach via `KeStackAttachProcess` at `PASSIVE_LEVEL` to unmap cleanly.
 
 ### FM-SM6 — Cross-Generation DART / IOVA Corruption Across PnP Live-Update (`ReleaseHardware` -> `PrepareHardware`)
@@ -80,6 +80,7 @@ Scope: production hardening of `AppleAvd.sys` for sandboxed Windows browsers (Mi
   3. `IOCTL_AVD_ALLOC_BUF` does not explicitly guard against `g_Avd.Suspended` before checking `Ready`.
 - **Required behavior:**
   - Track `PermanentPark` exclusively for `APPLE_AVD_QUIRK_NO_RECOVERY_RESET` (`AVD-F9` fail-closed on T6041); `AvdEnsureResumedLocked` returns `STATUS_IO_DEVICE_ERROR` without touching PMGR while `PermanentPark` is set.
+  - Clear `Dev->Powered = FALSE` under `DartLock` immediately before `AvdPmgrResetSafe` and restore `Dev->Powered = TRUE` under `DartLock` only after `AvdPmgrPowerOn` succeeds, preventing both concurrent `IOCTL_AVD_ALLOC_BUF` DART MMIO during reset and `AvdPowerDownLocked` Mbox/DART MMIO SErrors when `AvdPmgrResetSafe` or `AvdPmgrPowerOn` fails.
   - On non-`NO_RECOVERY_RESET` recovery failure, immediately call `AvdPowerDownLocked` so the failed decoder powers off and sets `ColdSuspended = TRUE` for a clean cold start on the next request.
   - Only call `AvdTouchLocked` when `g_Avd.DomainOn` is TRUE.
   - Recover wedged `MBOX0` via `AvdResetAndRebootLocked` (reporting diagnostics in `AVD_SUBMIT_OUT`).
@@ -87,6 +88,6 @@ Scope: production hardening of `AppleAvd.sys` for sandboxed Windows browsers (Mi
 
 ### FM-SM9 — T8110 v2.2+ DART Fault Ack & `DIAG_LOCK` -> `FLUSH_UNLOCK` Multi-Tab Fault Isolation
 - **Failure:**
-  - On T8110 v2.2+ (`0x0202 <= DartVersion < 0x0300`), `AvdDartCaptureFault` returns after clearing only the first faulting SID's status register without clearing remaining pending SIDs, without W1C-clearing `AVD_DART_V2_EXCEPTION0` (`0x4000`), and without issuing `FLUSH_UNLOCK` (`0x400` on `TLB_CMD` without bit 15) when `DIAG_LOCK` (`0x210`) bit 1 (`LOCK_ON_ERR`) is latched. A fault from one browser tab can leave the DART locked or leak stale fault status into another tab's decode.
+  - On T8110 v2.2+ (`0x0202 <= DartVersion < 0x0300`), `AvdDartCaptureFault` returns early on legacy `AVD_DART_ERROR` or after clearing only the first faulting SID's status register without clearing remaining pending SIDs, without W1C-clearing `AVD_DART_V2_EXCEPTION0` (`0x4000`), without bounds-checking `Dev->Profile->DartSize`, and without unconditionally checking `DIAG_LOCK` (`0x210`) -> issuing `FLUSH_UNLOCK` (`0x400` on `TLB_CMD` without bit 15) even when `pending == 0`. `AvdResetAndRebootLocked` likewise omitted W1C-clearing `AVD_DART_V2_EXCEPTION0`. A fault from one browser tab can leave the DART locked or leak stale fault status into another tab's decode.
 - **Required behavior:**
-  - Clear all pending SID status registers and W1C-clear `AVD_DART_V2_EXCEPTION0`, then check `AVD_DART_DIAG_LOCK` (`0x210`) and if `LOCK_ON_ERR` (bit 1) is set, acquire `DartLock`, barrier, poll `TLB_CMD_BUSY`, issue `0x400u` (without bit 15), and poll `TLB_CMD_BUSY` while preserving `DartHasCtcFlush` (`0x600`) in `AvdDartFlushTlbLocked`.
+  - Bounds-check all v2 fault registers against `Dev->Profile->DartSize`; never early-return on `AVD_DART_ERROR` before clearing all pending v2 SID status registers and W1C-clearing `AVD_DART_V2_EXCEPTION0` (in both `AvdDartCaptureFault` and `AvdResetAndRebootLocked`); unconditionally invoke `AvdDartUnlockLocked` on T8110 v2.2+ (`0x400u` without bit 15 when `DIAG_LOCK` bit 1 is set) while preserving `DartHasCtcFlush` (`0x600`) in `AvdDartFlushTlbLocked`.

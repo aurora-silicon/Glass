@@ -96,6 +96,13 @@ typedef struct _SHIM_HW {
     /* Behavioral fault injection knobs */
     int FailFwBoot;
     int FailPmgrReset;
+    int FailPmgrPowerOn;
+    int ProbeDartFlushDuringReset;
+    int DomainDisabledOrInReset;
+    int MmioWhileDomainDisabled;
+    int DartOobAccess;
+    int HwLockAcquireCount;
+    AVD_HANDLE_CTX *CloseCtxOnNextHwLock;
     int StallStream;
     int WedgeMbox0;
     int ForceTimeout;
@@ -212,6 +219,12 @@ void ExAcquireFastMutex(PFAST_MUTEX M)
         if (g_HeldCtxLocks > 0 || g_HeldDartLocks > 0)
             g_Hw.FreeLockOrderViolation++;
         g_HeldHwLocks++;
+        g_Hw.HwLockAcquireCount++;
+        if (g_Hw.CloseCtxOnNextHwLock != NULL) {
+            /* Simulate EvtFileCleanup finishing while SUBMIT waited on HwLock. */
+            g_Hw.CloseCtxOnNextHwLock->Closing = TRUE;
+            g_Hw.CloseCtxOnNextHwLock = NULL;
+        }
     } else if (M == &g_Avd.DartLock) {
         if (g_HeldHwLocks > 0)
             g_Hw.FreeHwLockObserved++;
@@ -727,8 +740,13 @@ ULONG ShimReadRegisterUlong(const volatile ULONG *Addr)
     if (a >= (uintptr_t)g_Hw.PmgrRegs && a < (uintptr_t)g_Hw.PmgrRegs + sizeof(g_Hw.PmgrRegs)) {
         return g_Hw.PmgrRegs[(a - (uintptr_t)g_Hw.PmgrRegs) / 4u];
     }
+    if (g_Hw.DomainDisabledOrInReset)
+        g_Hw.MmioWhileDomainDisabled++;
     if (a >= (uintptr_t)g_Hw.DartRegs && a < (uintptr_t)g_Hw.DartRegs + sizeof(g_Hw.DartRegs)) {
-        return g_Hw.DartRegs[(a - (uintptr_t)g_Hw.DartRegs) / 4u];
+        uint32_t off = (uint32_t)(a - (uintptr_t)g_Hw.DartRegs);
+        if (g_Avd.Profile && off + 4u > g_Avd.Profile->DartSize)
+            g_Hw.DartOobAccess++;
+        return g_Hw.DartRegs[off / 4u];
     }
     if (a >= (uintptr_t)g_Hw.SramRegs && a < (uintptr_t)g_Hw.SramRegs + sizeof(g_Hw.SramRegs)) {
         uint32_t off = (uint32_t)(a - (uintptr_t)g_Hw.SramRegs);
@@ -762,21 +780,51 @@ void ShimWriteRegisterUlong(volatile ULONG *Addr, ULONG Val)
         uint32_t target = Val & APPLE_PMGR_PS_TARGET_MASK;
         if ((Val & APPLE_PMGR_RESET) != 0u)
             g_Hw.PmgrResetCount++;
-        if (g_Hw.FailPmgrReset && (Val & APPLE_PMGR_DEV_DISABLE) != 0u) {
-            /* Keep BUSY stuck to simulate quiesce timeout */
-            g_Hw.PmgrRegs[off / 4u] = Val | AVD_PMGR_BUSY;
-            return;
-        }
         if (off == g_Avd.ActiveProfile.AvdSysOff) {
-            if (target == APPLE_PMGR_PS_ACTIVE) g_Hw.PmgrPowerOnCount++;
-            else if (target == APPLE_PMGR_PS_PWRGATE) g_Hw.PmgrPowerOffCount++;
+            if (g_Hw.FailPmgrReset && (Val & APPLE_PMGR_DEV_DISABLE) != 0u) {
+                /* Keep BUSY stuck to simulate quiesce timeout while AVD_SYS is disabled */
+                g_Hw.DomainDisabledOrInReset = 1;
+                g_Hw.PmgrRegs[off / 4u] = Val | AVD_PMGR_BUSY;
+                return;
+            }
+            if (g_Hw.FailPmgrPowerOn && target == APPLE_PMGR_PS_ACTIVE) {
+                /* Leave actual mode OFF (0) so AvdPmgrPowerOn times out */
+                g_Hw.DomainDisabledOrInReset = 1;
+                g_Hw.PmgrRegs[off / 4u] = (Val & ~APPLE_PMGR_PS_ACTUAL_MASK);
+                return;
+            }
+            if ((Val & (APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_RESET)) != 0u ||
+                target != APPLE_PMGR_PS_ACTIVE) {
+                g_Hw.DomainDisabledOrInReset = 1;
+            } else {
+                g_Hw.DomainDisabledOrInReset = 0;
+            }
+            if (target == APPLE_PMGR_PS_ACTIVE &&
+                (Val & (APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_RESET)) == 0u) {
+                g_Hw.PmgrPowerOnCount++;
+            } else if (target == APPLE_PMGR_PS_PWRGATE) {
+                g_Hw.PmgrPowerOffCount++;
+            }
         }
         /* Reflect target into actual immediately */
         g_Hw.PmgrRegs[off / 4u] = (Val & ~APPLE_PMGR_PS_ACTUAL_MASK) | (target << APPLE_PMGR_PS_ACTUAL_SHIFT);
+        if (off == g_Avd.ActiveProfile.AvdSysOff &&
+            (Val & APPLE_PMGR_RESET) != 0u &&
+            g_Hw.ProbeDartFlushDuringReset) {
+            /* Simulate concurrent IOCTL_AVD_ALLOC_BUF flushing DART while AVD_SYS is in reset. */
+            g_Hw.ProbeDartFlushDuringReset = 0;
+            ExAcquireFastMutex(&g_Avd.DartLock);
+            AvdDartFlushTlbLocked(&g_Avd);
+            ExReleaseFastMutex(&g_Avd.DartLock);
+        }
         return;
     }
+    if (g_Hw.DomainDisabledOrInReset)
+        g_Hw.MmioWhileDomainDisabled++;
     if (a >= (uintptr_t)g_Hw.DartRegs && a < (uintptr_t)g_Hw.DartRegs + sizeof(g_Hw.DartRegs)) {
         uint32_t off = (uint32_t)(a - (uintptr_t)g_Hw.DartRegs);
+        if (g_Avd.Profile && off + 4u > g_Avd.Profile->DartSize)
+            g_Hw.DartOobAccess++;
         if (off == AVD_DART_CTC_FLUSH) {
             g_Hw.DartCtcFlushCount++;
             g_Hw.DartRegs[off / 4u] = 0u; /* completes immediately */
@@ -871,6 +919,7 @@ static void setup_driver(uint32_t chipId)
     g_HeldCtxLocks = g_HeldHwLocks = g_HeldDartLocks = 0;
 
     g_Hw.ChipId = chipId;
+    g_Hw.DomainDisabledOrInReset = 1;
     /* T8110 v2.4 DART with CTC_FLUSH bit set (Glass#330) */
     g_Hw.DartRegs[AVD_DART_PARAMS1 / 4u] = (14u << 24);
     g_Hw.DartRegs[AVD_DART_PARAMS2 / 4u] = AVD_DART_PARAMS2_CTC_FLUSH;
@@ -909,6 +958,8 @@ static void teardown_driver(void)
     CHECK(g_Hw.NonNxAllocCount == 0, "zero non-NX contiguous allocations");
     CHECK(g_Hw.NonNxUserMapCount == 0, "zero non-NX user mappings");
     CHECK(g_Hw.WrongProcessUnmap == 0, "zero cross-process MmUnmapLockedPages bugchecks");
+    CHECK(g_Hw.MmioWhileDomainDisabled == 0, "zero Mbox/DART/Ctrl MMIO while AVD_SYS disabled or in reset");
+    CHECK(g_Hw.DartOobAccess == 0, "zero out-of-bounds DART register accesses");
 }
 
 static NTSTATUS open_handle(struct _SHIM_WDF_FILEOBJECT *fo)
@@ -1284,11 +1335,103 @@ static void test_fm_sm7_sm8_sm9_idle_recovery_dart_unlock(void)
     ExReleaseFastMutex(&g_Avd.HwLock);
     CHECK(dErr == 0u, "FM-SM9: zero stale fault leaked to next client");
 
+    /* FM-SM9 (review fix #3): Legacy AVD_DART_ERROR + v2 EXCEPTION0 + DIAG_LOCK simultaneous ->
+     * must NOT early-return before clearing EXCEPTION0 and issuing FLUSH_UNLOCK! */
+    g_Hw.DartRegs[AVD_DART_ERROR / 4u] = AVD_DART_ERROR_FLAG | 0x55u;
+    g_Hw.DartRegs[AVD_DART_ERROR_ADDR_LO / 4u] = 0x11110000u;
+    g_Hw.DartRegs[AVD_DART_V2_EXCEPTION0 / 4u] = (1u << 1);
+    g_Hw.DartRegs[AVD_DART_V2_ERR_SID_STATUS(1) / 4u] = 0x777u;
+    g_Hw.DartRegs[AVD_DART_DIAG_LOCK / 4u] = AVD_DART_DIAG_LOCK_ON_ERR;
+    int unlocksBefore = g_Hw.DartFlushUnlockCount;
+    ExAcquireFastMutex(&g_Avd.HwLock);
+    AvdDartCaptureFault(&g_Avd, &dErr, &dAddr);
+    ExReleaseFastMutex(&g_Avd.HwLock);
+    CHECK(dErr == (AVD_DART_ERROR_FLAG | 0x55u) && dAddr == 0x11110000ULL,
+          "FM-SM9: captured legacy DART_ERROR while still draining v2");
+    CHECK(g_Hw.DartRegs[AVD_DART_ERROR / 4u] == 0u &&
+          g_Hw.DartRegs[AVD_DART_V2_ERR_SID_STATUS(1) / 4u] == 0u &&
+          g_Hw.DartRegs[AVD_DART_V2_EXCEPTION0 / 4u] == 0u &&
+          g_Hw.DartFlushUnlockCount == unlocksBefore + 1,
+          "FM-SM9: v2 EXCEPTION0, SID status, and DIAG_LOCK cleared despite AVD_DART_ERROR");
+
+    /* FM-SM9 (review fix #3): DIAG_LOCK latched with pending == 0 MUST still issue FLUSH_UNLOCK! */
+    g_Hw.DartRegs[AVD_DART_V2_EXCEPTION0 / 4u] = 0u;
+    g_Hw.DartRegs[AVD_DART_DIAG_LOCK / 4u] = AVD_DART_DIAG_LOCK_ON_ERR;
+    unlocksBefore = g_Hw.DartFlushUnlockCount;
+    ExAcquireFastMutex(&g_Avd.HwLock);
+    AvdDartCaptureFault(&g_Avd, &dErr, &dAddr);
+    ExReleaseFastMutex(&g_Avd.HwLock);
+    CHECK(dErr == 0u && g_Hw.DartFlushUnlockCount == unlocksBefore + 1 &&
+          (g_Hw.DartRegs[AVD_DART_DIAG_LOCK / 4u] & AVD_DART_DIAG_LOCK_ON_ERR) == 0u,
+          "FM-SM9: unconditional FLUSH_UNLOCK clears DIAG_LOCK even when EXCEPTION0 == 0");
+
+    /* FM-SM9 (review fix #3): Small DartSize bounds-guard prevents OOB 0x4000+ MMIO */
+    uint32_t savedDartSize = g_Avd.ActiveProfile.DartSize;
+    g_Avd.ActiveProfile.DartSize = 0x2000u;
+    ExAcquireFastMutex(&g_Avd.HwLock);
+    AvdDartCaptureFault(&g_Avd, &dErr, &dAddr);
+    ExReleaseFastMutex(&g_Avd.HwLock);
+    g_Avd.ActiveProfile.DartSize = savedDartSize;
+    CHECK(g_Hw.DartOobAccess == 0, "FM-SM9: DartSize guard prevented OOB v2 register access");
+
     struct _SHIM_WDF_FILEOBJECT h;
     CHECK(NT_SUCCESS(open_handle(&h)), "open submit handle");
     AVD_SUBMIT_IN sin = { .Codec = APPLE_AVD_CODEC_H264, .ProgWords = 1u, .PpKicks = 1u,
                           .TimeoutMs = 99999u, .Words = { 0x2b000400u } };
     AVD_SUBMIT_OUT sout;
+
+    /* Review fix #2: SUBMIT Closing TOCTOU closed by re-check under HwLock + 0-buffer cleanup sync */
+    {
+        struct _SHIM_WDF_FILEOBJECT hRace;
+        CHECK(NT_SUCCESS(open_handle(&hRace)), "open hRace");
+        uint64_t decodedBefore = g_Avd.FramesDecoded;
+        /* Arm hook so ctx->Closing flips TRUE after line-3224 pre-check, right when HwLock is acquired. */
+        g_Hw.CloseCtxOnNextHwLock = hRace.Ctx.Handle;
+        CHECK(send_ioctl(&hRace, IOCTL_AVD_SUBMIT, UserMode, &sin, sizeof(sin),
+                         &sout, sizeof(sout), NULL) == STATUS_FILE_CLOSED,
+              "FM-SM5: SUBMIT re-checking Closing under HwLock closes parallel-dispatch TOCTOU");
+        CHECK(g_Avd.FramesDecoded == decodedBefore, "FM-SM5: TOCTOU-rejected SUBMIT never touched hardware");
+
+        /* Also verify closing a 0-buffer handle still synchronizes HwLock once */
+        hRace.Ctx.Handle->Closing = FALSE;
+        int hwLocksBefore = g_Hw.HwLockAcquireCount;
+        close_handle(&hRace);
+        CHECK(g_Hw.HwLockAcquireCount >= hwLocksBefore + 1,
+              "FM-SM5: 0-buffer AvdDrainHandleBufs synchronizes HwLock to drain/fence SUBMIT");
+    }
+
+    /* Review fix #1 + #3: Reset with EXCEPTION0 latched + concurrent DART flush during reset +
+     * AvdPmgrResetSafe failure + AvdPmgrPowerOn failure must do ZERO MMIO while AVD_SYS disabled! */
+    g_Hw.DartRegs[AVD_DART_V2_EXCEPTION0 / 4u] = (1u << 0);
+    g_Hw.DartRegs[AVD_DART_V2_ERR_SID_STATUS(0) / 4u] = 0x99u;
+    g_Hw.ProbeDartFlushDuringReset = 1;
+    CHECK(send_ioctl(&h, IOCTL_AVD_RESET, UserMode, NULL, 0, NULL, 0, NULL) == STATUS_SUCCESS,
+          "FM-SM8/SM9: reset succeeds while clearing v2 EXCEPTION0 and shielding concurrent DART flush");
+    CHECK(g_Hw.DartRegs[AVD_DART_V2_EXCEPTION0 / 4u] == 0u &&
+          g_Hw.DartRegs[AVD_DART_V2_ERR_SID_STATUS(0) / 4u] == 0u,
+          "FM-SM9: AvdResetAndRebootLocked W1C-cleared AVD_DART_V2_EXCEPTION0");
+    CHECK(g_Hw.MmioWhileDomainDisabled == 0 && g_Hw.ProbeDartFlushDuringReset == 0,
+          "FM-SM8: zero DART MMIO during AVD_SYS reset when concurrent ALLOC_BUF flushes");
+
+    /* Review fix #1A: AvdPmgrResetSafe failure -> AvdPowerDownLocked MUST do zero Mbox/DART MMIO */
+    g_Hw.FailPmgrReset = 1;
+    CHECK(send_ioctl(&h, IOCTL_AVD_RESET, UserMode, NULL, 0, NULL, 0, NULL) == STATUS_IO_TIMEOUT,
+          "FM-SM8: AvdPmgrResetSafe timeout propagates cleanly");
+    CHECK(!g_Avd.Powered && !g_Avd.Ready && g_Avd.ColdSuspended && g_Hw.MmioWhileDomainDisabled == 0,
+          "FM-SM8: AvdPmgrResetSafe failure leaves Powered=FALSE with zero disabled-domain MMIO");
+    g_Hw.FailPmgrReset = 0;
+
+    /* Recover from cold suspend, then test Review fix #1B: AvdPmgrPowerOn failure */
+    CHECK(send_ioctl(&h, IOCTL_AVD_RESET, UserMode, NULL, 0, NULL, 0, NULL) == STATUS_SUCCESS,
+          "FM-SM8: clean recovery after AvdPmgrResetSafe failure");
+    g_Hw.FailPmgrPowerOn = 1;
+    CHECK(send_ioctl(&h, IOCTL_AVD_RESET, UserMode, NULL, 0, NULL, 0, NULL) == STATUS_IO_TIMEOUT,
+          "FM-SM8: AvdPmgrPowerOn failure propagates cleanly");
+    CHECK(!g_Avd.Powered && !g_Avd.Ready && g_Avd.ColdSuspended && g_Hw.MmioWhileDomainDisabled == 0,
+          "FM-SM8: AvdPmgrPowerOn failure leaves Powered=FALSE with zero disabled-domain MMIO");
+    g_Hw.FailPmgrPowerOn = 0;
+    CHECK(send_ioctl(&h, IOCTL_AVD_RESET, UserMode, NULL, 0, NULL, 0, NULL) == STATUS_SUCCESS,
+          "FM-SM8: clean cold recovery after AvdPmgrPowerOn failure");
 
     /* Normal decode wakes idle decoder */
     ExAcquireFastMutex(&g_Avd.HwLock);

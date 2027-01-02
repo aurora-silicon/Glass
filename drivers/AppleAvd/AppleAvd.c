@@ -927,86 +927,99 @@ AvdDartCaptureFault(_Inout_ AVD_DEVICE_STATE *Dev, _Out_ uint32_t *OutErr, _Out_
 {
     *OutErr = 0;
     *OutAddr = 0;
-    if (!Dev->Dart || !Dev->Powered)
+    if (!Dev->Dart || !Dev->Powered || !Dev->Profile)
         return;
 
-    uint32_t err = AvdRead32(Dev->Dart, AVD_DART_ERROR);
-    if ((err & AVD_DART_ERROR_FLAG) != 0u) {
-        uint64_t lo = AvdRead32(Dev->Dart, AVD_DART_ERROR_ADDR_LO);
-        uint64_t hi = AvdRead32(Dev->Dart, AVD_DART_ERROR_ADDR_HI);
-        *OutErr = err;
-        *OutAddr = lo | (hi << 32);
-        AvdWrite32(Dev->Dart, AVD_DART_ERROR, err);
-        Dev->LastDartError = *OutErr;
-        Dev->LastDartFaultAddr = *OutAddr;
-        return;
+    BOOLEAN captured = FALSE;
+    uint32_t dartSize = Dev->Profile->DartSize;
+
+    if (AVD_DART_ERROR_ADDR_HI + 4u <= dartSize) {
+        uint32_t err = AvdRead32(Dev->Dart, AVD_DART_ERROR);
+        if ((err & AVD_DART_ERROR_FLAG) != 0u) {
+            uint64_t lo = AvdRead32(Dev->Dart, AVD_DART_ERROR_ADDR_LO);
+            uint64_t hi = AvdRead32(Dev->Dart, AVD_DART_ERROR_ADDR_HI);
+            *OutErr = err;
+            *OutAddr = lo | (hi << 32);
+            AvdWrite32(Dev->Dart, AVD_DART_ERROR, err);
+            Dev->LastDartError = *OutErr;
+            Dev->LastDartFaultAddr = *OutAddr;
+            captured = TRUE;
+        }
     }
 
     if (Dev->DartVersion >= 0x0202u) {
-        uint32_t pending = AvdRead32(Dev->Dart, AVD_DART_V2_EXCEPTION0);
-        if (pending != 0u) {
-            BOOLEAN captured = FALSE;
-            uint32_t maxSid = (Dev->DartVersion >= 0x0300u) ? 16u : 32u;
-            for (uint32_t sid = 0; sid < maxSid; ++sid) {
-                if ((pending & (1u << sid)) == 0u)
-                    continue;
-                uint32_t st = 0u;
-                uint32_t stOff = 0u;
-                uint64_t lo = 0ULL;
-                uint64_t hi = 0ULL;
-                if (Dev->DartVersion >= 0x0300u) {
-                    static const uint32_t kStrides[3] = { 0x40u, 0x100u, 0x400u };
-                    uint32_t v2Off = AVD_DART_V2_ERR_SID_STATUS(sid);
-                    uint32_t v2St = AvdRead32(Dev->Dart, v2Off);
-                    if (v2St != 0u) {
-                        st = v2St;
-                        stOff = v2Off;
-                        lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
-                        hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
-                    } else {
-                        for (uint32_t k = 0; k < 3u; ++k) {
-                            uint32_t base = 0x8000u + kStrides[k] * sid;
-                            if (base + 0x10u > Dev->Profile->DartSize)
-                                continue;
-                            uint32_t g3St = AvdRead32(Dev->Dart, base);
-                            if (g3St != 0u) {
-                                st = g3St;
-                                stOff = base;
-                                lo = AvdRead32(Dev->Dart, base + 0x08u);
-                                hi = AvdRead32(Dev->Dart, base + 0x0cu);
-                                break;
+        if (AVD_DART_V2_EXCEPTION0 + 4u <= dartSize) {
+            uint32_t pending = AvdRead32(Dev->Dart, AVD_DART_V2_EXCEPTION0);
+            if (pending != 0u) {
+                uint32_t maxSid = (Dev->DartVersion >= 0x0300u) ? 16u : 32u;
+                for (uint32_t sid = 0; sid < maxSid; ++sid) {
+                    if ((pending & (1u << sid)) == 0u)
+                        continue;
+                    uint32_t st = 0u;
+                    uint32_t stOff = 0u;
+                    uint64_t lo = 0ULL;
+                    uint64_t hi = 0ULL;
+                    if (Dev->DartVersion >= 0x0300u) {
+                        static const uint32_t kStrides[3] = { 0x40u, 0x100u, 0x400u };
+                        uint32_t v2Off = AVD_DART_V2_ERR_SID_STATUS(sid);
+                        uint32_t v2St = (v2Off + 4u <= dartSize) ? AvdRead32(Dev->Dart, v2Off) : 0u;
+                        if (v2St != 0u) {
+                            st = v2St;
+                            stOff = v2Off;
+                            if (AVD_DART_V2_ERR_ADDR_HI(sid) + 4u <= dartSize) {
+                                lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
+                                hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
+                            }
+                        } else {
+                            for (uint32_t k = 0; k < 3u; ++k) {
+                                uint32_t base = 0x8000u + kStrides[k] * sid;
+                                if (base + 0x10u > dartSize)
+                                    continue;
+                                uint32_t g3St = AvdRead32(Dev->Dart, base);
+                                if (g3St != 0u) {
+                                    st = g3St;
+                                    stOff = base;
+                                    lo = AvdRead32(Dev->Dart, base + 0x08u);
+                                    hi = AvdRead32(Dev->Dart, base + 0x0cu);
+                                    break;
+                                }
                             }
                         }
+                        if (st == 0u)
+                            continue;
+                    } else {
+                        stOff = AVD_DART_V2_ERR_SID_STATUS(sid);
+                        if (stOff + 4u > dartSize)
+                            continue;
+                        st = AvdRead32(Dev->Dart, stOff);
+                        if (AVD_DART_V2_ERR_ADDR_HI(sid) + 4u <= dartSize) {
+                            lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
+                            hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
+                        }
                     }
-                    if (st == 0u)
-                        continue;
-                } else {
-                    stOff = AVD_DART_V2_ERR_SID_STATUS(sid);
-                    st = AvdRead32(Dev->Dart, stOff);
-                    lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
-                    hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
+                    AvdWrite32(Dev->Dart, stOff, st);
+                    if (!captured) {
+                        *OutErr = (st & 0x00ffffffu) | (sid << 24) | 0x80000000u;
+                        *OutAddr = lo | (hi << 32);
+                        Dev->LastDartError = *OutErr;
+                        Dev->LastDartFaultAddr = *OutAddr;
+                        captured = TRUE;
+                    }
                 }
-                AvdWrite32(Dev->Dart, stOff, st);
                 if (!captured) {
-                    *OutErr = (st & 0x00ffffffu) | (sid << 24) | 0x80000000u;
-                    *OutAddr = lo | (hi << 32);
+                    *OutErr = (pending & 0x00ffffffu) | 0x80000000u;
+                    *OutAddr = (0x4060u + 4u <= dartSize) ? AvdRead32(Dev->Dart, 0x4060u) : 0ULL;
                     Dev->LastDartError = *OutErr;
                     Dev->LastDartFaultAddr = *OutAddr;
-                    captured = TRUE;
                 }
+                AvdWrite32(Dev->Dart, AVD_DART_V2_EXCEPTION0, pending);
             }
-            if (!captured) {
-                *OutErr = (pending & 0x00ffffffu) | 0x80000000u;
-                *OutAddr = AvdRead32(Dev->Dart, 0x4060u);
-                Dev->LastDartError = *OutErr;
-                Dev->LastDartFaultAddr = *OutAddr;
-            }
-            AvdWrite32(Dev->Dart, AVD_DART_V2_EXCEPTION0, pending);
-            if (Dev->DartVersion < 0x0300u) {
-                ExAcquireFastMutex(&Dev->DartLock);
-                AvdDartUnlockLocked(Dev);
-                ExReleaseFastMutex(&Dev->DartLock);
-            }
+        }
+        /* Always check DIAG_LOCK -> FLUSH_UNLOCK on T8110 v2.2+, even if pending == 0. */
+        if (Dev->DartVersion < 0x0300u) {
+            ExAcquireFastMutex(&Dev->DartLock);
+            AvdDartUnlockLocked(Dev);
+            ExReleaseFastMutex(&Dev->DartLock);
         }
     }
 }
@@ -1882,15 +1895,26 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 
     AvdDelayMs(5u);
 
-    uint32_t err = AvdRead32(Dev->Dart, AVD_DART_ERROR);
-    if (err != 0u)
-        AvdWrite32(Dev->Dart, AVD_DART_ERROR, err);
-    if (Dev->DartVersion >= 0x0202u) {
-        uint32_t pending = AvdRead32(Dev->Dart, AVD_DART_V2_EXCEPTION0);
-        for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
-            if ((pending & (1u << sid)) != 0u) {
-                uint32_t st = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_SID_STATUS(sid));
-                AvdWrite32(Dev->Dart, AVD_DART_V2_ERR_SID_STATUS(sid), st);
+    if (Dev->Powered && Dev->Dart && Dev->Profile) {
+        uint32_t dartSize = Dev->Profile->DartSize;
+        if (AVD_DART_ERROR + 4u <= dartSize) {
+            uint32_t err = AvdRead32(Dev->Dart, AVD_DART_ERROR);
+            if (err != 0u)
+                AvdWrite32(Dev->Dart, AVD_DART_ERROR, err);
+        }
+        if (Dev->DartVersion >= 0x0202u && AVD_DART_V2_EXCEPTION0 + 4u <= dartSize) {
+            uint32_t pending = AvdRead32(Dev->Dart, AVD_DART_V2_EXCEPTION0);
+            if (pending != 0u) {
+                for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
+                    if ((pending & (1u << sid)) != 0u) {
+                        uint32_t stOff = AVD_DART_V2_ERR_SID_STATUS(sid);
+                        if (stOff + 4u <= dartSize) {
+                            uint32_t st = AvdRead32(Dev->Dart, stOff);
+                            AvdWrite32(Dev->Dart, stOff, st);
+                        }
+                    }
+                }
+                AvdWrite32(Dev->Dart, AVD_DART_V2_EXCEPTION0, pending);
             }
         }
     }
@@ -1906,6 +1930,17 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
         Dev->LastError = (uint32_t)STATUS_IO_DEVICE_ERROR;
         return STATUS_IO_DEVICE_ERROR;
     }
+
+    /*
+     * Mark hardware unpowered under DartLock BEFORE quiescing/resetting AVD_SYS so:
+     *   - concurrent IOCTL_AVD_ALLOC_BUF (holding Ctx->Lock -> DartLock) skips
+     *     DART TLB/CTC MMIO while AVD_SYS is disabled or in reset, and
+     *   - if AvdPmgrResetSafe or AvdPmgrPowerOn fails, AvdPowerDownLocked skips
+     *     Mbox/DART MMIO against a disabled/unpowered domain (preventing SError).
+     */
+    ExAcquireFastMutex(&Dev->DartLock);
+    Dev->Powered = FALSE;
+    ExReleaseFastMutex(&Dev->DartLock);
 
     NTSTATUS st = AvdPmgrResetSafe(Dev);
     if (!NT_SUCCESS(st)) {
@@ -1924,6 +1959,7 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     }
 
     ExAcquireFastMutex(&Dev->DartLock);
+    Dev->Powered = TRUE;
     Dev->DartParked = FALSE;
     AvdDartProgramTableLocked(Dev, Dev->DartRootPhys);
     ExReleaseFastMutex(&Dev->DartLock);
@@ -2921,6 +2957,8 @@ AvdDrainHandleBufs(_Inout_ AVD_HANDLE_CTX *Ctx,
                    _In_ BOOLEAN InProcessCtx,
                    _In_ BOOLEAN HardwareActive)
 {
+    BOOLEAN syncedHw = FALSE;
+
     ExAcquireFastMutex(&Ctx->Lock);
     Ctx->Closing = TRUE;
     if (Ctx->CountedOpen) {
@@ -2948,7 +2986,15 @@ AvdDrainHandleBufs(_Inout_ AVD_HANDLE_CTX *Ctx,
         if (!found)
             break;
         AvdFreeUserBufHardware(&g_Avd, &local, HardwareActive, TRUE);
+        syncedHw = TRUE;
         ExAcquireFastMutex(&Ctx->Lock);
+    }
+
+    /* Guarantee visibility of Ctx->Closing and drain any in-flight SUBMIT on
+     * this handle even when it held zero buffers at cleanup time. */
+    if (!syncedHw && HardwareActive) {
+        ExAcquireFastMutex(&g_Avd.HwLock);
+        ExReleaseFastMutex(&g_Avd.HwLock);
     }
 }
 
@@ -3258,7 +3304,10 @@ AvdEvtIoDeviceControl(_In_ WDFQUEUE Queue,
 
         AVD_SUBMIT_OUT res;
         ExAcquireFastMutex(&g_Avd.HwLock);
-        if (!g_Avd.HardwarePrepared || g_Avd.Suspended) {
+        /* Re-check Closing under HwLock to close parallel-dispatch TOCTOU with EvtFileCleanup. */
+        if (*(const volatile BOOLEAN *)&ctx->Closing) {
+            status = STATUS_FILE_CLOSED;
+        } else if (!g_Avd.HardwarePrepared || g_Avd.Suspended) {
             status = STATUS_DEVICE_NOT_READY;
         } else {
             status = AvdEnsureResumedLocked(&g_Avd);
