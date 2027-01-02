@@ -79,11 +79,23 @@ static int AppleDisplayDartAllocateTable(void *Opaque, uint64_t **CpuAddress,
 static VOID AppleDisplayDartReleaseTable(void *Opaque, uint64_t *CpuAddress,
                                          uint64_t PhysicalAddress)
 {
-    UNREFERENCED_PARAMETER(Opaque);
+    PAPPLE_DISPLAY_DART_PLATFORM Platform = Opaque;
+    SIZE_T Index;
+
     UNREFERENCED_PARAMETER(PhysicalAddress);
-    if (CpuAddress != NULL) {
-        MmFreeContiguousMemory(CpuAddress);
+    if (CpuAddress == NULL) {
+        return;
     }
+    for (Index = 0; Index < NTASI_DART_HANDOFF_MAX_WINDOWS; Index++) {
+        if ((Platform->AdoptedWindows & (1u << Index)) != 0 &&
+            Platform->Runtime.tables[Index].cpu_address == CpuAddress) {
+            /* An earlier driver allocated it: only the mapping is ours. */
+            Platform->AdoptedWindows &= (UCHAR)~(1u << Index);
+            MmUnmapIoSpace(CpuAddress, NTASI_DART_PAGE_SIZE);
+            return;
+        }
+    }
+    MmFreeContiguousMemory(CpuAddress);
 }
 
 static VOID AppleDisplayDartPublishBarrier(void *Opaque)
@@ -466,6 +478,54 @@ NTSTATUS AppleDisplayDartPlatformRelease(
     }
     MmUnmapIoSpace(Platform->RootVa, NTASI_DART_PAGE_SIZE);
     RtlZeroMemory(Platform, sizeof(*Platform));
+    return STATUS_SUCCESS;
+}
+
+VOID AppleDisplayDartPlatformForget(
+    _Inout_ PAPPLE_DISPLAY_DART_PLATFORM Platform)
+{
+    SIZE_T Index;
+
+    if (Platform->Attached) {
+        for (Index = 0; Index < NTASI_DART_HANDOFF_MAX_WINDOWS; Index++) {
+            if ((Platform->AdoptedWindows & (1u << Index)) != 0) {
+                MmUnmapIoSpace(Platform->Runtime.tables[Index].cpu_address,
+                               NTASI_DART_PAGE_SIZE);
+            }
+        }
+        MmUnmapIoSpace(Platform->RootVa, NTASI_DART_PAGE_SIZE);
+    }
+    RtlZeroMemory(Platform, sizeof(*Platform));
+}
+
+C_ASSERT(NTASI_DART_HANDOFF_MAX_WINDOWS <=
+         8 * RTL_FIELD_SIZE(APPLE_DISPLAY_DART_PLATFORM, AdoptedWindows));
+
+NTSTATUS AppleDisplayDartPlatformAdoptTable(
+    _Inout_ PAPPLE_DISPLAY_DART_PLATFORM Platform, _In_ SIZE_T Window)
+{
+    PHYSICAL_ADDRESS Physical;
+    uint64_t Address;
+    PVOID Mapping;
+
+    if (!Platform->Attached ||
+        ntasi_dart_handoff_table_address(&Platform->Runtime, Window,
+                                         &Address) != NTASI_DART_HANDOFF_OK ||
+        Address == 0 || (Address >> Platform->Snapshot.pa_width) != 0) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Physical.QuadPart = (LONGLONG)Address;
+    Mapping = MmMapIoSpaceEx(Physical, NTASI_DART_PAGE_SIZE,
+                             PAGE_READWRITE | PAGE_NOCACHE);
+    if (Mapping == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (ntasi_dart_handoff_adopt_table(&Platform->Runtime, Window, Mapping,
+                                       Address) != NTASI_DART_HANDOFF_OK) {
+        MmUnmapIoSpace(Mapping, NTASI_DART_PAGE_SIZE);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Platform->AdoptedWindows |= (UCHAR)(1u << Window);
     return STATUS_SUCCESS;
 }
 

@@ -601,6 +601,41 @@ static void test_standard_readiness(void)
     check(g_ready_failed == 0, "standard primary readiness cases");
 }
 
+static void test_legacy_v6_placement(void)
+{
+    struct agxw_allocation_plan p;
+    struct agxw_alloc_private a = make_allocation(
+        AGXW_WDDM_LARGE_PAGE_SIZE, AGXW_ALLOC_VM_PRIVATE);
+
+    check(plan(NULL, 0, 0, &a, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_legacy_v6(&p, 14u) == AGXW_MEMORY_OK &&
+              p.preferred_segment == AGXW_SEGMENT_APERTURE &&
+              p.supported_segment_set == AGXW_APERTURE_SEGMENT_SET &&
+              p.cpu_visible && !p.cached && !p.native_local,
+          "G14 private WC uploads cannot migrate out of their CPU mapping");
+    check(plan(NULL, 0, 0, &a, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_legacy_v6(&p, 13u) == AGXW_MEMORY_OK &&
+              p.native_local && !p.cached,
+          "G13 retains private WC local placement");
+    a.flags = AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_WRITEBACK;
+    check(plan(NULL, 0, 0, &a, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_legacy_v6(&p, 14u) == AGXW_MEMORY_OK &&
+              p.supported_segment_set == AGXW_APERTURE_SEGMENT_SET &&
+              p.cpu_visible && p.cached && !p.native_local,
+          "G14 readback remains cached in system memory");
+    a.flags = AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_NO_CPU_MAP;
+    check(plan(NULL, 0, 0, &a, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_legacy_v6(&p, 14u) == AGXW_MEMORY_OK &&
+              p.native_local && !p.cpu_visible,
+          "G14 GPU-only textures may still use local memory");
+    a.flags = AGXW_ALLOC_SHAREABLE;
+    check(plan(NULL, 0, 1, &a, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_legacy_v6(&p, 14u) == AGXW_MEMORY_OK &&
+              p.native_local && !p.cpu_visible && !p.require_direct_aperture &&
+              p.supported_segment_set == (AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET),
+          "G14 shared composition surfaces retain AGBP spill support");
+}
+
 static void test_g17_local_placement(void)
 {
     struct agxw_resource_private resource = make_resource();
@@ -1081,6 +1116,7 @@ int main(void)
     test_scanout_donor_adoption();
     test_malformed_requests();
     test_standard_readiness();
+    test_legacy_v6_placement();
     test_g17_local_placement();
     test_g17_primary_pool_sizing();
     test_g17_primary_pool_handover();

@@ -145,4 +145,32 @@ int ntasi_dart_handoff_rebase(
 int ntasi_dart_handoff_republish(
     struct ntasi_dart_handoff_runtime *runtime, size_t window);
 
+/*
+ * Driver update: the coprocessor keeps running, and with it the tables an
+ * earlier driver published through this core. A new driver builds the same
+ * runtime from them; none of these three writes to a table or flushes.
+ *
+ * table_address reads the root slot of a window: the physical address of the
+ * table in it, 0 for an empty slot, ERR_STATE for an entry this core would
+ * not have written.
+ *
+ * adopt_table takes that table over, mapped by the caller at cpu_address.
+ * The pages in use follow from its leaves. ERR_STATE when the slot holds
+ * something else, when the window or the table is owned already, or when a
+ * leaf is not one of ours; the runtime is then unchanged. release_table gets
+ * the table at detach like any other one.
+ *
+ * lookup returns the physical address behind one mapped page of an owned
+ * window.
+ */
+int ntasi_dart_handoff_table_address(
+    const struct ntasi_dart_handoff_runtime *runtime, size_t window,
+    uint64_t *physical_address);
+int ntasi_dart_handoff_adopt_table(
+    struct ntasi_dart_handoff_runtime *runtime, size_t window,
+    uint64_t *cpu_address, uint64_t physical_address);
+int ntasi_dart_handoff_lookup(
+    const struct ntasi_dart_handoff_runtime *runtime, uint64_t iova,
+    uint64_t *physical_address);
+
 #endif

@@ -638,3 +638,121 @@ int ntasi_dart_handoff_republish(
     runtime->faulted = 0;
     return NTASI_DART_HANDOFF_OK;
 }
+
+int ntasi_dart_handoff_table_address(
+    const struct ntasi_dart_handoff_runtime *runtime, size_t window,
+    uint64_t *physical_address)
+{
+    const struct ntasi_dart_handoff_table *table;
+    const struct ntasi_dart_params *params;
+    uint64_t entry;
+    uint64_t physical;
+
+    if (runtime == NULL || physical_address == NULL) {
+        return NTASI_DART_HANDOFF_ERR_ARGUMENT;
+    }
+    if (runtime->initialized == 0) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    if (window >= runtime->window_count) {
+        return NTASI_DART_HANDOFF_ERR_RANGE;
+    }
+    params = handoff_params(runtime);
+    table = &runtime->tables[window];
+    entry = runtime->roots[table->root_number][table->root_index];
+    if (entry == 0) {
+        *physical_address = 0;
+        return NTASI_DART_HANDOFF_OK;
+    }
+    if ((entry & ~params->offset_mask) != NTASI_DART_PTE_VALID ||
+        ntasi_dart_pte_decode(params, entry, &physical) != NTASI_DART_OK ||
+        physical == 0) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    *physical_address = physical;
+    return NTASI_DART_HANDOFF_OK;
+}
+
+int ntasi_dart_handoff_adopt_table(
+    struct ntasi_dart_handoff_runtime *runtime, size_t window,
+    uint64_t *cpu_address, uint64_t physical_address)
+{
+    const struct ntasi_dart_params *params;
+    struct ntasi_dart_handoff_table *table;
+    uint64_t published;
+    size_t leaf;
+    int status;
+
+    if (runtime == NULL || cpu_address == NULL) {
+        return NTASI_DART_HANDOFF_ERR_ARGUMENT;
+    }
+    status = ntasi_dart_handoff_table_address(runtime, window, &published);
+    if (status != NTASI_DART_HANDOFF_OK) {
+        return status;
+    }
+    if (((uintptr_t)cpu_address & (sizeof(uint64_t) - 1u)) != 0 ||
+        (physical_address & (NTASI_DART_PAGE_SIZE - 1u)) != 0) {
+        return NTASI_DART_HANDOFF_ERR_ALIGN;
+    }
+    table = &runtime->tables[window];
+    if (published == 0 || published != physical_address ||
+        table->owned != 0 ||
+        table_aliases(runtime, window, cpu_address, physical_address)) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    params = handoff_params(runtime);
+    for (leaf = 0; leaf < NTASI_DART_HANDOFF_TABLE_ENTRIES; leaf++) {
+        uint64_t pte = cpu_address[leaf];
+
+        if (pte != 0 && (pte & ~params->offset_mask) != params->pte_flags) {
+            return NTASI_DART_HANDOFF_ERR_STATE;
+        }
+    }
+    for (leaf = 0; leaf < NTASI_DART_HANDOFF_TABLE_ENTRIES; leaf++) {
+        if (cpu_address[leaf] != 0) {
+            used_set(runtime,
+                     window * NTASI_DART_HANDOFF_TABLE_ENTRIES + leaf, 1);
+        }
+    }
+    table->cpu_address = cpu_address;
+    table->physical_address = physical_address;
+    table->root_entry =
+        runtime->roots[table->root_number][table->root_index];
+    table->owned = 1;
+    return NTASI_DART_HANDOFF_OK;
+}
+
+int ntasi_dart_handoff_lookup(
+    const struct ntasi_dart_handoff_runtime *runtime, uint64_t iova,
+    uint64_t *physical_address)
+{
+    uint64_t offset;
+    size_t page;
+    size_t window;
+
+    if (runtime == NULL || physical_address == NULL) {
+        return NTASI_DART_HANDOFF_ERR_ARGUMENT;
+    }
+    if (runtime->initialized == 0) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    if ((iova & (NTASI_DART_PAGE_SIZE - 1u)) != 0) {
+        return NTASI_DART_HANDOFF_ERR_ALIGN;
+    }
+    offset = iova - runtime->iova_base;
+    if (iova < runtime->iova_base ||
+        offset >= (uint64_t)runtime->page_count * NTASI_DART_PAGE_SIZE) {
+        return NTASI_DART_HANDOFF_ERR_RANGE;
+    }
+    page = (size_t)(offset / NTASI_DART_PAGE_SIZE);
+    window = page / NTASI_DART_HANDOFF_TABLE_ENTRIES;
+    if (!used_get(runtime, page) || runtime->tables[window].owned == 0 ||
+        ntasi_dart_pte_decode(
+            handoff_params(runtime),
+            runtime->tables[window].cpu_address
+                [page % NTASI_DART_HANDOFF_TABLE_ENTRIES],
+            physical_address) != NTASI_DART_OK) {
+        return NTASI_DART_HANDOFF_ERR_STATE;
+    }
+    return NTASI_DART_HANDOFF_OK;
+}

@@ -5,7 +5,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = AppleDisplayExt.cat
-DriverVer   = 01/01/2027,0.1.35.3
+DriverVer   = 01/01/2027,0.1.36.1
 PnpLockdown = 1
 
 [DestinationDirs]

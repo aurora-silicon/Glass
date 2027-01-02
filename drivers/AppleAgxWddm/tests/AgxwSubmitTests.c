@@ -185,6 +185,50 @@ static void test_preflight(void)
     free(preflight);
 }
 
+static void test_v6_preflight(void)
+{
+    struct {
+        struct agxw_submit_private_v6 header;
+        struct agxw_submit_read_range ranges[2];
+    } packet = {0};
+    uint8_t cmdbuf[512];
+    size_t size = build_compute(cmdbuf, sizeof(cmdbuf), 0u);
+    struct agxw_submit_preflight *preflight = calloc(1, sizeof(*preflight));
+    struct agxw_submit_private *base = &packet.header.base;
+
+    check(preflight != NULL, "v6 preflight storage allocates");
+    if (preflight == NULL)
+        return;
+    base->version = AGXW_SUBMIT_PRIVATE_VERSION_V6;
+    base->struct_size = sizeof(packet.header);
+    base->flags = AGXW_SUBMIT_READ_SET_COMPLETE |
+                  AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE |
+                  AGXW_SUBMIT_HOST_WRITES_RELEASED |
+                  AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS;
+    packet.header.read_range_count = 1u;
+    packet.header.primary_write_range_count = 1u;
+    packet.ranges[0].gpu_va = UINT64_C(0x1500010000);
+    packet.ranges[0].length = AGXW_PAGE_SIZE;
+    packet.ranges[1].gpu_va = UINT64_C(0x1500000000);
+    packet.ranges[1].length = 3u * AGXW_PAGE_SIZE;
+    check(agxw_submit_fence_waits_ready(base, sizeof(packet), NULL, NULL) ==
+              AGXW_SUBMIT_FENCE_READY &&
+          agxw_submit_preflight_build(cmdbuf, size, base, sizeof(packet),
+                                      true, false, preflight) == AGXW_SUBMIT_OK &&
+          preflight->plan.hardware_command_count == 1u &&
+          preflight->plan.commands[0].explicit_barrier_mask == 1u &&
+          agxw_submit_private_derived_sync_mode(base) == AGXW_SUBMIT_INPUT_SYNC_PUBLISH,
+          "v6 overflow submit keeps its prior render barrier and publishes inputs");
+    base->flags ^= AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE | AGXW_SUBMIT_WRITE_SET_COMPLETE;
+    check(agxw_submit_fence_waits_ready(base, sizeof(packet), NULL, NULL) ==
+              AGXW_SUBMIT_FENCE_ERR_PRIVATE &&
+          agxw_submit_preflight_build(cmdbuf, size, base, sizeof(packet),
+                                      true, false, preflight) == AGXW_SUBMIT_ERR_PRIVATE &&
+          preflight->plan.hardware_command_count == 0u,
+          "legacy attachment completeness cannot authorize a v6 primary write");
+    free(preflight);
+}
+
 struct transaction_fixture {
     struct agxw_submit_preflight *preflight;
     struct ntasi_agx_submission_memory_plan *memory;
@@ -575,6 +619,7 @@ int main(void)
 {
     test_fence_dependencies();
     test_preflight();
+    test_v6_preflight();
     test_transaction_lifecycle();
     test_transaction_failure_atomicity();
     test_user_present_classify();

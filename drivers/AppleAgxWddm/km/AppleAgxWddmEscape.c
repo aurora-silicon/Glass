@@ -272,11 +272,8 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
             AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_NODEV);
             return STATUS_DEVICE_NOT_READY;
         }
-        if (Adapter->Identity.gpu_generation == AGXW_T6000_GPU_GENERATION) {
-            /* The unified-windows UMD requires drm_asahi_params_global with
-             * the 616-byte tail (agx_d3dkmt_core.h); G13 answers that size
-             * with AGX2/legacy values. The first 592 bytes are the measured
-             * block verbatim. */
+        {
+            /* G13 and G14 share the measured prefix and AGX2/legacy tail. */
             struct agxw_g17_params_global extended;
 
             if (required != (uint32_t)sizeof(extended)) {
@@ -292,14 +289,6 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
             return AgxwEscapeWriteReply(header, payload, &extended,
                                         sizeof(extended));
         }
-        if (required != (uint32_t)sizeof(Adapter->MeasuredParams)) {
-            AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_INVAL);
-            return STATUS_INVALID_PARAMETER;
-        }
-        KeMemoryBarrier();
-        return AgxwEscapeWriteReply(
-            header, payload, &Adapter->MeasuredParams,
-            sizeof(Adapter->MeasuredParams));
 
     case AGXW_ESC_GET_POOL:
     {

@@ -14,6 +14,7 @@
 #define INITGUID
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <cfgmgr32.h>
 #include <wdf.h>
 #include <IddCx.h>
 #include <d3d11.h>
@@ -23,6 +24,7 @@
 
 #include "../AppleDisplayExt/AppleDisplayExtIoctl.h"
 #include "AppleDisplayExtIddHdrCore.h"
+#include "AppleDisplayPortLink.h"
 
 int _fltused = 0;
 
@@ -140,6 +142,7 @@ typedef struct _IDD_PORT_CTX {
     volatile LONG ActiveOutputMode;
     HANDLE        HotplugStopEvent;
     HANDLE        HotplugThread;
+    IDD_PORT_LINK HotplugLink;             /* the hotplug thread's */
     BYTE          DynamicEdid[IDD_EDID_HDR_SIZE];
     UINT32        DynamicEdidSize;
 } IDD_PORT_CTX, *PIDD_PORT_CTX;
@@ -149,6 +152,7 @@ typedef struct _IDD_ADAPTER_CTX {
     IDDCX_ADAPTER Adapter;
     HANDLE        PresenceStopEvent;
     HANDLE        PresenceThread;
+    IDD_PORT_LINK PresenceLinks[IDD_PORT_COUNT];   /* the presence thread's */
     LONG          AdapterInitInFlight;
     LONG          AdapterInitSucceeded;
     UINT32        AdapterInitGen;
@@ -180,7 +184,7 @@ typedef struct _IDD_MONITOR_CTX {
     UINT32               StagingW;
     UINT32               StagingH;
     DXGI_FORMAT          StagingFmt;
-    HANDLE               DispExtHandle;
+    IDD_PORT_LINK        PresentLink;    /* the swap chain thread's */
     UINT8               *ConvBuf;
     UINT32               ConvBufBytes;
     UINT8               *ScaleBuf;
@@ -231,8 +235,9 @@ static HANDLE OpenPort(UINT32 Port)
                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
 }
 
-static HANDLE OpenDispExtOverlapped(VOID)
+static HANDLE OpenDispExtOverlapped(UINT32 UnusedPort)
 {
+    UNREFERENCED_PARAMETER(UnusedPort);
     return CreateFileA(
         APPLE_DISPEXT_WIN32_DEVICE_NAME,
         GENERIC_READ | GENERIC_WRITE,
@@ -244,11 +249,12 @@ static HANDLE OpenDispExtOverlapped(VOID)
  * Wait for a state-change notification from AppleDisplayExt.sys via
  * IOCTL_APPLE_DISPEXT_WAIT_EVENT, or until StopEvent is signaled or
  * FallbackMs elapses. Returns FALSE iff StopEvent was signaled.
- * Falls back cleanly to WaitForSingleObject when talking to an older
- * AppleDisplayExt.sys that does not implement WAIT_EVENT.
+ * Reuses IDD_PORT_LINK (AppleDisplayPortLink.h L1-L17) so PnP QUERYREMOVE /
+ * REMOVECOMPLETE cancel the overlapped IO, close the handle safely, unregister
+ * CM notifications without leaking, and reopen cleanly after live updates.
  */
 static BOOL WaitDispExtEvent(
-    _Inout_ HANDLE *phEvt,
+    _Inout_ PIDD_PORT_LINK Link,
     _In_opt_ HANDLE IoEvent,
     _In_ HANDLE StopEvent,
     _Inout_ UINT32 *pLastSeq,
@@ -259,22 +265,29 @@ static BOOL WaitDispExtEvent(
     APPLE_DISPEXT_WAIT_EVENT_RESP Resp;
     OVERLAPPED Ov;
     DWORD Bytes = 0u;
-    HANDLE Handles[2];
+    HANDLE Handles[3];
+    HANDLE h = INVALID_HANDLE_VALUE;
+    IDD_LINK_RESULT LinkRes;
+    BOOL Sent = FALSE;
+    BOOL Failed = FALSE;
+    DWORD Err = 0u;
     DWORD W;
 
     if (WaitForSingleObject(StopEvent, 0u) == WAIT_OBJECT_0) {
         return FALSE;
     }
-    if (!*pSupported || IoEvent == NULL) {
+    if (!*pSupported || IoEvent == NULL ||
+        Link->WakeEvent == NULL || Link->IdleEvent == NULL) {
         return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
     }
-    if (*phEvt == INVALID_HANDLE_VALUE) {
-        *phEvt = OpenDispExtOverlapped();
-        if (*phEvt == INVALID_HANDLE_VALUE) {
-            return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
-        }
+
+    LinkRes = IddLinkBegin(Link, 0u, OpenDispExtOverlapped, &h);
+    if (LinkRes != IddLinkOpen) {
+        DWORD WaitMs = (LinkRes == IddLinkAsked && FallbackMs > 50u) ? 50u : FallbackMs;
+        return WaitForSingleObject(StopEvent, WaitMs) == WAIT_TIMEOUT;
     }
 
+    /* Link->Lock is held and h is valid; submit overlapped IO under Lock (L2, L15). */
     memset(&Req, 0, sizeof(Req));
     memset(&Resp, 0, sizeof(Resp));
     memset(&Ov, 0, sizeof(Ov));
@@ -282,51 +295,62 @@ static BOOL WaitDispExtEvent(
     ResetEvent(IoEvent);
     Ov.hEvent = IoEvent;
 
-    if (DeviceIoControl(*phEvt, IOCTL_APPLE_DISPEXT_WAIT_EVENT,
-                        &Req, sizeof(Req), &Resp, sizeof(Resp), &Bytes, &Ov)) {
+    Sent = DeviceIoControl(h, IOCTL_APPLE_DISPEXT_WAIT_EVENT,
+                           &Req, sizeof(Req), &Resp, sizeof(Resp), &Bytes, &Ov);
+    if (Sent) {
         if (Bytes >= sizeof(Resp)) {
             *pLastSeq = Resp.EventSeq;
         }
+        IddLinkEnd(Link, FALSE);
         return WaitForSingleObject(StopEvent, 0u) != WAIT_OBJECT_0;
     }
 
-    {
-        DWORD Err = GetLastError();
-        if (Err != ERROR_IO_PENDING) {
-            if (Err == ERROR_INVALID_FUNCTION || Err == ERROR_NOT_SUPPORTED) {
-                *pSupported = FALSE;
-            }
-            CloseHandle(*phEvt);
-            *phEvt = INVALID_HANDLE_VALUE;
-            return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
+    Err = GetLastError();
+    if (Err != ERROR_IO_PENDING) {
+        if (Err == ERROR_INVALID_FUNCTION || Err == ERROR_NOT_SUPPORTED) {
+            *pSupported = FALSE;
         }
+        IddLinkEnd(Link, TRUE);
+        return WaitForSingleObject(StopEvent, FallbackMs) == WAIT_TIMEOUT;
     }
+
+    IddLinkMarkPending(Link);
 
     Handles[0] = StopEvent;
     Handles[1] = IoEvent;
-    W = WaitForMultipleObjects(2u, Handles, FALSE, FallbackMs);
+    Handles[2] = Link->WakeEvent;
+    W = WaitForMultipleObjects(3u, Handles, FALSE, FallbackMs);
     if (W == WAIT_OBJECT_0 + 1u) {
-        if (GetOverlappedResult(*phEvt, &Ov, &Bytes, FALSE)) {
+        if (GetOverlappedResult(h, &Ov, &Bytes, FALSE)) {
             if (Bytes >= sizeof(Resp)) {
                 *pLastSeq = Resp.EventSeq;
             }
         } else {
-            DWORD Err = GetLastError();
-            if (Err == ERROR_INVALID_FUNCTION || Err == ERROR_NOT_SUPPORTED) {
+            DWORD ResErr = GetLastError();
+            if (ResErr == ERROR_INVALID_FUNCTION || ResErr == ERROR_NOT_SUPPORTED) {
                 *pSupported = FALSE;
             }
-            CloseHandle(*phEvt);
-            *phEvt = INVALID_HANDLE_VALUE;
+            Failed = TRUE;
         }
+        IddLinkEndOverlapped(Link, Failed);
         return WaitForSingleObject(StopEvent, 0u) != WAIT_OBJECT_0;
     }
 
-    (VOID)CancelIoEx(*phEvt, &Ov);
-    if (GetOverlappedResult(*phEvt, &Ov, &Bytes, TRUE) && Bytes >= sizeof(Resp)) {
-        *pLastSeq = Resp.EventSeq;
+    (VOID)CancelIoEx(h, &Ov);
+    if (GetOverlappedResult(h, &Ov, &Bytes, TRUE)) {
+        if (Bytes >= sizeof(Resp)) {
+            *pLastSeq = Resp.EventSeq;
+        }
+    } else if (GetLastError() != ERROR_OPERATION_ABORTED) {
+        Failed = TRUE;
     }
+    IddLinkEndOverlapped(Link, Failed);
     if (W == WAIT_OBJECT_0) {
         return FALSE;
+    }
+    if (W == WAIT_OBJECT_0 + 2u) {
+        /* Woken by PnP removal notice; pause briefly without holding any handle. */
+        return WaitForSingleObject(StopEvent, 50u) == WAIT_TIMEOUT;
     }
     return WaitForSingleObject(StopEvent, 0u) != WAIT_OBJECT_0;
 }
@@ -1441,11 +1465,12 @@ static VOID PresentCpuFrame(
     UINT32 DirtyStartY,
     UINT32 DirtyRowCount)
 {
-    if (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) {
-        MCtx->DispExtHandle = OpenPort(MCtx->PortCtx->Port);
+    HANDLE Port;
+
+    if (SrcData == NULL || SrcWidth == 0u || SrcHeight == 0u || SrcPitch == 0u) {
+        return;
     }
-    if (MCtx->DispExtHandle == INVALID_HANDLE_VALUE || SrcData == NULL ||
-        SrcWidth == 0u || SrcHeight == 0u || SrcPitch == 0u) {
+    if (IddLinkBegin(&MCtx->PresentLink, MCtx->PortCtx->Port, OpenPort, &Port) != IddLinkOpen) {
         return;
     }
 
@@ -1460,6 +1485,7 @@ static VOID PresentCpuFrame(
         const UINT8 *FrameData = SrcData;
         UINT32 FramePitch = SrcPitch;
         BOOL ReadyToPresent = TRUE;
+        BOOL Sent = TRUE;
         UINT32 ConvKind = IDD_CONV_NONE;
         APPLE_DISPEXT_PRESENT_REQ Req;
         DWORD br = 0;
@@ -1544,8 +1570,8 @@ static VOID PresentCpuFrame(
             Req.Height = SrcHeight;
             Req.Pitch  = FramePitch;
             Req.Flags  = 0;
-            DeviceIoControl(
-                MCtx->DispExtHandle,
+            Sent = DeviceIoControl(
+                Port,
                 IOCTL_APPLE_DISPEXT_PRESENT_FRAME,
                 &Req, sizeof(Req),
                 (LPVOID)FrameData, FramePitch * SrcHeight,
@@ -1573,14 +1599,15 @@ static VOID PresentCpuFrame(
                 Req.Height = DstH;
                 Req.Pitch  = DstW * 4u;
                 Req.Flags  = 0;
-                DeviceIoControl(
-                    MCtx->DispExtHandle,
+                Sent = DeviceIoControl(
+                    Port,
                     IOCTL_APPLE_DISPEXT_PRESENT_FRAME,
                     &Req, sizeof(Req),
                     MCtx->ScaleBuf, Needed,
                     &br, NULL);
             }
         }
+        IddLinkEnd(&MCtx->PresentLink, !Sent);
     }
 }
 
@@ -1598,9 +1625,6 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
     UINT32 ConsecMapFail = 0u;
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-
-    MCtx->DispExtHandle = OpenPort(MCtx->PortCtx->Port);
-    IddTraceHex("SwapThread: CreateFileA err=", (MCtx->DispExtHandle == INVALID_HANDLE_VALUE) ? GetLastError() : 0);
 
     while (!Lost) {
         DWORD w = WaitForMultipleObjects(2, WaitHandles, FALSE, 100);
@@ -1856,13 +1880,17 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
         }
     }
 
-    if (MCtx->DispExtHandle != INVALID_HANDLE_VALUE) {
-        CloseHandle(MCtx->DispExtHandle);
-        MCtx->DispExtHandle = INVALID_HANDLE_VALUE;
-    }
     /* Deleting the swap chain makes the OS assign a new one if the monitor still needs it. */
     WdfObjectDelete((WDFOBJECT)SwapChain);
     return 0;
+}
+
+static VOID StopSwapChainLocked(_Inout_ PIDD_MONITOR_CTX MCtx);
+
+/* A swap chain thread that ended on its own leaves its link open; Windows may still use the link. */
+static VOID IddEvtMonitorCleanup(_In_ WDFOBJECT Object)
+{
+    StopSwapChainLocked(IddGetMonitorCtx(Object));
 }
 
 static __declspec(noinline) NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_PORT_CTX ACtx)
@@ -1898,6 +1926,7 @@ static __declspec(noinline) NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_PORT_CT
     MonInfo.MonitorContainerId.Data4[7] = (BYTE)(ACtx->Port + 1u);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, IDD_MONITOR_CTX);
+    Attr.EvtCleanupCallback = IddEvtMonitorCleanup;
     memset(&MonCreate, 0, sizeof(MonCreate));
     MonCreate.ObjectAttributes = &Attr;
     MonCreate.pMonitorInfo = &MonInfo;
@@ -1912,7 +1941,6 @@ static __declspec(noinline) NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_PORT_CT
     MCtx = IddGetMonitorCtx(MonOut.MonitorObject);
     memset(MCtx, 0, sizeof(*MCtx));
     MCtx->PortCtx = ACtx;
-    MCtx->DispExtHandle = INVALID_HANDLE_VALUE;
 
     memset(&ArrOut, 0, sizeof(ArrOut));
     Status = IddCxMonitorArrival(MonOut.MonitorObject, &ArrOut);
@@ -1923,30 +1951,45 @@ static __declspec(noinline) NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_PORT_CT
     return Status;
 }
 
-static BOOL IsExternalDisplayStreamingHandle(UINT32 Port, _Inout_ HANDLE *pHandle)
+/* FALSE: the port did not answer. */
+static BOOL QueryStreaming(_In_ HANDLE Port, _Out_ BOOL *Streaming)
 {
     APPLE_DISPEXT_STATUS st;
     DWORD br = 0;
-    if (*pHandle == INVALID_HANDLE_VALUE) {
-        *pHandle = OpenPort(Port);
-        if (*pHandle == INVALID_HANDLE_VALUE) {
-            return FALSE;
-        }
-    }
+
     memset(&st, 0, sizeof(st));
-    if (!DeviceIoControl(*pHandle, IOCTL_APPLE_DISPEXT_GET_STATUS, NULL, 0, &st, sizeof(st), &br, NULL)) {
-        CloseHandle(*pHandle);
-        *pHandle = INVALID_HANDLE_VALUE;
+    *Streaming = FALSE;
+    if (!DeviceIoControl(Port, IOCTL_APPLE_DISPEXT_GET_STATUS, NULL, 0, &st, sizeof(st), &br, NULL)) {
         return FALSE;
     }
-    return (st.State == APPLE_DISPEXT_STATE_STREAMING && st.Hpd != 0u) ? TRUE : FALSE;
+    *Streaming = st.State == APPLE_DISPEXT_STATE_STREAMING && st.Hpd != 0u;
+    return TRUE;
+}
+
+/* FALSE: Windows is asking whether AppleDisplayExt can go; the screen's state is not known. */
+static BOOL PollStreaming(UINT32 Port, _Inout_ PIDD_PORT_LINK Link, _Out_ BOOL *Streaming)
+{
+    HANDLE h;
+
+    *Streaming = FALSE;
+    switch (IddLinkBegin(Link, Port, OpenPort, &h)) {
+    case IddLinkOpen:
+        IddLinkEnd(Link, !QueryStreaming(h, Streaming));
+        return TRUE;
+    case IddLinkAsked:
+        return FALSE;
+    default:
+        return TRUE;
+    }
 }
 
 static BOOL IsExternalDisplayStreaming(UINT32 Port)
 {
-    HANDLE h = INVALID_HANDLE_VALUE;
-    BOOL Streaming = IsExternalDisplayStreamingHandle(Port, &h);
+    HANDLE h = OpenPort(Port);
+    BOOL Streaming = FALSE;
+
     if (h != INVALID_HANDLE_VALUE) {
+        (VOID)QueryStreaming(h, &Streaming);
         CloseHandle(h);
     }
     return Streaming;
@@ -1955,16 +1998,16 @@ static BOOL IsExternalDisplayStreaming(UINT32 Port)
 static DWORD WINAPI HotplugThreadProc(LPVOID Param)
 {
     PIDD_PORT_CTX PCtx = (PIDD_PORT_CTX)Param;
-    HANDLE hDev = INVALID_HANDLE_VALUE;
-    HANDLE hEvt = INVALID_HANDLE_VALUE;
+    IDD_PORT_LINK EvtLink;
     HANDLE IoEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     UINT32 LastSeq = 0u;
     BOOL EvtSupported = TRUE;
     DWORD FallbackMs = 0u;
 
+    (VOID)IddLinkInitOverlapped(&EvtLink);
     for (;;) {
         if (FallbackMs != 0u) {
-            if (!WaitDispExtEvent(&hEvt, IoEvent, PCtx->HotplugStopEvent,
+            if (!WaitDispExtEvent(&EvtLink, IoEvent, PCtx->HotplugStopEvent,
                                   &LastSeq, FallbackMs, &EvtSupported)) {
                 break;
             }
@@ -1973,8 +2016,12 @@ static DWORD WINAPI HotplugThreadProc(LPVOID Param)
         }
 
         {
-            BOOL Online = IsExternalDisplayStreamingHandle(PCtx->Port, &hDev);
+            BOOL Online = FALSE;
             FallbackMs = EvtSupported ? 1000u : 50u;
+            if (!PollStreaming(PCtx->Port, &PCtx->HotplugLink, &Online)) {
+                FallbackMs = 50u;
+                continue;
+            }
             if (Online && PCtx->Monitor == NULL) {
                 if (!NT_SUCCESS(CreateAndArriveMonitor(PCtx))) {
                     if (WaitForSingleObject(PCtx->HotplugStopEvent, 1000u) != WAIT_TIMEOUT) {
@@ -1989,14 +2036,9 @@ static DWORD WINAPI HotplugThreadProc(LPVOID Param)
             }
         }
     }
-    if (hEvt != INVALID_HANDLE_VALUE) {
-        CloseHandle(hEvt);
-    }
+    IddLinkDestroyOverlapped(&EvtLink);
     if (IoEvent != NULL) {
         CloseHandle(IoEvent);
-    }
-    if (hDev != INVALID_HANDLE_VALUE) {
-        CloseHandle(hDev);
     }
     return 0;
 }
@@ -2761,6 +2803,7 @@ static VOID StopSwapChainLocked(_Inout_ PIDD_MONITOR_CTX MCtx)
         MCtx->ThreadHandle = NULL;
     }
     StopConvPool(MCtx);
+    IddLinkClose(&MCtx->PresentLink);
     if (MCtx->StopEvent != NULL) {
         CloseHandle(MCtx->StopEvent);
         MCtx->StopEvent = NULL;
@@ -2917,6 +2960,7 @@ static VOID StopHotplugThreads(_Inout_ PIDD_ADAPTER_CTX ACtx)
             CloseHandle(PCtx->HotplugThread);
             PCtx->HotplugThread = NULL;
         }
+        IddLinkClose(&PCtx->HotplugLink);
         if (PCtx->HotplugStopEvent != NULL) {
             CloseHandle(PCtx->HotplugStopEvent);
             PCtx->HotplugStopEvent = NULL;
@@ -3023,25 +3067,23 @@ static NTSTATUS StartIddAdapter(_Inout_ PIDD_ADAPTER_CTX DevCtx)
 static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
 {
     PIDD_ADAPTER_CTX DevCtx = (PIDD_ADAPTER_CTX)Param;
-    HANDLE hDev[IDD_PORT_COUNT];
-    HANDLE hEvt = INVALID_HANDLE_VALUE;
+    IDD_PORT_LINK EvtLink;
     HANDLE IoEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     UINT32 LastSeq = 0u;
     BOOL EvtSupported = TRUE;
     DWORD FallbackMs = 0u;
     UINT32 i;
 
-    for (i = 0u; i < IDD_PORT_COUNT; i++) {
-        hDev[i] = INVALID_HANDLE_VALUE;
-    }
+    (VOID)IddLinkInitOverlapped(&EvtLink);
 
     for (;;) {
         BOOL AnyOnline = FALSE;
+        BOOL Known = TRUE;
         BOOL NeedStart = FALSE;
         BOOL InitDone = FALSE;
 
         if (FallbackMs != 0u) {
-            if (!WaitDispExtEvent(&hEvt, IoEvent, DevCtx->PresenceStopEvent,
+            if (!WaitDispExtEvent(&EvtLink, IoEvent, DevCtx->PresenceStopEvent,
                                   &LastSeq, FallbackMs, &EvtSupported)) {
                 break;
             }
@@ -3059,9 +3101,16 @@ static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
         }
 
         for (i = 0u; i < IDD_PORT_COUNT; i++) {
-            if (IsExternalDisplayStreamingHandle(i, &hDev[i])) {
+            BOOL Online;
+            if (!PollStreaming(i, &DevCtx->PresenceLinks[i], &Online)) {
+                Known = FALSE;
+            } else if (Online) {
                 AnyOnline = TRUE;
             }
+        }
+        if (!Known) {
+            FallbackMs = 250u;
+            continue;
         }
 
         if (AnyOnline) {
@@ -3090,16 +3139,9 @@ static DWORD WINAPI PresenceMonitorThreadProc(LPVOID Param)
         }
     }
 
-    if (hEvt != INVALID_HANDLE_VALUE) {
-        CloseHandle(hEvt);
-    }
+    IddLinkDestroyOverlapped(&EvtLink);
     if (IoEvent != NULL) {
         CloseHandle(IoEvent);
-    }
-    for (i = 0u; i < IDD_PORT_COUNT; i++) {
-        if (hDev[i] != INVALID_HANDLE_VALUE) {
-            CloseHandle(hDev[i]);
-        }
     }
     return 0;
 }
@@ -3121,6 +3163,8 @@ static VOID StartPresenceMonitorThread(_Inout_ PIDD_ADAPTER_CTX DevCtx)
 
 static VOID StopPresenceMonitorThread(_Inout_ PIDD_ADAPTER_CTX DevCtx)
 {
+    UINT32 i;
+
     if (DevCtx == NULL) {
         return;
     }
@@ -3136,6 +3180,9 @@ static VOID StopPresenceMonitorThread(_Inout_ PIDD_ADAPTER_CTX DevCtx)
         }
         CloseHandle(DevCtx->PresenceThread);
         DevCtx->PresenceThread = NULL;
+    }
+    for (i = 0u; i < IDD_PORT_COUNT; i++) {
+        IddLinkClose(&DevCtx->PresenceLinks[i]);
     }
     if (DevCtx->PresenceStopEvent != NULL) {
         CloseHandle(DevCtx->PresenceStopEvent);
