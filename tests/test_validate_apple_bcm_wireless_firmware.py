@@ -159,6 +159,97 @@ class WirelessFirmwareValidatorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no proven.*mapping"):
                 MODULE.validate_files(manifest, root)
 
+    def test_valid_j704_linosa_amkor_and_usi_with_nt_device_paths(self):
+        for vendor_code, vendor_token in (("a", "AMKOR"), ("u", "USI")):
+            with self.subTest(vendor=vendor_code):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    j704_sources = {
+                        "wifi_firmware": "linosa.trx",
+                        "wifi_nvram": f"P-linosa-X0_M-WLMT_V-{vendor_code}__m-4.9.txt",
+                        "wifi_clm": "linosa.clmb",
+                        "wifi_txcap": "linosa.txcb",
+                        "wifi_calibration_msf": "wifi-calibration-msf.bin",
+                        "wifi_signature": "linosa.sig",
+                        "bluetooth_firmware": (
+                            f"BCM4388C2_24.2.241.1935_PCIE_macOS_Willamette_Linosa_"
+                            f"CLPC_3ANT_OS_{vendor_token}_20260722.bin"
+                        ),
+                        "bluetooth_ptb": (
+                            f"BCM4388C2_Finalv1_PCIE_macOS_Willamette_Linosa_CLPC_3ANT_"
+                            f"OS_{vendor_token}_K_R_20250310.ptb"
+                        ),
+                        "bluetooth_taurus_bf_calibration": "bluetooth-taurus-calibration-bf.bin",
+                        "bluetooth_taurus_calibration": "bluetooth-taurus-calibration.bin",
+                    }
+                    files = []
+                    for role, src_name in j704_sources.items():
+                        leaf = f"{role}.bin"
+                        content = f"j704-{vendor_code}-{role}".encode("ascii")
+                        (root / leaf).write_bytes(content)
+                        files.append(
+                            {
+                                "role": role,
+                                "path": f"\\??\\C:\\NTASI\\wireless\\{leaf}",
+                                "source_name": src_name,
+                                "sha256": hashlib.sha256(content).hexdigest(),
+                            }
+                        )
+                    manifest = {
+                        "schema_version": 2,
+                        "machine": {
+                            "target": "J704",
+                            "compatible": "apple,j704",
+                            "board_type": "apple,linosa",
+                        },
+                        "pci": {
+                            "wifi": "14e4:4434",
+                            "bluetooth": "14e4:5f72",
+                            "chip": "BCM4388",
+                        },
+                        "otp": {
+                            "wifi_chip_revision": "C2",
+                            "wifi_module": "WLMT",
+                            "wifi_vendor": vendor_code,
+                            "wifi_version": "4.9",
+                            "antenna_sku": "X0",
+                            "bluetooth_stepping": "c2",
+                            "bluetooth_vendor": vendor_code,
+                        },
+                        "firmware_source": {"wifi_family": "C-4388__s-C2"},
+                        "files": files,
+                    }
+                    verified = MODULE.validate_files(manifest, root)
+                    self.assertEqual(len(verified), 10)
+                    self.assertEqual(
+                        MODULE.asahi_wifi_board_candidates(
+                            manifest["otp"], "apple,linosa"
+                        )[0],
+                        f"apple,linosa-WLMT-{vendor_code}-4.9-X0",
+                    )
+
+    def test_j704_rejects_tokara_bluetooth_or_escaping_nt_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = valid_manifest(root)
+            manifest["machine"] = {
+                "target": "J704",
+                "compatible": "apple,j704",
+                "board_type": "apple,linosa",
+            }
+            for role, fixed in (
+                ("wifi_firmware", "linosa.trx"),
+                ("wifi_clm", "linosa.clmb"),
+                ("wifi_txcap", "linosa.txcb"),
+                ("wifi_signature", "linosa.sig"),
+            ):
+                by_role(manifest, role)["source_name"] = fixed
+            by_role(manifest, "wifi_nvram")["source_name"] = (
+                "P-linosa-X3_M-WLMT_V-u__m-4.1.txt"
+            )
+            with self.assertRaisesRegex(ValueError, "board-matched Linosa"):
+                MODULE.validate_files(manifest, root)
+
 
 if __name__ == "__main__":
     unittest.main()
