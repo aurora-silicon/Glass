@@ -483,6 +483,20 @@ class InfDchAuditTests(unittest.TestCase):
         res = self._audit_single_inf("drivers/GoodDrv/GoodDrv.inx", bad_hklm)
         self.assertTrue(any("1304" in e or "HKLM" in e for e in res["errors"]), res["errors"])
 
+        # Sanctioned MFT/WIC prefixes on AppleAvd/AppleJpeg must remain tightly scoped:
+        # arbitrary HKLM writes in those INFs must still fail closed.
+        for rel in ("drivers/AppleAvd/AppleAvd.inx", "drivers/AppleJpeg/AppleJpeg.inx"):
+            with self.subTest(inf=rel):
+                extra = (
+                    (REPO / rel).read_text(encoding="utf-8")
+                    + '\n[Rogue_AddReg]\nHKLM,"SOFTWARE\\Vendor\\Rogue","Val",0x00010001,1\n'
+                )
+                rogue_res = self._audit_single_inf(rel, extra)
+                self.assertTrue(
+                    any("Rogue" in e and "1304" in e for e in rogue_res["errors"]),
+                    rogue_res["errors"],
+                )
+
     def test_fm_dch_inf_4_rejects_coinstallers_missing_sdf_bad_addservice_and_win32_path(self) -> None:
         bad_coinst = GOOD_INX + "\n[GoodDrv_Install.NT.CoInstallers]\nAddReg=Foo\n"
         self.assertTrue(self._audit_single_inf("drivers/GoodDrv/GoodDrv.inx", bad_coinst)["errors"])

@@ -210,8 +210,13 @@ and enforced by `tests/check-whql-hvci-readiness.py`.
   - **Microsoft-sanctioned class exceptions (allowed in default mode):**
     - `AicHal`: `HKLM\SYSTEM\CurrentControlSet\Control\OSExtensionDatabase\VEN_APPL&DEV_0008`
     - `AppleMesaBio`: `HKLM\SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{...}`
-    - `AppleAve`: Media Foundation Hardware MFT registration (`HardwareMFT`,
+    - `AppleAvd`: Media Foundation Hardware MFT decoder registration (`HardwareMFT`,
+      `SOFTWARE\Classes\CLSID\{A5D81420-...}`, `SOFTWARE\Classes\MediaFoundation\Transforms\...`)
+    - `AppleAve`: Media Foundation Hardware MFT encoder registration (`HardwareMFT`,
       `SOFTWARE\Classes\CLSID\{...}`, `SOFTWARE\Classes\MediaFoundation\Transforms\...`)
+    - `AppleJpeg`: Microsoft WIC COM JPEG decoder registration
+      (`SOFTWARE\Classes\CLSID\{8C1F6A52-3D0B-4E57-9F16-2A7C4B90D3E8}` and
+      `CATID_WICBitmapDecoders` `{7ED96837-96F0-4812-B211-F13C24117ED3}\Instance\{8C1F6A52-...}`)
   - **Known WHCP remediation waivers (tracked, allowlisted in default mode,
     rejected in `--strict-whcp` mode):**
     - `AppleAgxWddm`: `SOFTWARE\Khronos\Vulkan\Drivers` (legacy fallback beside

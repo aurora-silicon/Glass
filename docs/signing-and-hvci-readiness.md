@@ -59,7 +59,7 @@ images**. All 44 INFs set `PnpLockdown = 1`.
 | `AppleAne` | `AppleAne.inx` | ComputeAcceleratorA | Yes (both entries) | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 0 | **100% Clean** |
 | `AppleAopAudio` | `AppleAopAudio.inx` | MEDIA | Yes | `0x4160` (`CFG=Y`, `FI=N`) | `13` | 0 | **100% Clean** |
 | `AppleAopSensors` | `AppleAopSensors.inx` | System | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 0 | **100% Clean** |
-| `AppleAvd` | `AppleAvd.inx` | System | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 0 | **100% Clean** |
+| `AppleAvd` | `AppleAvd.inx` | System | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 19 sanctioned (Hardware MFT) | **Sanctioned Class Exception** |
 | `AppleAve` | `AppleAve.inx` | System | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 19 sanctioned (Hardware MFT) | **Sanctioned Class Exception** |
 | `AppleBcmBluetooth` | `AppleBcmBluetooth.inx` | Bluetooth | Yes | `0x4160` (`CFG=Y`, `FI=N`) | `13` | 0 | **100% Clean** |
 | `AppleBcmBluetooth` | `AppleBcmBtHfpAudio.inx` | MEDIA | Yes (parent) | INF-only (raw PDO) | no-copy | 0 | **100% Clean** |
@@ -74,7 +74,7 @@ images**. All 44 INFs set `PnpLockdown = 1`.
 | `AppleDisplayExtIdd` | `AppleDisplayExtIdd.inx` | Display (UMDF) | n/a (UMDF) | `0x4160` (`CFG=Y`, `FI=N`) | `13` | 0 | **100% Clean** |
 | `AppleDpAudio` | `AppleDpAudio.inx` | MEDIA | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 0 | **100% Clean** |
 | `AppleIsp` | `AppleIsp.inx` | Camera | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 0 | **100% Clean** |
-| `AppleJpeg` | `AppleJpeg.inx` | System | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 0 | **100% Clean** |
+| `AppleJpeg` | `AppleJpeg.inx` | System | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 24 sanctioned (WIC COM decoder) | **Sanctioned Class Exception** |
 | `AppleKbdBacklight` | `AppleKbdBacklight.inx` | System | Yes | `0x4160` (`CFG=Y`, `FI=N`) | `13` | 0 | **100% Clean** |
 | `AppleMcaAudio` | `AppleMcaAudio.inx` | MEDIA | Yes | `0x4160` (`CFG=Y`, `FI=N`) | `13` | 0 | **100% Clean** |
 | `AppleMesaBio` | `AppleMesaBio.inx` | Biometric | Yes | `0x4160` (`CFG=Y`, `FI=N`); Adapter `0x01e0` (`FI=Y`) | `13` + `11,WinBioPlugIns` (sanctioned) | 8 sanctioned (`WbioSrvc\Databases`) | **Sanctioned Class Exception** |
@@ -126,7 +126,7 @@ Microsoft Partner Center both embed-sign every `.sys` binary, enabling
 
 ## 3. Classification of Documented Exceptions & `InfVerif` Rule Mapping
 
-### 3.1 Microsoft-Sanctioned OS / Class Exceptions (3 INFs)
+### 3.1 Microsoft-Sanctioned OS / Class Exceptions (5 INFs)
 
 These exceptions follow Microsoft's own Windows 11 26100 inbox contracts and
 class-specific InfVerif allowances:
@@ -138,9 +138,15 @@ class-specific InfVerif allowances:
 2. **`drivers/AppleMesaBio/AppleMesaBio.inx`**
    - `AdapterCopyFiles = 11,WinBioPlugIns` and 8 `HKLM\SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{...}` entries.
    - Matches Microsoft's WBDI `Class=Biometric` INF specification (`WbioSrvc` loads plug-in DLLs only from `%SystemRoot%\System32\WinBioPlugIns\`). The kernel driver `AppleMesaBio.sys` runs from DIRID `13`.
-3. **`drivers/AppleAve/AppleAve.inx`**
+3. **`drivers/AppleAvd/AppleAvd.inx`**
+   - 19 `HKLM` entries under `SOFTWARE\Microsoft\Windows Media Foundation\HardwareMFT`, `SOFTWARE\Classes\CLSID\{A5D81420-...}`, and `SOFTWARE\Classes\MediaFoundation\Transforms\...`, with `InprocServer32` pointing directly into the DriverStore (`%13%\AuroraVideoDecMft.dll`).
+   - Verified byte-for-byte against `DllRegisterServer` by `tests/test_avd_mft_inf.py`. Same optional `AddComServer` migration path as `AppleAve`.
+4. **`drivers/AppleAve/AppleAve.inx`**
    - 19 `HKLM` entries under `SOFTWARE\Microsoft\Windows Media Foundation\HardwareMFT`, `SOFTWARE\Classes\CLSID\{...}`, and `SOFTWARE\Classes\MediaFoundation\Transforms\...`, with `InprocServer32` pointing directly into the DriverStore (`%13%\AuroraVideoEncMft.dll`).
    - Verified byte-for-byte against `DllRegisterServer` by `tests/test_ave_mft_inf.py`. For strictest Windows 11 Driver Package Isolation (`InfVerif /h` without MFT waiver), the COM entries can optionally be migrated to the declarative `AddComServer` INF directive.
+5. **`drivers/AppleJpeg/AppleJpeg.inx`**
+   - 24 `HKLM` entries under `SOFTWARE\Classes\CLSID\{8C1F6A52-3D0B-4E57-9F16-2A7C4B90D3E8}` (`InprocServer32` pointing directly into the DriverStore `%13%\AuroraJpegWic.dll`, pixel formats, and JPEG SOI signature pattern) and `CATID_WICBitmapDecoders` (`SOFTWARE\Classes\CLSID\{7ED96837-96F0-4812-B211-F13C24117ED3}\Instance\{8C1F6A52-3D0B-4E57-9F16-2A7C4B90D3E8}`).
+   - Verified byte-for-byte against `DllRegisterServer` by `tests/test_jpeg_wic_inf.py`. Same optional `AddComServer` migration path for strictest Driver Isolation.
 
 ### 3.2 Tracked WHCP Remediation Items (4 INFs — 13 `--strict-whcp` Findings)
 
@@ -180,7 +186,7 @@ Microsoft announced that starting in **H2 2027**:
 | Phase | Target Drivers | Code / INF Status Today | Remaining External Prerequisites |
 |---|---|---|---|
 | **Phase 1: Boot, Storage, Input, Core PnP** | `AppleNvme`, `AppleMtpHid`, `AppleSpi3Diag`, `AppleSmc*` (5), `AppleKbdBacklight`, `AppleDart`, `AppleSerial`, `AuroraUasp`, `AppleTypeC`, `AppleUsb4`, `AppleUsb4Net`, `AppleCentauri*` (4), `AppleBcm*` (3) | **100% HVCI & `--strict-whcp` DCH clean** | Partner Center / OSSign account + reproducible public ARM64 build pipeline + HLK test runs on target Apple Silicon hardware |
-| **Phase 2: Display, Audio, Camera, Biometric, Media** | `AppleDisplayExt`, `AppleDisplayExtIdd`, `AppleDpAudio`, `AppleAopAudio`, `AppleAopSensors`, `AppleMcaAudio`, `AppleIsp`, `AppleAne`, `AppleAvd`, `AppleAve`, `AppleJpeg`, `AppleProRes`, `AppleScaler`, `AppleSepAttest`, `AppleMesaBio` | **100% HVCI clean**; 13/15 100% `--strict-whcp` clean (`AppleAve` & `AppleMesaBio` use sanctioned class exceptions) | HLK class suites (Audio / Camera / WBDI / Display) + WHQL submission |
+| **Phase 2: Display, Audio, Camera, Biometric, Media** | `AppleDisplayExt`, `AppleDisplayExtIdd`, `AppleDpAudio`, `AppleAopAudio`, `AppleAopSensors`, `AppleMcaAudio`, `AppleIsp`, `AppleAne`, `AppleAvd`, `AppleAve`, `AppleJpeg`, `AppleProRes`, `AppleScaler`, `AppleSepAttest`, `AppleMesaBio` | **100% HVCI clean**; 11/15 100% `--strict-whcp` clean (`AppleAvd`, `AppleAve`, `AppleJpeg`, and `AppleMesaBio` use sanctioned class exceptions) | HLK class suites (Audio / Camera / WBDI / Display) + WHQL submission |
 | **Phase 3: Remaining 4 Remediation INFs + HAL Ext** | `AppleAgxWddm`, `ApplePmp`, `AppleCpuFreqPep`, `AppleSdHost`, `AicHal`, `AppleTso` | **100% HVCI clean**; 13 tracked INF remediation items across 4 INFs | Resolve the 13 `--strict-whcp` INF items above; wrap `AppleTso` in a PnP/Primitive INF if shipped; submit `AicHal` through Microsoft's HAL Extension signing program |
 
 ---

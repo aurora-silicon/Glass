@@ -152,6 +152,20 @@ SANCTIONED_HKLM_PREFIXES: dict[str, list[tuple[str, str]]] = {
             "Microsoft WBDI biometric database registration (Class=Biometric)",
         ),
     ],
+    "drivers/AppleAvd/AppleAvd.inx": [
+        (
+            r"software\microsoft\windows media foundation\hardwaremft",
+            "Media Foundation Hardware MFT decoder enablement",
+        ),
+        (
+            r"software\classes\clsid\{a5d81420-",
+            "Media Foundation Hardware MFT decoder COM CLSID registration pointing to %13%",
+        ),
+        (
+            r"software\classes\mediafoundation\transforms",
+            "Media Foundation Hardware MFT decoder transform/category registration",
+        ),
+    ],
     "drivers/AppleAve/AppleAve.inx": [
         (
             r"software\microsoft\windows media foundation\hardwaremft",
@@ -164,6 +178,16 @@ SANCTIONED_HKLM_PREFIXES: dict[str, list[tuple[str, str]]] = {
         (
             r"software\classes\mediafoundation\transforms",
             "Media Foundation Hardware MFT transform/category registration",
+        ),
+    ],
+    "drivers/AppleJpeg/AppleJpeg.inx": [
+        (
+            r"software\classes\clsid\{8c1f6a52-3d0b-4e57-9f16-2a7c4b90d3e8}",
+            "Microsoft WIC COM JPEG decoder CLSID registration pointing to %13%",
+        ),
+        (
+            r"software\classes\clsid\{7ed96837-96f0-4812-b211-f13c24117ed3}\instance\{8c1f6a52-3d0b-4e57-9f16-2a7c4b90d3e8}",
+            "Microsoft WIC CATID_WICBitmapDecoders instance registration for Aurora JPEG decoder",
         ),
     ],
 }
