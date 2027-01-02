@@ -3,24 +3,31 @@
 `AuroraJpegWic.dll` is a Windows Imaging Component decoder. It wraps the JPEG decoder that Windows has: everything about a file
 (size, metadata, colour profile, thumbnail, scaled copies) comes from there. Only the pixels of a large picture at full size come from
 the JPEG engine (`AppleJpeg.sys`), and whenever that does not work, Windows' decoder delivers them too.
-`wic-decode-test.exe` (T) checks each point on a Mac; the host test (H) needs no Windows.
+`wic-decode-test.exe` (T) checks per-file correctness on a Mac; `wic-bench.exe` (B) runs a self-contained synthetic benchmark and verification suite on a Mac; the host tests (H, I) need no Windows.
 
 | # | What can go wrong | What the plug-in does | Test |
 |---|---|---|---|
-| J1 | Windows has two decoders for one file and takes its own | Nothing: the plug-in cannot ask to go first. It answers with the same abilities as Windows' decoder | T prints the decoder Windows chose |
-| J2 | No JPEG engine or driver on this PC, or the engine waits for a restart | Windows' decoder delivers the pixels | T without the driver |
-| J3 | A JPEG the engine cannot decode: progressive, CMYK, RGB, 12 bits, odd sampling, no Huffman tables | Not accepted when Windows asks; a program that insists on the plug-in gets Windows' pixels | T, H |
-| J4 | A file that was cut off or damaged. The engine may hang on it until the driver's limit of 2 s | The end marker and every restart marker are looked for first; without them the engine never sees the file | H |
+| J1 | Windows has two decoders for one file and takes its own | Nothing: the plug-in cannot ask to go first. It answers with the same abilities as Windows' decoder | T, B print the decoder Windows chose |
+| J2 | No JPEG engine or driver on this PC, or the engine waits for a restart | Windows' decoder delivers the pixels | T without the driver, B with `--allow-no-hw` |
+| J3 | A JPEG the engine cannot decode: progressive, CMYK, RGB, 12 bits, odd sampling, no Huffman tables | Not accepted when Windows asks; a program that insists on the plug-in gets Windows' pixels | T, B, H |
+| J4 | A file that was cut off or damaged. The engine may hang on it until the driver's limit of 2 s | The end marker and every restart marker are looked for first; without them the engine never sees the file | B, H |
 | J5 | Damage that only the engine finds | The engine reports an error, Windows' decoder delivers what can be saved. After three time-outs in a row the process stops asking the engine | - |
 | J6 | More pictures behind the first one (phones store a second copy there) | Only the bytes up to the end marker are sent | H |
-| J7 | Plug-in and Windows' decoder read one stream and move its position under each other | Windows' decoder gets a stream with a position of its own, one lock for both | T with threads |
-| J8 | Colours differ from those of Windows' decoder | Same equations, same weighting between colour samples | H against libjpeg, T against Windows |
+| J7 | Plug-in and Windows' decoder read one stream and move its position under each other | Windows' decoder gets a stream with a position of its own, one lock for both | T, B with threads |
+| J8 | Colours differ from those of Windows' decoder | Same equations, same weighting between colour samples | H against libjpeg, T and B (PSNR/MAE/max-diff) against Windows |
 | J9 | A program asks for the picture row by row or in tiles | The decoded picture is kept until its last corner was delivered; a picture that is asked for again stays until the program is done with it | T |
 | J10 | A program asks for a scaled, rotated or other-format copy | Handed on to Windows' decoder | T |
 | J11 | Row length or buffer too small, rectangle outside the picture | Handed on to Windows' decoder, which refuses it with the right error | T |
-| J12 | A program that keeps a picture open blocks an update of the driver | The driver is open only while the engine decodes | - |
+| J12 | A program that keeps a picture open blocks an update of the driver or prevents DMA buffer release / idle power-gating | The driver is open only while the engine decodes (`\\.\AppleJpeg` is closed before `CopyPixels` returns) | B checks `\Device\AppleJpeg` handles while frame is alive and post-burst + `DllCanUnloadNow` |
 | J13 | The picture takes memory: 1.5 to 3 bytes per pixel | Given back as in J9. Above the driver's limit of 256 MB, Windows' decoder does the work row by row | - |
-| J14 | The plug-in wraps itself | Windows' decoder is made by its class, not by "a JPEG decoder" | T |
+| J14 | The plug-in wraps itself | Windows' decoder is made by its class, not by "a JPEG decoder" | T, B |
 | J15 | A program asks for an interface that the plug-in does not know and from there for the frame again: it would get Windows' frame, and two objects where COM promises one | Every interface that Windows' JPEG decoder has is wrapped (metadata blocks, progress, JPEG tables); for any other the answer is "no such interface" | T |
 | J16 | The colour plane has another size than the program expects: without "preserve subsampling" Windows may choose it | Windows' decoder is asked for the size; if it is not that of the file, Windows delivers | T |
 | J17 | Without an engine every large file is read and checked before that is noticed | The driver is looked for first. After three time-outs the plug-in no longer offers itself for a file | - |
+| J18 | INF `AddReg` drifts from `DllRegisterServer()` (CLSID, Vendor, ContainerFormat, Format GUIDs, Pattern/Mask bytes, MimeTypes, FileExtensions, ThreadingModel, or `CATID_WICBitmapDecoders\Instance` entry) | `AppleJpeg.inx` mirrors every key and value written by `DllRegisterServer()` byte-for-byte | I (`tests/test_jpeg_wic_inf.py`), B checks COM/WIC registration |
+| J19 | Package is built without `AuroraJpegWic.dll`, points outside the DriverStore (breaking DCH / `PnpLockdown = 1`), or fails to bump `DriverVer` monotonically on update | `AppleJpeg.inx` installs `AuroraJpegWic.dll` with `DefaultDestDir = 13`, `PnpLockdown = 1`, `InprocServer32 = %13%\AuroraJpegWic.dll`, and `DriverVer` bumped (`0.3.0.0` -> `0.3.1.0`); `drivers/AppleJpeg/build-macos.sh` builds both `AppleJpeg.sys` and `AuroraJpegWic.dll` | I (`tests/test_jpeg_wic_inf.py`) |
+| J20 | Uninstalling or updating the driver leaves HKLM WIC registration keys pointing to a removed `%13%\AuroraJpegWic.dll` | COM activation fails on the missing DriverStore DLL and WIC transparently falls back to Windows' inbox `CLSID_WICJpegDecoder` | I (DriverStore `%13%` isolation) |
+| J21 | Hardware decode regresses throughput or drifts outside JPEG IDCT tolerance across resolutions (640x480 below threshold, 1080p, 4K) and subsampling modes (4:2:0, 4:4:4, grayscale) | Below `AURORA_JPEG_WIC_MIN_PIXELS` (1M px) delegates to Windows with 0 diff; >= 1M px decodes on the hardware engine within JPEG IDCT tolerance (MAE < 1.0, PSNR >= 40 dB, max diff <= 16) | B (cold + 20-frame warm burst, PSNR/MAE/max-diff) |
+| J22 | Synthetic progressive (SOF2), RGB-without-JFIF, truncated, or corrupt-marker JPEGs hang the hardware engine, increment driver error/timeout counters, or crash the process | `JpegFileHeader` / `JpegFileIsWhole` reject unsupported or incomplete streams before opening the device; Windows' decoder handles them cleanly | B (progressive, RGB, truncated, corrupt-marker, corrupt-header fallback checks) |
+| J23 | Multi-threaded concurrent decoding races on stream views, `Picture::Decode`, or engine queues and corrupts pixels or drops frames | Per-view stream locking, per-frame decode serialization, and driver multi-engine queuing preserve bit-exact output across concurrent callers | B (4-thread concurrent 1080p and 4K bursts verified byte-for-byte) |
+| J24 | Leaked COM objects or `\\.\AppleJpeg` handles after a burst keep DMA buffers pinned and prevent device idle power-down or live driver updates | Every `AppleJpegOpen()` is paired with `CloseHandle()` before `CopyPixels` returns and `g_Objects` drops to 0 when callers release interfaces | B (handle snapshot calibration, frame-alive + post-burst handle count == 0, `DllCanUnloadNow() == S_OK`) |
