@@ -190,6 +190,7 @@ typedef struct _MDL {
     PVOID MappedUserVa;
     PEPROCESS MappedInProcess;
     ULONG MappedPriority;
+    BOOLEAN OwnsPages;
     PFN_NUMBER Pfns[16384];
 } MDL, *PMDL;
 
@@ -368,6 +369,14 @@ PVOID MmAllocateContiguousNodeMemory(SIZE_T Bytes, PHYSICAL_ADDRESS Low, PHYSICA
                                      PHYSICAL_ADDRESS Boundary, ULONG Protect, NODE_REQUIREMENT Node);
 void MmFreeContiguousMemory(PVOID Base);
 PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID Base);
+#define MM_ALLOCATE_FULLY_REQUIRED 0x04u
+#define MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS 0x20u
+#define MmGetMdlByteCount(m) ((m)->ByteCount)
+#define MmGetMdlByteOffset(m) 0u
+PMDL MmAllocatePagesForMdlEx(PHYSICAL_ADDRESS Low, PHYSICAL_ADDRESS High, PHYSICAL_ADDRESS Skip,
+                             SIZE_T Bytes, MEMORY_CACHING_TYPE Cache, ULONG Flags);
+void MmFreePagesFromMdl(PMDL Mdl);
+void ExFreePool(PVOID Ptr);
 PMDL IoAllocateMdl(PVOID Va, ULONG Length, BOOLEAN Secondary, BOOLEAN ChargeQuota, PVOID Irp);
 void IoFreeMdl(PMDL Mdl);
 void MmBuildMdlForNonPagedPool(PMDL Mdl);

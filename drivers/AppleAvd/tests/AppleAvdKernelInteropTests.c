@@ -131,6 +131,9 @@ typedef struct _SHIM_HW {
     int ActiveUserMaps;
     int ActiveContigAllocs;
     int ActiveMdls;
+    int ActivePageLists;
+    int FailNextPageList;
+    int BreakNextPageRun;
     int ActivePoolAllocs;
     int DelayCalls;
     uint64_t StallUsTotal;
@@ -424,10 +427,46 @@ PMDL IoAllocateMdl(PVOID Va, ULONG Length, BOOLEAN Secondary, BOOLEAN ChargeQuot
     }
     return m;
 }
+/* Deliberately scatter 16 KiB runs to exercise the decoder's DART mapping. */
+PMDL MmAllocatePagesForMdlEx(PHYSICAL_ADDRESS Low, PHYSICAL_ADDRESS High, PHYSICAL_ADDRESS Skip,
+                             SIZE_T Bytes, MEMORY_CACHING_TYPE Cache, ULONG Flags)
+{
+    CHECK(Low.QuadPart == 0 && (uint64_t)High.QuadPart == g_Avd.DartPaLimit - 1,
+          "page list follows the hardware PA limit");
+    CHECK(Skip.QuadPart == AVD_DART_PAGE_SIZE && Bytes % AVD_DART_PAGE_SIZE == 0 &&
+          Cache == MmCached && Flags == (MM_ALLOCATE_FULLY_REQUIRED | MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS),
+          "request whole, zeroed, cached DART pages");
+    if (g_Hw.FailNextPageList) {
+        g_Hw.FailNextPageList = 0;
+        return NULL;
+    }
+    PMDL m = IoAllocateMdl(NULL, (ULONG)Bytes, FALSE, FALSE, NULL);
+    if (!m) return NULL;
+    m->OwnsPages = TRUE;
+    g_Hw.ActivePageLists++;
+    for (size_t i = 0; i < Bytes / PAGE_SIZE; ++i) {
+        m->Pfns[i] = (PFN_NUMBER)(g_NextPhys >> PAGE_SHIFT);
+        g_NextPhys += PAGE_SIZE;
+        if ((i + 1) % (AVD_DART_PAGE_SIZE / PAGE_SIZE) == 0)
+            g_NextPhys += AVD_DART_PAGE_SIZE;
+    }
+    if (g_Hw.BreakNextPageRun) {
+        m->Pfns[Bytes / PAGE_SIZE - 1]++;
+        g_Hw.BreakNextPageRun = 0;
+    }
+    return m;
+}
+void MmFreePagesFromMdl(PMDL Mdl)
+{
+    CHECK(Mdl->OwnsPages && !Mdl->MappedUserVa, "unmap before freeing page list");
+    Mdl->OwnsPages = FALSE;
+    g_Hw.ActivePageLists--;
+}
+void ExFreePool(PVOID Ptr) { IoFreeMdl((PMDL)Ptr); }
 void IoFreeMdl(PMDL Mdl)
 {
     if (Mdl) {
-        CHECK(Mdl->MappedUserVa == NULL, "MDL freed only after UserVa unmapped");
+        CHECK(!Mdl->OwnsPages && Mdl->MappedUserVa == NULL, "MDL freed only after UserVa unmapped");
         g_Hw.ActiveMdls--;
         free(Mdl);
     }
@@ -1188,6 +1227,13 @@ static void test_fm_sm3_caps_and_iova_coalescing(void)
     AVD_ALLOC_BUF_OUT tracked[35];
     uint32_t trackedCount = 0u;
 
+    AVD_ALLOC_BUF_IN probe = { .Size = 1024 * 1024 };
+    g_Hw.BreakNextPageRun = 1;
+    CHECK(!NT_SUCCESS(send_ioctl(&h[0], IOCTL_AVD_ALLOC_BUF, UserMode, &probe, sizeof(probe),
+                                 &aout, sizeof(aout), NULL)), "reject a split DART page");
+    CHECK(g_Hw.ActivePageLists == 0 && g_Avd.TotalUserDmaBytes == 0 &&
+          g_Avd.FreeSpans[0].Size == arenaBefore, "release broken page list, quota and IOVA");
+    g_Hw.FailNextPageList = 1; /* First large surface falls back to the old allocator. */
     /* 16 x 52 MiB = 832 MiB (full 4K 10-bit P010 16-slot DPB > 256 MiB, <= 1024 MiB) on h[0] */
     for (int s = 0; s < 16; ++s) {
         CHECK(send_ioctl(&h[0], IOCTL_AVD_ALLOC_BUF, UserMode, &slot4k10, sizeof(slot4k10),
@@ -1195,6 +1241,7 @@ static void test_fm_sm3_caps_and_iova_coalescing(void)
               "FM-SM3: 4K 10-bit 16-slot DPB allocation succeeds on a single handle");
         tracked[trackedCount++] = aout;
     }
+    CHECK(g_Hw.ActivePageLists == 15, "one contiguous fallback and 15 scattered surfaces");
     CHECK(h[0].Ctx.Handle->AllocatedBytes == 832ULL * 1024ULL * 1024ULL,
           "FM-SM3: single handle holds 832 MiB (16x 52 MiB 4K 10-bit slots)");
 
