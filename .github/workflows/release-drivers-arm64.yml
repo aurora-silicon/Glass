@@ -1,0 +1,571 @@
+# SPDX-License-Identifier: MIT
+# Public reproducible ARM64 Windows driver release & Partner Center CAB pipeline.
+#
+# Satisfies OSSign's public-CI provenance requirement (Glass#280 / Glass#284):
+# builds unsigned ARM64 drivers from source with pinned WDK/SDK 10.0.26100.6584
+# and LLVM clang-cl/lld-link, validates every INF with Microsoft infverif.exe
+# (/u /w), packs a deterministic Partner Center MSCF v1.3 .cab + manifest,
+# verifies native extraction with Windows inbox expand.exe, and attaches SLSA
+# build provenance via actions/attest-build-provenance@v2.
+
+name: Release ARM64 Drivers (Partner Center CAB + SLSA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Driver submission tier (tier1 = 12 critical boot/core drivers, all = full platform)"
+        required: true
+        default: "tier1"
+        type: choice
+        options:
+          - tier1
+          - all
+      sku:
+        description: "Optional Mac SKU profile from tools/profiles/skus.json (e.g. j813, j516c; empty = cross-SKU)"
+        required: false
+        default: ""
+        type: string
+      compression:
+        description: "MS-CAB compression algorithm"
+        required: true
+        default: "mszip"
+        type: choice
+        options:
+          - mszip
+          - none
+      nvme_boot_sart:
+        description: "AppleNvme start policy: standard (StartType=3 + NOCLOBBER upgrade-safe) or internal-boot SART generation (sart2|sart3|sart4|all)"
+        required: true
+        default: "standard"
+        type: choice
+        options:
+          - standard
+          - sart2
+          - sart3
+          - sart4
+          - all
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-drivers-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  WDK_NUGET_VERSION: "10.0.26100.6584"
+  LLVM_VERSION: "19.1.7"
+
+jobs:
+  preflight-hygiene:
+    name: Kernel safety, contract, and packager preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out Glass source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install pytest
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q python3-pytest python3-yaml
+
+      - name: Validate workflow inputs
+        env:
+          INPUT_TIER: ${{ inputs.tier || 'tier1' }}
+          INPUT_SKU: ${{ inputs.sku || '' }}
+          INPUT_COMPRESSION: ${{ inputs.compression || 'mszip' }}
+          INPUT_NVME_BOOT_SART: ${{ inputs.nvme_boot_sart || 'standard' }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          tier = os.environ["INPUT_TIER"]
+          sku = os.environ["INPUT_SKU"].strip()
+          comp = os.environ["INPUT_COMPRESSION"]
+          nvme_sart = os.environ["INPUT_NVME_BOOT_SART"]
+          if tier not in ("tier1", "all"):
+              sys.exit(f"invalid tier: {tier!r}")
+          if comp not in ("mszip", "none"):
+              sys.exit(f"invalid compression: {comp!r}")
+          if nvme_sart not in ("standard", "sart2", "sart3", "sart4", "all"):
+              sys.exit(f"invalid nvme_boot_sart: {nvme_sart!r}")
+          if sku and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}", sku):
+              sys.exit(f"invalid sku: {sku!r}")
+          print(f"Validated inputs: tier={tier}, sku={sku or '(all)'}, compression={comp}, nvme_boot_sart={nvme_sart}")
+          PY
+
+      - name: Run ARM64 kernel safety guard
+        run: python3 tests/check-kernel-safety.py
+
+      - name: Run cross-repo and packaging contract checks
+        run: python3 tests/check-cross-repo-contracts.py
+
+      - name: Run Partner Center CAB packager test suite
+        run: pytest -q tests/test_partner_center_cab.py
+
+  build-and-package-arm64:
+    name: Build ARM64 drivers, InfVerif (/u /w), Partner Center CAB & SLSA provenance
+    needs: preflight-hygiene
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      artifact_name: ${{ steps.resolve.outputs.artifact_name }}
+      cab_name: ${{ steps.resolve.outputs.cab_name }}
+      tier: ${{ steps.resolve.outputs.tier }}
+      sku: ${{ steps.resolve.outputs.sku }}
+    steps:
+      - name: Check out Glass source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve release parameters and deterministic timestamp
+        id: resolve
+        shell: pwsh
+        env:
+          INPUT_TIER: ${{ inputs.tier || 'tier1' }}
+          INPUT_SKU: ${{ inputs.sku || '' }}
+          INPUT_COMPRESSION: ${{ inputs.compression || 'mszip' }}
+          INPUT_NVME_BOOT_SART: ${{ inputs.nvme_boot_sart || 'standard' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tier = if ($env:GITHUB_REF_TYPE -eq "tag") { "tier1" } else { $env:INPUT_TIER }
+          $sku = $env:INPUT_SKU.Trim().ToLowerInvariant()
+          $compression = $env:INPUT_COMPRESSION
+          $nvmeBootSart = if ($env:GITHUB_REF_TYPE -eq "tag") { "standard" } else { $env:INPUT_NVME_BOOT_SART }
+          if ($tier -notin @("tier1", "all")) { throw "Invalid tier: $tier" }
+          if ($compression -notin @("mszip", "none")) { throw "Invalid compression: $compression" }
+          if ($nvmeBootSart -notin @("standard", "sart2", "sart3", "sart4", "all")) { throw "Invalid nvme_boot_sart: $nvmeBootSart" }
+          if ($sku -and ($sku -notmatch '^[a-z0-9][a-z0-9_-]{0,31}$')) { throw "Invalid SKU: $sku" }
+
+          $winPython = (Get-Command python).Source
+          if (-not (Test-Path $winPython)) { throw "Unable to locate Windows Python executable" }
+          "WIN_PYTHON=$winPython" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $sourceEpoch = (git log -1 --format=%ct).Trim()
+          if ($sourceEpoch -notmatch '^\d+$') { throw "Unable to determine git commit timestamp" }
+
+          $label = if ($sku) { "glass-${tier}-${sku}-arm64" } else { "glass-${tier}-arm64" }
+          $cabName = "${label}.cab"
+          "tier=$tier" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sku=$sku" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "compression=$compression" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "nvme_boot_sart=$nvmeBootSart" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "source_date_epoch=$sourceEpoch" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "artifact_name=$label" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "cab_name=$cabName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $skuDisplay = if ($sku) { $sku } else { "cross-sku" }
+          Write-Host "Release bundle: $cabName (tier=$tier, sku=$skuDisplay, nvme_boot_sart=$nvmeBootSart, SOURCE_DATE_EPOCH=$sourceEpoch)"
+
+      - name: Install MSYS2 zsh and coreutils for Glass driver build scripts
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            zsh
+            sed
+            coreutils
+            diffutils
+            grep
+            gawk
+
+      - name: Install pinned LLVM toolchain (clang-cl, lld-link, llvm-readobj)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install llvm --version=$env:LLVM_VERSION --no-progress --yes
+          if ($LASTEXITCODE -ne 0) {
+            throw "choco install llvm $env:LLVM_VERSION failed (exit $LASTEXITCODE)"
+          }
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          foreach ($tool in @("clang-cl.exe", "lld-link.exe", "llvm-readobj.exe", "llvm-lib.exe", "llvm-dlltool.exe")) {
+            $path = Join-Path $llvmBin $tool
+            if (-not (Test-Path $path)) {
+              throw "Missing pinned LLVM tool: $path"
+            }
+          }
+          & (Join-Path $llvmBin "clang-cl.exe") --version
+          "LLVM_BIN=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install pinned WDK and Windows SDK NuGet packages (10.0.26100.6584)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $depsDir = Join-Path $env:RUNNER_TEMP "wdk-deps"
+          New-Item -ItemType Directory -Force -Path $depsDir | Out-Null
+
+          $packages = @(
+            "Microsoft.Windows.WDK.ARM64",
+            "Microsoft.Windows.WDK.x64",
+            "Microsoft.Windows.SDK.CPP",
+            "Microsoft.Windows.SDK.CPP.arm64"
+          )
+          foreach ($pkg in $packages) {
+            nuget.exe install $pkg -Version $env:WDK_NUGET_VERSION `
+              -OutputDirectory $depsDir -ExcludeVersion -NonInteractive `
+              -Source "https://api.nuget.org/v3/index.json"
+            if ($LASTEXITCODE -ne 0) {
+              throw "nuget install failed for $pkg $env:WDK_NUGET_VERSION"
+            }
+          }
+
+          $wdkArm64 = Join-Path $depsDir "Microsoft.Windows.WDK.ARM64\c"
+          $wdkX64   = Join-Path $depsDir "Microsoft.Windows.WDK.x64\c"
+          $sdkCpp   = Join-Path $depsDir "Microsoft.Windows.SDK.CPP\c"
+          $sdkArm64 = Join-Path $depsDir "Microsoft.Windows.SDK.CPP.arm64\c"
+          $infverif = Join-Path $wdkX64 "tools\10.0.26100.0\x64\infverif.exe"
+
+          foreach ($req in @($wdkArm64, $sdkCpp, $sdkArm64, $infverif)) {
+            if (-not (Test-Path $req)) {
+              throw "Expected WDK/SDK path missing after NuGet restore: $req"
+            }
+          }
+
+          "WDK_ROOT=$wdkArm64" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SDK_ROOT=$sdkCpp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SDK_LIB_ROOT=$sdkArm64" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "INFVERIF_EXE=$infverif" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          # Record pinned NuGet & LLVM SHA-256 digests for public build reproducibility audit.
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "release-out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $digests = New-Object System.Collections.Generic.List[string]
+          $digests.Add("# Pinned build toolchain digests (WDK/SDK $env:WDK_NUGET_VERSION, LLVM $env:LLVM_VERSION)")
+          Get-ChildItem -Path $depsDir -Filter "*.nupkg" -Recurse | Sort-Object FullName | ForEach-Object {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $digests.Add("$h  $($_.Name)")
+          }
+          foreach ($tool in @("clang-cl.exe", "lld-link.exe", "llvm-readobj.exe")) {
+            $p = Join-Path $env:LLVM_BIN $tool
+            $h = (Get-FileHash -Path $p -Algorithm SHA256).Hash.ToLowerInvariant()
+            $digests.Add("$h  llvm/$tool")
+          }
+          $hInf = (Get-FileHash -Path $infverif -Algorithm SHA256).Hash.ToLowerInvariant()
+          $digests.Add("$hInf  wdk/infverif.exe")
+          $digests | Set-Content -Path (Join-Path $outDir "toolchain-digests.txt") -Encoding utf8
+
+      - name: Build unsigned ARM64 driver packages from source
+        shell: msys2 {0}
+        env:
+          BUILD_TIER: ${{ steps.resolve.outputs.tier }}
+          BUILD_SKU: ${{ steps.resolve.outputs.sku }}
+          BUILD_NVME_BOOT_SART: ${{ steps.resolve.outputs.nvme_boot_sart }}
+          SOURCE_DATE_EPOCH: ${{ steps.resolve.outputs.source_date_epoch }}
+          KMDF_SIGN: "none"
+        run: |
+          set -euo pipefail
+
+          # Prevent MSYS2 from rewriting MSVC-style /W4, /kernel, /driver, /out:... flags
+          # passed to native Windows clang-cl.exe and lld-link.exe.
+          export MSYS2_ARG_CONV_EXCL="*"
+
+          # Provide lightweight shims so macOS-authored build scripts (shasum -a 256,
+          # BSD sed -i '') run identically under MSYS2 on Windows.
+          SHIM_DIR="$(cygpath -u "$RUNNER_TEMP")/ci-shims"
+          mkdir -p "$SHIM_DIR"
+          cat > "$SHIM_DIR/shasum" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ "${1:-}" == "-a" && "${2:-}" == "256" ]]; then
+            shift 2
+          fi
+          exec sha256sum "$@"
+          SH
+          cat > "$SHIM_DIR/sed" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ "${1:-}" == "-i" && "${2:-}" == "" ]]; then
+            shift 2
+            exec /usr/bin/sed -i "$@"
+          fi
+          exec /usr/bin/sed "$@"
+          SH
+          chmod +x "$SHIM_DIR/shasum" "$SHIM_DIR/sed"
+          export PATH="$SHIM_DIR:$PATH"
+
+          WIN_PY="$(cygpath -u "$WIN_PYTHON")"
+          export CLANG_CL="$(cygpath -m "$LLVM_BIN/clang-cl.exe")"
+          export LINKER="$(cygpath -m "$LLVM_BIN/lld-link.exe")"
+          export LLVM_READOBJ="$(cygpath -m "$LLVM_BIN/llvm-readobj.exe")"
+          export LLVM_LIB="$(cygpath -m "$LLVM_BIN/llvm-lib.exe")"
+          export LLVM_DLLTOOL="$(cygpath -m "$LLVM_BIN/llvm-dlltool.exe")"
+          export WDK_ROOT="$(cygpath -m "$WDK_ROOT")"
+          export SDK_ROOT="$(cygpath -m "$SDK_ROOT")"
+          export SDK_LIB_ROOT="$(cygpath -m "$SDK_LIB_ROOT")"
+          export AURORA_ASAHI_WORKSPACE="$(cygpath -m "$RUNNER_TEMP")"
+          export AURORA_REPO_ROOT="$(cygpath -m "$GITHUB_WORKSPACE")"
+
+          STAGE_ROOT="$(cygpath -u "$GITHUB_WORKSPACE")/build/ci-packages"
+          rm -rf "$STAGE_ROOT"
+          mkdir -p "$STAGE_ROOT"
+
+          TIER_ARGS=(--list-tiers --tier "$BUILD_TIER" --json)
+          if [[ -n "$BUILD_SKU" ]]; then
+            TIER_ARGS+=(--sku "$BUILD_SKU")
+          fi
+          SLUGS_JSON="$("$WIN_PY" tools/internal/driver/build-partner-center-cab.py "${TIER_ARGS[@]}")"
+          printf '%s\n' "$SLUGS_JSON" > "$STAGE_ROOT/resolved-plan.json"
+
+          # Resolve each CLI slug directly to its .sh or .py build script without invoking
+          # .sh scripts via Win32 CreateProcessW (which would fail with WinError 193).
+          mapfile -t BUILD_ENTRIES < <("$WIN_PY" - "$(cygpath -m "$STAGE_ROOT/resolved-plan.json")" <<'PY'
+          import importlib.machinery, importlib.util, json, sys
+          from pathlib import Path
+
+          repo = Path.cwd()
+          plan = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          loader = importlib.machinery.SourceFileLoader("_driver_cli", str(repo / "tools" / "driver"))
+          spec = importlib.util.spec_from_loader(loader.name, loader)
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          for slug in plan["build_slugs"]:
+              if slug in mod.HOST_BUILD:
+                  rel = f"tools/internal/driver/{mod.HOST_BUILD[slug]}"
+              else:
+                  rel = f"drivers/{mod.DRIVERS[slug]}/build-macos.sh"
+              print(f"{slug}\t{rel}")
+          PY
+          )
+
+          for entry in "${BUILD_ENTRIES[@]}"; do
+            IFS=$'\t' read -r slug script_rel <<< "$entry"
+            slug="${slug%$'\r'}"
+            script_rel="${script_rel%$'\r'}"
+            # AppleAgxWddm.inf lists companion Mesa user-mode DLLs and AppleMesaBio
+            # requires an ARM64 llvm-mingw sysroot; skip in standalone Glass CI unless
+            # sibling cross-repo UMD artifacts are staged.
+            if [[ "$slug" == "agx-wddm" || "$slug" == "mesa-bio" ]]; then
+              echo "::notice::Skipping cross-repo UMD driver '$slug' in standalone Glass build (requires sibling mesa/llvm-mingw UMD artifacts)"
+              continue
+            fi
+            echo "=== Building driver: $slug ($script_rel) ==="
+            drv_out="$STAGE_ROOT/$slug"
+            if [[ "$script_rel" == *.py ]]; then
+              rm -rf "$drv_out"
+              "$WIN_PY" "$script_rel" --out "$(cygpath -m "$drv_out")"
+            else
+              mkdir -p "$drv_out"
+              if [[ "$slug" == "nvme" && "$BUILD_NVME_BOOT_SART" != "standard" ]]; then
+                OUT_DIR="$(cygpath -m "$drv_out")" \
+                NTASI_APPLE_NVME_INTERNAL_BOOT=1 \
+                NTASI_APPLE_NVME_BOOT_SART="$BUILD_NVME_BOOT_SART" \
+                  zsh "$script_rel"
+              else
+                OUT_DIR="$(cygpath -m "$drv_out")" zsh "$script_rel"
+              fi
+            fi
+          done
+
+      - name: Run Microsoft InfVerif (/u /w) on every built INF
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stageRoot = Join-Path $env:GITHUB_WORKSPACE "build\ci-packages"
+          $reportDir = Join-Path $env:GITHUB_WORKSPACE "release-out\infverif-reports"
+          New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+
+          $infs = Get-ChildItem -Path $stageRoot -Filter "*.inf" -Recurse |
+            Where-Object { $_.FullName -notmatch '\\wdk-clang-include\\' } |
+            Sort-Object FullName
+
+          if ($infs.Count -eq 0) {
+            throw "No built .inf files found under $stageRoot"
+          }
+
+          $results = New-Object System.Collections.Generic.List[object]
+          $failures = 0
+          foreach ($inf in $infs) {
+            $pkgName = $inf.BaseName
+            $logPath = Join-Path $reportDir "$pkgName.log"
+            Write-Host "Running infverif.exe /u /w on $($inf.Name)..."
+            & $env:INFVERIF_EXE /u /w $inf.FullName *>&1 | Tee-Object -FilePath $logPath
+            $rc = $LASTEXITCODE
+            if ($rc -ne 0) {
+              $failures++
+              Write-Host "::error::infverif.exe /u /w failed for $($inf.Name) (exit $rc)"
+            }
+            $results.Add([ordered]@{
+              package   = $pkgName
+              inf_file  = $inf.Name
+              exit_code = $rc
+              passed    = ($rc -eq 0)
+              log_file  = "$pkgName.log"
+            })
+          }
+
+          $summary = [ordered]@{
+            schema_version  = 1
+            infverif_flags  = @("/u", "/w")
+            wdk_version     = $env:WDK_NUGET_VERSION
+            total_infs      = $infs.Count
+            passed          = ($infs.Count - $failures)
+            failed          = $failures
+            results         = $results
+          }
+          $summary | ConvertTo-Json -Depth 5 |
+            Set-Content -Path (Join-Path $reportDir "infverif-summary.json") -Encoding utf8
+
+          if ($failures -gt 0) {
+            throw "InfVerif (/u /w) failed on $failures INF file(s); see release-out/infverif-reports/"
+          }
+          Write-Host "InfVerif (/u /w) PASSED for all $($infs.Count) INF file(s)."
+
+      - name: Build deterministic Microsoft Partner Center CAB and verify
+        shell: pwsh
+        env:
+          BUILD_TIER: ${{ steps.resolve.outputs.tier }}
+          BUILD_SKU: ${{ steps.resolve.outputs.sku }}
+          BUILD_COMPRESSION: ${{ steps.resolve.outputs.compression }}
+          SOURCE_DATE_EPOCH: ${{ steps.resolve.outputs.source_date_epoch }}
+          CAB_NAME: ${{ steps.resolve.outputs.cab_name }}
+          ARTIFACT_NAME: ${{ steps.resolve.outputs.artifact_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stageRoot = Join-Path $env:GITHUB_WORKSPACE "build\ci-packages"
+          $outDir    = Join-Path $env:GITHUB_WORKSPACE "release-out"
+          $cabPath   = Join-Path $outDir $env:CAB_NAME
+          $ddfPath   = Join-Path $outDir "$($env:ARTIFACT_NAME).ddf"
+          $symZip    = Join-Path $outDir "$($env:ARTIFACT_NAME)-symbols.zip"
+          $manifest  = Join-Path $outDir "SUBMISSION-MANIFEST.json"
+          $sums      = Join-Path $outDir "SHA256SUMS.txt"
+
+          $argsList = @(
+            "tools/internal/driver/build-partner-center-cab.py",
+            "--packages-root", $stageRoot,
+            "--tier", $env:BUILD_TIER,
+            "--allow-missing-packages",
+            "--compression", $env:BUILD_COMPRESSION,
+            "--strip-test-sigs",
+            "--wdk-version", $env:WDK_NUGET_VERSION,
+            "--dos-timestamp", $env:SOURCE_DATE_EPOCH,
+            "--ddf", $ddfPath,
+            "--symbols-zip", $symZip,
+            "--manifest", $manifest,
+            "--sha256sums", $sums,
+            "--out", $cabPath
+          )
+          if ($env:BUILD_SKU) {
+            $argsList += @("--sku", $env:BUILD_SKU)
+          }
+
+          python @argsList
+          if ($LASTEXITCODE -ne 0) { throw "build-partner-center-cab.py failed" }
+
+          # 1. Pure-Python self-verification (headers, every CFDATA checksum, manifest parity).
+          python tools/internal/driver/build-partner-center-cab.py --verify $cabPath --manifest $manifest
+          if ($LASTEXITCODE -ne 0) { throw "CAB self-verification failed" }
+
+          # 2. Native Windows inbox expand.exe verification (proves Cabinet.dll compatibility).
+          $expandDir = Join-Path $env:RUNNER_TEMP "expand-verify"
+          if (Test-Path $expandDir) { Remove-Item -Recurse -Force $expandDir }
+          New-Item -ItemType Directory -Force -Path $expandDir | Out-Null
+
+          Write-Host "=== Windows expand.exe -D ==="
+          & expand.exe -D $cabPath
+          if ($LASTEXITCODE -ne 0) { throw "expand.exe -D failed (exit $LASTEXITCODE)" }
+
+          Write-Host "=== Windows expand.exe -F:* ==="
+          & expand.exe -F:* $cabPath $expandDir
+          if ($LASTEXITCODE -ne 0) { throw "expand.exe extraction failed (exit $LASTEXITCODE)" }
+
+          # Verify every file extracted by Windows expand.exe matches SUBMISSION-MANIFEST.json.
+          $m = Get-Content -Path $manifest -Raw | ConvertFrom-Json
+          foreach ($pkg in $m.packages) {
+            foreach ($f in $pkg.files) {
+              $extractedFile = Join-Path $expandDir $f.cab_path
+              if (-not (Test-Path $extractedFile)) {
+                throw "expand.exe did not extract $($f.cab_path)"
+              }
+              $actualHash = (Get-FileHash -Path $extractedFile -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualHash -ne $f.sha256) {
+                throw "expand.exe hash mismatch on $($f.cab_path): $actualHash != $($f.sha256)"
+              }
+            }
+          }
+          Write-Host "Windows expand.exe extracted and hash-verified all $($m.file_count) file(s)."
+
+      - name: Attest SLSA build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-out/*.cab
+            release-out/SUBMISSION-MANIFEST.json
+            release-out/SHA256SUMS.txt
+            release-out/*-symbols.zip
+
+      - name: Upload Partner Center CAB, manifest, InfVerif reports, and symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.resolve.outputs.artifact_name }}
+          path: release-out/
+          retention-days: 90
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish tagged GitHub Release artifacts
+    needs: build-and-package-arm64
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-and-package-arm64.outputs.artifact_name }}
+          path: release-out
+
+      - name: Package InfVerif reports archive
+        run: |
+          tar -czf "release-out/${ARTIFACT_NAME}-infverif-reports.tar.gz" -C release-out infverif-reports
+        env:
+          ARTIFACT_NAME: ${{ needs.build-and-package-arm64.outputs.artifact_name }}
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          CAB_NAME: ${{ needs.build-and-package-arm64.outputs.cab_name }}
+          ARTIFACT_NAME: ${{ needs.build-and-package-arm64.outputs.artifact_name }}
+        run: |
+          set -euo pipefail
+          NOTES="Unsigned ARM64 Partner Center CAB submission bundle built reproducibly from source (${GITHUB_SHA}) with WDK/SDK ${WDK_NUGET_VERSION}, verified by Microsoft infverif.exe (/u /w) and Windows inbox expand.exe, with SLSA build provenance attached."
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              "release-out/$CAB_NAME" \
+              "release-out/SUBMISSION-MANIFEST.json" \
+              "release-out/SHA256SUMS.txt" \
+              "release-out/${ARTIFACT_NAME}.ddf" \
+              "release-out/${ARTIFACT_NAME}-symbols.zip" \
+              "release-out/${ARTIFACT_NAME}-infverif-reports.tar.gz" \
+              "release-out/toolchain-digests.txt" \
+              --clobber
+          else
+            gh release create "$TAG_NAME" \
+              "release-out/$CAB_NAME" \
+              "release-out/SUBMISSION-MANIFEST.json" \
+              "release-out/SHA256SUMS.txt" \
+              "release-out/${ARTIFACT_NAME}.ddf" \
+              "release-out/${ARTIFACT_NAME}-symbols.zip" \
+              "release-out/${ARTIFACT_NAME}-infverif-reports.tar.gz" \
+              "release-out/toolchain-digests.txt" \
+              --title "Glass ARM64 Drivers ${TAG_NAME}" \
+              --notes "$NOTES"
+          fi
