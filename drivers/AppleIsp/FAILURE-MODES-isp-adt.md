@@ -10,7 +10,7 @@ Hardware facts cross-checked against real M1–M6 ADT dumps (`adt-collection`) a
 | M3 Pro | `0x6030` | `isp,t8101` / `isp,h13-generic` | `dart,t8110` | `DIRECT_T6030` (`>=9` `_CRS` windows) | Supported |
 | M3 Max | `0x6031` / `0x6034` | `isp,h13-generic` | `dart,t8110` | `DIRECT_T6031` / `DIRECT_T6034` (`>=9` `_CRS` windows) | Supported |
 | M5 (J813 / J815 / J704) | `0x8142` | `isp,isp-generic-ex` | `dart,t8110` | `DIRECT_T8142` (resource-less or matching `_CRS[0]`) | Supported (J813 exact parity) |
-| M6 (J804) | `0x8152` | `iop-isp,ascwrap-v8` | `dart,gen3` | `T8152` (`12` `_CRS` windows) | Supported |
+| M6 (J804) | `0x8152` | `iop-isp,ascwrap-v8` | `dart,gen3` | `T8152` (`16` `_CRS` windows) | Supported |
 | M1 (`0x8103`, `0x6000..0x6002`) | — | `isp,h13-generic` / none | `dart,t8020` / `dart,t6000` | — | **Fail Closed** |
 | M2 non-T6020 (`0x8112`, `0x6021`, `0x6022`) | — | `isp,h13-generic` / none | `dart,t8110` | — | **Fail Closed** |
 | M3 base (`0x8122`), M3 Ultra (`0x6032`) | — | `isp,h13-generic` / none | `dart,t8110` | — | **Fail Closed** |
@@ -30,7 +30,7 @@ Hardware facts cross-checked against real M1–M6 ADT dumps (`adt-collection`) a
    - `0x8152` requires `iop-isp,ascwrap-v8`; `0x8142` requires `isp,isp-generic-ex`; `0x6030` requires `isp,t8101` or `isp,h13-generic`; `0x6031`/`0x6034`/`0x6020` require `isp,h13-generic`. Any mismatch must fail closed (`APPLE_ISP_ADT_FAIL_COMPAT_MISMATCH`).
 5. **ISP-F5 — `_CRS` Physical Base or Window-Count Conflict Against Live ADT:**
    - On `T6030`/`T6031`/`T6034`, `<9` `_CRS` memory windows or a `_CRS[0]` base conflicting with live-ADT translated `IspCoprocPa` must fail closed (`APPLE_ISP_ADT_FAIL_CRS_MISMATCH`).
-   - On `T8152`, `crsMemCount != 12` must fail closed (`APPLE_ISP_ADT_FAIL_CRS_MISMATCH`).
+   - On `T8152`, `crsMemCount != 16` must fail closed (`APPLE_ISP_ADT_FAIL_CRS_MISMATCH`).
    - On `T8142`, a non-empty `_CRS` whose `_CRS[0]` disagrees with live-ADT `IspCoprocPa` must fail closed (`APPLE_ISP_ADT_FAIL_CRS_MISMATCH`), while resource-less `ACPI\AURAISP0` (`crsMemCount == 0`) succeeds when live ADT confirms `0x8142` + `isp,isp-generic-ex` + `dart,t8110`.
 6. **ISP-F6 — Legacy T6020 (`ntasi_isp_t6020_legacy_allowed`) Preservation:**
    - Legacy `0x6020` J414s must continue enforcing the exact 8-window `_CRS` signature and minimum lengths via `ntasi_isp_t6020_legacy_allowed`, failing closed on any short/extra/mismatched window or non-`0x6020` chip ID.
