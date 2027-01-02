@@ -1022,12 +1022,23 @@ function Get-DisplayGpuCheck {
     $agxVersion = if ($agxPresent) { $agxDev.driver_version } else { $null }
     $agxInf = if ($agxPresent) { $agxDev.inf_name } else { $null }
 
+    # Offline removal can leave a healthy devnode reporting a deleted OEM INF.
+    $missingAgxInf = $false
+    if ($agxInf -match '^oem[0-9]+\.inf$' -and $env:SystemRoot) {
+        try {
+            $infPath = Join-Path $env:SystemRoot "INF\$agxInf"
+            $missingAgxInf = -not (Test-Path -LiteralPath $infPath -PathType Leaf -ErrorAction Stop)
+        } catch {
+            # An inaccessible INF is not evidence of removal.
+        }
+    }
+
     $status = 'PASS'
     if ($agxPresent -and $agxProblem -ne 0 -and (-not [bool]$agxDev.allowed_problem)) {
         $status = 'FAIL'
     } elseif ($adapters.Count -eq 0 -and (-not $agxPresent)) {
         $status = 'N/A'
-    } elseif ($basicOnly -or (-not $dwmRunning)) {
+    } elseif ($missingAgxInf -or $basicOnly -or (-not $dwmRunning)) {
         $status = 'WARN'
     }
 
@@ -1044,6 +1055,9 @@ function Get-DisplayGpuCheck {
         "Microsoft Basic Display only, $resDisplay, $dwmLabel"
     } else {
         "$($adapters.Count) adapter(s), $resDisplay, $dwmLabel"
+    }
+    if ($missingAgxInf) {
+        $summary += "; $agxInf missing, reported version may be stale"
     }
 
     return [ordered]@{
