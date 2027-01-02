@@ -30,6 +30,9 @@ C_FLAGS=(-O2 -std=c11 -Wall -Wextra -Werror -Wshadow -mguard=cf -D_WIN32_WINNT=0
 "${CC_ARM64}" "${C_FLAGS[@]}" -c "${SCRIPT_DIR}/AvdH264Core.c"  -o "${OBJ_DIR}/AvdH264Core.o"
 "${CC_ARM64}" "${C_FLAGS[@]}" -c "${SCRIPT_DIR}/AvdHevcCore.c"  -o "${OBJ_DIR}/AvdHevcCore.o"
 "${CC_ARM64}" "${C_FLAGS[@]}" -c "${SCRIPT_DIR}/AvdVp9Core.c"   -o "${OBJ_DIR}/AvdVp9Core.o"
+"${CC_ARM64}" "${C_FLAGS[@]}" -c "${SCRIPT_DIR}/AvdAv1Core.c"   -o "${OBJ_DIR}/AvdAv1Core.o"
+"${CC_ARM64}" "${C_FLAGS[@]}" -c "${SCRIPT_DIR}/AvdAv1Grain.c"  -o "${OBJ_DIR}/AvdAv1Grain.o"
+"${CC_ARM64}" "${C_FLAGS[@]}" -c "${SCRIPT_DIR}/AvdAv1Parse.c"  -o "${OBJ_DIR}/AvdAv1Parse.o"
 
 "${CXX_ARM64}" -O2 -std=c++17 -Wall -Wextra -Werror -Wno-unused-function -mguard=cf -shared \
     -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
@@ -38,6 +41,9 @@ C_FLAGS=(-O2 -std=c11 -Wall -Wextra -Werror -Wshadow -mguard=cf -D_WIN32_WINNT=0
     "${OBJ_DIR}/AvdH264Core.o" \
     "${OBJ_DIR}/AvdHevcCore.o" \
     "${OBJ_DIR}/AvdVp9Core.o" \
+    "${OBJ_DIR}/AvdAv1Core.o" \
+    "${OBJ_DIR}/AvdAv1Grain.o" \
+    "${OBJ_DIR}/AvdAv1Parse.o" \
     "${SCRIPT_DIR}/AuroraVideoDecMft.def" \
     -o "${OUT_DIR}/AuroraVideoDecMft.dll" \
     -Wl,--enable-stdcall-fixup -Wl,--no-insert-timestamp \
