@@ -16,6 +16,7 @@
 #include "../AvdBitReader.h"
 #include "../AvdH264Core.h"
 #include "../AvdHevcCore.h"
+#include "../AvdVp9Core.h"
 #include "../AvdInst.h"
 #include "../../tools/avd-test-vec.h"
 #include "../mft-test-vecs.h"
@@ -165,6 +166,74 @@ static void TestBitReader(void)
     CHECK(!AvdNalIterNext(&it, &sl));
     CHECK(it.Error);
     CHECK(!AvdNalIterInitLengthPrefixed(&it, bad_avcc, sizeof(bad_avcc), 3u));
+
+    /* 5b. AVC1/HVC1 length-prefix vs Annex-B disambiguation (AVD-MFT-F27):
+     *     4-byte length = 260 (00 00 01 04) and length = 1 (00 00 00 01) start with
+     *     Annex-B start-code byte patterns and MUST stay length-prefixed when subtype
+     *     or MF_MT_MPEG2_FLAGS indicates length-prefixed framing! */
+    {
+        uint8_t lp_260[4u + 260u];
+        lp_260[0] = 0x00u; lp_260[1] = 0x00u; lp_260[2] = 0x01u; lp_260[3] = 0x04u;
+        lp_260[4] = 0x65u;
+        memset(lp_260 + 5u, 0x5au, 259u);
+        CHECK(AvdIsAnnexB(lp_260, sizeof(lp_260))); /* naive check gets fooled! */
+
+        uint8_t lsz = 0u;
+        CHECK(AvdSelectNalFraming(true, 0u, 0u, lp_260, sizeof(lp_260), &lsz) == AVD_NAL_FRAMING_LENGTH_PREFIXED);
+        CHECK(lsz == 4u);
+        CHECK(AvdSelectNalFraming(false, 4u, 0u, lp_260, sizeof(lp_260), &lsz) == AVD_NAL_FRAMING_LENGTH_PREFIXED);
+        CHECK(lsz == 4u);
+        CHECK(AvdSelectNalFraming(false, 0u, 0u, lp_260, sizeof(lp_260), &lsz) == AVD_NAL_FRAMING_ANNEX_B);
+
+        CHECK(AvdNalIterInitLengthPrefixed(&it, lp_260, sizeof(lp_260), lsz ? lsz : 4u));
+        CHECK(AvdNalIterNext(&it, &sl));
+        CHECK(sl.Size == 260u && sl.Data[0] == 0x65u);
+        CHECK(!AvdNalIterNext(&it, &sl) && !it.Error);
+
+        /* 1-byte NAL (00 00 00 01 <nal>) under AVC1/HVC1 */
+        const uint8_t lp_1[5] = { 0x00u, 0x00u, 0x00u, 0x01u, 0x09u };
+        CHECK(AvdIsAnnexB(lp_1, sizeof(lp_1)));
+        CHECK(AvdSelectNalFraming(true, 0u, 4u, lp_1, sizeof(lp_1), &lsz) == AVD_NAL_FRAMING_LENGTH_PREFIXED);
+        CHECK(lsz == 4u);
+        CHECK(AvdNalIterInitLengthPrefixed(&it, lp_1, sizeof(lp_1), lsz));
+        CHECK(AvdNalIterNext(&it, &sl) && sl.Size == 1u && sl.Data[0] == 0x09u);
+        CHECK(!AvdNalIterNext(&it, &sl) && !it.Error);
+
+        /* Truncated length-prefixed payload sets it.Error */
+        CHECK(AvdNalIterInitLengthPrefixed(&it, lp_260, 100u, 4u));
+        CHECK(!AvdNalIterNext(&it, &sl) && it.Error);
+
+        /* 2-byte BE length-prefixed MPEG2VIDEOINFO sequence header */
+        uint8_t len2[2u + sizeof(g_AvdVecIdrSps) + 2u + sizeof(g_AvdVecIdrPps)];
+        size_t o = 0u;
+        len2[o++] = (uint8_t)(sizeof(g_AvdVecIdrSps) >> 8);
+        len2[o++] = (uint8_t)(sizeof(g_AvdVecIdrSps) & 0xffu);
+        memcpy(len2 + o, g_AvdVecIdrSps, sizeof(g_AvdVecIdrSps)); o += sizeof(g_AvdVecIdrSps);
+        len2[o++] = (uint8_t)(sizeof(g_AvdVecIdrPps) >> 8);
+        len2[o++] = (uint8_t)(sizeof(g_AvdVecIdrPps) & 0xffu);
+        memcpy(len2 + o, g_AvdVecIdrPps, sizeof(g_AvdVecIdrPps)); o += sizeof(g_AvdVecIdrPps);
+        AVD_H264_CTX h2;
+        AvdH264Init(&h2, 0u);
+        CHECK(AvdH264ParseExtradata(&h2, len2, o));
+        CHECK(h2.ActiveSpsId >= 0 && h2.ActivePpsId >= 0);
+    }
+
+    /* 5c. AvdCapsReady honors DIRECT_HOST quirk alongside QfwActive (AVD-MFT-F30) */
+    {
+        AVD_CAPS_OUT c;
+        memset(&c, 0, sizeof(c));
+        CHECK(!AvdCapsReady(&c));
+        c.Ready = 1u;
+        CHECK(!AvdCapsReady(&c));
+        c.Quirks = APPLE_AVD_QUIRK_DIRECT_HOST;
+        CHECK(AvdCapsReady(&c));
+        c.Quirks = 0u;
+        c.QfwActive = 1u;
+        CHECK(AvdCapsReady(&c));
+        CHECK(AvdExecStartFlag(0u) == AVD_OP_EXEC_FLAG_START_REV4(1u));
+        CHECK(AvdExecStartFlag(0x00040000u) == AVD_OP_EXEC_FLAG_START_REV4(1u));
+        CHECK(AvdExecStartFlag(0x00030000u) == AVD_OP_EXEC_FLAG_START_REV3(1u));
+    }
 
     /* 6. Real avcC & hvcC extradata parsing */
     AVD_H264_CTX h264;
@@ -480,14 +549,78 @@ static void TestH264MultiFrameGopAndQuirks(void)
         AvdH264EndFrame(&sc_ctx, &open_i.Hdr, &sprep);
     }
 
+    /* 128-byte YStride, 8K bounds, decoupled AvdH264BindRefSlot, REV3 HwVersion, LowLatency/Baseline reorder=0 */
+    {
+        AVD_H264_SPS sps_test = ctx.Sps[ctx.ActiveSpsId];
+        sps_test.PicWidthInMbs = 9u; /* 144 px -> align128 = 256 */
+        sps_test.PicHeightInMapUnits = 8u;
+        sps_test.CodedWidth = 144u;
+        sps_test.CodedHeight = 128u;
+        AVD_H264_BUF_LAYOUT l144;
+        CHECK(AvdH264CalcBufferLayout(&sps_test, APPLE_AVD_QUIRK_H264_MV_128, 0u, &l144));
+        CHECK(l144.YStride == 256u);
+
+        sps_test.PicWidthInMbs = 512u; /* 8192x4320 */
+        sps_test.PicHeightInMapUnits = 270u;
+        sps_test.CodedWidth = 8192u;
+        sps_test.CodedHeight = 4320u;
+        AVD_H264_BUF_LAYOUT l8k;
+        CHECK(AvdH264CalcBufferLayout(&sps_test, APPLE_AVD_QUIRK_H264_MV_128, 0u, &l8k));
+        CHECK(l8k.YStride == 8192u);
+        CHECK(l8k.RefSlotBufSize < l8k.FrameBufSize);
+        CHECK(l8k.LinearBufSize >= l8k.YSize + l8k.UvSize);
+
+        sps_test.CodedWidth = 8208u; /* exceeds 8192 */
+        CHECK(!AvdH264CalcBufferLayout(&sps_test, 0u, 0u, &l8k));
+
+        /* Decoupled BindRefSlot + REV3 HwVersion + LowLatency & Baseline reorder=0 */
+        AVD_H264_CTX dc = ctx;
+        dc.HwVersion = 0x00030000u; /* REV3 */
+        dc.LowLatency = true;
+        AvdH264ResetDpb(&dc);
+        const uint64_t lin_y = 0x05000000ULL;
+        const uint64_t lin_uv = lin_y + layout_m5.YSize;
+        AvdH264BindRefSlot(&dc, 0u, 0x06000000ULL, lin_y, lin_uv, &layout_m5, NULL);
+        AVD_H264_FRAME_PREP dcp;
+        CHECK(AvdH264BeginFrame(&dc, &dblk_test, 1u, 1000, 333333, &dcp));
+        uint32_t w_rev3[512];
+        AVD_PROG_BUILDER pb_rev3;
+        AvdProgInit(&pb_rev3, w_rev3, 512u);
+        CHECK(AvdH264BuildProgram(&dc, &layout_m5, &scratch, &dblk_test, 1u, &dcp, &pb_rev3, NULL));
+        CHECK((w_rev3[0] & AVD_OP_EXEC_FLAG_START_REV3(1u)) != 0u);
+        CHECK((w_rev3[0] & AVD_OP_EXEC_FLAG_START_REV4(1u)) == 0u);
+        /* Verify shared linear Y IOVA was emitted rather than slot Comp IOVA */
+        bool saw_lin_y = false;
+        for (uint32_t i = 0; i < pb_rev3.Count; ++i) {
+            if (w_rev3[i] == (uint32_t)(lin_y & 0xffffffffu)) { saw_lin_y = true; break; }
+        }
+        CHECK(saw_lin_y);
+        AvdH264EndFrame(&dc, &dblk_test.Hdr, &dcp);
+        /* LowLatency=true pops immediately with drain=false! */
+        CHECK(AvdH264PopOutput(&dc, false) == dcp.CurrSlot);
+        AvdH264ReleaseOutputSlot(&dc, dcp.CurrSlot);
+
+        /* Baseline profile (ProfileIdc == 66) also has reorder=0 even when LowLatency == false */
+        dc.LowLatency = false;
+        dc.Sps[dc.ActiveSpsId].ProfileIdc = 66u;
+        dc.Sps[dc.ActiveSpsId].HasReorderLimit = false;
+        AvdH264ResetDpb(&dc);
+        CHECK(AvdH264BeginFrame(&dc, &dblk_test, 1u, 2000, 333333, &dcp));
+        AvdH264EndFrame(&dc, &dblk_test.Hdr, &dcp);
+        CHECK(AvdH264PopOutput(&dc, false) == dcp.CurrSlot);
+        AvdH264ReleaseOutputSlot(&dc, dcp.CurrSlot);
+    }
+
     g_tests_passed++;
-    printf("  [PASS] TestH264MultiFrameGopAndQuirks (I/P/B DPB reorder, MV_128, scaling56, open-GOP, dblk mask)\n");
+    printf("  [PASS] TestH264MultiFrameGopAndQuirks (I/P/B DPB reorder, MV_128, scaling56, decoupled, REV3, LowLatency)\n");
 }
 
 static void TestHevcMultiFrameV4VsV5And10Bit(void)
 {
     /* Decode real 4-frame HEVC Main 8-bit I/P/B GOP under BOTH v5 (M4/M5/M6) and v4 (M3)! */
-    AVD_HEVC_CTX ctx_v5, ctx_v4;
+    static AVD_HEVC_CTX ctx_v5, ctx_v4;
+    static AVD_HEVC_FRAME_PREP prep_v5, prep_v4, p10;
+    static AVD_HEVC_SLICE_INPUT slices[4];
     AvdHevcInit(&ctx_v5, APPLE_AVD_QUIRK_HEVC_V5_HEADER);
     AvdHevcInit(&ctx_v4, 0u);
 
@@ -507,7 +640,6 @@ static void TestHevcMultiFrameV4VsV5And10Bit(void)
         AVD_NAL_SLICE nal;
         AvdNalIterInitAnnexB(&it, au_ptr, au_len);
 
-        AVD_HEVC_SLICE_INPUT slices[4];
         uint32_t nslices = 0u;
 
         while (AvdNalIterNext(&it, &nal)) {
@@ -544,7 +676,6 @@ static void TestHevcMultiFrameV4VsV5And10Bit(void)
         }
         CHECK(ready && nslices >= 1u);
 
-        AVD_HEVC_FRAME_PREP prep_v5, prep_v4;
         CHECK(AvdHevcBeginFrame(&ctx_v5, slices, nslices, (int64_t)au * 333333, 333333, &prep_v5));
         CHECK(AvdHevcBeginFrame(&ctx_v4, slices, nslices, (int64_t)au * 333333, 333333, &prep_v4));
         decode_pocs[au] = prep_v5.CurrPoc;
@@ -558,26 +689,43 @@ static void TestHevcMultiFrameV4VsV5And10Bit(void)
         CHECK(AvdHevcBuildProgram(&ctx_v4, &layout8, &scratch, slices, nslices, &prep_v4, &pb4, &k4));
         CHECK(k5 == 1u && k4 == 1u);
 
-        /* AVD-MFT-F11: Verify exact v5 vs v4 header quirk delta (+4 words: +2 DMA + 2 reserved slot)
-         * and verify v5 word indices match MIT avd-fw/src/irq.c tansy_emit_hevc_first()! */
-        CHECK(pb5.Count == pb4.Count + 4u);
+        /* AVD-MFT-F11 + AVD-MFT-F25: Exact v4 (M3) vs v5 (M4/M5/M6) parity with Linux avd-hevc.c:366-408!
+         * Both v4 and v5 emit 4 DMA config words (v4: 0,0,0,0; v5: 1<<26, 0, 1<<26, 1<<26), so
+         * v5 is exactly +2 words longer (only the 64-bit reserved scratch slot between LfLeftInfo & AzAbove). */
+        CHECK(pb5.Count == pb4.Count + 2u);
         CHECK(w_v5[0] == (AVD_OP_EXEC | AVD_OP_EXEC_FLAG_START_REV4(1u)));
         CHECK(w_v5[17] == (AVD_HDR_FEAT_H26X | AVD_HDR_FEAT_COMMON | AVD_HDR_FEAT_PIPE_STATE_EN(1u)));
-        /* Words 18..21 in v5 are 4 DMA config zeros; words 22..23 are pipe_state! */
-        CHECK(w_v5[18] == 0u && w_v5[19] == 0u && w_v5[20] == 0u && w_v5[21] == 0u);
+        /* Words 18..21: 4 DMA config words */
+        CHECK(w_v5[18] == AVD_HEVC_DMA_CONFIG && w_v5[19] == 0u &&
+              w_v5[20] == AVD_HEVC_DMA_CONFIG && w_v5[21] == AVD_HEVC_DMA_CONFIG);
+        CHECK(w_v4[18] == 0u && w_v4[19] == 0u && w_v4[20] == 0u && w_v4[21] == 0u);
+        /* Exact scratch pointer order: [PipeState, IpAbove, LfAbove, LfAboveInfo, LfLeft, LfLeftInfo, (v5: 0), AzAbove, SwLeft] */
         CHECK(w_v5[22] == (uint32_t)(scratch.PipeState & 0xffffffffu));
-        CHECK(w_v4[20] == (uint32_t)(scratch.PipeState & 0xffffffffu));
-        /* Words 34..35 in v5 are the reserved slot (0, 0), followed by lf_above_info at 36..37! */
-        CHECK(w_v5[34] == 0u && w_v5[35] == 0u);
-        CHECK(w_v5[36] == (uint32_t)(scratch.LfAboveInfo & 0xffffffffu));
-        CHECK(w_v4[32] == (uint32_t)(scratch.LfAboveInfo & 0xffffffffu));
+        CHECK(w_v4[22] == (uint32_t)(scratch.PipeState & 0xffffffffu));
+        CHECK(w_v5[24] == (uint32_t)(scratch.IpAbove & 0xffffffffu));
+        CHECK(w_v4[24] == (uint32_t)(scratch.IpAbove & 0xffffffffu));
+        CHECK(w_v5[26] == (uint32_t)(scratch.LfAbove & 0xffffffffu));
+        CHECK(w_v4[26] == (uint32_t)(scratch.LfAbove & 0xffffffffu));
+        CHECK(w_v5[28] == (uint32_t)(scratch.LfAboveInfo & 0xffffffffu));
+        CHECK(w_v4[28] == (uint32_t)(scratch.LfAboveInfo & 0xffffffffu));
+        /* Without tiles: v5 zeros LfLeft/LfLeftInfo/SwLeft; v4 keeps them non-zero! */
+        CHECK(w_v5[30] == 0u && w_v5[31] == 0u);
+        CHECK(w_v5[32] == 0u && w_v5[33] == 0u);
+        CHECK(w_v5[34] == 0u && w_v5[35] == 0u); /* v5 reserved slot */
+        CHECK(w_v5[36] == (uint32_t)(scratch.AzAbove & 0xffffffffu));
+        CHECK(w_v5[38] == 0u && w_v5[39] == 0u);
+        CHECK(w_v4[30] == (uint32_t)(scratch.LfLeft & 0xffffffffu));
+        CHECK(w_v4[32] == (uint32_t)(scratch.LfLeftInfo & 0xffffffffu));
+        CHECK(w_v4[34] == (uint32_t)(scratch.AzAbove & 0xffffffffu));
+        CHECK(w_v4[36] == (uint32_t)(scratch.SwLeft & 0xffffffffu));
         /* Word 51 in v5 is y_iova_lo, word 53 is y_bpl, word 58 is height_width! */
         CHECK(w_v5[51] == (uint32_t)(ctx_v5.Dpb[prep_v5.CurrSlot].YIova & 0xffffffffu));
         CHECK(w_v5[53] == layout8.YStride);
         CHECK(w_v5[58] == ((127u << 16) | 127u));
         if (!prep_v5.IsAllIntra) {
-            /* Word 59 = 0, 60..61 = ref_above_info, 62..63 = mv_iova, 64..67 = 0,0,0,0, 68 = ref_hdr[0]! */
-            CHECK(w_v5[59] == 0u);
+            /* Word 59 (v5) = 1<<26, word 57 (v4) = 0; 60..61 = ref_above_info, 62..63 = mv_iova, 68 = ref_hdr[0]! */
+            CHECK(w_v5[59] == AVD_HEVC_DMA_CONFIG);
+            CHECK(w_v4[57] == 0u);
             CHECK(w_v5[60] == (uint32_t)(scratch.RefAboveInfo & 0xffffffffu));
             CHECK(w_v5[62] == (uint32_t)(ctx_v5.Dpb[prep_v5.CurrSlot].MvIova & 0xffffffffu));
             CHECK(w_v5[64] == 0u && w_v5[65] == 0u && w_v5[66] == 0u && w_v5[67] == 0u);
@@ -662,7 +810,6 @@ static void TestHevcMultiFrameV4VsV5And10Bit(void)
     s10.Hdr.SaoChromaFlag = false;
     s10.Hdr.SliceDeblockingFilterDisabledFlag = false;
     s10.Hdr.SliceBetaOffsetDiv2 = -6;
-    AVD_HEVC_FRAME_PREP p10;
     CHECK(AvdHevcBeginFrame(&ctx10, &s10, 1u, 0, 0, &p10));
     uint32_t w10[512];
     AVD_PROG_BUILDER pb10;
@@ -741,8 +888,168 @@ static void TestHevcMultiFrameV4VsV5And10Bit(void)
         CHECK(AvdHevcBeginFrame(&lt_ctx, &lt_sl, 1u, 0, 0, &p10));
     }
 
+    /* AVD-MFT-F25: Verify LUMA_CBS/LUMA_TBS add min sizes, sps_pcm bitfields, AVD_REF_FLAG_LONG,
+     * multi-row 2x2 tile vflip on column 0 (sx=1, sy=0), CRA/BLA NoRaslOutputFlag,
+     * 128-byte stride & decoupled 4K 10-bit RefSlotBufSize, and REV3 HwVersion. */
+    {
+        static AVD_HEVC_CTX hc;
+        static AVD_HEVC_FRAME_PREP hprep;
+        hc = ctx10;
+        hc.HwVersion = 0x00030000u; /* REV3 */
+        AVD_HEVC_SPS *hs = &hc.Sps[hc.ActiveSpsId];
+        AVD_HEVC_PPS *hp = &hc.Pps[hc.ActivePpsId];
+        /* Non-zero min CB/TB + PCM enabled */
+        hs->Log2MinCbSizeMinus3 = 1u;      /* min CB = 16 (log2=4) */
+        hs->Log2DiffMaxMinCbSize = 2u;     /* max CB = 64 (max_m3 = 3) */
+        hs->Log2MinCbSize = 4u;
+        hs->Log2CtbSize = 6u;
+        hs->CtbWidth = 2u;
+        hs->CtbHeight = 2u;
+        hs->PicSizeInCtbs = 4u;
+        hs->Log2MinTbSizeMinus2 = 1u;      /* min TB = 8 (log2=3) */
+        hs->Log2DiffMaxMinTbSize = 2u;     /* max TB = 32 (max_m2 = 3) */
+        hs->PcmEnabledFlag = true;
+        hs->PcmBitDepthLumaMinus1 = 9u;
+        hs->PcmBitDepthChromaMinus1 = 9u;
+        hs->Log2MinPcmCbSizeMinus3 = 1u;
+        hs->Log2DiffMaxMinPcmCbSize = 1u;  /* max_pcm = 2 */
+        hp->DiffCuQpDeltaDepth = 0u;
+
+        /* 2x2 tile grid (1 CTB per tile col/row on 128x128 with 64x64 CTBs) */
+        hp->TilesEnabledFlag = true;
+        hp->NumTileColumnsMinus1 = 1u;
+        hp->NumTileRowsMinus1 = 1u;
+        hp->ColumnWidth[0] = 1u; hp->ColumnWidth[1] = 1u;
+        hp->RowHeight[0] = 1u;   hp->RowHeight[1] = 1u;
+
+        AVD_HEVC_BUF_LAYOUT tlay;
+        CHECK(AvdHevcCalcBufferLayout(hs, hp, 0u, &tlay));
+        AvdHevcFillScratchIovas(0x00600000ULL, &tlay, &scratch);
+        AvdHevcResetDpb(&hc);
+        AvdHevcBindRefSlot(&hc, 0u, 0x07000000ULL, 0x08000000ULL, 0x08000000ULL + tlay.YSize, &tlay, NULL);
+        AvdHevcBindRefSlot(&hc, 1u, 0x07100000ULL, 0x08000000ULL, 0x08000000ULL + tlay.YSize, &tlay, NULL);
+
+        AVD_HEVC_SLICE_INPUT tsl = s10;
+        tsl.Hdr.NalUnitType = AVD_HEVC_NAL_IDR_W_RADL;
+        tsl.Hdr.SliceType = AVD_HEVC_SLICE_I;
+        tsl.Hdr.NumEntryPointOffsets = 3u;
+        tsl.Hdr.EntryPointOffsets[0] = 4u;
+        tsl.Hdr.EntryPointOffsets[1] = 4u;
+        tsl.Hdr.EntryPointOffsets[2] = 4u;
+        tsl.Hdr.DataByteLength = 20u;
+
+        CHECK(AvdHevcBeginFrame(&hc, &tsl, 1u, 0, 333333, &hprep));
+        uint32_t tw[512];
+        AVD_PROG_BUILDER tpb;
+        AvdProgInit(&tpb, tw, 512u);
+        uint32_t tkicks = 0u;
+        CHECK(AvdHevcBuildProgram(&hc, &tlay, &scratch, &tsl, 1u, &hprep, &tpb, &tkicks));
+        CHECK(tkicks == 4u);
+        CHECK((tw[0] & AVD_OP_EXEC_FLAG_START_REV3(1u)) != 0u);
+        /* Verify MIN_LUMA_CBS=1, LUMA_CBS=3 (min 1 + diff 2), MIN_LUMA_TBS=1, LUMA_TBS=3 (min 1 + diff 2) */
+        CHECK(((tw[6] >> 13) & 0x03u) == 1u);
+        CHECK(((tw[6] >> 11) & 0x03u) == 3u);
+        CHECK(((tw[6] >> 9)  & 0x03u) == 1u);
+        CHECK(((tw[6] >> 7)  & 0x03u) == 3u);
+        /* Verify sps_pcm exact layout */
+        uint32_t exp_pcm = (1u << 12) | (9u << 8) | (9u << 4) | (1u << 2) | 2u;
+        CHECK(tw[7] == exp_pcm);
+        /* With TilesEnabledFlag=true on v5: LfLeft (w30), LfLeftInfo (w32), SwLeft (w38) are non-zero! */
+        CHECK(tw[30] == (uint32_t)(scratch.LfLeft & 0xffffffffu));
+        CHECK(tw[32] == (uint32_t)(scratch.LfLeftInfo & 0xffffffffu));
+        CHECK(tw[38] == (uint32_t)(scratch.SwLeft & 0xffffffffu));
+        /* Verify 2x2 tile vflip on column 0 (tile 2: sx=1, sy=0 has qx = 8|4 = 12!) */
+        uint32_t dim_ends[4] = {0};
+        uint32_t dim_cnt = 0u;
+        for (uint32_t i = 0; i + 1u < tpb.Count; ++i) {
+            if ((tw[i] & 0xff000000u) == AVD_OP_SL_DIM_START) {
+                CHECK(dim_cnt < 4u);
+                dim_ends[dim_cnt++] = tw[i + 1u];
+            }
+        }
+        CHECK(dim_cnt == 4u);
+        CHECK(((dim_ends[0] >> 28) & 0x0fu) == 0u);  /* sx=0, sy=0 */
+        CHECK(((dim_ends[1] >> 28) & 0x0fu) == 0u);  /* sx=0, sy=1 */
+        CHECK(((dim_ends[2] >> 28) & 0x0fu) == 12u); /* sx=1, sy=0: vflip(8) | rowwrap(4)! */
+        CHECK(((dim_ends[3] >> 28) & 0x0fu) == 12u); /* sx=1, sy=1: vflip(8) | rowwrap(4)! */
+
+        /* Verify AVD_REF_FLAG_LONG is emitted when referencing a long-term slot */
+        AvdHevcEndFrame(&hc, &tsl.Hdr, &hprep);
+        hc.Dpb[hprep.CurrSlot].IsShortTerm = false;
+        hc.Dpb[hprep.CurrSlot].IsLongTerm = true;
+        hc.Dpb[hprep.CurrSlot].Poc = 0;
+        hp->TilesEnabledFlag = false;
+        tsl.Hdr.NumEntryPointOffsets = 0u;
+        tsl.Hdr.NalUnitType = AVD_HEVC_NAL_TRAIL_R;
+        tsl.Hdr.SliceType = AVD_HEVC_SLICE_P;
+        tsl.Hdr.SlicePicOrderCntLsb = 1u;
+        memset(&tsl.Hdr.ActiveStRps, 0, sizeof(tsl.Hdr.ActiveStRps));
+        tsl.Hdr.NumLongTermPics = 1u;
+        tsl.Hdr.LtPoc[0] = 0;
+        tsl.Hdr.LtUsedByCurrPic[0] = 1u;
+        tsl.Hdr.NumRefIdxL0ActiveMinus1 = 0u;
+        tsl.Hdr.TemporalMvpEnabledFlag = false; /* slice 0 disabled, SPS enabled -> pps_flags BIT(21) still set! */
+        hs->TemporalMvpEnabledFlag = true;
+        CHECK(AvdHevcBeginFrame(&hc, &tsl, 1u, 333333, 333333, &hprep));
+        AvdProgInit(&tpb, tw, 512u);
+        CHECK(AvdHevcBuildProgram(&hc, &tlay, &scratch, &tsl, 1u, &hprep, &tpb, NULL));
+        CHECK((tw[68] & AVD_REF_FLAG_LONG(1u)) != 0u);
+        CHECK((tw[9] & (1u << 21)) != 0u);
+        /* When sps->TemporalMvpEnabledFlag == false, pps_flags BIT(21) must be 0 */
+        hs->TemporalMvpEnabledFlag = false;
+        AvdProgInit(&tpb, tw, 512u);
+        CHECK(AvdHevcBuildProgram(&hc, &tlay, &scratch, &tsl, 1u, &hprep, &tpb, NULL));
+        CHECK((tw[9] & (1u << 21)) == 0u);
+
+        /* Verify CRA/BLA NoRaslOutputFlag: CRA first pic after seek skips RASL, allows TRAIL */
+        AvdHevcResetDpb(&hc);
+        CHECK(hc.FirstPicAfterSeek);
+        AVD_HEVC_SLICE_INPUT cra = s10;
+        cra.Hdr.NalUnitType = AVD_HEVC_NAL_CRA_NUT;
+        cra.Hdr.SliceType = AVD_HEVC_SLICE_I;
+        cra.Hdr.SlicePicOrderCntLsb = 10u;
+        cra.Hdr.NumLongTermPics = 0u;
+        memset(&cra.Hdr.ActiveStRps, 0, sizeof(cra.Hdr.ActiveStRps));
+        CHECK(AvdHevcBeginFrame(&hc, &cra, 1u, 0, 333333, &hprep));
+        CHECK(hprep.NextNoRaslOutputFlag);
+        AvdHevcEndFrame(&hc, &cra.Hdr, &hprep);
+        CHECK(hc.NoRaslOutputFlag && !hc.FirstPicAfterSeek);
+
+        AVD_HEVC_SLICE_INPUT rasl = cra;
+        rasl.Hdr.NalUnitType = AVD_HEVC_NAL_RASL_R;
+        rasl.Hdr.SliceType = AVD_HEVC_SLICE_B;
+        rasl.Hdr.SlicePicOrderCntLsb = 8u;
+        CHECK(!AvdHevcBeginFrame(&hc, &rasl, 1u, 0, 333333, &hprep)); /* RASL skipped cleanly! */
+
+        /* BLA always sets NoRaslOutputFlag even when not first pic after seek */
+        AVD_HEVC_SLICE_INPUT bla = cra;
+        bla.Hdr.NalUnitType = AVD_HEVC_NAL_BLA_W_LP;
+        bla.Hdr.SlicePicOrderCntLsb = 20u;
+        CHECK(AvdHevcBeginFrame(&hc, &bla, 1u, 0, 333333, &hprep));
+        CHECK(hprep.NextNoRaslOutputFlag);
+
+        /* 4K 10-bit decoupled layout: 128B stride and massive RefSlotBufSize reduction */
+        AVD_HEVC_SPS sps4k = *hs;
+        sps4k.PicWidthInLumaSamples = 3840u;
+        sps4k.PicHeightInLumaSamples = 2160u;
+        sps4k.CtbWidth = 60u;
+        sps4k.CtbHeight = 34u;
+        AVD_HEVC_BUF_LAYOUT l4k;
+        CHECK(AvdHevcCalcBufferLayout(&sps4k, hp, 0u, &l4k));
+        CHECK(l4k.YStride == 7680u); /* 3840 * 2, aligned to 128 */
+        CHECK(l4k.LinearBufSize >= l4k.YSize + l4k.UvSize);
+        CHECK(l4k.RefSlotBufSize < l4k.FrameBufSize / 2u + 0x200000u);
+        /* 8K (8192x4320) accepted, >8192 rejected */
+        sps4k.PicWidthInLumaSamples = 8192u;
+        sps4k.PicHeightInLumaSamples = 4320u;
+        CHECK(AvdHevcCalcBufferLayout(&sps4k, hp, 0u, &l4k));
+        sps4k.PicWidthInLumaSamples = 8256u;
+        CHECK(!AvdHevcCalcBufferLayout(&sps4k, hp, 0u, &l4k));
+        CHECK(AVD_HEVC_MAX_SLICES == 256u);
+    }
+
     g_tests_passed++;
-    printf("  [PASS] TestHevcMultiFrameV4VsV5And10Bit (I/P/B RPS/DPB, v4 vs v5, 10-bit P010, fail-slot, bounds)\n");
+    printf("  [PASS] TestHevcMultiFrameV4VsV5And10Bit (I/P/B RPS/DPB, v4 vs v5, 10-bit, CB/TB/PCM, LTRP, 2x2 vflip, CRA/BLA)\n");
 }
 
 static uint32_t XorShift32(uint32_t *state)
@@ -821,6 +1128,31 @@ static void TestMalformedAndTruncatedFuzz(void)
         (void)AvdHevcParseSliceHeader(&fhevc, buf, len, NULL, &esh);
         (void)AvdHevcParseExtradata(&fhevc, buf, len);
 
+        /* VP9 vpcC, superframe splitter, uncompressed header, and boolean compressed-header fuzzing */
+        {
+            AVD_VP9_VPCC_INFO vinfo;
+            (void)AvdVp9ParseVpcc(buf, len, &vinfo);
+
+            AVD_VP9_SUBFRAME sfs[AVD_VP9_MAX_SUPERFRAME_FRAMES];
+            uint32_t sf_cnt = 0u;
+            if (AvdVp9SplitSuperframe(buf, len, sfs, &sf_cnt)) {
+                CHECK(sf_cnt >= 1u && sf_cnt <= AVD_VP9_MAX_SUPERFRAME_FRAMES);
+                static AVD_VP9_CTX fvp9;
+                AvdVp9Init(&fvp9, 0u);
+                AVD_VP9_FRAME_HDR vhdr;
+                if (AvdVp9ParseUncompressedHeader(&fvp9, sfs[0].Data, sfs[0].Size, &vhdr) &&
+                    !vhdr.ShowExistingFrame &&
+                    (size_t)vhdr.UncompressedHeaderSize + (size_t)vhdr.CompressedHeaderSize <= sfs[0].Size) {
+                    static AVD_VP9_AVD_PROBS fprobs;
+                    uint8_t txm = 0u, refm = 0u, actx = 0u;
+                    (void)AvdVp9PrepareProbs(&fvp9, &vhdr,
+                                             sfs[0].Data + vhdr.UncompressedHeaderSize,
+                                             vhdr.CompressedHeaderSize,
+                                             &fprobs, &txm, &refm, &actx);
+                }
+            }
+        }
+
         AVD_NAL_ITER it;
         AVD_NAL_SLICE nl;
         AvdNalIterInitAnnexB(&it, buf, len);
@@ -831,7 +1163,830 @@ static void TestMalformedAndTruncatedFuzz(void)
     }
 
     g_tests_passed++;
-    printf("  [PASS] TestMalformedAndTruncatedFuzz (20,000 H.264/HEVC/NAL fuzz iterations, 0 crashes/UB)\n");
+    printf("  [PASS] TestMalformedAndTruncatedFuzz (20,000 H.264/HEVC/VP9/NAL fuzz iterations, 0 crashes/UB)\n");
+}
+
+typedef struct _TEST_BW {
+    uint8_t *Buf;
+    size_t   Cap;
+    size_t   BitPos;
+} TEST_BW;
+
+static void TestBwInit(TEST_BW *bw, uint8_t *buf, size_t cap)
+{
+    memset(buf, 0, cap);
+    bw->Buf = buf;
+    bw->Cap = cap;
+    bw->BitPos = 0u;
+}
+
+static void TestBwPutBits(TEST_BW *bw, uint32_t val, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; ++i) {
+        size_t byte_i = bw->BitPos >> 3;
+        uint32_t bit_i = 7u - (uint32_t)(bw->BitPos & 7u);
+        CHECK(byte_i < bw->Cap);
+        uint32_t bit = (val >> (n - 1u - i)) & 1u;
+        if (bit)
+            bw->Buf[byte_i] |= (uint8_t)(1u << bit_i);
+        bw->BitPos++;
+    }
+}
+
+static void TestBwPutUe(TEST_BW *bw, uint32_t val)
+{
+    uint32_t code = val + 1u;
+    uint32_t bits = 0u;
+    for (uint32_t t = code; t > 1u; t >>= 1)
+        bits++;
+    TestBwPutBits(bw, 0u, bits);
+    TestBwPutBits(bw, code, bits + 1u);
+}
+
+static size_t TestBwByteAlign(TEST_BW *bw)
+{
+    uint32_t rem = (uint32_t)(bw->BitPos & 7u);
+    if (rem != 0u)
+        TestBwPutBits(bw, 0u, 8u - rem);
+    return bw->BitPos >> 3;
+}
+
+static void TestH264AndHevcVuiAndAperture(void)
+{
+    /* 1. Synthesize a valid H.264 High-profile 1920x1080 SPS with cropping + VUI (SAR 1:1,
+     *    BT.709 full-range, 30000/1001 fps timing). */
+    uint8_t sps_nal[128];
+    TEST_BW bw;
+    TestBwInit(&bw, sps_nal, sizeof(sps_nal));
+    TestBwPutBits(&bw, 0x67u, 8u);   /* NAL header: SPS */
+    TestBwPutBits(&bw, 100u, 8u);    /* profile_idc = High */
+    TestBwPutBits(&bw, 0u, 8u);      /* constraint flags */
+    TestBwPutBits(&bw, 40u, 8u);     /* level_idc = 4.0 */
+    TestBwPutUe(&bw, 0u);            /* sps_id */
+    TestBwPutUe(&bw, 1u);            /* chroma_format_idc = 4:2:0 */
+    TestBwPutUe(&bw, 0u);            /* bit_depth_luma_minus8 */
+    TestBwPutUe(&bw, 0u);            /* bit_depth_chroma_minus8 */
+    TestBwPutBits(&bw, 0u, 1u);      /* qpprime_y_zero_transform_bypass */
+    TestBwPutBits(&bw, 0u, 1u);      /* seq_scaling_matrix_present */
+    TestBwPutUe(&bw, 0u);            /* log2_max_frame_num_minus4 */
+    TestBwPutUe(&bw, 0u);            /* pic_order_cnt_type = 0 */
+    TestBwPutUe(&bw, 0u);            /* log2_max_pic_order_cnt_lsb_minus4 */
+    TestBwPutUe(&bw, 4u);            /* max_num_ref_frames */
+    TestBwPutBits(&bw, 0u, 1u);      /* gaps_in_frame_num_allowed */
+    TestBwPutUe(&bw, 119u);          /* pic_width_in_mbs_minus1 (1920) */
+    TestBwPutUe(&bw, 67u);           /* pic_height_in_map_units_minus1 (1088) */
+    TestBwPutBits(&bw, 1u, 1u);      /* frame_mbs_only_flag */
+    TestBwPutBits(&bw, 1u, 1u);      /* direct_8x8_inference_flag */
+    TestBwPutBits(&bw, 1u, 1u);      /* frame_cropping_flag */
+    TestBwPutUe(&bw, 0u);            /* crop_left */
+    TestBwPutUe(&bw, 0u);            /* crop_right */
+    TestBwPutUe(&bw, 0u);            /* crop_top */
+    TestBwPutUe(&bw, 4u);            /* crop_bottom = 4 * 2 = 8px -> 1080 */
+    TestBwPutBits(&bw, 1u, 1u);      /* vui_parameters_present_flag */
+    TestBwPutBits(&bw, 1u, 1u);      /* aspect_ratio_info_present_flag */
+    TestBwPutBits(&bw, 255u, 8u);    /* Extended_SAR */
+    TestBwPutBits(&bw, 4u, 16u);     /* sar_width = 4 */
+    TestBwPutBits(&bw, 3u, 16u);     /* sar_height = 3 */
+    TestBwPutBits(&bw, 0u, 1u);      /* overscan_info_present */
+    TestBwPutBits(&bw, 1u, 1u);      /* video_signal_type_present */
+    TestBwPutBits(&bw, 5u, 3u);      /* video_format */
+    TestBwPutBits(&bw, 1u, 1u);      /* video_full_range_flag = true */
+    TestBwPutBits(&bw, 1u, 1u);      /* colour_description_present */
+    TestBwPutBits(&bw, 1u, 8u);      /* BT.709 primaries */
+    TestBwPutBits(&bw, 1u, 8u);      /* BT.709 transfer */
+    TestBwPutBits(&bw, 1u, 8u);      /* BT.709 matrix */
+    TestBwPutBits(&bw, 0u, 1u);      /* chroma_loc_info_present */
+    TestBwPutBits(&bw, 1u, 1u);      /* timing_info_present */
+    TestBwPutBits(&bw, 1001u, 32u);  /* num_units_in_tick */
+    TestBwPutBits(&bw, 60000u, 32u); /* time_scale -> fps = 60000 / (2*1001) = 30000/1001 */
+    TestBwPutBits(&bw, 1u, 1u);      /* fixed_frame_rate_flag */
+    TestBwPutBits(&bw, 0u, 1u);      /* nal_hrd_parameters_present */
+    TestBwPutBits(&bw, 0u, 1u);      /* vcl_hrd_parameters_present */
+    TestBwPutBits(&bw, 0u, 1u);      /* pic_struct_present */
+    TestBwPutBits(&bw, 0u, 1u);      /* bitstream_restriction_flag */
+    TestBwPutBits(&bw, 1u, 1u);      /* RBSP trailing stop bit */
+    size_t sps_len = TestBwByteAlign(&bw);
+
+    AVD_H264_CTX hctx;
+    AvdH264Init(&hctx, 0u);
+    CHECK(AvdH264ParseSps(&hctx, sps_nal, sps_len, NULL));
+    const AVD_H264_SPS *hsps = &hctx.Sps[0];
+    CHECK(hsps->CodedWidth == 1920u && hsps->CodedHeight == 1088u);
+    CHECK(hsps->DisplayWidth == 1920u && hsps->DisplayHeight == 1080u);
+    CHECK(hsps->Vui.HasSar && hsps->Vui.SarNum == 4u && hsps->Vui.SarDen == 3u);
+    CHECK(hsps->Vui.HasColor && hsps->Vui.VideoFullRange);
+    CHECK(hsps->Vui.ColourPrimaries == 1u && hsps->Vui.TransferCharacteristics == 1u && hsps->Vui.MatrixCoeffs == 1u);
+    CHECK(hsps->Vui.HasTiming && hsps->Vui.FpsNum == 30000u && hsps->Vui.FpsDen == 1001u);
+
+    /* 2. Synthesize a valid HEVC Main10 3840x2160 SPS with conformance crop + BT.2020/PQ VUI */
+    uint8_t hsps_nal[160];
+    TestBwInit(&bw, hsps_nal, sizeof(hsps_nal));
+    TestBwPutBits(&bw, (AVD_HEVC_NAL_SPS << 1), 8u);
+    TestBwPutBits(&bw, 1u, 8u);      /* tid = 1 */
+    TestBwPutBits(&bw, 0u, 4u);      /* vps_id */
+    TestBwPutBits(&bw, 0u, 3u);      /* max_sub_layers_minus1 */
+    TestBwPutBits(&bw, 1u, 1u);      /* temporal_id_nesting */
+    /* profile_tier_level(1, 0): 11 bytes + 1 byte level_idc = 96 bits */
+    TestBwPutBits(&bw, 0u, 2u);      /* profile_space */
+    TestBwPutBits(&bw, 0u, 1u);      /* tier_flag */
+    TestBwPutBits(&bw, 2u, 5u);      /* general_profile_idc = Main10 */
+    TestBwPutBits(&bw, 0u, 32u);     /* profile_compatibility_flags */
+    TestBwPutBits(&bw, 0u, 24u);     /* constraint_indicator_flags hi */
+    TestBwPutBits(&bw, 0u, 24u);     /* constraint_indicator_flags lo */
+    TestBwPutBits(&bw, 153u, 8u);    /* level 5.1 */
+    TestBwPutUe(&bw, 0u);            /* sps_id */
+    TestBwPutUe(&bw, 1u);            /* chroma_format_idc = 4:2:0 */
+    TestBwPutUe(&bw, 3840u);         /* pic_width */
+    TestBwPutUe(&bw, 2176u);         /* pic_height */
+    TestBwPutBits(&bw, 1u, 1u);      /* conformance_window_flag */
+    TestBwPutUe(&bw, 0u);            /* left */
+    TestBwPutUe(&bw, 0u);            /* right */
+    TestBwPutUe(&bw, 0u);            /* top */
+    TestBwPutUe(&bw, 8u);            /* bottom = 8 * 2 = 16 -> 2160 */
+    TestBwPutUe(&bw, 2u);            /* bit_depth_luma_minus8 = 2 (10-bit) */
+    TestBwPutUe(&bw, 2u);            /* bit_depth_chroma_minus8 = 2 */
+    TestBwPutUe(&bw, 4u);            /* log2_max_poc_lsb_minus4 */
+    TestBwPutBits(&bw, 1u, 1u);      /* sub_layer_ordering_info_present */
+    TestBwPutUe(&bw, 4u);            /* max_dec_pic_buffering_minus1 */
+    TestBwPutUe(&bw, 2u);            /* max_num_reorder_pics */
+    TestBwPutUe(&bw, 0u);            /* max_latency_increase_plus1 */
+    TestBwPutUe(&bw, 0u);            /* log2_min_cb_minus3 (8) */
+    TestBwPutUe(&bw, 3u);            /* log2_diff_max_min_cb (64) */
+    TestBwPutUe(&bw, 0u);            /* log2_min_tb_minus2 (4) */
+    TestBwPutUe(&bw, 3u);            /* log2_diff_max_min_tb (32) */
+    TestBwPutUe(&bw, 2u);            /* max_transform_hierarchy_depth_inter */
+    TestBwPutUe(&bw, 2u);            /* max_transform_hierarchy_depth_intra */
+    TestBwPutBits(&bw, 0u, 1u);      /* scaling_list_enabled */
+    TestBwPutBits(&bw, 1u, 1u);      /* amp_enabled */
+    TestBwPutBits(&bw, 1u, 1u);      /* sao_enabled */
+    TestBwPutBits(&bw, 0u, 1u);      /* pcm_enabled */
+    TestBwPutUe(&bw, 0u);            /* num_short_term_ref_pic_sets */
+    TestBwPutBits(&bw, 0u, 1u);      /* long_term_ref_pics_present */
+    TestBwPutBits(&bw, 1u, 1u);      /* temporal_mvp_enabled */
+    TestBwPutBits(&bw, 1u, 1u);      /* strong_intra_smoothing_enabled */
+    TestBwPutBits(&bw, 1u, 1u);      /* vui_parameters_present_flag */
+    TestBwPutBits(&bw, 1u, 1u);      /* aspect_ratio_info_present */
+    TestBwPutBits(&bw, 1u, 8u);      /* aspect_ratio_idc = 1 (1:1) */
+    TestBwPutBits(&bw, 0u, 1u);      /* overscan_info_present */
+    TestBwPutBits(&bw, 1u, 1u);      /* video_signal_type_present */
+    TestBwPutBits(&bw, 5u, 3u);      /* video_format */
+    TestBwPutBits(&bw, 0u, 1u);      /* video_full_range_flag = limited */
+    TestBwPutBits(&bw, 1u, 1u);      /* colour_description_present */
+    TestBwPutBits(&bw, 9u, 8u);      /* BT.2020 primaries */
+    TestBwPutBits(&bw, 16u, 8u);     /* SMPTE ST 2084 PQ transfer */
+    TestBwPutBits(&bw, 9u, 8u);      /* BT.2020 NCL matrix */
+    TestBwPutBits(&bw, 0u, 1u);      /* chroma_loc_info_present */
+    TestBwPutBits(&bw, 0u, 1u);      /* neutral_chroma_indication */
+    TestBwPutBits(&bw, 0u, 1u);      /* field_seq_flag */
+    TestBwPutBits(&bw, 0u, 1u);      /* frame_field_info_present */
+    TestBwPutBits(&bw, 0u, 1u);      /* default_display_window_flag */
+    TestBwPutBits(&bw, 1u, 1u);      /* vui_timing_info_present */
+    TestBwPutBits(&bw, 1001u, 32u);  /* num_units_in_tick */
+    TestBwPutBits(&bw, 60000u, 32u); /* time_scale -> 60000/1001 fps */
+    TestBwPutBits(&bw, 0u, 1u);      /* poc_proportional_to_timing */
+    TestBwPutBits(&bw, 0u, 1u);      /* hrd_parameters_present */
+    TestBwPutBits(&bw, 0u, 1u);      /* bitstream_restriction_flag */
+    TestBwPutBits(&bw, 1u, 1u);      /* RBSP stop bit */
+    size_t hsps_len = TestBwByteAlign(&bw);
+
+    static AVD_HEVC_CTX ectx;
+    AvdHevcInit(&ectx, APPLE_AVD_QUIRK_HEVC_V5_HEADER);
+    CHECK(AvdHevcParseSps(&ectx, hsps_nal, hsps_len, NULL));
+    const AVD_HEVC_SPS *esps = &ectx.Sps[0];
+    CHECK(esps->PicWidthInLumaSamples == 3840u && esps->PicHeightInLumaSamples == 2176u);
+    CHECK(esps->DisplayWidth == 3840u && esps->DisplayHeight == 2160u);
+    CHECK(esps->Vui.HasSar && esps->Vui.SarNum == 1u && esps->Vui.SarDen == 1u);
+    CHECK(esps->Vui.HasColor && !esps->Vui.VideoFullRange);
+    CHECK(esps->Vui.ColourPrimaries == 9u && esps->Vui.TransferCharacteristics == 16u && esps->Vui.MatrixCoeffs == 9u);
+    CHECK(esps->Vui.HasTiming && esps->Vui.FpsNum == 60000u && esps->Vui.FpsDen == 1001u);
+
+    g_tests_passed++;
+    printf("  [PASS] TestH264AndHevcVuiAndAperture (H.264 BT.709/SAR/FPS + HEVC Main10 BT.2020-PQ/crop)\n");
+}
+
+static size_t BuildSynthVp9Frame(uint8_t *buf, size_t cap,
+                                 uint8_t profile, bool is_key, bool show_frame,
+                                 bool show_existing, uint8_t show_idx,
+                                 uint32_t w, uint32_t h,
+                                 uint8_t refresh_flags,
+                                 const uint8_t ref_idx[3],
+                                 bool copy_size_from_ref0,
+                                 uint8_t tile_cols_log2,
+                                 bool enable_seg,
+                                 uint8_t frame_ctx_idx,
+                                 bool twelve_bit_invalid,
+                                 uint32_t num_tile_payloads)
+{
+    TEST_BW bw;
+    TestBwInit(&bw, buf, cap);
+
+    TestBwPutBits(&bw, 2u, 2u); /* frame_marker */
+    TestBwPutBits(&bw, profile & 1u, 1u);
+    TestBwPutBits(&bw, (profile >> 1) & 1u, 1u);
+    if (profile == 3u)
+        TestBwPutBits(&bw, 0u, 1u);
+    TestBwPutBits(&bw, show_existing ? 1u : 0u, 1u);
+    if (show_existing) {
+        TestBwPutBits(&bw, show_idx & 7u, 3u);
+        return TestBwByteAlign(&bw);
+    }
+
+    TestBwPutBits(&bw, is_key ? 0u : 1u, 1u); /* frame_type */
+    TestBwPutBits(&bw, show_frame ? 1u : 0u, 1u);
+    TestBwPutBits(&bw, 0u, 1u); /* error_resilient_mode = 0 */
+
+    if (is_key) {
+        TestBwPutBits(&bw, 0x49u, 8u);
+        TestBwPutBits(&bw, 0x83u, 8u);
+        TestBwPutBits(&bw, 0x42u, 8u);
+        if (profile >= 2u)
+            TestBwPutBits(&bw, twelve_bit_invalid ? 1u : 0u, 1u);
+        TestBwPutBits(&bw, 2u, 3u); /* CS_BT_709 */
+        TestBwPutBits(&bw, 0u, 1u); /* limited range */
+        if (profile == 1u || profile == 3u) {
+            TestBwPutBits(&bw, 1u, 1u);
+            TestBwPutBits(&bw, 1u, 1u);
+            TestBwPutBits(&bw, 0u, 1u);
+        }
+        TestBwPutBits(&bw, w - 1u, 16u);
+        TestBwPutBits(&bw, h - 1u, 16u);
+        TestBwPutBits(&bw, 0u, 1u); /* render_and_frame_size_different = 0 */
+    } else {
+        if (!show_frame)
+            TestBwPutBits(&bw, 0u, 1u); /* intra_only = 0 */
+        TestBwPutBits(&bw, 0u, 2u);     /* reset_frame_context = 0 */
+        TestBwPutBits(&bw, refresh_flags, 8u);
+        for (uint32_t i = 0; i < 3u; ++i) {
+            TestBwPutBits(&bw, ref_idx[i] & 7u, 3u);
+            TestBwPutBits(&bw, (i == 2u) ? 1u : 0u, 1u); /* sign bias: ALTREF=1 for compound test */
+        }
+        if (copy_size_from_ref0) {
+            TestBwPutBits(&bw, 1u, 1u); /* found_ref on ref 0 */
+            TestBwPutBits(&bw, 0u, 1u); /* render_and_frame_size_different = 0 */
+        } else {
+            TestBwPutBits(&bw, 0u, 1u);
+            TestBwPutBits(&bw, 0u, 1u);
+            TestBwPutBits(&bw, 0u, 1u);
+            TestBwPutBits(&bw, w - 1u, 16u);
+            TestBwPutBits(&bw, h - 1u, 16u);
+            TestBwPutBits(&bw, 0u, 1u); /* render_and_frame_size_different = 0 */
+        }
+        TestBwPutBits(&bw, 1u, 1u); /* allow_high_precision_mv */
+        TestBwPutBits(&bw, 0u, 1u); /* is_filter_switchable = 0 */
+        TestBwPutBits(&bw, 0u, 2u); /* EIGHTTAP_SMOOTH */
+    }
+
+    TestBwPutBits(&bw, 1u, 1u); /* refresh_frame_context = 1 */
+    TestBwPutBits(&bw, 0u, 1u); /* frame_parallel_decoding_mode = 0 */
+    TestBwPutBits(&bw, frame_ctx_idx & 3u, 2u);
+
+    /* loop_filter_params */
+    TestBwPutBits(&bw, 12u, 6u); /* loop_filter_level */
+    TestBwPutBits(&bw, 1u, 3u);  /* loop_filter_sharpness */
+    TestBwPutBits(&bw, 1u, 1u);  /* delta_enabled */
+    TestBwPutBits(&bw, 0u, 1u);  /* delta_update = 0 */
+
+    /* quantization_params */
+    TestBwPutBits(&bw, 48u, 8u); /* base_q_idx */
+    TestBwPutBits(&bw, 0u, 1u);  /* delta_q_y_dc = 0 */
+    TestBwPutBits(&bw, 0u, 1u);  /* delta_q_uv_dc = 0 */
+    TestBwPutBits(&bw, 0u, 1u);  /* delta_q_uv_ac = 0 */
+
+    /* segmentation_params */
+    TestBwPutBits(&bw, enable_seg ? 1u : 0u, 1u);
+    if (enable_seg) {
+        TestBwPutBits(&bw, 1u, 1u); /* update_map */
+        for (uint32_t i = 0; i < 7u; ++i) {
+            TestBwPutBits(&bw, 1u, 1u);
+            TestBwPutBits(&bw, 120u + i, 8u);
+        }
+        TestBwPutBits(&bw, 0u, 1u); /* temporal_update = 0 */
+        TestBwPutBits(&bw, 1u, 1u); /* update_data */
+        TestBwPutBits(&bw, 1u, 1u); /* abs_delta = 1 */
+        for (uint32_t s = 0; s < 8u; ++s) {
+            if (s == 1u) {
+                TestBwPutBits(&bw, 1u, 1u);
+                TestBwPutBits(&bw, 10u, 8u); /* alt_q = +10 */
+                TestBwPutBits(&bw, 0u, 1u);
+            } else {
+                TestBwPutBits(&bw, 0u, 1u);
+            }
+            TestBwPutBits(&bw, 0u, 1u); /* alt_l */
+            TestBwPutBits(&bw, 0u, 1u); /* ref_frame */
+            TestBwPutBits(&bw, 0u, 1u); /* skip */
+        }
+    }
+
+    /* tile_info (uncapped VP9 Spec 6.2.14 min/max_log2) */
+    uint32_t sb64_cols = (w + 63u) >> 6;
+    uint32_t min_log2 = 0u;
+    while ((64u << min_log2) < sb64_cols) min_log2++;
+    uint32_t max_log2 = 1u;
+    while ((sb64_cols >> max_log2) >= 4u) max_log2++;
+    max_log2--;
+    uint32_t want_cols = tile_cols_log2;
+    if (want_cols < min_log2) want_cols = min_log2;
+    if (want_cols > max_log2) want_cols = max_log2;
+    for (uint32_t c = min_log2; c < want_cols; ++c)
+        TestBwPutBits(&bw, 1u, 1u);
+    if (want_cols < max_log2)
+        TestBwPutBits(&bw, 0u, 1u);
+    TestBwPutBits(&bw, 0u, 1u); /* tile_rows_log2 = 0 */
+
+    /* compressed_header_size = 4 bytes (all zeros -> tx_mode=0, no prob updates) */
+    uint32_t comp_sz = 4u;
+    TestBwPutBits(&bw, comp_sz, 16u);
+    size_t uncomp_sz = TestBwByteAlign(&bw);
+
+    /* Compressed header payload: 0x00, 0x00, 0x00, 0x00 */
+    CHECK(uncomp_sz + comp_sz + num_tile_payloads * 12u <= cap);
+    memset(buf + uncomp_sz, 0, comp_sz);
+    size_t pos = uncomp_sz + comp_sz;
+
+    /* Tile payload(s): if >1 tile, all tiles except last have a 4-byte BE size prefix */
+    for (uint32_t t = 0; t < num_tile_payloads; ++t) {
+        if (t + 1u < num_tile_payloads) {
+            buf[pos++] = 0u; buf[pos++] = 0u; buf[pos++] = 0u; buf[pos++] = 8u;
+        }
+        for (uint32_t b = 0; b < 8u; ++b)
+            buf[pos++] = (uint8_t)(0xa0u + t * 8u + b);
+    }
+    return pos;
+}
+
+static void TestVp9CoreAndProgramAudit(void)
+{
+    /* 1. vpcC extradata parser (Profile 0 8-bit, Profile 2 10-bit BT.2020/PQ, reject Profile 1/12-bit) */
+    {
+        /* FullBox version=1, flags=0, Profile 2, level 5.1, 10-bit (10<<4 | 0), primaries=9, transfer=16, matrix=9, codecInit=0 */
+        const uint8_t vpcc10[] = { 1, 0, 0, 0, 2, 51, (10u << 4), 9, 16, 9, 0, 0 };
+        AVD_VP9_VPCC_INFO info;
+        CHECK(AvdVp9ParseVpcc(vpcc10, sizeof(vpcc10), &info));
+        CHECK(info.Profile == 2u && info.BitDepth == 10u);
+        CHECK(info.Vui.HasColor && info.Vui.ColourPrimaries == 9u && info.Vui.TransferCharacteristics == 16u);
+
+        /* Raw 8-byte record: Profile 0, level 4.0, 8-bit full range */
+        const uint8_t vpcc8[] = { 0, 40, (8u << 4) | 1u, 1, 1, 1, 0, 0 };
+        CHECK(AvdVp9ParseVpcc(vpcc8, sizeof(vpcc8), &info));
+        CHECK(info.Profile == 0u && info.BitDepth == 8u && info.Vui.VideoFullRange);
+
+        /* Reject Profile 1 & 12-bit */
+        const uint8_t bad_prof[] = { 1, 40, (8u << 4), 1, 1, 1, 0, 0 };
+        CHECK(!AvdVp9ParseVpcc(bad_prof, sizeof(bad_prof), &info));
+        const uint8_t bad_12b[] = { 2, 51, (12u << 4), 9, 16, 9, 0, 0 };
+        CHECK(!AvdVp9ParseVpcc(bad_12b, sizeof(bad_12b), &info));
+    }
+
+    /* 2. Annex-B superframe splitter (1-frame, 2-frame altref+show_existing, 8-frame, malformed) */
+    {
+        /* 2-frame superframe: frame0 (5 bytes) + frame1 (2 bytes) + marker 0xc1 (1B sizes, 2 frames) */
+        const uint8_t sf2[] = {
+            0x82, 0x49, 0x83, 0x42, 0x00,
+            0x88, 0x00,
+            0xc1, 5, 2, 0xc1
+        };
+        AVD_VP9_SUBFRAME frames[AVD_VP9_MAX_SUPERFRAME_FRAMES];
+        uint32_t cnt = 0u;
+        CHECK(AvdVp9SplitSuperframe(sf2, sizeof(sf2), frames, &cnt));
+        CHECK(cnt == 2u && frames[0].Size == 5u && frames[1].Size == 2u);
+        CHECK(frames[0].Data == sf2 && frames[1].Data == sf2 + 5u);
+
+        /* 8-frame superframe with 2-byte LE sizes: marker = 0xc0 | (1<<3) | 7 = 0xcf */
+        uint8_t sf8[8u * 3u + 2u + 8u * 2u];
+        size_t o = 0u;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            sf8[o++] = 0x80u; sf8[o++] = (uint8_t)i; sf8[o++] = 0xffu;
+        }
+        sf8[o++] = 0xcfu;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            sf8[o++] = 3u; sf8[o++] = 0u;
+        }
+        sf8[o++] = 0xcfu;
+        CHECK(AvdVp9SplitSuperframe(sf8, o, frames, &cnt));
+        CHECK(cnt == 8u);
+        for (uint32_t i = 0; i < 8u; ++i)
+            CHECK(frames[i].Size == 3u && frames[i].Data[1] == (uint8_t)i);
+
+        /* Overflowing superframe size inside valid markers must be rejected */
+        const uint8_t sf_bad[] = { 0x82, 0x00, 0xc0, 99, 0xc0 };
+        CHECK(!AvdVp9SplitSuperframe(sf_bad, sizeof(sf_bad), frames, &cnt));
+    }
+
+    /* 3. Multi-frame VP9 Profile 0 sequence: keyframe + 2-tile invisible altref + show_existing + dynamic-res */
+    static AVD_VP9_CTX vctx;
+    static AVD_VP9_AVD_PROBS vprobs;
+    static AVD_VP9_AVD_COUNTS vcounts;
+    AvdVp9Init(&vctx, 0u);
+
+    uint8_t fbuf[256];
+    const uint8_t ref000[3] = { 0u, 0u, 0u };
+    size_t flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, true, true, false, 0u,
+                                     128u, 128u, 0xffu, ref000, false, 0u, true, 0u, false, 1u);
+    AVD_VP9_FRAME_HDR hdr;
+    CHECK(AvdVp9ParseUncompressedHeader(&vctx, fbuf, flen, &hdr));
+    CHECK(hdr.Profile == 0u && hdr.BitDepth == 8u && hdr.Width == 128u && hdr.Height == 128u);
+    CHECK(hdr.FrameType == 0u && hdr.ShowFrame && hdr.SegEnabled && hdr.SegFeatureData[1][0] == 10);
+    CHECK(hdr.Vui.HasColor && hdr.Vui.ColourPrimaries == 1u);
+
+    AVD_VP9_FRAME_LAYOUT flay;
+    AVD_VP9_SCRATCH_LAYOUT slay;
+    CHECK(AvdVp9CalcFrameLayout(hdr.Width, hdr.Height, hdr.BitDepth, &flay));
+    CHECK(AvdVp9CalcScratchLayout(hdr.Width, hdr.Height, hdr.BitDepth, &slay));
+    CHECK(flay.YStride == 128u);
+    CHECK(slay.ProbsOff + sizeof(AVD_VP9_AVD_PROBS) <= slay.CountsOff ||
+          slay.CountsOff + sizeof(AVD_VP9_AVD_COUNTS) <= slay.TotalSize);
+
+    int32_t slot0 = AvdVp9PickFreeSlot(&vctx);
+    CHECK(slot0 == 0);
+    AvdVp9BindCompSlot(&vctx, (uint32_t)slot0, 0x04000000ULL, hdr.Width, hdr.Height, hdr.BitDepth, &flay.Comp, NULL);
+
+    uint8_t txm = 0u, refm = 0u, actx = 0u;
+    CHECK(AvdVp9PrepareProbs(&vctx, &hdr, fbuf + hdr.UncompressedHeaderSize, hdr.CompressedHeaderSize,
+                             &vprobs, &txm, &refm, &actx));
+    CHECK(vprobs.SegTreeProbs[0] == 120u && vprobs.SegTreeProbs[6] == 126u);
+
+    uint32_t words[512];
+    AVD_PROG_BUILDER pb;
+    AvdProgInit(&pb, words, 512u);
+    bool seg_reset = false;
+    uint32_t kicks = 0u;
+    CHECK(AvdVp9BuildProgram(&vctx, &hdr, slot0, txm, refm,
+                             0x01000000ULL, &slay, 0x02000000ULL, 0x02000000ULL + flay.YSize, flay.YStride,
+                             fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+    CHECK(seg_reset && kicks == 1u);
+    CHECK(words[0] == (AVD_OP_EXEC | AVD_OP_EXEC_FLAG_START_REV4(1u)));
+    CHECK(words[2] == AVD_HDR_CODEC_MODE(APPLE_AVD_CODEC_VP9));
+    CHECK(words[pb.Count - 1u] == (AVD_OP_EXEC | AVD_OP_EXEC_FLAG_END(1u)));
+
+    /* Exercise backward probability adaptation across FrameCtx[0]:
+     * Per VP9 Spec 8.4, keyframes adapt ONLY coef probs (not non-coef Skip),
+     * whereas inter frames adapt both coef and non-coef probs! */
+    memset(&vcounts, 0, sizeof(vcounts));
+    vcounts.Eob0[0] = 30u;
+    vcounts.RefCnt[0] = 4u;
+    vcounts.RefCnt[1] = 8u;
+    vcounts.RefCnt[2] = 13u;
+    vcounts.RefCnt[3] = 5u;
+    vcounts.Skip[0][0] = 2u;
+    vcounts.Skip[0][1] = 30u;
+    uint8_t coef0_before = vctx.FrameCtx[0].Coef[0][0][0][0][0][0];
+    uint8_t skip0_before = vctx.FrameCtx[0].Skip[0];
+    AvdVp9EndFrame(&vctx, &hdr, slot0, &vcounts, txm, refm, actx);
+    CHECK(vctx.FrameCtx[0].Coef[0][0][0][0][0][0] != coef0_before);
+    CHECK(vctx.FrameCtx[0].Skip[0] == skip0_before);
+    CHECK(vctx.RefMap[0] == slot0 && vctx.RefMap[2] == slot0);
+
+    /* Frame 2: Invisible 2-tile altref (512x128, tile_cols_log2=1 -> PpKicks=2, RefreshFrameFlags=1<<2) */
+    flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, false, false, false, 0u,
+                              512u, 128u, (1u << 2), ref000, false, 1u, false, 0u, false, 2u);
+    CHECK(AvdVp9ParseUncompressedHeader(&vctx, fbuf, flen, &hdr));
+    CHECK(!hdr.ShowFrame && hdr.Width == 512u && hdr.Height == 128u && hdr.TileColsLog2 == 1u);
+    CHECK(AvdVp9CalcFrameLayout(hdr.Width, hdr.Height, hdr.BitDepth, &flay));
+    CHECK(AvdVp9CalcScratchLayout(hdr.Width, hdr.Height, hdr.BitDepth, &slay));
+    int32_t slot1 = AvdVp9PickFreeSlot(&vctx);
+    CHECK(slot1 != slot0 && slot1 >= 0);
+    AvdVp9BindCompSlot(&vctx, (uint32_t)slot1, 0x04100000ULL, hdr.Width, hdr.Height, hdr.BitDepth, &flay.Comp, NULL);
+    CHECK(AvdVp9PrepareProbs(&vctx, &hdr, fbuf + hdr.UncompressedHeaderSize, hdr.CompressedHeaderSize,
+                             &vprobs, &txm, &refm, &actx));
+    AvdProgInit(&pb, words, 512u);
+    CHECK(AvdVp9BuildProgram(&vctx, &hdr, slot1, txm, refm,
+                             0x01000000ULL, &slay, 0x02000000ULL, 0x02000000ULL + flay.YSize, flay.YStride,
+                             fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+    CHECK(kicks == 2u);
+    AvdVp9EndFrame(&vctx, &hdr, slot1, &vcounts, txm, refm, actx);
+    CHECK(vctx.FrameCtx[0].Skip[0] != skip0_before); /* Inter frame adapts non-coef probs! */
+    CHECK(vctx.RefMap[2] == slot1 && vctx.RefMap[0] == slot0);
+
+    /* Frame 3: show_existing_frame == 1 pointing at RefMap[2] (altref!) */
+    flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, false, true, true, 2u,
+                              0u, 0u, 0u, ref000, false, 0u, false, 0u, false, 0u);
+    CHECK(AvdVp9ParseUncompressedHeader(&vctx, fbuf, flen, &hdr));
+    CHECK(hdr.ShowExistingFrame && hdr.FrameToShowMapIdx == 2u);
+
+    /* Frame 4: Dynamic resolution 256x192 referencing 128x128 slot0 -> verify AVD_HDR_HEIGHT(yscale) | AVD_HDR_WIDTH(xscale) */
+    flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, false, true, false, 0u,
+                              256u, 192u, 1u, ref000, false, 0u, false, 0u, false, 1u);
+    CHECK(AvdVp9ParseUncompressedHeader(&vctx, fbuf, flen, &hdr));
+    CHECK(hdr.Width == 256u && hdr.Height == 192u);
+    CHECK(AvdVp9CalcFrameLayout(hdr.Width, hdr.Height, hdr.BitDepth, &flay));
+    CHECK(AvdVp9CalcScratchLayout(hdr.Width, hdr.Height, hdr.BitDepth, &slay));
+    int32_t slot2 = AvdVp9PickFreeSlot(&vctx);
+    CHECK(slot2 >= 0 && slot2 != slot0 && slot2 != slot1);
+    AvdVp9BindCompSlot(&vctx, (uint32_t)slot2, 0x04200000ULL, hdr.Width, hdr.Height, hdr.BitDepth, &flay.Comp, NULL);
+    CHECK(AvdVp9PrepareProbs(&vctx, &hdr, fbuf + hdr.UncompressedHeaderSize, hdr.CompressedHeaderSize,
+                             &vprobs, &txm, &refm, &actx));
+    AvdProgInit(&pb, words, 512u);
+    CHECK(AvdVp9BuildProgram(&vctx, &hdr, slot2, txm, refm,
+                             0x01000000ULL, &slay, 0x02000000ULL, 0x02000000ULL + flay.YSize, flay.YStride,
+                             fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+    uint32_t exp_xscale = (128u << 14) / 256u; /* 8192 */
+    uint32_t exp_yscale = (128u << 14) / 192u; /* 10922 */
+    uint32_t exp_scale_word = AVD_HDR_HEIGHT(exp_yscale) | AVD_HDR_WIDTH(exp_xscale);
+    uint32_t wrong_scale_word = AVD_HDR_HEIGHT(exp_xscale) | AVD_HDR_WIDTH(exp_yscale);
+    bool saw_scale = false;
+    for (uint32_t i = 0; i < pb.Count; ++i) {
+        CHECK(words[i] != wrong_scale_word);
+        if (words[i] == exp_scale_word) saw_scale = true;
+    }
+    CHECK(saw_scale);
+    /* Unsegmented frame (SegEnabled=0) following segmented frame MUST emit 0 for SegAbsDelta (BIT 22)
+     * and ALL 8 segment feature words (words[8..15])! */
+    CHECK((words[7] & (1u << 22)) == 0u);
+    CHECK((words[7] & (1u << 25)) == 0u);
+    CHECK((words[7] & (1u << 26)) == 0u);
+    for (uint32_t s = 0; s < 8u; ++s)
+        CHECK(words[8u + s] == 0u);
+
+    /* 3b. VP9 reference scale-ratio [1/2, 16] and bit-depth mismatch validation */
+    {
+        /* Ref slot 0 is 128x128 8-bit. Test <1/2 (512->192), >16 (64->1088), exact 1/2 (256->128), exact 16x (64->1024), and 8b vs 10b. */
+        static AVD_VP9_CTX rctx;
+        AvdVp9Init(&rctx, 0u);
+        AVD_VP9_FRAME_LAYOUT rlay;
+        AVD_VP9_SCRATCH_LAYOUT rslay;
+        CHECK(AvdVp9CalcFrameLayout(512u, 512u, 8u, &rlay));
+        AvdVp9BindCompSlot(&rctx, 0u, 0x05000000ULL, 512u, 512u, 8u, &rlay.Comp, NULL);
+        for (uint32_t i = 0; i < 8u; ++i) rctx.RefMap[i] = 0;
+
+        /* 512 -> 192 (< 1/2): MUST be rejected! */
+        flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, false, true, false, 0u,
+                                  192u, 192u, 1u, ref000, false, 0u, false, 0u, false, 1u);
+        CHECK(AvdVp9ParseUncompressedHeader(&rctx, fbuf, flen, &hdr));
+        CHECK(AvdVp9CalcFrameLayout(192u, 192u, 8u, &rlay) && AvdVp9CalcScratchLayout(192u, 192u, 8u, &rslay));
+        AvdVp9BindCompSlot(&rctx, 1u, 0x05100000ULL, 192u, 192u, 8u, &rlay.Comp, NULL);
+        AvdProgInit(&pb, words, 512u);
+        CHECK(!AvdVp9BuildProgram(&rctx, &hdr, 1, 0u, 0u, 0x01000000ULL, &rslay,
+                                  0x02000000ULL, 0x02000000ULL + rlay.YSize, rlay.YStride,
+                                  fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+
+        /* 64 -> 1088 (> 16x): MUST be rejected! */
+        CHECK(AvdVp9CalcFrameLayout(64u, 64u, 8u, &rlay));
+        AvdVp9BindCompSlot(&rctx, 0u, 0x05000000ULL, 64u, 64u, 8u, &rlay.Comp, NULL);
+        flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, false, true, false, 0u,
+                                  1088u, 64u, 1u, ref000, false, 0u, false, 0u, false, 1u);
+        CHECK(AvdVp9ParseUncompressedHeader(&rctx, fbuf, flen, &hdr));
+        CHECK(AvdVp9CalcFrameLayout(1088u, 64u, 8u, &rlay) && AvdVp9CalcScratchLayout(1088u, 64u, 8u, &rslay));
+        AvdVp9BindCompSlot(&rctx, 1u, 0x05100000ULL, 1088u, 64u, 8u, &rlay.Comp, NULL);
+        AvdProgInit(&pb, words, 512u);
+        CHECK(!AvdVp9BuildProgram(&rctx, &hdr, 1, 0u, 0u, 0x01000000ULL, &rslay,
+                                  0x02000000ULL, 0x02000000ULL + rlay.YSize, rlay.YStride,
+                                  fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+
+        /* Exact 16x boundary (64 -> 1024): MUST succeed! */
+        flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, false, true, false, 0u,
+                                  1024u, 64u, 1u, ref000, false, 0u, false, 0u, false, 1u);
+        CHECK(AvdVp9ParseUncompressedHeader(&rctx, fbuf, flen, &hdr));
+        CHECK(AvdVp9CalcFrameLayout(1024u, 64u, 8u, &rlay) && AvdVp9CalcScratchLayout(1024u, 64u, 8u, &rslay));
+        AvdVp9BindCompSlot(&rctx, 1u, 0x05100000ULL, 1024u, 64u, 8u, &rlay.Comp, NULL);
+        AvdProgInit(&pb, words, 512u);
+        CHECK(AvdVp9BuildProgram(&rctx, &hdr, 1, 0u, 0u, 0x01000000ULL, &rslay,
+                                 0x02000000ULL, 0x02000000ULL + rlay.YSize, rlay.YStride,
+                                 fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+
+        /* Exact 1/2 boundary (256 -> 128): MUST succeed! */
+        CHECK(AvdVp9CalcFrameLayout(256u, 256u, 8u, &rlay));
+        AvdVp9BindCompSlot(&rctx, 0u, 0x05000000ULL, 256u, 256u, 8u, &rlay.Comp, NULL);
+        flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, false, true, false, 0u,
+                                  128u, 128u, 1u, ref000, false, 0u, false, 0u, false, 1u);
+        CHECK(AvdVp9ParseUncompressedHeader(&rctx, fbuf, flen, &hdr));
+        CHECK(AvdVp9CalcFrameLayout(128u, 128u, 8u, &rlay) && AvdVp9CalcScratchLayout(128u, 128u, 8u, &rslay));
+        AvdVp9BindCompSlot(&rctx, 1u, 0x05100000ULL, 128u, 128u, 8u, &rlay.Comp, NULL);
+        AvdProgInit(&pb, words, 512u);
+        CHECK(AvdVp9BuildProgram(&rctx, &hdr, 1, 0u, 0u, 0x01000000ULL, &rslay,
+                                 0x02000000ULL, 0x02000000ULL + rlay.YSize, rlay.YStride,
+                                 fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+
+        /* Bit-depth mismatch (8-bit ref slot referenced by 10-bit Profile 2 inter frame): MUST be rejected! */
+        flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 2u, false, true, false, 0u,
+                                  128u, 128u, 1u, ref000, false, 0u, false, 0u, false, 1u);
+        CHECK(AvdVp9ParseUncompressedHeader(&rctx, fbuf, flen, &hdr));
+        CHECK(hdr.BitDepth == 10u);
+        CHECK(AvdVp9CalcFrameLayout(128u, 128u, 10u, &rlay) && AvdVp9CalcScratchLayout(128u, 128u, 10u, &rslay));
+        AvdVp9BindCompSlot(&rctx, 1u, 0x05100000ULL, 128u, 128u, 10u, &rlay.Comp, NULL);
+        AvdProgInit(&pb, words, 512u);
+        CHECK(!AvdVp9BuildProgram(&rctx, &hdr, 1, 0u, 0u, 0x01000000ULL, &rslay,
+                                  0x02000000ULL, 0x02000000ULL + rlay.YSize, rlay.YStride,
+                                  fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+    }
+
+    /* 3c. VP9 seg_reset latching across intermediate unsegmented frames + intra_only + error_resilient */
+    {
+        static AVD_VP9_CTX sctx;
+        AvdVp9Init(&sctx, 0u);
+        AVD_VP9_FRAME_LAYOUT slay_f;
+        AVD_VP9_SCRATCH_LAYOUT slay_s;
+        CHECK(AvdVp9CalcFrameLayout(128u, 128u, 8u, &slay_f) && AvdVp9CalcScratchLayout(128u, 128u, 8u, &slay_s));
+        AvdVp9BindCompSlot(&sctx, 0u, 0x06000000ULL, 128u, 128u, 8u, &slay_f.Comp, NULL);
+        AvdVp9BindCompSlot(&sctx, 1u, 0x06100000ULL, 128u, 128u, 8u, &slay_f.Comp, NULL);
+
+        /* Frame A: Keyframe with SegEnabled=0 -> seg_reset=false, PendingSegReset latched true */
+        flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, true, true, false, 0u,
+                                  128u, 128u, 0xffu, ref000, false, 0u, false, 0u, false, 1u);
+        CHECK(AvdVp9ParseUncompressedHeader(&sctx, fbuf, flen, &hdr));
+        AvdProgInit(&pb, words, 512u);
+        CHECK(AvdVp9BuildProgram(&sctx, &hdr, 0, 0u, 0u, 0x01000000ULL, &slay_s,
+                                 0x02000000ULL, 0x02000000ULL + slay_f.YSize, slay_f.YStride,
+                                 fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+        CHECK(!seg_reset);
+        AvdVp9EndFrame(&sctx, &hdr, 0, &vcounts, 0u, 0u, 0u);
+        CHECK(sctx.PendingSegReset);
+
+        /* Frame B: Intermediate inter frame with SegEnabled=0 -> PendingSegReset stays latched! */
+        flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, false, true, false, 0u,
+                                  128u, 128u, 1u, ref000, false, 0u, false, 0u, false, 1u);
+        CHECK(AvdVp9ParseUncompressedHeader(&sctx, fbuf, flen, &hdr));
+        AvdProgInit(&pb, words, 512u);
+        CHECK(AvdVp9BuildProgram(&sctx, &hdr, 1, 0u, 0u, 0x01000000ULL, &slay_s,
+                                 0x02000000ULL, 0x02000000ULL + slay_f.YSize, slay_f.YStride,
+                                 fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+        CHECK(!seg_reset);
+        AvdVp9EndFrame(&sctx, &hdr, 1, &vcounts, 0u, 0u, 0u);
+        CHECK(sctx.PendingSegReset);
+
+        /* Frame C: Same-size inter frame with SegEnabled=1, SegUpdateMap=0 -> MUST set seg_reset=true! */
+        hdr.SegEnabled = true;
+        hdr.SegUpdateMap = false;
+        AvdProgInit(&pb, words, 512u);
+        CHECK(AvdVp9BuildProgram(&sctx, &hdr, 1, 0u, 0u, 0x01000000ULL, &slay_s,
+                                 0x02000000ULL, 0x02000000ULL + slay_f.YSize, slay_f.YStride,
+                                 fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+        CHECK(seg_reset && (words[7] & (1u << 26)) != 0u);
+        AvdVp9EndFrame(&sctx, &hdr, 1, &vcounts, 0u, 0u, 0u);
+        CHECK(!sctx.PendingSegReset);
+
+        /* Frame D: Next same-size inter frame with SegEnabled=1, SegUpdateMap=0 -> seg_reset=false! */
+        AvdProgInit(&pb, words, 512u);
+        CHECK(AvdVp9BuildProgram(&sctx, &hdr, 1, 0u, 0u, 0x01000000ULL, &slay_s,
+                                 0x02000000ULL, 0x02000000ULL + slay_f.YSize, slay_f.YStride,
+                                 fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+        CHECK(!seg_reset && (words[7] & (1u << 26)) == 0u);
+
+        /* Frame E: Error-resilient inter frame with SegEnabled=1 -> seg_reset=true! */
+        hdr.ErrorResilientMode = true;
+        AvdProgInit(&pb, words, 512u);
+        CHECK(AvdVp9BuildProgram(&sctx, &hdr, 1, 0u, 0u, 0x01000000ULL, &slay_s,
+                                 0x02000000ULL, 0x02000000ULL + slay_f.YSize, slay_f.YStride,
+                                 fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+        CHECK(seg_reset && (words[7] & (1u << 26)) != 0u);
+
+        /* Frame F: intra_only frame with SegEnabled=1 -> seg_reset=true! */
+        hdr.ErrorResilientMode = false;
+        hdr.IntraOnly = true;
+        AvdProgInit(&pb, words, 512u);
+        CHECK(AvdVp9BuildProgram(&sctx, &hdr, 1, 0u, 0u, 0x01000000ULL, &slay_s,
+                                 0x02000000ULL, 0x02000000ULL + slay_f.YSize, slay_f.YStride,
+                                 fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+        CHECK(seg_reset && (words[7] & (1u << 26)) != 0u);
+    }
+
+    /* 3d. VP9 intra_only probability context loading (VP9 Spec 6.1.2 / v4l2_vp9_reset_frame_ctx) */
+    {
+        static AVD_VP9_CTX ictx;
+        AvdVp9Init(&ictx, 0u);
+        uint8_t def_skip0 = ictx.FrameCtx[0].Skip[0];
+        ictx.FrameCtx[0].Skip[0] = 42u;
+        ictx.FrameCtx[1].Skip[0] = 77u;
+
+        AVD_VP9_FRAME_HDR ihdr;
+        memset(&ihdr, 0, sizeof(ihdr));
+        ihdr.Profile = 0u; ihdr.BitDepth = 8u;
+        ihdr.FrameType = 1u; ihdr.IntraOnly = true;
+        ihdr.Width = 128u; ihdr.Height = 128u;
+        ihdr.RefreshFrameContext = true;
+        ihdr.FrameContextIdx = 1u;
+        ihdr.ResetFrameContext = 0u; /* preserve all contexts, load FrameCtx[0]! */
+
+        const uint8_t zero_comp[4] = { 0, 0, 0, 0 };
+        CHECK(AvdVp9PrepareProbs(&ictx, &ihdr, zero_comp, sizeof(zero_comp),
+                                 &vprobs, &txm, &refm, &actx));
+        CHECK(actx == 0u);
+        CHECK(vprobs.Skip[0] == 42u);          /* Loaded from FrameCtx[0], NOT defaults! */
+        CHECK(ictx.FrameCtx[1].Skip[0] == 77u); /* FrameCtx[1] untouched */
+
+        /* ResetFrameContext == 2 with FrameContextIdx == 1: reset ONLY FrameCtx[1], still load FrameCtx[0]! */
+        ihdr.ResetFrameContext = 2u;
+        CHECK(AvdVp9PrepareProbs(&ictx, &ihdr, zero_comp, sizeof(zero_comp),
+                                 &vprobs, &txm, &refm, &actx));
+        CHECK(actx == 0u);
+        CHECK(ictx.FrameCtx[1].Skip[0] == def_skip0); /* FrameCtx[1] reset to default */
+        CHECK(vprobs.Skip[0] == 42u);                 /* FrameCtx[0] preserved! */
+        AvdVp9EndFrame(&ictx, &ihdr, -1, &vcounts, txm, refm, actx);
+        CHECK(ictx.FrameCtx[0].Skip[0] == 42u);       /* Preserved across EndFrame! */
+
+        /* ResetFrameContext == 3: resets ALL 4 contexts to default */
+        ihdr.ResetFrameContext = 3u;
+        CHECK(AvdVp9PrepareProbs(&ictx, &ihdr, zero_comp, sizeof(zero_comp),
+                                 &vprobs, &txm, &refm, &actx));
+        CHECK(vprobs.Skip[0] == def_skip0 && ictx.FrameCtx[0].Skip[0] == def_skip0);
+    }
+
+    /* 3e. VP9 8K tile_info() uncapped max_log2_cols == 5 stop-bit sync + tile_rows <= sb64_rows */
+    {
+        uint8_t k8buf[128];
+        TEST_BW bw;
+        TestBwInit(&bw, k8buf, sizeof(k8buf));
+        TestBwPutBits(&bw, 2u, 2u); /* frame_marker */
+        TestBwPutBits(&bw, 0u, 2u); /* profile 0 */
+        TestBwPutBits(&bw, 0u, 1u); /* show_existing = 0 */
+        TestBwPutBits(&bw, 0u, 1u); /* KEY_FRAME */
+        TestBwPutBits(&bw, 1u, 1u); /* show_frame = 1 */
+        TestBwPutBits(&bw, 0u, 1u); /* error_resilient = 0 */
+        TestBwPutBits(&bw, 0x49u, 8u); TestBwPutBits(&bw, 0x83u, 8u); TestBwPutBits(&bw, 0x42u, 8u);
+        TestBwPutBits(&bw, 2u, 3u); /* BT_709 */
+        TestBwPutBits(&bw, 0u, 1u); /* limited */
+        TestBwPutBits(&bw, 8192u - 1u, 16u);
+        TestBwPutBits(&bw, 4320u - 1u, 16u);
+        TestBwPutBits(&bw, 0u, 1u); /* render_and_frame_size_different = 0 */
+        TestBwPutBits(&bw, 1u, 1u); /* refresh_frame_context */
+        TestBwPutBits(&bw, 0u, 1u); /* parallel */
+        TestBwPutBits(&bw, 0u, 2u); /* ctx 0 */
+        TestBwPutBits(&bw, 0u, 6u); TestBwPutBits(&bw, 0u, 3u); TestBwPutBits(&bw, 0u, 1u); /* lf */
+        TestBwPutBits(&bw, 48u, 8u); TestBwPutBits(&bw, 0u, 3u); /* quant */
+        TestBwPutBits(&bw, 0u, 1u); /* seg_enabled = 0 */
+        /* 8192px: sb64_cols=128 -> min_log2=1, uncapped max_log2=5.
+         * Encode tile_cols_log2=4: bits 1,1,1 followed by mandatory 0 stop bit! */
+        TestBwPutBits(&bw, 1u, 1u);
+        TestBwPutBits(&bw, 1u, 1u);
+        TestBwPutBits(&bw, 1u, 1u);
+        TestBwPutBits(&bw, 0u, 1u); /* trailing 0 stop bit! */
+        /* tile_rows_log2 = 1: bits 1, 0 */
+        TestBwPutBits(&bw, 1u, 1u);
+        TestBwPutBits(&bw, 0u, 1u);
+        /* Distinct compressed_header_size = 21 (0x0015) proves exact bit synchronization! */
+        TestBwPutBits(&bw, 21u, 16u);
+        size_t u8 = TestBwByteAlign(&bw);
+        CHECK(u8 + 21u <= sizeof(k8buf));
+        CHECK(AvdVp9ParseUncompressedHeader(&vctx, k8buf, u8 + 21u, &hdr));
+        CHECK(hdr.Width == 8192u && hdr.Height == 4320u);
+        CHECK(hdr.TileColsLog2 == 4u && hdr.TileRowsLog2 == 1u && hdr.CompressedHeaderSize == 21u);
+
+        /* 8192px with tile_cols_log2 == 5 (bits 1,1,1,1): MUST be rejected cleanly! */
+        TestBwInit(&bw, k8buf, sizeof(k8buf));
+        TestBwPutBits(&bw, 2u, 2u); TestBwPutBits(&bw, 0u, 2u); TestBwPutBits(&bw, 0u, 1u);
+        TestBwPutBits(&bw, 0u, 1u); TestBwPutBits(&bw, 1u, 1u); TestBwPutBits(&bw, 0u, 1u);
+        TestBwPutBits(&bw, 0x49u, 8u); TestBwPutBits(&bw, 0x83u, 8u); TestBwPutBits(&bw, 0x42u, 8u);
+        TestBwPutBits(&bw, 2u, 3u); TestBwPutBits(&bw, 0u, 1u);
+        TestBwPutBits(&bw, 8192u - 1u, 16u); TestBwPutBits(&bw, 4320u - 1u, 16u);
+        TestBwPutBits(&bw, 0u, 1u); TestBwPutBits(&bw, 1u, 1u); TestBwPutBits(&bw, 0u, 1u); TestBwPutBits(&bw, 0u, 2u);
+        TestBwPutBits(&bw, 0u, 10u); TestBwPutBits(&bw, 48u, 8u); TestBwPutBits(&bw, 0u, 3u); TestBwPutBits(&bw, 0u, 1u);
+        TestBwPutBits(&bw, 0x0fu, 4u); /* tile_cols_log2 = 5 */
+        TestBwPutBits(&bw, 0u, 1u);    /* tile_rows_log2 = 0 */
+        TestBwPutBits(&bw, 4u, 16u);
+        u8 = TestBwByteAlign(&bw);
+        CHECK(!AvdVp9ParseUncompressedHeader(&vctx, k8buf, u8 + 4u, &hdr));
+
+        /* 128x64 (sb64_rows == 1) with tile_rows_log2 == 1 (2 > 1): MUST be rejected cleanly! */
+        TestBwInit(&bw, k8buf, sizeof(k8buf));
+        TestBwPutBits(&bw, 2u, 2u); TestBwPutBits(&bw, 0u, 2u); TestBwPutBits(&bw, 0u, 1u);
+        TestBwPutBits(&bw, 0u, 1u); TestBwPutBits(&bw, 1u, 1u); TestBwPutBits(&bw, 0u, 1u);
+        TestBwPutBits(&bw, 0x49u, 8u); TestBwPutBits(&bw, 0x83u, 8u); TestBwPutBits(&bw, 0x42u, 8u);
+        TestBwPutBits(&bw, 2u, 3u); TestBwPutBits(&bw, 0u, 1u);
+        TestBwPutBits(&bw, 128u - 1u, 16u); TestBwPutBits(&bw, 64u - 1u, 16u);
+        TestBwPutBits(&bw, 0u, 1u); TestBwPutBits(&bw, 1u, 1u); TestBwPutBits(&bw, 0u, 1u); TestBwPutBits(&bw, 0u, 2u);
+        TestBwPutBits(&bw, 0u, 10u); TestBwPutBits(&bw, 48u, 8u); TestBwPutBits(&bw, 0u, 3u); TestBwPutBits(&bw, 0u, 1u);
+        /* 128px: min=0, max=0 -> 0 bits for tile_cols_log2; tile_rows_log2 = 1 -> bits 1, 0 */
+        TestBwPutBits(&bw, 1u, 1u); TestBwPutBits(&bw, 0u, 1u);
+        TestBwPutBits(&bw, 4u, 16u);
+        u8 = TestBwByteAlign(&bw);
+        CHECK(!AvdVp9ParseUncompressedHeader(&vctx, k8buf, u8 + 4u, &hdr));
+    }
+
+    /* 4. Profile 2 10-bit P010 + REV3 HwVersion + reject Profile 1/3 and 12-bit */
+    vctx.HwVersion = 0x00030000u; /* REV3 */
+    flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 2u, true, true, false, 0u,
+                              128u, 128u, 0xffu, ref000, false, 0u, false, 0u, false, 1u);
+    CHECK(AvdVp9ParseUncompressedHeader(&vctx, fbuf, flen, &hdr));
+    CHECK(hdr.Profile == 2u && hdr.BitDepth == 10u);
+    CHECK(AvdVp9CalcFrameLayout(hdr.Width, hdr.Height, hdr.BitDepth, &flay));
+    CHECK(flay.YStride == 256u); /* 128 * 2 */
+    CHECK(AvdVp9CalcScratchLayout(hdr.Width, hdr.Height, hdr.BitDepth, &slay));
+    AvdVp9BindCompSlot(&vctx, 0u, 0x04000000ULL, hdr.Width, hdr.Height, hdr.BitDepth, &flay.Comp, NULL);
+    CHECK(AvdVp9PrepareProbs(&vctx, &hdr, fbuf + hdr.UncompressedHeaderSize, hdr.CompressedHeaderSize,
+                             &vprobs, &txm, &refm, &actx));
+    AvdProgInit(&pb, words, 512u);
+    CHECK(AvdVp9BuildProgram(&vctx, &hdr, 0, txm, refm,
+                             0x01000000ULL, &slay, 0x02000000ULL, 0x02000000ULL + flay.YSize, flay.YStride,
+                             fbuf, flen, 0x03000000ULL, &seg_reset, &pb, &kicks));
+    CHECK((words[0] & AVD_OP_EXEC_FLAG_START_REV3(1u)) != 0u);
+    CHECK((words[6] & AVD_HDR_COMMON_BIT_DEPTH_C(2u)) != 0u);
+    CHECK((words[6] & AVD_HDR_COMMON_BIT_DEPTH_L(2u)) != 0u);
+
+    /* Reject Profile 1, Profile 3, 12-bit Profile 2, and <64 dimensions */
+    flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 1u, true, true, false, 0u,
+                              128u, 128u, 0xffu, ref000, false, 0u, false, 0u, false, 1u);
+    CHECK(!AvdVp9ParseUncompressedHeader(&vctx, fbuf, flen, &hdr));
+    flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 3u, true, true, false, 0u,
+                              128u, 128u, 0xffu, ref000, false, 0u, false, 0u, false, 1u);
+    CHECK(!AvdVp9ParseUncompressedHeader(&vctx, fbuf, flen, &hdr));
+    flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 2u, true, true, false, 0u,
+                              128u, 128u, 0xffu, ref000, false, 0u, false, 0u, true, 1u);
+    CHECK(!AvdVp9ParseUncompressedHeader(&vctx, fbuf, flen, &hdr));
+    flen = BuildSynthVp9Frame(fbuf, sizeof(fbuf), 0u, true, true, false, 0u,
+                              32u, 32u, 0xffu, ref000, false, 0u, false, 0u, false, 1u);
+    CHECK(!AvdVp9ParseUncompressedHeader(&vctx, fbuf, flen, &hdr));
+
+    g_tests_passed++;
+    printf("  [PASS] TestVp9CoreAndProgramAudit (vpcC, superframes, 8b/10b, probs/adapt, altref, 2-tile, dynamic-res xscale/yscale)\n");
 }
 
 typedef struct _SIM_DART_BUF {
@@ -1004,7 +2159,7 @@ static void TestDartIovaLifecycleAndSubmissionAudit(void)
         AvdHevcBindSlot(&ectx, i, eslots[i]->Iova, &elay, eslots[i]);
     }
 
-    AVD_HEVC_FRAME_PREP eprep;
+    static AVD_HEVC_FRAME_PREP eprep;
     CHECK(AvdHevcBeginFrame(&ectx, &esl, 1u, 0, 0, &eprep));
     uint32_t ewords[512];
     AVD_PROG_BUILDER epb;
@@ -1049,6 +2204,8 @@ int main(void)
     TestH264BitExactParityWithAvdTest();
     TestH264MultiFrameGopAndQuirks();
     TestHevcMultiFrameV4VsV5And10Bit();
+    TestH264AndHevcVuiAndAperture();
+    TestVp9CoreAndProgramAudit();
     TestMalformedAndTruncatedFuzz();
     TestDartIovaLifecycleAndSubmissionAudit();
     printf("ALL %u HOST TEST SUITES PASSED!\n", g_tests_passed);

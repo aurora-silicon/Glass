@@ -256,6 +256,98 @@ bool AvdIsAnnexB(const uint8_t *data, size_t size)
     return false;
 }
 
+static bool AvdValidLengthSize(uint8_t n)
+{
+    return n == 1u || n == 2u || n == 4u;
+}
+
+static bool AvdValidateLengthPrefixedBuffer(const uint8_t *data, size_t size, uint8_t len_size)
+{
+    if (!data || size == 0u || !AvdValidLengthSize(len_size))
+        return false;
+    size_t pos = 0u;
+    uint32_t count = 0u;
+    while (pos < size) {
+        if (size - pos < (size_t)len_size)
+            return false;
+        uint32_t nlen = 0u;
+        for (uint8_t i = 0; i < len_size; ++i)
+            nlen = (nlen << 8) | (uint32_t)data[pos + i];
+        pos += (size_t)len_size;
+        if (nlen == 0u || (size_t)nlen > size - pos)
+            return false;
+        pos += (size_t)nlen;
+        count++;
+    }
+    return count > 0u && pos == size;
+}
+
+AVD_NAL_FRAMING_MODE AvdSelectNalFraming(bool subtype_is_length_prefixed,
+                                         uint8_t mpeg2_nal_len_size,
+                                         uint8_t extradata_nal_len_size,
+                                         const uint8_t *data, size_t size,
+                                         uint8_t *out_len_size)
+{
+    uint8_t explicit_len = 0u;
+    if (AvdValidLengthSize(mpeg2_nal_len_size))
+        explicit_len = mpeg2_nal_len_size;
+    else if (AvdValidLengthSize(extradata_nal_len_size))
+        explicit_len = extradata_nal_len_size;
+    else if (subtype_is_length_prefixed)
+        explicit_len = 4u;
+
+    /* Subtype AVC1/HVC1 or explicit MF_MT_MPEG2_FLAGS in {1,2,4}: ALWAYS length-prefixed
+     * BEFORE inspecting AvdIsAnnexB() (fixes 256..511B '00 00 01 XX' & 1B '00 00 00 01'). */
+    if (subtype_is_length_prefixed || AvdValidLengthSize(mpeg2_nal_len_size)) {
+        if (out_len_size)
+            *out_len_size = explicit_len;
+        return AVD_NAL_FRAMING_LENGTH_PREFIXED;
+    }
+
+    /* Non-AVC1/HVC1 subtype with avcC/hvcC extradata: validate length-prefixed FIRST
+     * so length-prefixed samples starting with 00 00 01 XX are still parsed cleanly,
+     * while allowing genuine Annex-B samples on H264/HEVC subtypes. */
+    if (AvdValidLengthSize(extradata_nal_len_size)) {
+        if (AvdValidateLengthPrefixedBuffer(data, size, extradata_nal_len_size)) {
+            if (out_len_size)
+                *out_len_size = extradata_nal_len_size;
+            return AVD_NAL_FRAMING_LENGTH_PREFIXED;
+        }
+        if (AvdIsAnnexB(data, size)) {
+            if (out_len_size)
+                *out_len_size = 0u;
+            return AVD_NAL_FRAMING_ANNEX_B;
+        }
+        if (out_len_size)
+            *out_len_size = extradata_nal_len_size;
+        return AVD_NAL_FRAMING_LENGTH_PREFIXED;
+    }
+
+    if (out_len_size)
+        *out_len_size = 0u;
+    if (AvdIsAnnexB(data, size))
+        return AVD_NAL_FRAMING_ANNEX_B;
+    return AVD_NAL_FRAMING_RAW_SINGLE;
+}
+
+bool AvdParseLen2Extradata(const uint8_t *data, size_t size,
+                           AVD_EXTRADATA_NAL_CB cb, void *ctx)
+{
+    if (!AvdValidateLengthPrefixedBuffer(data, size, 2u))
+        return false;
+    AVD_NAL_ITER it;
+    AVD_NAL_SLICE nal;
+    if (!AvdNalIterInitLengthPrefixed(&it, data, size, 2u))
+        return false;
+    bool parsed_any = false;
+    while (AvdNalIterNext(&it, &nal)) {
+        if (cb && !cb(ctx, nal.Data, nal.Size))
+            return false;
+        parsed_any = true;
+    }
+    return !it.Error && parsed_any;
+}
+
 void AvdNalIterInitAnnexB(AVD_NAL_ITER *it, const uint8_t *data, size_t size)
 {
     memset(it, 0, sizeof(*it));

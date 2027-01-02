@@ -113,8 +113,11 @@ extern "C" {
 
 #define AVD_HDR_FEAT_H264               10u
 #define AVD_HDR_FEAT_PIPE_STATE_EN(v)   ((v) ? (3u << 4) : 0u)
+#define AVD_HDR_FEAT_VP9                (1u << 17)
 #define AVD_HDR_FEAT_H26X               (1u << 20)
 #define AVD_HDR_FEAT_COMMON             (1u << 21)
+
+#define AVD_HEVC_DMA_CONFIG             (1u << 26)
 
 #define AVD_HDR_COMMON_FLAG0(v)         ((v) ? 1u : 0u)
 #define AVD_HDR_COMMON_TR_INTRA(v)      (((uint32_t)(v) & 0x07u) << 1)
@@ -135,9 +138,56 @@ extern "C" {
 #define AVD_REF_FLAG_LONG(v)            ((v) ? (1u << 17) : 0u)
 #define AVD_REF_DELTA_POC(v)            ((uint32_t)(v) & 0x1ffffu)
 
-/* Hardware dimension bounds (progressive 4:2:0) */
+/* Hardware dimension bounds (progressive 4:2:0, up to 8K 8192x4320) */
 #define AVD_MIN_CODED_DIM               16u
-#define AVD_MAX_CODED_DIM               4096u
+#define AVD_MAX_CODED_WIDTH             8192u
+#define AVD_MAX_CODED_HEIGHT            4320u
+#define AVD_MAX_CODED_DIM               8192u
+
+/* Hardware revision & readiness helpers (matching AppleAvd.sys / AuroraD3D11) */
+static inline uint32_t AvdExecStartFlag(uint32_t hw_version)
+{
+    if (hw_version != 0u && (hw_version >> 16) < 4u)
+        return AVD_OP_EXEC_FLAG_START_REV3(1u);
+    return AVD_OP_EXEC_FLAG_START_REV4(1u);
+}
+
+static inline bool AvdCapsReady(const AVD_CAPS_OUT *caps)
+{
+    return caps != NULL && caps->Ready != 0u &&
+           (caps->QfwActive != 0u || (caps->Quirks & APPLE_AVD_QUIRK_DIRECT_HOST) != 0u);
+}
+
+/* Parsed VUI / bitstream colorimetry, SAR, and timing metadata (ISO/IEC 23091-4 / H.273) */
+typedef struct _AVD_VUI_INFO {
+    bool     HasSar;
+    uint32_t SarNum;
+    uint32_t SarDen;
+    bool     HasColor;
+    bool     VideoFullRange;
+    uint8_t  ColourPrimaries;
+    uint8_t  TransferCharacteristics;
+    uint8_t  MatrixCoeffs;
+    bool     HasTiming;
+    uint32_t FpsNum;
+    uint32_t FpsDen;
+} AVD_VUI_INFO;
+
+/* ITU-T H.264 / H.265 Table E-1 sample aspect ratio lookup (aspect_ratio_idc 1..16). */
+static inline bool AvdLookupSarIdc(uint32_t idc, uint32_t *out_num, uint32_t *out_den)
+{
+    static const uint16_t kSar[16][2] = {
+        {   1u,  1u }, {  12u, 11u }, {  10u, 11u }, {  16u, 11u },
+        {  40u, 33u }, {  24u, 11u }, {  20u, 11u }, {  32u, 11u },
+        {  80u, 33u }, {  18u, 11u }, {  15u, 11u }, {  64u, 33u },
+        { 160u, 99u }, {   4u,  3u }, {   3u,  2u }, {   2u,  1u },
+    };
+    if (idc < 1u || idc > 16u)
+        return false;
+    *out_num = kSar[idc - 1u][0];
+    *out_den = kSar[idc - 1u][1];
+    return true;
+}
 
 /* ---------------- Alignment & Compression Layout Helpers ---------------- */
 

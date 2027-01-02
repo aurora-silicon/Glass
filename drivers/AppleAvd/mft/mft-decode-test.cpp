@@ -47,6 +47,9 @@ static const CLSID kClsidH264Dec = {
 static const CLSID kClsidHevcDec = {
     0xa5d81420, 0x4845, 0x5643, { 0x80, 0x02, 0x41, 0x55, 0x52, 0x4f, 0x52, 0x41 }
 };
+static const CLSID kClsidVp9Dec = {
+    0xa5d81420, 0x5650, 0x3930, { 0x80, 0x03, 0x41, 0x55, 0x52, 0x4f, 0x52, 0x41 }
+};
 static const GUID kSubHevc = {
     0x43564548, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
 };
@@ -557,7 +560,7 @@ static void TestMftEnumeration(bool requireEnum)
     CaseResult r{};
     r.name = "mft_enum_hardware_decoders";
 
-    bool foundH264Ex = false, foundHevcEx = false;
+    bool foundH264Ex = false, foundHevcEx = false, foundVp9Ex = false;
     IMFActivate **acts = nullptr;
     UINT32 count = 0;
     HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
@@ -569,6 +572,7 @@ static void TestMftEnumeration(bool requireEnum)
             if (SUCCEEDED(acts[i]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &id))) {
                 if (IsEqualCLSID(id, kClsidH264Dec)) foundH264Ex = true;
                 if (IsEqualCLSID(id, kClsidHevcDec)) foundHevcEx = true;
+                if (IsEqualCLSID(id, kClsidVp9Dec)) foundVp9Ex = true;
             }
             acts[i]->Release();
         }
@@ -576,7 +580,7 @@ static void TestMftEnumeration(bool requireEnum)
     }
 
     /* Also exercise per-adapter MFTEnum2 (Chromium / Edge query path). */
-    bool foundH264Adapter = false, foundHevcAdapter = false;
+    bool foundH264Adapter = false, foundHevcAdapter = false, foundVp9Adapter = false;
     using FnEnum2 = HRESULT(WINAPI *)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO *,
                                       const MFT_REGISTER_TYPE_INFO *, IMFAttributes *,
                                       IMFActivate ***, UINT32 *);
@@ -604,6 +608,7 @@ static void TestMftEnumeration(bool requireEnum)
                             if (SUCCEEDED(a2[j]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &id))) {
                                 if (IsEqualCLSID(id, kClsidH264Dec)) foundH264Adapter = true;
                                 if (IsEqualCLSID(id, kClsidHevcDec)) foundHevcAdapter = true;
+                                if (IsEqualCLSID(id, kClsidVp9Dec)) foundVp9Adapter = true;
                             }
                             a2[j]->Release();
                         }
@@ -619,12 +624,13 @@ static void TestMftEnumeration(bool requireEnum)
 
     char detail[256];
     snprintf(detail, sizeof(detail),
-             "MFTEnumEx(H264=%d,HEVC=%d) MFTEnum2(H264=%d,HEVC=%d) total_enum=%u",
-             foundH264Ex ? 1 : 0, foundHevcEx ? 1 : 0,
-             foundH264Adapter ? 1 : 0, foundHevcAdapter ? 1 : 0, count);
+             "MFTEnumEx(H264=%d,HEVC=%d,VP9=%d) MFTEnum2(H264=%d,HEVC=%d,VP9=%d) total_enum=%u",
+             foundH264Ex ? 1 : 0, foundHevcEx ? 1 : 0, foundVp9Ex ? 1 : 0,
+             foundH264Adapter ? 1 : 0, foundHevcAdapter ? 1 : 0, foundVp9Adapter ? 1 : 0,
+             count);
     r.detail = detail;
 
-    if (foundH264Ex && foundHevcEx) {
+    if (foundH264Ex && foundHevcEx && foundVp9Ex) {
         r.status = "PASS";
     } else if (!requireEnum) {
         r.status = "SKIP";
@@ -939,7 +945,7 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!capsOk || !caps.Ready || !caps.QfwActive) {
+    if (!capsOk || !caps.Ready || (!caps.QfwActive && (caps.Quirks & APPLE_AVD_QUIRK_DIRECT_HOST) == 0u)) {
         CaseResult r{};
         r.name = "avd_device_ready";
         r.status = "FAIL";

@@ -18,6 +18,12 @@ if [[ -z ${AURORA_LLVM_MINGW_BIN:-} ]]; then
     mingw_sysroot=${MINGW_SYSROOT:-$asahi_root/deps/llvm-mingw-20261104/opt/aarch64-w64-mingw32}
     typeset -a mingw_cands=("${mingw_sysroot:h}/bin/aarch64-w64-mingw32-g++")
     [[ -n $asahi_root ]] && mingw_cands+=("$asahi_root"/build/toolchains/llvm-mingw*/bin/aarch64-w64-mingw32-g++(N))
+    anc=$project_dir
+    for _ in 1 2 3 4 5; do
+        anc=${anc:h}
+        [[ $anc == "/" || -z $anc ]] && break
+        mingw_cands+=("$anc"/build/toolchains/llvm-mingw*/bin/aarch64-w64-mingw32-g++(N))
+    done
     for cxx_cand in "${mingw_cands[@]}"; do
         if [[ -x $cxx_cand ]]; then
             export AURORA_LLVM_MINGW_BIN=${cxx_cand:h}

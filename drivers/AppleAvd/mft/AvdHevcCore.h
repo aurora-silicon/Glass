@@ -27,7 +27,7 @@ extern "C" {
 #define AVD_HEVC_MAX_REFS         16u
 #define AVD_HEVC_HW_MAX_REFS      8u  /* AVD HEVC hardware ref header table holds 8 entries */
 #define AVD_HEVC_MAX_DPB_SLOTS    18u
-#define AVD_HEVC_MAX_SLICES       64u
+#define AVD_HEVC_MAX_SLICES       256u
 #define AVD_HEVC_MAX_TILE_COLS    20u
 #define AVD_HEVC_MAX_TILE_ROWS    22u
 #define AVD_HEVC_MAX_ENTRY_POINTS 256u
@@ -142,6 +142,7 @@ typedef struct _AVD_HEVC_SPS {
     uint32_t PicSizeInCtbs;
     uint32_t DisplayWidth;
     uint32_t DisplayHeight;
+    AVD_VUI_INFO Vui;
 } AVD_HEVC_SPS;
 
 typedef struct _AVD_HEVC_PPS {
@@ -254,7 +255,7 @@ typedef struct _AVD_HEVC_BUF_LAYOUT {
     uint32_t CodedWidth;
     uint32_t CodedHeight;
     uint32_t BitDepth;     /* 8 or 10 */
-    uint32_t YStride;      /* bytes per line: align64(w) for 8b, align64(w*2) for 10b */
+    uint32_t YStride;      /* bytes per line: align128(w) for 8b, align128(w*2) for 10b */
     uint32_t YSize;
     uint32_t UvSize;
     uint32_t CompOffset;
@@ -262,6 +263,12 @@ typedef struct _AVD_HEVC_BUF_LAYOUT {
     uint32_t MvOffset;
     uint32_t MvSize;
     uint32_t FrameBufSize;
+
+    /* Decoupled linear target + Comp/MV-only reference slot layout */
+    uint32_t LinearBufSize;
+    uint32_t RefCompOffset;
+    uint32_t RefMvOffset;
+    uint32_t RefSlotBufSize;
 
     /* Per-stream scratch sub-regions (10-bit tile-scaled per AVD-MFT-F14) */
     uint32_t PipeStateOff;
@@ -315,10 +322,14 @@ typedef struct _AVD_HEVC_CTX {
     int32_t           ActivePpsId;
     uint8_t           NalLengthSize; /* 0 = Annex-B, else 1/2/4 = HVCC */
     uint32_t          Quirks;        /* APPLE_AVD_QUIRK_* */
+    uint32_t          HwVersion;     /* AVD_CAPS_OUT.HwVersion (0 = rev4 default) */
+    bool              LowLatency;    /* MF_LOW_LATENCY: force reorder = 0 */
 
-    /* POC tracking */
+    /* POC & CRA/BLA NoRaslOutputFlag tracking */
     int32_t           PrevTid0PicPoc;
     bool              LastPicWasIntra;
+    bool              FirstPicAfterSeek;
+    bool              NoRaslOutputFlag;
     uint64_t          DecodeCounter;
 
     AVD_HEVC_DPB_SLOT Dpb[AVD_HEVC_MAX_DPB_SLOTS];
@@ -334,8 +345,10 @@ typedef struct _AVD_HEVC_FRAME_PREP {
     int32_t  CurrSlot;
     int32_t  CurrPoc;
     bool     IsIdr;
+    bool     IsBla;
     bool     IsIrap;
     bool     IsAllIntra;
+    bool     NextNoRaslOutputFlag;
     uint32_t RefCount;
     int32_t  RefSlots[AVD_HEVC_HW_MAX_REFS];
     uint32_t List0Len[AVD_HEVC_MAX_SLICES];
@@ -355,6 +368,16 @@ static inline bool AvdHevcIsVclSliceNal(uint8_t nal_type)
 static inline bool AvdHevcIsIdrNal(uint8_t nal_type)
 {
     return nal_type == AVD_HEVC_NAL_IDR_W_RADL || nal_type == AVD_HEVC_NAL_IDR_N_LP;
+}
+
+static inline bool AvdHevcIsBlaNal(uint8_t nal_type)
+{
+    return nal_type >= AVD_HEVC_NAL_BLA_W_LP && nal_type <= AVD_HEVC_NAL_BLA_N_LP;
+}
+
+static inline bool AvdHevcIsRaslNal(uint8_t nal_type)
+{
+    return nal_type == AVD_HEVC_NAL_RASL_N || nal_type == AVD_HEVC_NAL_RASL_R;
 }
 
 static inline bool AvdHevcIsIrapNal(uint8_t nal_type)
@@ -383,6 +406,11 @@ void AvdHevcFillScratchIovas(uint64_t scratch_base, const AVD_HEVC_BUF_LAYOUT *l
 
 void AvdHevcBindSlot(AVD_HEVC_CTX *ctx, uint32_t slot, uint64_t frame_iova,
                      const AVD_HEVC_BUF_LAYOUT *layout, void *user_cookie);
+
+/* Bind decoupled DPB ref slot (Comp+MV only) + shared linear Y/UV output target */
+void AvdHevcBindRefSlot(AVD_HEVC_CTX *ctx, uint32_t slot, uint64_t ref_iova,
+                        uint64_t linear_y_iova, uint64_t linear_uv_iova,
+                        const AVD_HEVC_BUF_LAYOUT *layout, void *user_cookie);
 
 bool AvdHevcBeginFrame(AVD_HEVC_CTX *ctx, const AVD_HEVC_SLICE_INPUT *slices, uint32_t num_slices,
                        int64_t pts, int64_t duration, AVD_HEVC_FRAME_PREP *prep);

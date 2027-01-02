@@ -29,7 +29,14 @@ FOURCC = {
     "MFVideoFormat_NV12": b"NV12",
     "AURORA_MFVideoFormat_P010": b"P010",
     "MFVideoFormat_H264": b"H264",
+    "AURORA_MFVideoFormat_AVC1": b"AVC1",
     "AURORA_MFVideoFormat_HEVC": b"HEVC",
+    "AURORA_MFVideoFormat_HEVC_ES": b"HEVS",
+    "AURORA_MFVideoFormat_HVC1": b"HVC1",
+    "AURORA_MFVideoFormat_VP90": b"VP90",
+}
+MEDIA_GUID = {
+    "AURORA_MFVideoFormat_H264_ES": "3f40f4f0-5622-4ff8-b6d8-a17a584bee5e",
 }
 CATEGORY = {"MFT_CATEGORY_VIDEO_DECODER": "d6c02d4b-6833-45b4-971a-05a4b04bab91"}
 FLAG = {"MFT_ENUM_FLAG_HARDWARE": 4}
@@ -48,6 +55,8 @@ def guid(text: str) -> bytes:
 
 
 def media_type(name: str) -> bytes:
+    if name in MEDIA_GUID:
+        return guid(MEDIA_GUID[name])
     return FOURCC[name] + guid(BASE)[4:]
 
 
@@ -69,12 +78,10 @@ def registry_from_source(source: str) -> Registry:
         clsids[name] = str(uuid.UUID(fields=(n[0], n[1], n[2], n[3], n[4], int.from_bytes(bytes(n[5:]), "big"))))
 
     one = re.search(r"static HRESULT RegisterOneDecoder\(.*?\n}", source, re.S).group(0)
-    inputs = re.findall(r"\{\s*(\w+),\s*(\w+)\s*\}", re.search(r"inTypes\[\d+\] = \{(.*?)\n    \};", one, re.S).group(1))
     outputs = re.findall(r"\{\s*(\w+),\s*(\w+)\s*\}", re.search(r"outTypes\[\d+\] = \{(.*?)\n    \};", one, re.S).group(1))
-    category, flag, n_in = re.search(
-        r"MFTRegister\(clsid, (\w+), .*?,\s*(\w+),\s*(\d+), inTypes, outCount, outTypes, attrs\)", one, re.S
+    category, flag = re.search(
+        r"MFTRegister\(clsid,\s*(\w+),.*?,\s*(\w+),\s*inCount,.*?,\s*outCount,\s*outTypes,\s*attrs\)", one, re.S
     ).groups()
-    assert int(n_in) == len(inputs)
     assert len(outputs) == 2
     assert re.findall(r"attrs->Set(\w+)\((\w+), (\w+)\)", one) == [
         ("String", "MFT_ENUM_HARDWARE_URL_Attribute", "hwUrl"),
@@ -89,12 +96,22 @@ def registry_from_source(source: str) -> Registry:
     value = re.search(r'RegSetValueExW\(hPolicy, L"(\w+)", 0, REG_DWORD', server).group(1)
     want: Registry = {(policy.lower(), value.lower()): ("dword", 1)}
 
+    in_arrays: dict[str, list[tuple[str, str]]] = {}
+    for arr_name, arr_len, body in re.findall(
+        r"MFT_REGISTER_TYPE_INFO\s+(\w+)\[(\d+)\]\s*=\s*\{(.*?)\n    \};", server, re.S
+    ):
+        pairs = re.findall(r"\{\s*(\w+),\s*(\w+)\s*\}", body)
+        assert len(pairs) == int(arr_len), (arr_name, len(pairs), arr_len)
+        in_arrays[arr_name] = pairs
+
     decoders = re.findall(
-        r'RegisterOneDecoder\((\w+),\s*L"([^"]+)",\s*L"([^"]+)",\s*(\w+),\s*(true|false),\s*dllPath\)',
+        r'RegisterOneDecoder\((\w+),\s*L"([^"]+)",\s*L"([^"]+)",\s*(\w+),\s*(\d+),\s*(true|false),\s*dllPath\)',
         server,
     )
-    assert len(decoders) == 2
-    for clsid, name, url, subtype, support_p010 in decoders:
+    assert len(decoders) == 3
+    for clsid, name, url, in_arr, in_count, support_p010 in decoders:
+        inputs = in_arrays[in_arr]
+        assert int(in_count) == len(inputs)
         cls = clsids[clsid]
         com = rf"software\classes\clsid\{{{cls}}}"
         mft = rf"software\classes\mediafoundation\transforms\{cls}"
@@ -104,9 +121,7 @@ def registry_from_source(source: str) -> Registry:
         want[(com + r"\inprocserver32", "threadingmodel")] = ("sz", threading)
         want[(mft, "")] = ("sz", name)
         want[(mft, "mftflags")] = ("dword", FLAG[flag])
-        want[(mft, "inputtypes")] = ("binary", b"".join(
-            media_type(subtype if t == "inSubtype" else t) for pair in inputs for t in pair
-        ))
+        want[(mft, "inputtypes")] = ("binary", b"".join(media_type(t) for pair in inputs for t in pair))
         want[(mft, "outputtypes")] = ("binary", b"".join(media_type(t) for pair in out_pairs for t in pair))
         want[(mft, "attributes")] = ("binary", attribute_blob(url, vendor))
         want[(rf"software\classes\mediafoundation\transforms\categories\{CATEGORY[category]}\{cls}", "")] = ("key", None)
