@@ -88,9 +88,15 @@ typedef struct _AVD_SOC_PROFILE {
     uint32_t Quirks;
 } AVD_SOC_PROFILE;
 
-/* Default IOVA window on CM3 SoCs: [1 MiB, 1 GiB) */
+/* Default IOVA window floor: 4094 MiB (4 GiB - 2 MiB).
+ * On CM3 SoCs (IovaBase = 1 MiB) this spans [1 MiB, 4 GiB - 1 MiB), fitting
+ * inside even a 32-bit DartVaWidth while giving ~2x headroom above
+ * AVD_MAX_DMA_BYTES_GLOBAL (2 GiB) + AVD_INST_FIFO_BYTES (12 MiB) against
+ * multi-tab fragmentation. On T8152 (IovaBase = 1 TiB + 1 MiB, vaWidth = 42),
+ * it spans [1 TiB + 1 MiB, 1 TiB + 4 GiB - 1 MiB) inside one L0 entry. */
 #define AVD_IOVA_BASE                 APPLE_AVD_DEFAULT_IOVA_BASE
 #define AVD_IOVA_SIZE                 APPLE_AVD_DEFAULT_IOVA_SIZE
+#define AVD_MIN_IOVA_ARENA_SIZE       0xFFE00000ULL
 
 static void
 AvdPopulateProfileFromDesc(
@@ -124,7 +130,9 @@ AvdPopulateProfileFromDesc(
     Out->PioDmaBase = Bases->PioDmaBase;
     Out->PioDmaSize = Bases->PioDmaSize;
     Out->IovaBase = Desc->IovaBase;
-    Out->IovaSize = Desc->IovaSize;
+    Out->IovaSize = (Desc->IovaSize < AVD_MIN_IOVA_ARENA_SIZE)
+        ? AVD_MIN_IOVA_ARENA_SIZE
+        : Desc->IovaSize;
     Out->ExpectedAperture = Desc->ExpectedAperture;
     Out->ExpectedHwVersion = Desc->ExpectedHwVersion;
     Out->DirectFifoSlots = Desc->DirectFifoSlots;
@@ -196,8 +204,8 @@ AvdPopulateProfileFromDesc(
 /* Multi-client & sandbox resource caps (anti-OOM / anti-IOVA-exhaustion). */
 #define AVD_MAX_OPEN_HANDLES          256u
 #define AVD_MAX_BUFS_GLOBAL           1024u
-#define AVD_MAX_DMA_BYTES_PER_HANDLE  (256ULL * 1024ULL * 1024ULL)
-#define AVD_MAX_DMA_BYTES_GLOBAL      (768ULL * 1024ULL * 1024ULL)
+#define AVD_MAX_DMA_BYTES_PER_HANDLE  (1024ULL * 1024ULL * 1024ULL)
+#define AVD_MAX_DMA_BYTES_GLOBAL      (2048ULL * 1024ULL * 1024ULL)
 #define AVD_MAX_SUBMIT_TIMEOUT_MS     5000u
 
 /* Strictly > AVD_MAX_BUFS_GLOBAL + 2 so free-span overflow is impossible. */
@@ -395,6 +403,7 @@ typedef struct _AVD_DEVICE_STATE {
     AVD_PT_NODE *PtNodes;
 
     /* IOVA allocator & global user DMA accounting (guarded by DartLock) */
+    uint64_t IovaArenaSize;
     AVD_IOVA_SPAN FreeSpans[AVD_MAX_IOVA_SPANS];
     uint32_t FreeSpanCount;
     uint64_t NextBufHandle;
@@ -483,6 +492,7 @@ AvdResetHwFields(_Inout_ AVD_DEVICE_STATE *Dev)
     Dev->DartEmptyRootPhys = 0ULL;
     Dev->DartParked = FALSE;
     Dev->PtNodes = NULL;
+    Dev->IovaArenaSize = 0ULL;
     RtlZeroMemory(Dev->FreeSpans, sizeof(Dev->FreeSpans));
     Dev->FreeSpanCount = 0u;
     Dev->TotalUserDmaBytes = 0ULL;
@@ -756,12 +766,33 @@ AvdPmgrPowerOffLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 
 /* --------------------------------------------------------- IOVA allocator */
 
-static void
+static NTSTATUS
 AvdIovaInit(_Inout_ AVD_DEVICE_STATE *Dev)
 {
-    Dev->FreeSpans[0].Base = Dev->Profile->IovaBase;
-    Dev->FreeSpans[0].Size = Dev->Profile->IovaSize;
+    if (!Dev->Profile || Dev->DartVaWidth < 32u || Dev->DartVaWidth > 42u)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    uint64_t vaLimit = 1ULL << Dev->DartVaWidth;
+    uint64_t base = Dev->Profile->IovaBase;
+    if ((base & (AVD_DART_PAGE_SIZE - 1ULL)) != 0ULL || base >= vaLimit)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    uint64_t maxSpan = (vaLimit - base) & ~(uint64_t)(AVD_DART_PAGE_SIZE - 1ULL);
+    uint64_t arenaSize = Dev->Profile->IovaSize;
+    if (arenaSize < AVD_MIN_IOVA_ARENA_SIZE)
+        arenaSize = AVD_MIN_IOVA_ARENA_SIZE;
+    if (arenaSize > maxSpan)
+        arenaSize = maxSpan;
+    arenaSize &= ~(uint64_t)(AVD_DART_PAGE_SIZE - 1ULL);
+
+    if (arenaSize < (uint64_t)AVD_INST_FIFO_BYTES + AVD_MAX_DMA_BYTES_GLOBAL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    Dev->IovaArenaSize = arenaSize;
+    Dev->FreeSpans[0].Base = base;
+    Dev->FreeSpans[0].Size = arenaSize;
     Dev->FreeSpanCount = 1u;
+    return STATUS_SUCCESS;
 }
 
 /* Caller holds DartLock. */
@@ -794,7 +825,10 @@ AvdIovaAllocLocked(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint64_t Size, _Out_ uint
 static void
 AvdIovaFreeLocked(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint64_t Iova, _In_ uint64_t Size)
 {
-    if (!Dev->Profile || !Dev->DartRoot || Size == 0 || Iova < Dev->Profile->IovaBase)
+    if (!Dev->Profile || !Dev->DartRoot || Size == 0 ||
+        Iova < Dev->Profile->IovaBase ||
+        Size > Dev->IovaArenaSize ||
+        Iova - Dev->Profile->IovaBase > Dev->IovaArenaSize - Size)
         return;
 
     uint32_t pos = 0;
@@ -1028,6 +1062,26 @@ AvdDartCaptureFault(_Inout_ AVD_DEVICE_STATE *Dev, _Out_ uint32_t *OutErr, _Out_
     }
 }
 
+static __forceinline const struct ntasi_dart_params *
+AvdDartPteParams(_In_ const AVD_DEVICE_STATE *Dev)
+{
+    return (Dev->DartVersion >= 0x0300u)
+        ? &ntasi_dart_params_gen3
+        : &ntasi_dart_params_t8110;
+}
+
+static __forceinline BOOLEAN
+AvdDartPhysPageInRange(_In_ const AVD_DEVICE_STATE *Dev, _In_ uint64_t Phys)
+{
+    if (Dev->DartPaLimit < (uint64_t)AVD_DART_PAGE_SIZE)
+        return FALSE;
+    if (Phys >= Dev->DartPaLimit)
+        return FALSE;
+    if (Phys > Dev->DartPaLimit - (uint64_t)AVD_DART_PAGE_SIZE)
+        return FALSE;
+    return TRUE;
+}
+
 static NTSTATUS
 AvdDartAllocTableLocked(_Inout_ AVD_DEVICE_STATE *Dev,
                         _In_ uint32_t Level,
@@ -1048,6 +1102,12 @@ AvdDartAllocTableLocked(_Inout_ AVD_DEVICE_STATE *Dev,
 
     RtlZeroMemory(mem, AVD_DART_PAGE_SIZE);
     PHYSICAL_ADDRESS phys = MmGetPhysicalAddress(mem);
+    uint64_t tablePhys = (uint64_t)phys.QuadPart;
+    if ((tablePhys & (AVD_DART_PAGE_SIZE - 1ULL)) != 0ULL ||
+        !AvdDartPhysPageInRange(Dev, tablePhys)) {
+        MmFreeContiguousMemory(mem);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     AVD_PT_NODE *node = (AVD_PT_NODE *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(AVD_PT_NODE), AVD_POOL_TAG);
@@ -1059,7 +1119,7 @@ AvdDartAllocTableLocked(_Inout_ AVD_DEVICE_STATE *Dev,
     node->Level = Level;
     node->Key = Key;
     node->Table = (volatile uint64_t *)mem;
-    node->Phys = (uint64_t)phys.QuadPart;
+    node->Phys = tablePhys;
     node->Next = Dev->PtNodes;
     Dev->PtNodes = node;
 
@@ -1085,6 +1145,12 @@ AvdDartGetLeafTableLocked(_Inout_ AVD_DEVICE_STATE *Dev,
                           _Out_ volatile uint64_t **OutL2)
 {
     *OutL2 = NULL;
+    if (Dev->DartVaWidth < 32u || Dev->DartVaWidth > 42u ||
+        (Iova & (AVD_DART_PAGE_SIZE - 1ULL)) != 0ULL ||
+        Iova >= (1ULL << Dev->DartVaWidth)) {
+        return STATUS_INVALID_ADDRESS;
+    }
+
     uint32_t l0Idx = (uint32_t)((Iova >> 36) & 0x7ffu);
     uint32_t l1Idx = (uint32_t)((Iova >> 25) & 0x7ffu);
     volatile uint64_t *l1Table = Dev->DartRoot;
@@ -1124,36 +1190,53 @@ AvdDartGetLeafTableLocked(_Inout_ AVD_DEVICE_STATE *Dev,
     return STATUS_SUCCESS;
 }
 
+static void
+AvdDartUndoPagesLocked(_Inout_ AVD_DEVICE_STATE *Dev,
+                       _In_ uint64_t Iova,
+                       _In_ uint32_t PageCount)
+{
+    for (uint32_t j = 0; j < PageCount; ++j) {
+        uint64_t undoIova = Iova + ((uint64_t)j << AVD_DART_PAGE_SHIFT);
+        volatile uint64_t *ul2 = NULL;
+        if (NT_SUCCESS(AvdDartGetLeafTableLocked(Dev, undoIova, FALSE, &ul2)))
+            ul2[(undoIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu] = 0ULL;
+    }
+    AvdDartFlushTlbLocked(Dev);
+}
+
 static NTSTATUS
 AvdDartMapPagesLocked(_Inout_ AVD_DEVICE_STATE *Dev,
                       _In_ uint64_t Iova,
                       _In_ const uint64_t *PhysPages16k,
                       _In_ uint32_t PageCount)
 {
+    const struct ntasi_dart_params *pteParams = AvdDartPteParams(Dev);
+
     for (uint32_t i = 0; i < PageCount; ++i) {
-        uint64_t curIova = Iova + ((uint64_t)i << AVD_DART_PAGE_SHIFT);
+        uint64_t off = (uint64_t)i << AVD_DART_PAGE_SHIFT;
+        if (Iova > (~0ULL) - off) {
+            AvdDartUndoPagesLocked(Dev, Iova, i);
+            return STATUS_INVALID_ADDRESS;
+        }
+        uint64_t curIova = Iova + off;
+        uint64_t curPhys = PhysPages16k[i];
+        if (!AvdDartPhysPageInRange(Dev, curPhys)) {
+            AvdDartUndoPagesLocked(Dev, Iova, i);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        uint64_t pte = 0;
+        int enc = ntasi_dart_pte_encode(pteParams, curPhys, 0ULL, &pte);
+        if (enc != NTASI_DART_OK) {
+            AvdDartUndoPagesLocked(Dev, Iova, i);
+            return (enc == NTASI_DART_ERR_RANGE)
+                ? STATUS_INSUFFICIENT_RESOURCES
+                : STATUS_INVALID_ADDRESS;
+        }
         volatile uint64_t *l2 = NULL;
         NTSTATUS st = AvdDartGetLeafTableLocked(Dev, curIova, TRUE, &l2);
         if (!NT_SUCCESS(st)) {
-            for (uint32_t j = 0; j < i; ++j) {
-                uint64_t undoIova = Iova + ((uint64_t)j << AVD_DART_PAGE_SHIFT);
-                volatile uint64_t *ul2 = NULL;
-                if (NT_SUCCESS(AvdDartGetLeafTableLocked(Dev, undoIova, FALSE, &ul2)))
-                    ul2[(undoIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu] = 0ULL;
-            }
-            AvdDartFlushTlbLocked(Dev);
+            AvdDartUndoPagesLocked(Dev, Iova, i);
             return st;
-        }
-        uint64_t pte = 0;
-        if (ntasi_dart_pte_encode(&ntasi_dart_params_t8110, PhysPages16k[i], 0ULL, &pte) != NTASI_DART_OK) {
-            for (uint32_t j = 0; j < i; ++j) {
-                uint64_t undoIova = Iova + ((uint64_t)j << AVD_DART_PAGE_SHIFT);
-                volatile uint64_t *ul2 = NULL;
-                if (NT_SUCCESS(AvdDartGetLeafTableLocked(Dev, undoIova, FALSE, &ul2)))
-                    ul2[(undoIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu] = 0ULL;
-            }
-            AvdDartFlushTlbLocked(Dev);
-            return STATUS_INVALID_ADDRESS;
         }
         l2[(curIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu] = pte;
     }
@@ -1168,32 +1251,42 @@ AvdDartMapContigLocked(_Inout_ AVD_DEVICE_STATE *Dev,
                        _In_ uint64_t PhysBase,
                        _In_ uint64_t Size)
 {
+    if ((Size & (AVD_DART_PAGE_SIZE - 1ULL)) != 0ULL ||
+        (Size >> AVD_DART_PAGE_SHIFT) > 0xffffffffULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const struct ntasi_dart_params *pteParams = AvdDartPteParams(Dev);
     uint32_t pageCount = (uint32_t)(Size >> AVD_DART_PAGE_SHIFT);
     for (uint32_t i = 0; i < pageCount; ++i) {
-        uint64_t curIova = Iova + ((uint64_t)i << AVD_DART_PAGE_SHIFT);
-        uint64_t curPhys = PhysBase + ((uint64_t)i << AVD_DART_PAGE_SHIFT);
+        uint64_t off = (uint64_t)i << AVD_DART_PAGE_SHIFT;
+        if (Iova > (~0ULL) - off) {
+            AvdDartUndoPagesLocked(Dev, Iova, i);
+            return STATUS_INVALID_ADDRESS;
+        }
+        if (PhysBase > (~0ULL) - off) {
+            AvdDartUndoPagesLocked(Dev, Iova, i);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        uint64_t curIova = Iova + off;
+        uint64_t curPhys = PhysBase + off;
+        if (!AvdDartPhysPageInRange(Dev, curPhys)) {
+            AvdDartUndoPagesLocked(Dev, Iova, i);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        uint64_t pte = 0;
+        int enc = ntasi_dart_pte_encode(pteParams, curPhys, 0ULL, &pte);
+        if (enc != NTASI_DART_OK) {
+            AvdDartUndoPagesLocked(Dev, Iova, i);
+            return (enc == NTASI_DART_ERR_RANGE)
+                ? STATUS_INSUFFICIENT_RESOURCES
+                : STATUS_INVALID_ADDRESS;
+        }
         volatile uint64_t *l2 = NULL;
         NTSTATUS st = AvdDartGetLeafTableLocked(Dev, curIova, TRUE, &l2);
         if (!NT_SUCCESS(st)) {
-            for (uint32_t j = 0; j < i; ++j) {
-                uint64_t undoIova = Iova + ((uint64_t)j << AVD_DART_PAGE_SHIFT);
-                volatile uint64_t *ul2 = NULL;
-                if (NT_SUCCESS(AvdDartGetLeafTableLocked(Dev, undoIova, FALSE, &ul2)))
-                    ul2[(undoIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu] = 0ULL;
-            }
-            AvdDartFlushTlbLocked(Dev);
+            AvdDartUndoPagesLocked(Dev, Iova, i);
             return st;
-        }
-        uint64_t pte = 0;
-        if (ntasi_dart_pte_encode(&ntasi_dart_params_t8110, curPhys, 0ULL, &pte) != NTASI_DART_OK) {
-            for (uint32_t j = 0; j < i; ++j) {
-                uint64_t undoIova = Iova + ((uint64_t)j << AVD_DART_PAGE_SHIFT);
-                volatile uint64_t *ul2 = NULL;
-                if (NT_SUCCESS(AvdDartGetLeafTableLocked(Dev, undoIova, FALSE, &ul2)))
-                    ul2[(undoIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu] = 0ULL;
-            }
-            AvdDartFlushTlbLocked(Dev);
-            return STATUS_INVALID_ADDRESS;
         }
         l2[(curIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu] = pte;
     }
@@ -1205,12 +1298,17 @@ AvdDartMapContigLocked(_Inout_ AVD_DEVICE_STATE *Dev,
 static void
 AvdDartUnmapLocked(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint64_t Iova, _In_ uint64_t Size)
 {
-    if (!Dev->Dart || !Dev->DartRoot || Size == 0)
+    if (!Dev->Dart || !Dev->DartRoot || Size == 0 ||
+        (Size & (AVD_DART_PAGE_SIZE - 1ULL)) != 0ULL ||
+        (Size >> AVD_DART_PAGE_SHIFT) > 0xffffffffULL)
         return;
 
     uint32_t pageCount = (uint32_t)(Size >> AVD_DART_PAGE_SHIFT);
     for (uint32_t i = 0; i < pageCount; ++i) {
-        uint64_t curIova = Iova + ((uint64_t)i << AVD_DART_PAGE_SHIFT);
+        uint64_t off = (uint64_t)i << AVD_DART_PAGE_SHIFT;
+        if (Iova > (~0ULL) - off)
+            break;
+        uint64_t curIova = Iova + off;
         volatile uint64_t *l2 = NULL;
         if (NT_SUCCESS(AvdDartGetLeafTableLocked(Dev, curIova, FALSE, &l2)))
             l2[(curIova >> AVD_DART_PAGE_SHIFT) & 0x7ffu] = 0ULL;
@@ -1287,6 +1385,10 @@ AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
     Dev->DartHasCtcFlush = ((p2 & AVD_DART_PARAMS2_CTC_FLUSH) != 0u) ? TRUE : FALSE;
     Dev->DartPaLimit = 1ULL << paWidth;
 
+    NTSTATUS iovaSt = AvdIovaInit(Dev);
+    if (!NT_SUCCESS(iovaSt))
+        return iovaSt;
+
     /* Allocate 16 KiB root table. */
     PHYSICAL_ADDRESS low, high, boundary;
     low.QuadPart = 0;
@@ -1301,6 +1403,11 @@ AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
 
     RtlZeroMemory(rootMem, AVD_DART_PAGE_SIZE);
     PHYSICAL_ADDRESS rootPhys = MmGetPhysicalAddress(rootMem);
+    if (((uint64_t)rootPhys.QuadPart & (AVD_DART_PAGE_SIZE - 1ULL)) != 0ULL ||
+        !AvdDartPhysPageInRange(Dev, (uint64_t)rootPhys.QuadPart)) {
+        MmFreeContiguousMemory(rootMem);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     Dev->DartRoot = (volatile uint64_t *)rootMem;
     Dev->DartRootPhys = (uint64_t)rootPhys.QuadPart;
 
@@ -1316,11 +1423,18 @@ AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
     }
     RtlZeroMemory(emptyMem, AVD_DART_PAGE_SIZE);
     PHYSICAL_ADDRESS emptyPhys = MmGetPhysicalAddress(emptyMem);
+    if (((uint64_t)emptyPhys.QuadPart & (AVD_DART_PAGE_SIZE - 1ULL)) != 0ULL ||
+        !AvdDartPhysPageInRange(Dev, (uint64_t)emptyPhys.QuadPart)) {
+        MmFreeContiguousMemory(emptyMem);
+        MmFreeContiguousMemory(rootMem);
+        Dev->DartRoot = NULL;
+        Dev->DartRootPhys = 0;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     Dev->DartEmptyRoot = (volatile uint64_t *)emptyMem;
     Dev->DartEmptyRootPhys = (uint64_t)emptyPhys.QuadPart;
     Dev->DartParked = FALSE;
 
-    AvdIovaInit(Dev);
     AvdDartProgramStreamsLocked(Dev);
     return STATUS_SUCCESS;
 }

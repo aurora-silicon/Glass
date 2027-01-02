@@ -23,14 +23,15 @@ Scope: production hardening of `AppleAvd.sys` for sandboxed Windows browsers (Mi
 - **Required behavior:**
   - Register `GUID_DEVINTERFACE_APPLE_AVD` (`{a8b4f310-6e2d-4c89-9f41-72b3e5d0c194}`) via `WdfDeviceCreateDeviceInterface` in `AvdEvtDeviceAdd` while preserving `\\.\AppleAvd` symbolic link compatibility and inheriting the FDO/PDO LPAC DACL.
 
-### FM-SM3 — Unbounded Handles, DMA Memory OOM, and `FreeSpans` IOVA Leakage
+### FM-SM3 — Unbounded Handles, DMA Memory OOM, 4K/Multi-Tab Quota Exhaustion, and `FreeSpans` IOVA Leakage
 - **Failure:**
   1. Unbounded `CreateFile` calls exhaust non-paged pool (~18.5 KiB per `AVD_HANDLE_CTX`).
-  2. A single sandboxed tab can allocate up to `256 * 64 MiB = 16 GiB` of non-paged memory and exhaust the entire ~1 GiB CM3 DART IOVA window, OOMing the OS or starving other tabs.
-  3. Under multi-tab interleaved alloc/free fragmentation, `AVD_MAX_IOVA_SPANS = 512` overflows and `AvdIovaFreeLocked` silently drops freed IOVA spans, permanently leaking DART address space.
+  2. A single sandboxed tab without a cap can allocate up to `256 * 64 MiB = 16 GiB` of non-paged memory and exhaust the DART IOVA window, OOMing the OS or starving other tabs.
+  3. Conversely, an overly tight `256 MiB` per-handle cap exhausts DMA quota at ~9–10 4K 8-bit NV12 DPB slots (producing black frames during 4K playback/seek) or just 5 4K 10-bit P010 slots (~260 MiB), and starves Chromium/Edge LPAC GPU processes that multiplex all concurrent video tabs over a single pre-opened handle.
+  4. Under multi-tab interleaved alloc/free fragmentation, `AVD_MAX_IOVA_SPANS = 512` overflows and `AvdIovaFreeLocked` silently drops freed IOVA spans, permanently leaking DART address space.
 - **Required behavior:**
-  - Cap open handles at `AVD_MAX_OPEN_HANDLES = 256` (atomic increment/decrement, decremented synchronously in `EvtFileCleanup` with `EvtFileClose` fallback) and lazily allocate per-handle `AVD_USER_BUF[256]` arrays on first `IOCTL_AVD_ALLOC_BUF` so idle pre-opened D3D11/D3D12 desktop handles do not consume 22 KiB of NonPagedPool each.
-  - Cap per-handle DMA memory at `AVD_MAX_DMA_BYTES_PER_HANDLE = 256 MiB`, global DMA memory at `AVD_MAX_DMA_BYTES_GLOBAL = 768 MiB`, and global live user DMA buffers at `AVD_MAX_BUFS_GLOBAL = 1024`.
+  - Cap open handles at `AVD_MAX_OPEN_HANDLES = 256` (atomic increment/decrement, decremented synchronously in `EvtFileCleanup` with `EvtFileClose` fallback) and lazily allocate per-handle `AVD_USER_BUF[256]` arrays on first `IOCTL_AVD_ALLOC_BUF` so idle pre-opened D3D11/D3D12 desktop handles do not consume 22 KiB of NonPagedPool each. Keep `APPLE_AVD_MAX_BUFS_PER_HANDLE = 256u` in `AppleAvdIoctl.h` for ABI stability (sufficient for 10+ concurrent decode streams on one LPAC handle).
+  - Cap per-handle DMA memory at `AVD_MAX_DMA_BYTES_PER_HANDLE = 1024 MiB` (1 GiB, accommodating a full 16-slot 4K 10-bit P010 DPB + scratch/slice buffers or multiple concurrent tabs on a shared LPAC handle), global DMA memory at `AVD_MAX_DMA_BYTES_GLOBAL = 2048 MiB` (2 GiB), and global live user DMA buffers at `AVD_MAX_BUFS_GLOBAL = 1024`.
   - Set `AVD_MAX_IOVA_SPANS = 2048` (`> AVD_MAX_BUFS_GLOBAL + 2`), making IOVA free-span overflow mathematically impossible; reserve quotas atomically and roll back completely on every allocation error path.
 
 ### FM-SM4 — DMA Use-After-Free & Cross-Tab IOVA Recycling During Active Decode
@@ -91,3 +92,22 @@ Scope: production hardening of `AppleAvd.sys` for sandboxed Windows browsers (Mi
   - On T8110 v2.2+ (`0x0202 <= DartVersion < 0x0300`), `AvdDartCaptureFault` returns early on legacy `AVD_DART_ERROR` or after clearing only the first faulting SID's status register without clearing remaining pending SIDs, without W1C-clearing `AVD_DART_V2_EXCEPTION0` (`0x4000`), without bounds-checking `Dev->Profile->DartSize`, and without unconditionally checking `DIAG_LOCK` (`0x210`) -> issuing `FLUSH_UNLOCK` (`0x400` on `TLB_CMD` without bit 15) even when `pending == 0`. `AvdResetAndRebootLocked` likewise omitted W1C-clearing `AVD_DART_V2_EXCEPTION0`. A fault from one browser tab can leave the DART locked or leak stale fault status into another tab's decode.
 - **Required behavior:**
   - Bounds-check all v2 fault registers against `Dev->Profile->DartSize`; never early-return on `AVD_DART_ERROR` before clearing all pending v2 SID status registers and W1C-clearing `AVD_DART_V2_EXCEPTION0` (in both `AvdDartCaptureFault` and `AvdResetAndRebootLocked`); unconditionally invoke `AvdDartUnlockLocked` on T8110 v2.2+ (`0x400u` without bit 15 when `DIAG_LOCK` bit 1 is set) while preserving `DartHasCtcFlush` (`0x600`) in `AvdDartFlushTlbLocked`.
+
+### FM-SM10 — DART IOVA Arena Under-Sizing vs Global Quota & L0/L1/L2 VA-Width Bounds
+- **Failure:**
+  1. Built-in ADT profile descriptors default `IovaSize` to `0x3FE00000` (1022 MiB). After carving out `AVD_INST_FIFO_BYTES` (12 MiB), only 1010 MiB remains in `FreeSpans`, silently capping even a single handle below `AVD_MAX_DMA_BYTES_PER_HANDLE` (1024 MiB) and capping the device at <50% of `AVD_MAX_DMA_BYTES_GLOBAL` (2048 MiB) — plus triggering premature fragmentation exhaustion across multi-tab alloc/free churn.
+  2. `AvdDartGetLeafTableLocked` checks only `l0Idx != 0` in 3-level mode and masks `(Iova >> 36) & 0x7ffu` in 4-level mode without checking `Iova < (1ULL << Dev->DartVaWidth)` or 16 KiB alignment; on a 32-bit `DartVaWidth` DART or an out-of-range IOVA, it can populate L1/L2 entries beyond hardware VA width or wrap L0 indices.
+  3. `AvdIovaFreeLocked` checks only `Iova < Dev->Profile->IovaBase` without upper-bound validation against the active arena `[IovaBase, IovaBase + IovaArenaSize)`.
+- **Required behavior:**
+  - Size the active DART IOVA arena in `AppleAvd.c` to at least `AVD_MIN_IOVA_ARENA_SIZE = 0xFFE00000ULL` (4094 MiB: `[1 MiB, 4 GiB - 1 MiB)` on CM3 SoCs `T8122`/`T603x`/`T604x`/`T8142`/`T6050`, and `[1 TiB + 1 MiB, 1 TiB + 4 GiB - 1 MiB)` on M6 `T8152`), clamped to `(1ULL << Dev->DartVaWidth) - IovaBase` and failing closed (`STATUS_DEVICE_CONFIGURATION_ERROR`) if the hardware VA window cannot hold at least `AVD_INST_FIFO_BYTES + AVD_MAX_DMA_BYTES_GLOBAL`.
+  - Dynamically allocate up to 128 32 MiB L2 leaf tables (`l1Idx = 0..127` out of 2048 L1 entries, `l0Idx = 16` on 4-level `T8152`) on demand via `AvdDartAllocTableLocked` with zero fixed L2 table cap overflow.
+  - Enforce 16 KiB alignment and `Iova < (1ULL << Dev->DartVaWidth)` in `AvdDartGetLeafTableLocked`, and upper-bound validate `Iova`/`Size` against `Dev->IovaArenaSize` in `AvdIovaFreeLocked`.
+
+### FM-SM11 — M6 (`T8152` `dart,gen3`) 42-Bit PA PTE Encoder Mismatch & Out-of-Range PA Truncation
+- **Failure:**
+  1. `AvdDartMapPagesLocked` and `AvdDartMapContigLocked` hardcode `ntasi_dart_pte_encode(&ntasi_dart_params_t8110, ...)` even when `Dev->DartVersion >= 0x0300u` (M6 `dart,gen3`). `ntasi_dart_params_t8110` uses `GENMASK(39, 10)` (44-bit PA), whereas `ntasi_dart_params_gen3` uses `GENMASK(37, 10)` (42-bit PA); encoding with `t8110` on Gen3 permits physical addresses `>= 1ULL << 42` to corrupt Gen3 PTE bits `[39:38]` instead of failing closed.
+  2. Neither mapping function explicitly checks `phys < Dev->DartPaLimit` and `phys + AVD_DART_PAGE_SIZE <= Dev->DartPaLimit` (nor `PhysBase + offset` wraparound) before encoding/writing leaf PTEs, and page-table allocations (`AvdDartInit`, `AvdDartAllocTableLocked`) do not verify returned physical addresses fit within `Dev->DartPaLimit` (allowing silent truncation on 36–41-bit PA DARTs as well as >=42-bit PAs).
+  3. Partial errors partway through a multi-page map must cleanly unmap all earlier pages and flush the DART TLB so no half-mapped DMA buffers leak.
+- **Required behavior:**
+  - Select `(Dev->DartVersion >= 0x0300u) ? &ntasi_dart_params_gen3 : &ntasi_dart_params_t8110` in both `AvdDartMapPagesLocked` and `AvdDartMapContigLocked`.
+  - Explicitly verify `phys < Dev->DartPaLimit` and `phys + AVD_DART_PAGE_SIZE <= Dev->DartPaLimit` (overflow-safe) before encoding/writing any leaf PTE or committing any DART table, failing closed with `STATUS_INSUFFICIENT_RESOURCES` (rolling back any earlier mapped pages and flushing TLB) when out of range or when `ntasi_dart_pte_encode` returns `NTASI_DART_ERR_RANGE`.

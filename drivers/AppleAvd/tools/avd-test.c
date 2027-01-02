@@ -11,7 +11,7 @@
  *      compared byte-for-byte against FFmpeg software NV12 reference pixels!
  *   6. Concurrent multi-client decode (--multi-client [FRAMES], default 16):
  *      2 independent handles + threads decoding concurrently, busy-reset guard,
- *      and per-handle 256 MiB DMA cap isolation.
+ *      and per-handle 1024 MiB DMA cap isolation.
  *   7. Optional best-effort WDDM Node 1 (Video Decode) utilization brackets
  *      and D3DKMTQueryStatistics counter verification.
  *   8. IOCTL_AVD_RESET (admin-only, sole-handle), then a bit-exact decode.
@@ -580,7 +580,7 @@ static int run_multi_client_test(HANDLE primary_h, int frames_per_client, int el
         return args[0].rc ? args[0].rc : args[1].rc;
 
     /* 2. Verify active-peer reset protection (ERROR_BUSY / ERROR_ACCESS_DENIED)
-     *    and per-handle 256 MiB DMA cap isolation without starving the primary handle. */
+     *    and per-handle 1024 MiB DMA cap isolation without starving the primary handle. */
     HANDLE peer = CreateFileA(APPLE_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -589,14 +589,14 @@ static int run_multi_client_test(HANDLE primary_h, int frames_per_client, int el
         return 26;
     }
 
-    /* Fill peer handle to 256 MiB cap (4 x 64 MiB), verify reset is blocked while peer
-     * holds active DMA buffers, verify 5th alloc fails, and verify primary_h still allocates. */
-    AVD_ALLOC_BUF_OUT cap_bufs[4];
+    /* Fill peer handle to 1024 MiB cap (16 x 64 MiB), verify reset is blocked while peer
+     * holds active DMA buffers, verify 17th alloc fails, and verify primary_h still allocates. */
+    AVD_ALLOC_BUF_OUT cap_bufs[16];
     memset(cap_bufs, 0, sizeof(cap_bufs));
     int cap_rc = 0;
     DWORD br = 0;
     DWORD reset_gle = 0u;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 16; ++i) {
         if (alloc_buf(peer, 64ULL * 1024ULL * 1024ULL, &cap_bufs[i]) != 0) {
             cap_rc = 28;
             break;
@@ -620,7 +620,7 @@ static int run_multi_client_test(HANDLE primary_h, int frames_per_client, int el
         BOOL over_ok = DeviceIoControl(peer, IOCTL_AVD_ALLOC_BUF, &over_in, sizeof(over_in),
                                        &over_out, sizeof(over_out), &br, NULL);
         if (over_ok) {
-            printf("FAIL: MULTI_CLIENT peer exceeded 256 MiB per-handle DMA cap!\n");
+            printf("FAIL: MULTI_CLIENT peer exceeded 1024 MiB per-handle DMA cap!\n");
             free_buf(peer, over_out.Handle);
             cap_rc = 29;
         } else {
@@ -634,7 +634,7 @@ static int run_multi_client_test(HANDLE primary_h, int frames_per_client, int el
             }
         }
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 16; ++i) {
         if (cap_bufs[i].Handle != 0u)
             free_buf(peer, cap_bufs[i].Handle);
     }
@@ -642,7 +642,7 @@ static int run_multi_client_test(HANDLE primary_h, int frames_per_client, int el
     if (cap_rc != 0)
         return cap_rc;
 
-    printf("MULTI_CLIENT: OK threads=2 frames=%u+%u avg_us=%llu/%llu reset_guard_gle=%lu cap_256m=enforced\n",
+    printf("MULTI_CLIENT: OK threads=2 frames=%u+%u avg_us=%llu/%llu reset_guard_gle=%lu cap_1024m=enforced\n",
            args[0].decoded, args[1].decoded,
            (unsigned long long)(args[0].decoded ? args[0].total_us / args[0].decoded : 0ULL),
            (unsigned long long)(args[1].decoded ? args[1].total_us / args[1].decoded : 0ULL),
