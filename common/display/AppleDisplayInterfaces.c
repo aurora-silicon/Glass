@@ -981,6 +981,36 @@ static PAPPLE_DISPLAY_SCANOUT AppleDisplayFindScanoutLocked(
     return NULL;
 }
 
+NTSTATUS AppleDisplayJ416sSetColor(PVOID Context,
+                                   APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+                                   BOOLEAN Pq)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(Context);
+    PAPPLE_DISPLAY_SCANOUT Scanout;
+    NTSTATUS Status = STATUS_INVALID_HANDLE;
+
+    if (!Device || !Handle || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    if (!AppleDisplayJ416sTenBit() || (Pq && !AppleDisplayJ416sHdr()))
+        return STATUS_NOT_SUPPORTED;
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Scanout = AppleDisplayFindScanoutLocked(Device, Handle);
+    if (Scanout && Scanout->V3Tracked && !Scanout->CleanupOnly &&
+        !Device->ScanoutQuiescing && Scanout->Mapping.ready &&
+        !Scanout->Mapping.release_pending) {
+        if (Pq && Scanout->Format != APPLE_DISPLAY_FMT_X2R10G10B10) {
+            Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+        } else {
+            Scanout->Pq = Pq;
+            Status = STATUS_SUCCESS;
+        }
+    }
+    if (Pq && !NT_SUCCESS(Status))
+        AppleDisplayRtkitNotePqRefusal(6u, Status);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    return Status;
+}
+
 static NTSTATUS AppleDisplayQueryScanoutCapsV2(
     _In_ PVOID Context, _Out_ struct apple_display_scanout_caps_v2 *OutCaps)
 {
@@ -1096,7 +1126,9 @@ static NTSTATUS AppleDisplayMapScanoutCommon(
         Status = STATUS_DEVICE_HARDWARE_ERROR;
         goto MapExit;
     }
-    if (Format != APPLE_DISPLAY_FMT_BGRA8888 ||
+    if ((Format != APPLE_DISPLAY_FMT_BGRA8888 &&
+         !(TrackV3 && AppleDisplayJ416sTenBit() &&
+           Format == APPLE_DISPLAY_FMT_X2R10G10B10)) ||
         Width != Device->FrameBuffer.width ||
         Height != Device->FrameBuffer.height ||
         Stride != Device->FrameBuffer.stride ||
@@ -1588,7 +1620,9 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
         }
         if (!Scanout->V3Tracked || !Scanout->Mapping.ready ||
             Scanout->Mapping.release_pending ||
-            Scanout->Format != APPLE_DISPLAY_FMT_BGRA8888) {
+            (Scanout->Format != APPLE_DISPLAY_FMT_BGRA8888 &&
+             !(AppleDisplayJ416sTenBit() &&
+               Scanout->Format == APPLE_DISPLAY_FMT_X2R10G10B10))) {
             Status = STATUS_INVALID_DEVICE_STATE;
             goto PresentV3Exit;
         }
@@ -1601,10 +1635,16 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
     {
         uint64_t StagedCursorGen = 0u;
 
+        PAPPLE_DISPLAY_RTKIT_PLATFORM Rtkit = &Device->DcpPlatform.Rtkit;
         AppleDisplayFoldCursorForPrimarySwapLocked(Device, &StagedCursorGen);
+        Rtkit->PendingL10r = Scanout &&
+            Scanout->Format == APPLE_DISPLAY_FMT_X2R10G10B10;
+        Rtkit->PendingPq = Scanout && Scanout->Pq;
+        Rtkit->BrightnessNits = (USHORT)Device->DesiredBrightnessNits;
         Status = AppleDisplayRtkitPlatformPublishSurfaceV3(
-            &Device->DcpPlatform.Rtkit, Dva, Stride, Width, Height,
-            SurfaceToken, OutSwapId);
+            Rtkit, Dva, Stride, Width, Height, SurfaceToken, OutSwapId);
+        Rtkit->PendingL10r = FALSE;
+        Rtkit->PendingPq = FALSE;
         if (NT_SUCCESS(Status))
             AppleDisplayNotePrimaryPresent(KeQueryInterruptTime());
         AppleDisplayCommitFoldedCursorLocked(

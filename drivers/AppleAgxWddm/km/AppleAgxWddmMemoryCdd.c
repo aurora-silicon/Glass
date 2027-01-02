@@ -547,7 +547,8 @@ NTSTATUS AgxwMemoryCompleteFallbackReadyLocked(
         Allocation->Width == 0u || Allocation->Height == 0u ||
         (Allocation->Format != D3DDDIFMT_A8R8G8B8 &&
          Allocation->Format != D3DDDIFMT_X8R8G8B8 &&
-         Allocation->Format != D3DDDIFMT_A8B8G8R8) ||
+         Allocation->Format != D3DDDIFMT_A8B8G8R8 &&
+         !agxw_display_format_is_ten_bit((uint32_t)Allocation->Format)) ||
         Allocation->Plan.allocation_size == 0u ||
         Allocation->Plan.allocation_size > (uint64_t)MAXSIZE_T ||
         (Allocation->Plan.allocation_size &
@@ -935,7 +936,8 @@ static NTSTATUS AgxwCddAllocationReadyLocked(
         Allocation->Width == 0u || Allocation->Height == 0u ||
         (Allocation->Format != D3DDDIFMT_A8R8G8B8 &&
          Allocation->Format != D3DDDIFMT_X8R8G8B8 &&
-         Allocation->Format != D3DDDIFMT_A8B8G8R8)) {
+         Allocation->Format != D3DDDIFMT_A8B8G8R8 &&
+         !agxw_display_format_is_ten_bit((uint32_t)Allocation->Format))) {
         return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
     }
     pitch = (uint64_t)agxw_alloc_pitch(
@@ -2070,6 +2072,15 @@ static BOOLEAN AgxwCddFormatsByteCompatible(
                         SourceFormat == D3DDDIFMT_X8R8G8B8);
     BOOLEAN dst_bgra = (DestinationFormat == D3DDDIFMT_A8R8G8B8 ||
                         DestinationFormat == D3DDDIFMT_X8R8G8B8);
+    BOOLEAN src_ten = agxw_display_format_is_ten_bit((uint32_t)SourceFormat) ? TRUE : FALSE;
+    BOOLEAN dst_ten = agxw_display_format_is_ten_bit((uint32_t)DestinationFormat) ? TRUE : FALSE;
+
+    /* A 10-bit pair is byte-compatible only when both ends carry the same
+     * packed order: the two orders differ in where R and B live, which this
+     * plain byte copy cannot exchange.  Mixed depth is a conversion, not a
+     * copy, so it stays refused. */
+    if (src_ten || dst_ten)
+        return src_ten && dst_ten && SourceFormat == DestinationFormat;
     return (src_bgra && dst_bgra) ||
            (SourceFormat == D3DDDIFMT_A8B8G8R8 &&
             DestinationFormat == D3DDDIFMT_A8B8G8R8);
@@ -8120,12 +8131,12 @@ static NTSTATUS AgxwStandardCddLocked(PAGXW_ADAPTER Adapter,
 
 BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE Handle)
 {
-    BOOLEAN result;
-    if (Adapter == NULL) return FALSE;
-    AgxwMemoryLock(Adapter);
-    result = AgxwStandardPrimary(AgxwAllocationFromDriverHandle(Handle, Adapter));
-    AgxwMemoryUnlock(Adapter);
-    return result;
+    /* MPO flips can arrive at DISPATCH_LEVEL. The caller holds a display
+     * reference and only the immutable allocation plan and adapter contract
+     * decide snapshot eligibility. Never wait for DeviceLock here. */
+    if (Adapter == NULL)
+        return FALSE;
+    return AgxwStandardPrimary(AgxwAllocationFromDriverHandle(Handle, Adapter));
 }
 
 
@@ -9552,8 +9563,10 @@ typedef struct _AGXW_USER_BLT_WINDOW {
 } AGXW_USER_BLT_WINDOW, *PAGXW_USER_BLT_WINDOW;
 
 static BOOLEAN AgxwUserBltFormatSupported(
-    D3DDDIFORMAT Format, BOOLEAN *IsRgba, BOOLEAN *ForceOpaque)
+    D3DDDIFORMAT Format, BOOLEAN *IsRgba, BOOLEAN *ForceOpaque,
+    BOOLEAN *TenBit)
 {
+    *TenBit = FALSE;
     switch (Format) {
     case D3DDDIFMT_A8R8G8B8:
         *IsRgba = FALSE;
@@ -9570,6 +9583,20 @@ static BOOLEAN AgxwUserBltFormatSupported(
     case D3DDDIFMT_X8B8G8R8:
         *IsRgba = TRUE;
         *ForceOpaque = TRUE;
+        return TRUE;
+    /* Both packed 10-bit orders.  IsRgba records the channel order (R in the
+     * low 10 bits is the "rgba" side), but the caller only copies a 10-bit
+     * pair whose two ends are the same format: the 8-bit byte exchange below
+     * is not the 10-bit field exchange. */
+    case D3DDDIFMT_A2R10G10B10:
+        *IsRgba = FALSE;
+        *ForceOpaque = FALSE;
+        *TenBit = TRUE;
+        return TRUE;
+    case D3DDDIFMT_A2B10G10R10:
+        *IsRgba = TRUE;
+        *ForceOpaque = FALSE;
+        *TenBit = TRUE;
         return TRUE;
     default:
         return FALSE;
@@ -10161,6 +10188,8 @@ NTSTATUS AgxwExecuteUserBltPresent(
     BOOLEAN dst_rgba = FALSE;
     BOOLEAN src_opaque = FALSE;
     BOOLEAN dst_opaque = FALSE;
+    BOOLEAN src_tenbit = FALSE;
+    BOOLEAN dst_tenbit = FALSE;
     BOOLEAN swap_rb = FALSE;
     BOOLEAN force_opaque = FALSE;
     uint64_t src_pitch;
@@ -10208,9 +10237,19 @@ NTSTATUS AgxwExecuteUserBltPresent(
         goto unlock;
     }
 
-    if (!AgxwUserBltFormatSupported(source->Format, &src_rgba, &src_opaque) ||
+    if (!AgxwUserBltFormatSupported(source->Format, &src_rgba, &src_opaque,
+                                    &src_tenbit) ||
         !AgxwUserBltFormatSupported(destination->Format, &dst_rgba,
-                                    &dst_opaque)) {
+                                    &dst_opaque, &dst_tenbit)) {
+        status = STATUS_GRAPHICS_CANNOTCOLORCONVERT;
+        goto unlock;
+    }
+    /* A 10-bit blt is a 32-bit word move only while both ends carry the same
+     * packed order and depth.  Anything else needs a channel or depth
+     * conversion this copy does not do, so it is refused rather than written
+     * as if the order matched. */
+    if ((src_tenbit || dst_tenbit) &&
+        source->Format != destination->Format) {
         status = STATUS_GRAPHICS_CANNOTCOLORCONVERT;
         goto unlock;
     }

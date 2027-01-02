@@ -264,6 +264,7 @@ triton_sources=(
 )
 triton_cflags=(
     "$cflags[@]"
+    "-DASI_J416S_PANEL=${ASI_J416S_PANEL:-0}"
     -Wno-unused-parameter
     -Wno-missing-field-initializers
     -I"$port/compat"
@@ -316,6 +317,11 @@ grep -Fq '0017-umd-private-instance-completion.patch' "$dxvk_umd_manifest" || {
     print -u2 "DXVK backend lacks private per-device instance/completion ABI"
     exit 2
 }
+if [[ ${ASI_J416S_PANEL:-0} != 0 ]] &&
+   ! grep -Fq '0024-rgb10-scanout-primaries.patch' "$dxvk_umd_manifest"; then
+    print -u2 'J416s RGB10 needs the linear RGB10 DXVK backend'
+    exit 3
+fi
 for backend in dxvk_d3d11.dll dxvk_dxgi.dll; do
     [[ -f $dxvk_umd_dir/$backend ]] || {
         print -u2 "missing renamed DXVK UMD backend: $dxvk_umd_dir/$backend"
@@ -402,7 +408,8 @@ fi
 triton_symbols=$("$nm" "$out/AuroraD3D11Triton.unstripped.dll")
 for symbol in tritonCreateResource tritonInstallDXGIFuncs \
               npt_d3d11_create_device_internal; do
-    print -r -- "$triton_symbols" | grep -q " $symbol\$" || {
+    # Not grep -q: it exits at the match, and pipefail reports print's SIGPIPE.
+    print -r -- "$triton_symbols" | grep " $symbol\$" >/dev/null || {
         print -u2 "Triton UMD is missing implementation symbol $symbol"
         exit 3
     }

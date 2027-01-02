@@ -141,6 +141,36 @@ static void test_dtd_roundtrip(void)
     check(wmm == 302 && hmm == 196, "mm roundtrip");
 }
 
+/* An extension leaked into SDR can make Windows offer PQ before the panel
+ * is ready. Both profiles must preserve the GOP timing and monitor identity. */
+static void test_j416s_color_profiles(void)
+{
+    uint8_t sdr[128], hdr[256], boot[128];
+    for (unsigned cropped = 0; cropped < 2; ++cropped) {
+        uint32_t h = cropped ? 2160u : 2234u;
+        check(asi_disp_edid_build(3456, h, 345, 223, boot) == ASI_DISP_OK &&
+              asi_disp_edid_build_sdr10(3456, h, 345, 223, sdr) == ASI_DISP_OK &&
+              asi_disp_edid_build_hdr_p3(3456, h, 345, 223, 1600, 1000, hdr) ==
+                  ASI_DISP_OK, "both 16-inch GOP rasters support advanced color");
+        check(asi_disp_edid_validate(sdr, sizeof(sdr)) == ASI_DISP_OK &&
+              sdr[20] == 0xb5 && !sdr[126], "10-bit SDR without HDR metadata");
+        check_bytes(sdr + 8, boot + 8, 10, "SDR identity");
+        check_bytes(hdr + 8, boot + 8, 10, "HDR identity");
+        check_bytes(sdr + 54, boot + 54, 18, "SDR compatibility timing");
+        check_bytes(hdr + 54, boot + 54, 18, "HDR compatibility timing");
+        check(hdr[20] == 0xb5 && hdr[126] == 1 && hdr[128] == 2 &&
+              hdr[137] == 6 && hdr[138] == 5 && hdr[139] == 1 &&
+              hdr[140] == 160 && hdr[141] == 138,
+              "PQ metadata separates peak and full-screen luminance");
+        for (size_t block = 0; block < 256; block += 128) {
+            unsigned sum = 0;
+            for (size_t i = 0; i < 128; ++i)
+                sum += hdr[block + i];
+            check(!(sum & 255u), "valid HDR EDID block checksum");
+        }
+    }
+}
+
 static void test_range_gates(void)
 {
     uint8_t edid[ASI_DISP_EDID_SIZE];
@@ -171,6 +201,7 @@ int main(void)
     test_identity();
     test_dtd_roundtrip();
     test_range_gates();
+    test_j416s_color_profiles();
     printf("apple-display-edid: OK\n");
     return 0;
 }

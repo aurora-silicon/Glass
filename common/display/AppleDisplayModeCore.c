@@ -296,8 +296,13 @@ int asi_disp_select_direct_timing(uint32_t board_width, uint32_t board_height,
         return ASI_DISP_ERR_ARGUMENT;
     if (board_width != 0u && board_height != 0u) {
         if (board_width == ASI_DISP_J516C_WIDTH &&
-            board_height == ASI_DISP_J516C_HEIGHT)
+            board_height == ASI_DISP_J516C_HEIGHT) {
+            if (post_width == ASI_DISP_J416S_WIDTH &&
+                post_height == ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT)
+                return asi_disp_timing_j416s_fixed(
+                    post_width, post_height, refresh_hz, out);
             return asi_disp_timing_j516c_fixed(refresh_hz, out);
+        }
         if (board_width == ASI_DISP_J414S_WIDTH &&
             board_height == ASI_DISP_J414S_HEIGHT)
             return asi_disp_timing_j414s_fixed(refresh_hz, out);
@@ -313,8 +318,9 @@ int asi_disp_select_direct_timing(uint32_t board_width, uint32_t board_height,
         return asi_disp_timing_mu_rb(board_width, board_height, refresh_hz,
                                      out);
     }
-    if (asi_disp_fb_is_j516c_native(post_width, post_height, post_pitch))
-        return asi_disp_timing_j516c_fixed(refresh_hz, out);
+    if (asi_disp_fb_is_j416s_native(post_width, post_height, post_pitch))
+        return asi_disp_timing_j416s_fixed(post_width, post_height, refresh_hz,
+                                           out);
     if (asi_disp_fb_is_j414s_native(post_width, post_height, post_pitch))
         return asi_disp_timing_j414s_fixed(refresh_hz, out);
     if (asi_disp_fb_is_j313_native(post_width, post_height, post_pitch))
@@ -391,6 +397,23 @@ bool asi_disp_fb_is_j414s_native(uint32_t width, uint32_t height, uint32_t strid
 {
     return width == ASI_DISP_J414S_WIDTH && height == ASI_DISP_J414S_HEIGHT &&
            stride == ASI_DISP_J414S_STRIDE;
+}
+
+bool asi_disp_fb_is_j416s_native(uint32_t width, uint32_t height, uint32_t stride)
+{
+    return asi_disp_is_j416s_size(width, height) &&
+           stride == ASI_DISP_J416S_STRIDE;
+}
+
+int asi_disp_timing_j416s_fixed(uint32_t width, uint32_t height,
+                                uint32_t refresh_hz,
+                                struct asi_disp_timing *out)
+{
+    if (!asi_disp_is_j416s_size(width, height) ||
+        (refresh_hz != ASI_DISP_J414S_FALLBACK_REFRESH_HZ &&
+         refresh_hz != ASI_DISP_J414S_REFRESH_HZ))
+        return ASI_DISP_ERR_RANGE;
+    return asi_disp_timing_mu_rb(width, height, refresh_hz, out);
 }
 
 uint32_t asi_disp_panel_notch_rows(uint32_t panel_w, uint32_t panel_h)

@@ -34,8 +34,12 @@ int main(void)
                                    ASI_DCP_J414S_HEIGHT) ==
               ASI_DCP_J414S_TARGET_FPS,
           "J414s target is 120 Hz");
-    check(asi_dcp_target_fps_16_16(1920, 1080) == 60u << 16,
-          "non-J414s target remains 60 Hz");
+    check(asi_dcp_target_fps_16_16(3456, 2234) == 120u << 16 &&
+          asi_dcp_target_fps_16_16(3456, 2160) == 120u << 16,
+          "16-inch native and notchless targets are 120 Hz");
+    check(asi_dcp_target_fps_16_16(1920, 1080) == 60u << 16 &&
+          asi_dcp_target_fps_16_16(3456, 1964) == 60u << 16,
+          "unsupported geometries remain at 60 Hz");
     check(asi_dcp_iboot_select_timing(
               payload, sizeof(payload), ASI_DCP_J414S_WIDTH,
               ASI_DCP_J414S_HEIGHT, ASI_DCP_J414S_TARGET_FPS, selected,

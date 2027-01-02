@@ -1,0 +1,158 @@
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -31,6 +31,7 @@ namespace dxvk {
+     const bool auroraScanoutFormat =
+       m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+       m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
++      m_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+       m_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+       m_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+ 
+@@ -96,6 +97,12 @@ namespace dxvk {
+     DXGI_VK_FORMAT_INFO   formatPacked = m_device->LookupPackedFormat(m_desc.Format, formatMode);
+     m_packedFormat = formatPacked.Format;
+ 
++    // The display controller reads 10-bit scanout memory with blue in the low
++    // bits. Only the image and its views use that order: m_packedFormat stays
++    // the D3D layout, so copies and uploads convert.
++    if (forceLinearExport && formatInfo.Format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
++      formatInfo.Format = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
++
+     DxvkImageCreateInfo imageInfo;
+     imageInfo.type            = GetVkImageType();
+     imageInfo.format          = formatInfo.Format;
+@@ -112,7 +119,10 @@ namespace dxvk {
+     imageInfo.access          = VK_ACCESS_TRANSFER_READ_BIT
+                               | VK_ACCESS_TRANSFER_WRITE_BIT;
+     imageInfo.tiling          = VK_IMAGE_TILING_OPTIMAL;
+-    imageInfo.auroraLinearRowPitch = forceLinearExport
++    // The private exact-pitch extension is BGRA-only. For RGB10 use
++    // ordinary linear tiling; Triton checks offset, pitch and size on
++    // both create and open before allowing the kernel to read the image.
++    imageInfo.auroraLinearRowPitch = forceLinearExport && m_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM
+       ? m_desc.Width * 4u
+       : 0u;
+     imageInfo.auroraRuntimeResource = auroraRuntimeResource;
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -301,6 +301,21 @@ namespace dxvk {
+     VkFormat GetPackedFormat() const {
+       return m_packedFormat;
+     }
++
++    /**
++     * \brief View format for this texture's image
++     *
++     * Aurora 10-bit scanout images swap red and blue in memory.
++     * \param [in] Format Format looked up for the D3D view
++     * \returns Format to create the Vulkan view with
++     */
++    VkFormat GetViewFormat(VkFormat Format) const {
++      return Format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
++          && m_image != nullptr
++          && m_image->info().format == VK_FORMAT_A2R10G10B10_UNORM_PACK32
++        ? VK_FORMAT_A2R10G10B10_UNORM_PACK32
++        : Format;
++    }
+     
+     /**
+      * \brief Checks whether the resource is eligible for tracking
+--- a/src/d3d11/d3d11_view_rtv.cpp
++++ b/src/d3d11/d3d11_view_rtv.cpp
+@@ -24,7 +24,7 @@ namespace dxvk {
+       pDesc->Format, DXGI_VK_FORMAT_MODE_COLOR);
+ 
+     DxvkImageViewKey viewInfo;
+-    viewInfo.format = formatInfo.Format;
++    viewInfo.format = texture->GetViewFormat(formatInfo.Format);
+     viewInfo.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+     viewInfo.aspects = lookupFormatInfo(viewInfo.format)->aspectMask;
+     viewInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+--- a/src/d3d11/d3d11_view_srv.cpp
++++ b/src/d3d11/d3d11_view_srv.cpp
+@@ -76,7 +76,7 @@ namespace dxvk {
+       auto formatInfo = pDevice->LookupFormat(pDesc->Format, texture->GetFormatMode());
+       
+       DxvkImageViewKey viewInfo;
+-      viewInfo.format = formatInfo.Format;
++      viewInfo.format = texture->GetViewFormat(formatInfo.Format);
+       viewInfo.aspects = formatInfo.Aspect;
+       viewInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+       viewInfo.packedSwizzle = DxvkImageViewKey::packSwizzle(formatInfo.Swizzle);
+--- a/src/d3d11/d3d11_view_uav.cpp
++++ b/src/d3d11/d3d11_view_uav.cpp
+@@ -58,7 +58,7 @@ namespace dxvk {
+       auto formatInfo = pDevice->LookupFormat(pDesc->Format, texture->GetFormatMode());
+       
+       DxvkImageViewKey viewInfo;
+-      viewInfo.format = formatInfo.Format;
++      viewInfo.format = texture->GetViewFormat(formatInfo.Format);
+       viewInfo.layout = VK_IMAGE_LAYOUT_GENERAL;
+       viewInfo.aspects = formatInfo.Aspect;
+       viewInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -521,8 +521,11 @@ namespace dxvk {
+           VkImageSubresourceLayers srcSubresource,
+           VkOffset3D            srcOffset,
+           VkExtent3D            extent) {
++    // The inline path writes raw texels, which cannot reorder channels.
++    bool swapChannels = isAuroraRgb10Pair(dstImage->info().format, srcImage->info().format);
++
+     if (this->copyImageClear(dstImage, dstSubresource, dstOffset, extent, srcImage, srcSubresource)
+-     || this->copyImageInline(*dstImage, dstSubresource, dstOffset, *srcImage, srcSubresource, srcOffset, extent))
++     || (!swapChannels && this->copyImageInline(*dstImage, dstSubresource, dstOffset, *srcImage, srcSubresource, srcOffset, extent)))
+       return;
+ 
+     bool useFb = !formatsAreImageCopyCompatible(dstImage->info().format, srcImage->info().format);
+@@ -10698,6 +10701,9 @@ namespace dxvk {
+     if (!bufferFormat)
+       bufferFormat = imageFormat;
+ 
++    if (isAuroraRgb10Pair(imageFormat, bufferFormat))
++      return false;
++
+     // Depth-stencil data is packed differently in client APIs than what
+     // we can do in Vulkan, and these formats cannot be reinterpreted.
+     auto imageFormatInfo = lookupFormatInfo(imageFormat);
+@@ -10710,6 +10716,9 @@ namespace dxvk {
+   bool DxvkContext::formatsAreImageCopyCompatible(
+           VkFormat                  dstFormat,
+           VkFormat                  srcFormat) {
++    if (isAuroraRgb10Pair(dstFormat, srcFormat))
++      return false;
++
+     // Assume compatibility as long as no depth/stencil formats
+     // are involved, or if the aspect masks are equal
+     constexpr VkImageAspectFlags DsAspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+--- a/src/dxvk/dxvk_format.h
++++ b/src/dxvk/dxvk_format.h
+@@ -140,5 +140,16 @@ namespace dxvk {
+    * \returns Linear format that corresponds to \c format.
+    */
+   VkFormat getLinearFormat(VkFormat format);
++  /**
++   * \brief Checks for 10-bit RGB formats that differ only in channel order
++   *
++   * Aurora stores 10-bit scanout images with red and blue swapped. Copies
++   * between the two orders must convert instead of moving raw texels.
++   */
++  inline bool isAuroraRgb10Pair(VkFormat a, VkFormat b) {
++    return (a == VK_FORMAT_A2R10G10B10_UNORM_PACK32 && b == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
++        || (a == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && b == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
++  }
++
+ 
+ }
+--- a/src/dxvk/dxvk_meta_copy.cpp
++++ b/src/dxvk/dxvk_meta_copy.cpp
+@@ -276,6 +276,9 @@ namespace dxvk {
+       return { uintFormat, uintFormat };
+     }
+ 
++    if (isAuroraRgb10Pair(dstFormat, srcFormat))
++      return { dstFormat, srcFormat };
++
+     if (dstAspect == srcAspect)
+       return { dstFormat, dstFormat };
+ 

@@ -92,6 +92,24 @@ static NTSTATUS AppleDisplayDirectEmbeddedRemoveComplete(PAPPLE_DISPLAY_DEVICE D
  * so AGXW_ADAPTER's crash-snapshot layout stays byte-identical). */
 static UINT8 g_AppleDisplayHdrEdid[ASI_DISP_EDID_HDR_SIZE];
 static BOOLEAN g_AppleDisplayHdrEdidValid = FALSE;
+static BOOLEAN g_J416sTenBit;
+
+BOOLEAN AppleDisplayJ416sTenBit(VOID)
+{
+    return g_J416sTenBit;
+}
+
+/* The wire colour space of the last mode Windows committed is BT.2020 PQ. */
+static volatile LONG g_J416sWirePq;
+BOOLEAN AppleDisplayJ416sWirePq(VOID)
+{
+    return ReadNoFence(&g_J416sWirePq) != 0;
+}
+
+BOOLEAN AppleDisplayJ416sHdr(VOID)
+{
+    return g_J416sTenBit && g_AppleDisplayHdrEdidValid;
+}
 
 /* ---- forward declarations (embedded display library DDIs) ---- */
 
@@ -508,7 +526,7 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
     }
     if (!asi_disp_fb_is_j414s_native(Info->Width, Info->Height,
                                        Info->Pitch) &&
-        !asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
+        !asi_disp_fb_is_j416s_native(Info->Width, Info->Height,
                                      Info->Pitch)
 #if APPLE_DISPLAY_DIRECT_SESSION
         /* Direct DCP owner: board native framebuffer. */
@@ -980,6 +998,8 @@ VOID AppleDisplayBrightnessMarkPendingLocked(
 {
     Device->DcpPlatform.Rtkit.BrightnessDac =
         Device->DesiredBrightnessDac;
+    Device->DcpPlatform.Rtkit.BrightnessNits =
+        (USHORT)Device->DesiredBrightnessNits;
     Device->DcpPlatform.Rtkit.BrightnessUpdatePending = TRUE;
     Device->BrightnessUpdatePending = TRUE;
 }
@@ -1081,7 +1101,7 @@ VOID AppleDisplayPublishRuntimeTelemetry(
     ZwClose(Key);
 }
 
-static NTSTATUS AppleDisplayWriteDiagBinary(
+NTSTATUS AppleDisplayWriteDiagBinary(
     _In_ PAPPLE_DISPLAY_DEVICE Device, _In_z_ PCWSTR Name,
     _In_reads_bytes_(Size) const VOID *Data, _In_ ULONG Size,
     _In_ BOOLEAN Flush)
@@ -1723,6 +1743,8 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     }
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayInitializeStartTelemetry(Device);
+    g_J416sTenBit = FALSE;
+    g_AppleDisplayHdrEdidValid = FALSE;
 
     /* Complete any retained Stop or failed-Start teardown before resetting
      * per-start state. This is the same ordered phase machine as StopDevice:
@@ -1999,6 +2021,24 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             const struct asi_disp_dcp_resource_inventory *Inventory =
                 &Device->DcpPlatform.Inventory;
             Status = STATUS_NOT_FOUND;
+            if (!IsT6000) {
+                /* T6020 serves both 14- and 16-inch panels. Mu publishes
+                 * stride * height rounded to a 16 KiB page, unlike a
+                 * potentially larger DART run. */
+                uint64_t FbLength = Inventory->boot_framebuffer.length;
+                if (FbLength == ((ASI_DISP_J416S_STRIDE * ASI_DISP_J416S_HEIGHT +
+                                  0x3fffu) & ~0x3fffu)) {
+                    Width = ASI_DISP_J416S_WIDTH;
+                    Height = ASI_DISP_J416S_HEIGHT;
+                    Pitch = ASI_DISP_J416S_STRIDE;
+                } else if (FbLength == ((ASI_DISP_J416S_STRIDE *
+                                         ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT +
+                                         0x3fffu) & ~0x3fffu)) {
+                    Width = ASI_DISP_J416S_WIDTH;
+                    Height = ASI_DISP_J416S_NOTCH_CROPPED_HEIGHT;
+                    Pitch = ASI_DISP_J416S_STRIDE;
+                }
+            }
             if (!IsT6000 || (Inventory->boot_framebuffer_present &&
                 asi_disp_t6000_retained_mode(Inventory->boot_framebuffer.length,
                                              &Width, &Height, &Pitch))) {
@@ -2536,13 +2576,14 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
      * attach the CTA-861 Display P3 + BT.2020 + ST 2084 HDR extension block.
      */
     {
-        BOOLEAN Panel16 = asi_disp_fb_is_j516c_native(
+        BOOLEAN Panel16 = asi_disp_fb_is_j416s_native(
             Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height,
             Device->PostDisplayInfo.Pitch);
-        uint32_t PanelWidthMm =
-            Panel16 ? ASI_DISP_J516C_WIDTH_MM : ASI_DISP_J414S_WIDTH_MM;
+        uint32_t PanelWidthMm = !Panel16 ? ASI_DISP_J414S_WIDTH_MM :
+            Device->DcpPlatform.DcpDart.IsT6000 ? ASI_DISP_J516C_WIDTH_MM :
+                                                  ASI_DISP_J416S_WIDTH_MM;
         uint32_t PanelHeightMm =
-            Panel16 ? ASI_DISP_J516C_HEIGHT_MM : ASI_DISP_J414S_HEIGHT_MM;
+            Panel16 ? ASI_DISP_J416S_HEIGHT_MM : ASI_DISP_J414S_HEIGHT_MM;
         int EdidRc;
 #if APPLE_DISPLAY_DIRECT_SESSION
         const struct asi_dcp_board_config *OwnerBoard =
@@ -2566,17 +2607,39 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         /* Preserve APPLE_DISPLAY_DEVICE / AGXW_ADAPTER crash-snapshot layout by
          * keeping the 256-byte HDR/P3 EDID alongside the 128-byte base on all
          * XDR mini-LED panels (panel_peak_nits > panel_max_nits). */
-        if (OwnerBoard != NULL &&
-            OwnerBoard->panel_peak_nits > OwnerBoard->panel_max_nits) {
+        /* The 16-inch raster is shared with the direct-owner Macs. Only
+         * publish advanced color after the legacy panel accepted its A412
+         * mode, never on a GOP fallback or the external DCP. */
+        const APPLE_DISPLAY_RTKIT_PLATFORM *Rtkit = &Device->DcpPlatform.Rtkit;
+        WriteNoFence(&g_J416sWirePq, 0);
+        g_J416sTenBit = ASI_J416S_PANEL != 0 && Panel16 && OwnerBoard == NULL &&
+            !Device->DcpPlatform.DcpDart.IsT6000 && TakeoverActive &&
+            Rtkit->IomfbClientOpen && Rtkit->Iomfb.panel_16 &&
+            Rtkit->Iomfb.fw == ASI_DCP_IOMFB_FW_V13_5 &&
+            Rtkit->PanelModeAccepted;
+        if (ASI_J416S_PANEL != 0) {
+            AppleDisplayWriteDiagValue(Device, L"AgxDiagPanelColor", 0u, FALSE);
+            AppleDisplayWriteDiagValue(Device, L"AgxDiagPanelProfile",
+                                       g_J416sTenBit ? ASI_J416S_PANEL : 0u, FALSE);
+        }
+        if ((g_J416sTenBit && ASI_J416S_PANEL == 2) ||
+            (OwnerBoard != NULL &&
+             OwnerBoard->panel_peak_nits > OwnerBoard->panel_max_nits)) {
             EdidRc = asi_disp_edid_build_hdr_p3(
                 Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height,
-                PanelWidthMm, PanelHeightMm, OwnerBoard->panel_peak_nits,
-                OwnerBoard->panel_max_nits, g_AppleDisplayHdrEdid);
+                PanelWidthMm, PanelHeightMm,
+                g_J416sTenBit ? 1600u : OwnerBoard->panel_peak_nits,
+                g_J416sTenBit ? 1000u : OwnerBoard->panel_max_nits,
+                g_AppleDisplayHdrEdid);
             if (EdidRc == ASI_DISP_OK) {
                 RtlCopyMemory(Device->Edid, g_AppleDisplayHdrEdid,
                               ASI_DISP_EDID_SIZE);
                 g_AppleDisplayHdrEdidValid = TRUE;
             }
+        } else if (g_J416sTenBit) {
+            EdidRc = asi_disp_edid_build_sdr10(
+                Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height,
+                PanelWidthMm, PanelHeightMm, Device->Edid);
         } else {
             g_AppleDisplayHdrEdidValid = FALSE;
             EdidRc = asi_disp_edid_build(
@@ -2617,14 +2680,18 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                     RefreshHz, &Device->NativeTiming);
             } else {
                 TimingRc = Panel16
-                               ? asi_disp_timing_j516c_fixed(
+                               ? asi_disp_timing_j416s_fixed(
+                                     Device->PostDisplayInfo.Width,
+                                     Device->PostDisplayInfo.Height,
                                      RefreshHz, &Device->NativeTiming)
                                : asi_disp_timing_j414s_fixed(
                                      RefreshHz, &Device->NativeTiming);
             }
 #else
             TimingRc = Panel16
-                           ? asi_disp_timing_j516c_fixed(
+                           ? asi_disp_timing_j416s_fixed(
+                                 Device->PostDisplayInfo.Width,
+                                 Device->PostDisplayInfo.Height,
                                  RefreshHz, &Device->NativeTiming)
                            : asi_disp_timing_j414s_fixed(
                                  RefreshHz, &Device->NativeTiming);
@@ -3527,7 +3594,11 @@ static BOOLEAN AppleDisplaySourceModeMatchesForScaling(
            (Format->PixelFormat == D3DDDIFMT_A8R8G8B8 ||
             Format->PixelFormat == D3DDDIFMT_X8R8G8B8 ||
             Format->PixelFormat == D3DDDIFMT_A8B8G8R8 ||
-            (g_AppleDisplayHdrEdidValid &&
+            (g_J416sTenBit &&
+             Format->PrimSurfSize.cx == Device->FrameBuffer.width &&
+             Format->PrimSurfSize.cy == Device->FrameBuffer.height &&
+             Format->PixelFormat == D3DDDIFMT_A2B10G10R10) ||
+            (!g_J416sTenBit && g_AppleDisplayHdrEdidValid &&
              Format->PixelFormat == D3DDDIFMT_A2R10G10B10)) &&
            (Format->ColorBasis == D3DKMDT_CB_SCRGB ||
             Format->ColorBasis == D3DKMDT_CB_SRGB ||
@@ -4302,9 +4373,9 @@ static NTSTATUS AppleDisplayRecommendFunctionalVidPn(
     Path->ContentTransformation.RotationSupport.Identity = 1;
     Path->ContentTransformation.RotationSupport.Offset0 = 1;
     Path->VidPnTargetColorBasis = D3DKMDT_CB_SCRGB;
-    Path->VidPnTargetColorCoeffDynamicRanges.FirstChannel = 8;
-    Path->VidPnTargetColorCoeffDynamicRanges.SecondChannel = 8;
-    Path->VidPnTargetColorCoeffDynamicRanges.ThirdChannel = 8;
+    Path->VidPnTargetColorCoeffDynamicRanges.FirstChannel = g_J416sTenBit ? 10 : 8;
+    Path->VidPnTargetColorCoeffDynamicRanges.SecondChannel = g_J416sTenBit ? 10 : 8;
+    Path->VidPnTargetColorCoeffDynamicRanges.ThirdChannel = g_J416sTenBit ? 10 : 8;
     Path->VidPnTargetColorCoeffDynamicRanges.FourthChannel = 0;
     Path->Content = D3DKMDT_VPPC_GRAPHICS;
     Path->CopyProtection.CopyProtectionType = D3DKMDT_VPPMT_NOPROTECTION;
@@ -4410,75 +4481,39 @@ Done:
     return Status;
 }
 
-static NTSTATUS AppleDisplayAddSourceModePair(
+static NTSTATUS AppleDisplayAddSourceFormats(
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetInterface,
     D3DKMDT_HVIDPNSOURCEMODESET hModeSet,
-    UINT Width, UINT Height, UINT Stride)
+    UINT Width, UINT Height, UINT Stride, BOOLEAN TenBit)
 {
-    D3DKMDT_VIDPN_SOURCE_MODE *Mode;
-    NTSTATUS Status;
-
-    Status = ModeSetInterface->pfnCreateNewModeInfo(hModeSet, &Mode);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    Mode->Type = D3DKMDT_RMT_GRAPHICS;
-    Mode->Format.Graphics.PrimSurfSize.cx = (LONG)Width;
-    Mode->Format.Graphics.PrimSurfSize.cy = (LONG)Height;
-    Mode->Format.Graphics.VisibleRegionSize = Mode->Format.Graphics.PrimSurfSize;
-    Mode->Format.Graphics.Stride = Stride;
-    Mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
-    Mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
-    Mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
-
-    Status = ModeSetInterface->pfnAddMode(hModeSet, Mode);
-    if (!NT_SUCCESS(Status)) {
-        (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
-        return Status;
-    }
-
-    /* DMM canonicalizes the desktop primary to X8R8G8B8/sRGB on this OS.
-     * SourceModeMatches accepts that valid pin, so every non-source pivot must
-     * publish the same concrete counterpart or the source mode set cannot
-     * converge.  Keep the A8/scRGB display-only mode above as the first mode
-     * used by RecommendFunctionalVidPn. */
-    Status = ModeSetInterface->pfnCreateNewModeInfo(hModeSet, &Mode);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    Mode->Type = D3DKMDT_RMT_GRAPHICS;
-    Mode->Format.Graphics.PrimSurfSize.cx = (LONG)Width;
-    Mode->Format.Graphics.PrimSurfSize.cy = (LONG)Height;
-    Mode->Format.Graphics.VisibleRegionSize = Mode->Format.Graphics.PrimSurfSize;
-    Mode->Format.Graphics.Stride = Stride;
-    Mode->Format.Graphics.PixelFormat = D3DDDIFMT_X8R8G8B8;
-    Mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
-    Mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
-
-    Status = ModeSetInterface->pfnAddMode(hModeSet, Mode);
-    if (!NT_SUCCESS(Status)) {
-        (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
-        return Status;
-    }
-
-    /* Expose D3DDDIFMT_A8B8G8R8 (DXGI_FORMAT_R8G8B8A8_UNORM / _SRGB) for full
-     * WDDM2 callers that query RGBA8 display modes via DXGI GetDisplayModeList.
-     * Added after A8R8G8B8/X8R8G8B8 so RecommendFunctionalVidPn continues to
-     * pin native BGRA32 as the default desktop mode; non-fatal if DMM declines
-     * the additional pixel format. */
-    Status = ModeSetInterface->pfnCreateNewModeInfo(hModeSet, &Mode);
-    if (NT_SUCCESS(Status)) {
+    /* Keep the boot pin and DMM's canonical X8/sRGB counterpart first.
+     * The remaining formats are optional; some DMMs decline them.  Windows
+     * takes a 10-bit mode only as A2B10G10R10 (BmlIsSupportedGraphicsFormat);
+     * the UMD stores those primaries in DCP's A2R10G10B10 order. */
+    static const D3DDDIFORMAT Formats[] = {
+        D3DDDIFMT_A8R8G8B8, D3DDDIFMT_X8R8G8B8, D3DDDIFMT_A8B8G8R8,
+        D3DDDIFMT_A2B10G10R10
+    };
+    UINT Count = TenBit ? RTL_NUMBER_OF(Formats) : 3u;
+    for (UINT Index = 0; Index < Count; ++Index) {
+        D3DKMDT_VIDPN_SOURCE_MODE *Mode;
+        NTSTATUS Status = ModeSetInterface->pfnCreateNewModeInfo(hModeSet, &Mode);
+        if (!NT_SUCCESS(Status))
+            return Index < 2u ? Status : STATUS_SUCCESS;
         Mode->Type = D3DKMDT_RMT_GRAPHICS;
         Mode->Format.Graphics.PrimSurfSize.cx = (LONG)Width;
         Mode->Format.Graphics.PrimSurfSize.cy = (LONG)Height;
         Mode->Format.Graphics.VisibleRegionSize = Mode->Format.Graphics.PrimSurfSize;
         Mode->Format.Graphics.Stride = Stride;
-        Mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8B8G8R8;
-        Mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
+        Mode->Format.Graphics.PixelFormat = Formats[Index];
+        Mode->Format.Graphics.ColorBasis = Formats[Index] == D3DDDIFMT_X8R8G8B8
+            ? D3DKMDT_CB_SRGB : D3DKMDT_CB_SCRGB;
         Mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
         Status = ModeSetInterface->pfnAddMode(hModeSet, Mode);
         if (!NT_SUCCESS(Status)) {
             (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
+            if (Index < 2u)
+                return Status;
         }
     }
     return STATUS_SUCCESS;
@@ -4494,10 +4529,10 @@ static NTSTATUS AppleDisplayAddSourceModesForScaling(
 
     /* Native resolution is always added first so RecommendFunctionalVidPn
      * pins native panel resolution as the default boot mode. */
-    Status = AppleDisplayAddSourceModePair(
+    Status = AppleDisplayAddSourceFormats(
         ModeSetInterface, hModeSet,
         Device->FrameBuffer.width, Device->FrameBuffer.height,
-        Device->FrameBuffer.stride);
+        Device->FrameBuffer.stride, g_J416sTenBit);
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
@@ -4510,10 +4545,10 @@ static NTSTATUS AppleDisplayAddSourceModesForScaling(
         uint32_t Index;
 
         for (Index = 1u; Index < Count; Index++) {
-            Status = AppleDisplayAddSourceModePair(
+            Status = AppleDisplayAddSourceFormats(
                 ModeSetInterface, hModeSet,
                 Modes[Index].width, Modes[Index].height,
-                Modes[Index].width * 4u);
+                Modes[Index].width * 4u, FALSE);
             if (!NT_SUCCESS(Status)) {
                 return Status;
             }
@@ -4543,6 +4578,10 @@ static NTSTATUS AppleDisplayAddSingleTargetMode(
         return Status;
     }
     AppleDisplayFillDmmSignalInfo(Device, &Mode->VideoSignalInfo);
+    if (g_J416sTenBit) {
+        Mode->WireFormatAndPreference.Value = 0u;
+        Mode->WireFormatAndPreference.Rgb = D3DKMDT_BITS_PER_COMPONENT_10;
+    }
     Mode->Preference = D3DKMDT_MP_PREFERRED;
     Status = ModeSetInterface->pfnAddMode(hModeSet, Mode);
     if (!NT_SUCCESS(Status)) {
@@ -5712,7 +5751,7 @@ static NTSTATUS AppleDisplayRecommendMonitorModesInner(
     Mode->Preference = D3DKMDT_MP_PREFERRED;
     Mode->ColorBasis = D3DKMDT_CB_SRGB;
     {
-        UINT bpc = g_AppleDisplayHdrEdidValid ? 10u : 8u;
+        UINT bpc = g_AppleDisplayHdrEdidValid || g_J416sTenBit ? 10u : 8u;
         Mode->ColorCoeffDynamicRanges.FirstChannel = bpc;
         Mode->ColorCoeffDynamicRanges.SecondChannel = bpc;
         Mode->ColorCoeffDynamicRanges.ThirdChannel = bpc;
@@ -5978,6 +6017,88 @@ static NTSTATUS AppleDisplayCommitVidPn(
     }
     return Status;
 }
+
+#if ASI_J416S_PANEL
+/* d3dkmddi.h declares these enumerators for C++ only. */
+enum {
+    DXGK_PATH_UPDATE_REMOVED = 3,
+    LinkConfigurationFailed = 13,
+    LinkConfigurationSucceeded = 14,
+    DXGK_GLITCH_CAUSE_DRIVER_ERROR = 0,
+    DXGK_GLITCH_CAUSE_NONE = 255,
+    DXGK_GLITCH_EFFECT_SEAMLESS = 255,
+    DXGK_GLITCH_DURATION_NONE = 255
+};
+
+BOOLEAN AppleDisplayLibrarySetTimingsSupported(
+    _In_ const DXGKARG_SETTIMINGSFROMVIDPN *Args)
+{
+    for (UINT Index = 0; Index < Args->PathCount; ++Index) {
+        const DXGK_SET_TIMING_PATH_INFO *Path = &Args->pSetTimingPathInfo[Index];
+
+        if (Path->Input.VidPnPathUpdates == DXGK_PATH_UPDATE_REMOVED)
+            continue;
+        if (Path->VidPnTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID ||
+            (Path->OutputWireColorSpace != D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G22_P709 &&
+             !(AppleDisplayJ416sHdr() && Path->OutputWireColorSpace ==
+                                             D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G2084_P2020)))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* Report each path of a SetTimingsFromVidPn request.  The panel raster never
+ * changes, so a path either stands without a glitch or was refused.  dxgkrnl
+ * requires a nonzero ConnectionChangeId and a link verdict on every path, and
+ * a removed path always succeeds. */
+VOID AppleDisplayLibraryCompleteSetTimings(
+    _In_ const PVOID MiniportDeviceContext,
+    _Inout_ DXGKARG_SETTIMINGSFROMVIDPN *Args, _In_ NTSTATUS CommitStatus)
+{
+    static volatile LONG64 ChangeId;
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(MiniportDeviceContext);
+
+    if (Args->pResultsFlags != NULL)
+        Args->pResultsFlags->Value = 0u;
+    for (UINT Index = 0; Index < Args->PathCount; ++Index) {
+        DXGK_SET_TIMING_PATH_INFO *Path = &Args->pSetTimingPathInfo[Index];
+        BOOLEAN Ok = NT_SUCCESS(CommitStatus) ||
+            Path->Input.VidPnPathUpdates == DXGK_PATH_UPDATE_REMOVED;
+
+        if (NT_SUCCESS(CommitStatus))
+            WriteNoFence(&g_J416sWirePq,
+                Path->Input.VidPnPathUpdates != DXGK_PATH_UPDATE_REMOVED &&
+                Path->OutputWireColorSpace ==
+                    D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G2084_P2020);
+        Path->OutputFlags = 0u;
+        RtlZeroMemory(&Path->TargetState, sizeof(Path->TargetState));
+        Path->TargetState.ConnectionChangeId =
+            (ULONGLONG)InterlockedIncrement64(&ChangeId);
+        Path->TargetState.TargetId = Path->VidPnTargetId;
+        Path->TargetState.ConnectionStatus =
+            Ok ? LinkConfigurationSucceeded : LinkConfigurationFailed;
+        Path->DiagnosticInfo = 0u;
+        Path->GlitchCause = Ok ? DXGK_GLITCH_CAUSE_NONE
+                               : DXGK_GLITCH_CAUSE_DRIVER_ERROR;
+        Path->GlitchEffect = DXGK_GLITCH_EFFECT_SEAMLESS;
+        Path->GlitchDuration = DXGK_GLITCH_DURATION_NONE;
+        if (Device != NULL) {
+            AppleDisplayWriteDiagValue(Device, L"AgxDiagTimingsWireFormat",
+                                       Path->SelectedWireFormat.Value, FALSE);
+            AppleDisplayWriteDiagValue(Device, L"AgxDiagTimingsColorSpace",
+                                       (ULONG)Path->OutputWireColorSpace, FALSE);
+            AppleDisplayWriteDiagValue(Device, L"AgxDiagTimingsInput",
+                                       Path->InputFlags, FALSE);
+        }
+    }
+    if (Device != NULL) {
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagTimingsStatus",
+                                   (ULONG)CommitStatus, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagTimingsPaths",
+                                   Args->PathCount, FALSE);
+    }
+}
+#endif
 
 static NTSTATUS AppleDisplaySetVidPnSourceVisibility(
     _In_ const HANDLE hAdapter,

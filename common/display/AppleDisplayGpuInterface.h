@@ -76,7 +76,7 @@
  * ASI_DCP_FMT_* from AppleDcpIbootCore.h when it talks to DCP). */
 enum apple_display_scanout_format {
     APPLE_DISPLAY_FMT_BGRA8888 = 1, /* the only rung-(a) format (proven live) */
-    APPLE_DISPLAY_FMT_X2R10G10B10 = 2, /* w30r; v2, pending DCP validation */
+    APPLE_DISPLAY_FMT_X2R10G10B10 = 2, /* J416s v3: L10R, red in bits 20..29 */
 };
 
 /* ---- Capabilities (v1) ---- */

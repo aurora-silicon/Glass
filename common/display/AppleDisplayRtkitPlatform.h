@@ -44,6 +44,25 @@ enum apple_display_dcp_client_mode {
 #define APPLE_DISPLAY_SYSTEM_EP_POLL_LIMIT 2000u
 #define APPLE_DISPLAY_HPD_RETRY_COUNT 20u
 
+/*
+ * J416s (16-inch MacBook Pro, Liquid Retina XDR mini-LED) 10-bit/HDR lane.
+ *
+ * The panel advertises 1600 nits peak through the ADT LmaxProduct node and
+ * 1000 nits maximum SDR white; EDRPotentialHeadroom is 16.0x, the same ceiling
+ * the J514s/J516c XDR profiles carry.  These are the only panel numbers the
+ * legacy 13.5 DCP path needs: the headroom a swap may ask for is
+ * peak * 1000 / actual SDR nits, clamped to [unity, ceiling].  They are used
+ * only when the opt-in J416s panel profile is compiled in (ASI_J416S_PANEL,
+ * AppleDcpIomfbCore.h) and never touch a J414s or external display.
+ */
+#define APPLE_DISPLAY_J416S_PANEL_PEAK_NITS 1600u
+#define APPLE_DISPLAY_J416S_EDR_CEILING_X1000 16000u
+/* EDR headroom is carried in thousandths; 1000 is SDR white at panel level. */
+#define APPLE_DISPLAY_EDR_UNITY_X1000 1000u
+/* The per-swap ramp factor macOS' 13.5 EDR path applies while headroom grows:
+ * 1047/1000 plus one thousandth so a step always makes progress. */
+#define APPLE_DISPLAY_EDR_STEP_UP_X1000 1047u
+
 enum apple_display_dcp_boot_stage {
     APPLE_DISPLAY_DCP_BOOT_NOT_STARTED = 0,
     APPLE_DISPLAY_DCP_BOOT_RTKIT = 1,
@@ -222,6 +241,30 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
      * A408 is the sole operation that clears the dirty bit. */
     uint32_t BrightnessDac;
     BOOLEAN BrightnessUpdatePending;
+    /* These two fields fill, exactly, the three bytes of alignment padding
+     * that a uint32_t followed by a BOOLEAN and then a uint32_t already
+     * leaves, so BootStage and every later member keep their offset and
+     * sizeof(APPLE_DISPLAY_RTKIT_PLATFORM) is unchanged.  The UCHAR must come
+     * first: a USHORT immediately after the BOOLEAN would consume a pad byte
+     * of its own and push the second field past the free space.
+     *
+     * They cannot sit beside SelectedTimingFps16_16 instead: that run of six
+     * uint32_t ends on an eight-byte boundary, so anything added there would
+     * move SurfaceDva and every crash-decoder anchor after it.
+     *
+     * PanelModeAccepted is set once the firmware accepted the A412 mode, and
+     * gates the platform's 10-bit/HDR path.  The mode's colour depth cannot:
+     * MEASURED on J416s (13.5 DCP), every timing offers a single colour mode
+     * and reports it as depth 8, yet Linux shows 10-bit PQ on this panel.
+     *
+     * BrightnessNits is the same desired brightness expressed in integer
+     * nits, published by the device layer whenever it moves BrightnessDac (it
+     * owns the colormap and is the only layer that knows the nit target).
+     * Zero means "not published this epoch"; the A408 EDR path then falls
+     * back to the panel's documented initial 99 nits rather than inventing a
+     * luminance. */
+    BOOLEAN PanelModeAccepted;
+    USHORT BrightnessNits;
     uint32_t BootStage;
     volatile LONG Crashed;
     BOOLEAN CpuWasRunning;
@@ -285,6 +328,22 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     /* All post-stop buffer and AFK releases completed. Swap.quiesced is only
      * the physical retirement proof and may become true earlier. */
     BOOLEAN QuiesceComplete;
+    /* One-shot 10-bit/PQ request for the immediately following
+     * AppleDisplayRtkitPlatformPublishSurfaceV3, set by the device layer
+     * around that call while it holds DcpRuntimeLock, and cleared by it after
+     * the call returns.  They are inputs only: the platform snapshots them
+     * into the transaction and remembers the accepted result itself, so a
+     * cursor-only or brightness-only refresh (which never carries these
+     * flags) keeps publishing the surface in the colour pipeline it was
+     * accepted with.  PendingPq without PendingL10r is refused, not rounded
+     * down, because 8-bit BGRA cannot carry PQ.
+     *
+     * Appended after the final member on purpose: that only moves the one
+     * structure size (and only when the last BOOLEAN already ended on an
+     * eight-byte boundary), never an offset inside it, so no crash-decoder
+     * anchor ahead of the tail moves. */
+    BOOLEAN PendingL10r;
+    BOOLEAN PendingPq;
 } APPLE_DISPLAY_RTKIT_PLATFORM, *PAPPLE_DISPLAY_RTKIT_PLATFORM;
 
 /* Initializes callbacks and reads CPU state; sends no mailbox traffic. */
@@ -328,6 +387,12 @@ NTSTATUS AppleDisplayRtkitPlatformPublishVisibilitySurface(
  * One A407/A408 command owns the wire while later requests wait in a bounded
  * FIFO. The per-DCP-id ownership survives through D589/D592 or physical
  * quiesce, so command serialization does not add a frame of retirement delay. */
+/* Under DcpRuntimeLock: last accepted primary (0 BGRA, 1 L10R, 2 PQ). */
+uint32_t AppleDisplayRtkitPanelColorStatus(VOID);
+BOOLEAN AppleDisplayRtkitPanelSdrBlocks(uint8_t Blocks[128]);
+VOID AppleDisplayRtkitNotePqRefusal(uint32_t Stage, int32_t Status);
+uint32_t AppleDisplayRtkitPqRefusal(uint32_t *RpcStatus);
+
 NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
@@ -532,6 +597,10 @@ VOID AppleDisplayDcpepRingObserveDelivery(VOID);
 #define APPLE_DISPLAY_SWAP_START_FAIL_REPLY    1u
 #define APPLE_DISPLAY_SWAP_START_FAIL_VALIDATE 2u
 #define APPLE_DISPLAY_SWAP_START_FAIL_RESERVE  3u
+/* The colour pipeline this transaction asked for could not be programmed
+ * before A407: PQ blocks unavailable, SDR blocks not restorable, or a codec
+ * rejection.  The present failed without touching the wire. */
+#define APPLE_DISPLAY_SWAP_START_FAIL_COLOR    4u
 
 /* How many DCP messages the ISR had to drop because the software ring was
  * full. Non-zero means the PASSIVE ring consumer is not keeping up; it used to
@@ -576,6 +645,7 @@ extern volatile LONG AppleDisplayCloseAdmissionsCount;
 #define APPLE_DISPLAY_CLOSE_SITE_TOKEN_MAP_MISS    10u
 #define APPLE_DISPLAY_CLOSE_SITE_WAIT_CMD_TIMEOUT  11u
 #define APPLE_DISPLAY_CLOSE_SITE_WAIT_PROBE_FAIL   12u
+#define APPLE_DISPLAY_CLOSE_SITE_COLOR_FAIL        13u
 extern volatile LONG64 AppleDisplaySwapStartTicks;
 extern volatile LONG64 AppleDisplaySwapStartCount;
 extern volatile LONG64 AppleDisplaySwapStartMax;

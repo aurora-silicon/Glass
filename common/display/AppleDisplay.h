@@ -43,10 +43,14 @@
  * AppleAgxWddm.h static-asserts it against its own pin; that assertion is the
  * mechanism that makes them move together, not this comment.
  */
+#if ASI_J416S_PANEL == 2
+#define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0xA00B
+#else
 #define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0x9006
+#endif
 #if defined(DXGKDDI_INTERFACE_VERSION)
 #if DXGKDDI_INTERFACE_VERSION != APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION
-#error Embedded AppleDisplay must use the enclosing WDDM 2.4 DDI layout
+#error Embedded AppleDisplay must use the enclosing miniport's DDI layout
 #endif
 #else
 #define DXGKDDI_INTERFACE_VERSION \
@@ -95,7 +99,15 @@ typedef struct _APPLE_DISPLAY_SCANOUT {
     uint64_t LastPresentedEpoch;
     BOOLEAN V3Tracked;
     BOOLEAN CleanupOnly;
+    BOOLEAN Pq;
 } APPLE_DISPLAY_SCANOUT, *PAPPLE_DISPLAY_SCANOUT;
+
+BOOLEAN AppleDisplayJ416sTenBit(VOID);
+BOOLEAN AppleDisplayJ416sHdr(VOID);
+BOOLEAN AppleDisplayJ416sWirePq(VOID);
+NTSTATUS AppleDisplayJ416sSetColor(PVOID Context,
+                                   APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+                                   BOOLEAN Pq);
 
 
 typedef struct apple_display_debug_snapshot APPLE_DISPLAY_DEBUG_SNAPSHOT,
