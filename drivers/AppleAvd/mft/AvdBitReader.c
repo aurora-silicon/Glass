@@ -218,10 +218,6 @@ bool AvdBrMoreRbspData(const AVD_BIT_READER *br)
     uint32_t cur_bit = 0u;
     AvdBrGetRawPos(br, &cur_byte, &cur_bit);
 
-    /* If we are positioned at an EPB 0x03 while byte-aligned, advance virtually past it. */
-    if (cur_bit == 0u && cur_byte < br->Size && br->ZeroCount >= 2u && br->Data[cur_byte] == 0x03u)
-        cur_byte++;
-
     if (cur_byte < br->RbspEndByte)
         return true;
     if (cur_byte > br->RbspEndByte)
@@ -232,7 +228,13 @@ bool AvdBrMoreRbspData(const AVD_BIT_READER *br)
 void AvdBrGetRawPos(const AVD_BIT_READER *br, size_t *out_raw_byte, uint32_t *out_bit_off)
 {
     if (br->BitsLeft == 0u) {
-        *out_raw_byte = br->BytePos;
+        size_t pos = br->BytePos;
+        /* Skip a pending emulation-prevention 0x03 byte sitting at a byte boundary
+         * after >= 2 zero bytes so raw byte positions (e.g. AVD_OP_CODED_DATA)
+         * point to the true payload byte rather than the EPB marker. */
+        if (br->ZeroCount >= 2u && pos < br->Size && br->Data[pos] == 0x03u)
+            pos++;
+        *out_raw_byte = pos;
         *out_bit_off = 0u;
     } else {
         *out_raw_byte = br->CurByteRawPos;

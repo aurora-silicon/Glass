@@ -959,33 +959,35 @@ static int32_t AvdH264ComputePoc(AVD_H264_CTX *ctx, const AVD_H264_SPS *sps,
         return msb + lsb;
     }
 
-    int32_t fn_off = (sl->FrameNum < ctx->PrevFrameNum)
-        ? (ctx->PrevFrameNumOffset + (int32_t)max_fn)
-        : ctx->PrevFrameNumOffset;
+    int64_t fn_off = (sl->FrameNum < ctx->PrevFrameNum)
+        ? ((int64_t)ctx->PrevFrameNumOffset + (int64_t)max_fn)
+        : (int64_t)ctx->PrevFrameNumOffset;
 
     if (sps->PicOrderCntType == 1u) {
-        int32_t abs_fn = (sps->NumRefFramesInPocCycle != 0u) ? (fn_off + (int32_t)sl->FrameNum) : 0;
+        int64_t abs_fn = (sps->NumRefFramesInPocCycle != 0u) ? (fn_off + (int64_t)sl->FrameNum) : 0;
         if (sl->NalRefIdc == 0u && abs_fn > 0)
             abs_fn--;
-        int32_t expected_poc = 0;
+        uint64_t expected_poc_u = 0u;
         if (abs_fn > 0 && sps->NumRefFramesInPocCycle != 0u) {
-            int32_t cycle_sum = 0;
+            int64_t cycle_sum = 0;
             for (uint32_t i = 0; i < sps->NumRefFramesInPocCycle; ++i)
-                cycle_sum += sps->OffsetForRefFrame[i];
-            int32_t cycles = (abs_fn - 1) / (int32_t)sps->NumRefFramesInPocCycle;
-            int32_t rem = (abs_fn - 1) % (int32_t)sps->NumRefFramesInPocCycle;
-            expected_poc = cycles * cycle_sum;
-            for (int32_t i = 0; i <= rem; ++i)
-                expected_poc += sps->OffsetForRefFrame[i];
+                cycle_sum += (int64_t)sps->OffsetForRefFrame[i];
+            int64_t cycles = (abs_fn - 1) / (int64_t)sps->NumRefFramesInPocCycle;
+            int64_t rem = (abs_fn - 1) % (int64_t)sps->NumRefFramesInPocCycle;
+            expected_poc_u = (uint64_t)cycles * (uint64_t)cycle_sum;
+            for (int64_t i = 0; i <= rem; ++i)
+                expected_poc_u += (uint64_t)(int64_t)sps->OffsetForRefFrame[i];
         }
         if (sl->NalRefIdc == 0u)
-            expected_poc += sps->OffsetForNonRefPic;
-        return expected_poc + sl->DeltaPicOrderCnt[0];
+            expected_poc_u += (uint64_t)(int64_t)sps->OffsetForNonRefPic;
+        expected_poc_u += (uint64_t)(int64_t)sl->DeltaPicOrderCnt[0];
+        return (int32_t)(uint32_t)expected_poc_u;
     }
 
     /* PicOrderCntType == 2 */
-    int32_t temp = fn_off + (int32_t)sl->FrameNum;
-    return (sl->NalRefIdc == 0u) ? (2 * temp - 1) : (2 * temp);
+    int64_t temp = fn_off + (int64_t)sl->FrameNum;
+    int64_t poc2 = (sl->NalRefIdc == 0u) ? (2 * temp - 1) : (2 * temp);
+    return (int32_t)(uint32_t)poc2;
 }
 
 static int32_t AvdH264AllocFreeSlot(AVD_H264_CTX *ctx, bool is_idr)
@@ -1041,6 +1043,8 @@ static void AvdH264ApplyRefMod(const AVD_H264_CTX *ctx, const AVD_H264_SPS *sps,
     for (uint8_t k = 0; k < op_cnt && ref_idx < active_len; ++k) {
         int32_t target_slot = -1;
         if (ops[k].Idc == 0u || ops[k].Idc == 1u) {
+            if (ops[k].Val >= (uint32_t)max_pic_num)
+                continue;
             int32_t diff = (int32_t)(ops[k].Val + 1u);
             if (ops[k].Idc == 0u) {
                 pred -= diff;
@@ -1356,6 +1360,8 @@ void AvdH264EndFrame(AVD_H264_CTX *ctx, const AVD_H264_SLICE_HDR *sl,
             const AVD_H264_MMCO_OP *m = &sl->Mmco[k];
             if (m->Op == 1u) {
                 /* Mark short-term pic unused for reference. */
+                if (m->Arg0 >= max_fn)
+                    continue;
                 int32_t pic_num = (int32_t)sl->FrameNum - (int32_t)(m->Arg0 + 1u);
                 for (uint32_t i = 0; i < limit; ++i) {
                     if (ctx->Dpb[i].IsShortTerm && ctx->Dpb[i].PicNum == pic_num) {
@@ -1375,6 +1381,8 @@ void AvdH264EndFrame(AVD_H264_CTX *ctx, const AVD_H264_SLICE_HDR *sl,
                 }
             } else if (m->Op == 3u) {
                 /* Assign LongTermFrameIdx to short-term ref. */
+                if (m->Arg0 >= max_fn)
+                    continue;
                 int32_t pic_num = (int32_t)sl->FrameNum - (int32_t)(m->Arg0 + 1u);
                 uint32_t lt_idx = m->Arg1;
                 for (uint32_t i = 0; i < limit; ++i) {
@@ -1393,6 +1401,8 @@ void AvdH264EndFrame(AVD_H264_CTX *ctx, const AVD_H264_SLICE_HDR *sl,
                 }
             } else if (m->Op == 4u) {
                 /* Set max_long_term_frame_idx_plus1. */
+                if (m->Arg0 > (uint32_t)INT32_MAX)
+                    continue;
                 ctx->MaxLongTermFrameIdx = (int32_t)m->Arg0 - 1;
                 for (uint32_t i = 0; i < limit; ++i) {
                     if (ctx->Dpb[i].IsLongTerm &&
@@ -1564,13 +1574,16 @@ static void AvdH264EmitScalingLists(AVD_PROG_BUILDER *pb, const AVD_H264_SPS *sp
             dims |= ((64u / 4u) << 5) | (((16u / 4u) << 5) - 1u);
         AvdProgPush(pb, dims);
         if (sps->SeqScalingExplicitMask != 0u) {
-            for (uint32_t i = 0; i < 6u; ++i) {
-                if ((sps->SeqScalingExplicitMask & (1u << i)) != 0u)
-                    AvdH264EmitScaling4x4(pb, sps->SeqScalingList4x4[i]);
-            }
-            for (uint32_t i = 0; i < 2u; ++i) {
-                if ((sps->SeqScalingExplicitMask & (1u << (i + 6u))) != 0u)
-                    AvdH264EmitScaling8x8(pb, sps->SeqScalingList8x8[i]);
+            /* dims=0x0100027f declares all 6 4x4 + 2 8x8 = 56 words; AvdH264ParseSps
+             * populates all fallback entries so emit the full set unconditionally. */
+            for (uint32_t i = 0; i < 6u; ++i)
+                AvdH264EmitScaling4x4(pb, sps->SeqScalingList4x4[i]);
+            if (pps->Transform8x8ModeFlag) {
+                AvdH264EmitScaling8x8(pb, sps->SeqScalingList8x8[0]);
+                AvdH264EmitScaling8x8(pb, sps->SeqScalingList8x8[1]);
+            } else {
+                AvdH264EmitScaling8x8(pb, kH264Default8x8Intra);
+                AvdH264EmitScaling8x8(pb, kH264Default8x8Inter);
             }
         }
     }
@@ -1650,7 +1663,7 @@ bool AvdH264BuildProgram(const AVD_H264_CTX *ctx, const AVD_H264_BUF_LAYOUT *lay
     uint32_t w = layout->CodedWidth;
     uint32_t h = layout->CodedHeight;
     uint32_t bpl = layout->YStride;
-    bool intra_hdr = prep->IsIdr;
+    bool intra_hdr = prep->IsIdr || (prep->IsAllIntra && prep->RefCount == 0u);
 
     /* Leading AVD_OP_EXEC (START_REV4 | FIFO_IDX(0)) — matches avd-test.c */
     AvdProgPush(pb, AVD_OP_EXEC | AVD_OP_EXEC_FLAG_START_REV4(1u) | AVD_OP_EXEC_FIFO_IDX(0u));

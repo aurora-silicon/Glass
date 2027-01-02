@@ -106,18 +106,33 @@ static uint32_t BuildReferenceAvdTestIdrProg(uint32_t *out, uint64_t slice_iova,
 
 static void TestBitReader(void)
 {
-    /* 1. EPB stripping + raw byte offset tracking (AVD-MFT-F2) */
+    /* 1. EPB stripping + raw byte offset tracking (AVD-MFT-F2), including
+     *    pending EPB 0x03 sitting directly at a slice-header byte boundary. */
     const uint8_t epb_stream[] = { 0x00, 0x00, 0x03, 0x01, 0xab, 0xcd };
     AVD_BIT_READER br;
     AvdBrInit(&br, epb_stream, sizeof(epb_stream));
     CHECK(AvdBrReadBits(&br, 8u) == 0x00u);
     CHECK(AvdBrReadBits(&br, 8u) == 0x00u);
-    CHECK(AvdBrReadBits(&br, 8u) == 0x01u); /* skipped 0x03 EPB */
     size_t raw_pos = 0u;
     uint32_t bit_off = 0u;
+    /* Byte-aligned right before 0x03 after two 0x00 bytes: must advance past EPB to 0x01! */
+    AvdBrGetRawPos(&br, &raw_pos, &bit_off);
+    CHECK(raw_pos == 3u && bit_off == 0u);
+    CHECK(AvdBrReadBits(&br, 8u) == 0x01u); /* skipped 0x03 EPB */
     AvdBrGetRawPos(&br, &raw_pos, &bit_off);
     CHECK(raw_pos == 4u && bit_off == 0u);  /* points directly at 0xab! */
     CHECK(AvdBrReadBits(&br, 8u) == 0xabu);
+    CHECK(!br.Error);
+
+    /* 1b. Consecutive 0x03 data byte after EPB (00 00 03 03 80): must skip ONLY the EPB. */
+    const uint8_t epb_03_data[] = { 0x00, 0x00, 0x03, 0x03, 0x80 };
+    AvdBrInit(&br, epb_03_data, sizeof(epb_03_data));
+    CHECK(AvdBrReadBits(&br, 16u) == 0x0000u);
+    AvdBrGetRawPos(&br, &raw_pos, &bit_off);
+    CHECK(raw_pos == 3u && bit_off == 0u);
+    CHECK(AvdBrMoreRbspData(&br));
+    CHECK(AvdBrReadBits(&br, 8u) == 0x03u);
+    CHECK(!AvdBrMoreRbspData(&br));
     CHECK(!br.Error);
 
     /* 2. Hostile Exp-Golomb (>= 32 leading zeros) must fail safely without UB (AVD-MFT-F1) */
@@ -373,8 +388,89 @@ static void TestH264MultiFrameGopAndQuirks(void)
     ms[1].Hdr.SliceType = AVD_H264_SLICE_P;
     CHECK(!AvdH264BeginFrame(&ctx, ms, 2u, 0, 0, &mprep));
 
+    /* Test partial SPS scaling lists emit the full 56 words (6x4 + 2x16) declared by dims=0x0100027f */
+    uint32_t base_words = dpb.Count;
+    {
+        AVD_H264_CTX sc_ctx = ctx;
+        AVD_H264_SPS *sc_sps = &sc_ctx.Sps[sc_ctx.ActiveSpsId];
+        AVD_H264_PPS *sc_pps = &sc_ctx.Pps[sc_ctx.ActivePpsId];
+        sc_pps->PicScalingMatrixPresentFlag = false;
+        sc_sps->SeqScalingMatrixPresentFlag = false;
+        sc_sps->SeqScalingExplicitMask = 0u;
+
+        AVD_H264_FRAME_PREP sprep;
+        AvdH264ResetDpb(&sc_ctx);
+        CHECK(AvdH264BeginFrame(&sc_ctx, &dblk_test, 1u, 0, 0, &sprep));
+        uint32_t w_no_sc[512];
+        AVD_PROG_BUILDER pb_no_sc;
+        AvdProgInit(&pb_no_sc, w_no_sc, 512u);
+        CHECK(AvdH264BuildProgram(&sc_ctx, &layout_m5, &scratch, &dblk_test, 1u, &sprep, &pb_no_sc, NULL));
+        base_words = pb_no_sc.Count;
+
+        /* Enable partial SPS scaling list (only 4x4 list 0 explicitly present). */
+        sc_sps->SeqScalingMatrixPresentFlag = true;
+        sc_sps->SeqScalingExplicitMask = 0x01u;
+        for (uint32_t i = 0; i < 6u; ++i)
+            memset(sc_sps->SeqScalingList4x4[i], (int)(16u + i), 16u);
+        memset(sc_sps->SeqScalingList8x8[0], 24, 64u);
+        memset(sc_sps->SeqScalingList8x8[1], 32, 64u);
+
+        for (int t8 = 0; t8 < 2; ++t8) {
+            sc_pps->Transform8x8ModeFlag = (t8 != 0);
+            AvdH264ResetDpb(&sc_ctx);
+            CHECK(AvdH264BeginFrame(&sc_ctx, &dblk_test, 1u, 0, 0, &sprep));
+            uint32_t w_sc[512];
+            AVD_PROG_BUILDER pb_sc;
+            AvdProgInit(&pb_sc, w_sc, 512u);
+            CHECK(AvdH264BuildProgram(&sc_ctx, &layout_m5, &scratch, &dblk_test, 1u, &sprep, &pb_sc, NULL));
+            /* Exact 56 payload words (6*4 + 2*16) must follow dims=0x0100027f. */
+            CHECK(pb_sc.Count == base_words + 56u);
+            bool saw_dims = false;
+            for (uint32_t i = 0; i < pb_sc.Count; ++i) {
+                if (w_sc[i] == 0x0100027fu) {
+                    saw_dims = true;
+                    break;
+                }
+            }
+            CHECK(saw_dims);
+        }
+
+        /* Open-GOP non-IDR I-frame after seek (RefCount == 0) must set AVD_OP_HDR_FLAG_INTRA. */
+        sc_sps->SeqScalingMatrixPresentFlag = false;
+        sc_sps->SeqScalingExplicitMask = 0u;
+        AVD_H264_SLICE_INPUT open_i = dblk_test;
+        open_i.Hdr.IsIdr = false;
+        open_i.Hdr.NalUnitType = AVD_H264_NAL_SLICE;
+        open_i.Hdr.SliceType = AVD_H264_SLICE_I;
+        AvdH264ResetDpb(&sc_ctx);
+        CHECK(AvdH264BeginFrame(&sc_ctx, &open_i, 1u, 0, 0, &sprep));
+        CHECK(sprep.RefCount == 0u && sprep.IsAllIntra && !sprep.IsIdr);
+        uint32_t w_oi[512];
+        AVD_PROG_BUILDER pb_oi;
+        AvdProgInit(&pb_oi, w_oi, 512u);
+        CHECK(AvdH264BuildProgram(&sc_ctx, &layout_m5, &scratch, &open_i, 1u, &sprep, &pb_oi, NULL));
+        CHECK((w_oi[1] & AVD_OP_HDR_FLAG_INTRA(1u)) != 0u);
+
+        /* Hostile POC type 1 + extreme MMCO Arg0 must not trigger signed overflow UB. */
+        sc_sps->PicOrderCntType = 1u;
+        sc_sps->NumRefFramesInPocCycle = 2u;
+        sc_sps->OffsetForRefFrame[0] = INT32_MAX;
+        sc_sps->OffsetForRefFrame[1] = INT32_MAX;
+        sc_sps->OffsetForNonRefPic = INT32_MAX;
+        open_i.Hdr.FrameNum = 10u;
+        open_i.Hdr.DeltaPicOrderCnt[0] = INT32_MAX;
+        open_i.Hdr.AdaptiveRefPicMarkingModeFlag = true;
+        open_i.Hdr.MmcoCount = 3u;
+        open_i.Hdr.Mmco[0].Op = 1u; open_i.Hdr.Mmco[0].Arg0 = UINT32_MAX;
+        open_i.Hdr.Mmco[1].Op = 3u; open_i.Hdr.Mmco[1].Arg0 = UINT32_MAX; open_i.Hdr.Mmco[1].Arg1 = 0u;
+        open_i.Hdr.Mmco[2].Op = 4u; open_i.Hdr.Mmco[2].Arg0 = UINT32_MAX;
+        AvdH264ResetDpb(&sc_ctx);
+        CHECK(AvdH264BeginFrame(&sc_ctx, &open_i, 1u, 0, 0, &sprep));
+        AvdH264EndFrame(&sc_ctx, &open_i.Hdr, &sprep);
+    }
+
     g_tests_passed++;
-    printf("  [PASS] TestH264MultiFrameGopAndQuirks (I/P/B DPB reorder, MV_128, multi-slice, dblk mask)\n");
+    printf("  [PASS] TestH264MultiFrameGopAndQuirks (I/P/B DPB reorder, MV_128, scaling56, open-GOP, dblk mask)\n");
 }
 
 static void TestHevcMultiFrameV4VsV5And10Bit(void)
@@ -591,8 +687,51 @@ static void TestHevcMultiFrameV4VsV5And10Bit(void)
     s10.Hdr.SliceType = AVD_HEVC_SLICE_P;
     CHECK(!AvdHevcBeginFrame(&ctx10, &s10, 1u, 0, 0, &p10));
 
+    /* Verify failed HEVC frame release does NOT leak DPB slot or poison short-term refs */
+    AvdHevcResetDpb(&ctx10);
+    s10.Hdr.NalUnitType = AVD_HEVC_NAL_IDR_W_RADL;
+    s10.Hdr.SliceType = AVD_HEVC_SLICE_I;
+    CHECK(AvdHevcBeginFrame(&ctx10, &s10, 1u, 0, 0, &p10));
+    int32_t fail_slot = p10.CurrSlot;
+    CHECK(fail_slot >= 0);
+    CHECK(ctx10.Dpb[fail_slot].Allocated);
+    CHECK(!ctx10.Dpb[fail_slot].IsShortTerm); /* Must remain non-ref until AvdHevcEndFrame */
+    AvdHevcReleaseOutputSlot(&ctx10, fail_slot);
+    CHECK(!ctx10.Dpb[fail_slot].Allocated);
+    CHECK(!ctx10.Dpb[fail_slot].IsShortTerm);
+    CHECK(!ctx10.Dpb[fail_slot].OutputNeeded);
+
+    /* Subsequent BeginFrame reuses the freed slot, and EndFrame promotes it to short-term ref. */
+    CHECK(AvdHevcBeginFrame(&ctx10, &s10, 1u, 0, 0, &p10));
+    CHECK(p10.CurrSlot == fail_slot);
+    AvdHevcEndFrame(&ctx10, &s10.Hdr, &p10);
+    CHECK(ctx10.Dpb[fail_slot].IsShortTerm);
+
+    /* Verify DiffCuQpDeltaDepth out-of-range is rejected cleanly before subtraction */
+    {
+        AVD_HEVC_CTX bad_ctx = ctx10;
+        bad_ctx.Pps[bad_ctx.ActivePpsId].DiffCuQpDeltaDepth =
+            (uint8_t)(bad_ctx.Sps[bad_ctx.ActiveSpsId].Log2DiffMaxMinCbSize + 1u);
+        AvdProgInit(&pb10, w10, 512u);
+        CHECK(!AvdHevcBuildProgram(&bad_ctx, &layout10, &scratch, &s10, 1u, &p10, &pb10, NULL));
+    }
+
+    /* Verify hostile LT POC delta + negative curr_poc causes zero signed overflow UB */
+    {
+        AVD_HEVC_CTX lt_ctx = ctx10;
+        AvdHevcBindSlot(&lt_ctx, 1u, 0x03200000ULL, &layout10, NULL);
+        lt_ctx.PrevTid0PicPoc = -1000;
+        AVD_HEVC_SLICE_INPUT lt_sl = s10;
+        lt_sl.Hdr.NalUnitType = AVD_HEVC_NAL_TRAIL_R;
+        lt_sl.Hdr.SliceType = AVD_HEVC_SLICE_I;
+        lt_sl.Hdr.NumLongTermPics = 1u;
+        lt_sl.Hdr.LtPoc[0] = INT32_MIN;
+        lt_sl.Hdr.LtUsedByCurrPic[0] = 1u;
+        CHECK(AvdHevcBeginFrame(&lt_ctx, &lt_sl, 1u, 0, 0, &p10));
+    }
+
     g_tests_passed++;
-    printf("  [PASS] TestHevcMultiFrameV4VsV5And10Bit (I/P/B RPS/DPB, v4 vs v5 exact layout, 10-bit P010, dblk/mvd)\n");
+    printf("  [PASS] TestHevcMultiFrameV4VsV5And10Bit (I/P/B RPS/DPB, v4 vs v5, 10-bit P010, fail-slot, bounds)\n");
 }
 
 static uint32_t XorShift32(uint32_t *state)

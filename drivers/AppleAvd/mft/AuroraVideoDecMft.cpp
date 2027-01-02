@@ -272,7 +272,8 @@ public:
             if (m_outType) { m_outType->Release(); m_outType = nullptr; }
             m_needInputPending = false;
             m_draining = false;
-            m_streamChangePending = false;
+            m_eos = false;
+            m_awaitingFormatReconfig = false;
             q = m_eventQueue;
             if (q)
                 q->AddRef();
@@ -347,9 +348,9 @@ public:
         pStreamInfo->dwFlags = MFT_OUTPUT_STREAM_WHOLE_SAMPLES |
                                MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER |
                                MFT_OUTPUT_STREAM_PROVIDES_SAMPLES;
-        uint32_t w = m_dispWidth ? m_dispWidth : (m_codedWidth ? m_codedWidth : 128u);
-        uint32_t h = m_dispHeight ? m_dispHeight : (m_codedHeight ? m_codedHeight : 128u);
-        uint32_t bpc = m_is10Bit ? 2u : 1u;
+        uint32_t w = m_advDispWidth ? m_advDispWidth : (m_advCodedWidth ? m_advCodedWidth : 128u);
+        uint32_t h = m_advDispHeight ? m_advDispHeight : (m_advCodedHeight ? m_advCodedHeight : 128u);
+        uint32_t bpc = m_advIs10Bit ? 2u : 1u;
         pStreamInfo->cbSize = w * bpc * h * 3u / 2u;
         pStreamInfo->cbAlignment = 0;
         return S_OK;
@@ -429,10 +430,10 @@ public:
 
         GUID sub{};
         if (m_codec == APPLE_AVD_CODEC_HEVC) {
-            if (m_haveSpsGeometry) {
+            if (m_advHaveSpsGeometry) {
                 if (dwTypeIndex > 0)
                     return MF_E_NO_MORE_TYPES;
-                sub = m_is10Bit ? AURORA_MFVideoFormat_P010 : MFVideoFormat_NV12;
+                sub = m_advIs10Bit ? AURORA_MFVideoFormat_P010 : MFVideoFormat_NV12;
             } else {
                 if (dwTypeIndex == 0)
                     sub = MFVideoFormat_NV12;
@@ -448,8 +449,8 @@ public:
         }
 
         bool isP010 = IsEqualGUID(sub, AURORA_MFVideoFormat_P010);
-        uint32_t w = m_dispWidth ? m_dispWidth : (m_codedWidth ? m_codedWidth : 128u);
-        uint32_t h = m_dispHeight ? m_dispHeight : (m_codedHeight ? m_codedHeight : 128u);
+        uint32_t w = m_advDispWidth ? m_advDispWidth : (m_advCodedWidth ? m_advCodedWidth : 128u);
+        uint32_t h = m_advDispHeight ? m_advDispHeight : (m_advCodedHeight ? m_advCodedHeight : 128u);
         uint32_t stride = w * (isP010 ? 2u : 1u);
 
         IMFMediaType *mt = nullptr;
@@ -466,6 +467,19 @@ public:
         mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
         mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
         mt->SetUINT32(MF_MT_SAMPLE_SIZE, stride * h * 3u / 2u);
+
+        static const GUID *const kColorAttrs[] = {
+            &MF_MT_VIDEO_PRIMARIES,
+            &MF_MT_TRANSFER_FUNCTION,
+            &MF_MT_YUV_MATRIX,
+            &MF_MT_VIDEO_NOMINAL_RANGE,
+        };
+        for (const GUID *attr : kColorAttrs) {
+            UINT32 v = 0;
+            if (SUCCEEDED(m_inType->GetUINT32(*attr, &v)))
+                (void)mt->SetUINT32(*attr, v);
+        }
+
         *ppType = mt;
         return S_OK;
     }
@@ -486,7 +500,10 @@ public:
                 if (m_outType) { m_outType->Release(); m_outType = nullptr; }
                 m_haveSpsGeometry = false;
                 m_codedWidth = m_codedHeight = m_dispWidth = m_dispHeight = 0u;
+                m_cropX = m_cropY = 0u;
                 m_is10Bit = false;
+                SyncAdvertisedGeometryLocked();
+                m_awaitingFormatReconfig = false;
             }
             return S_OK;
         }
@@ -535,7 +552,7 @@ public:
         m_inType = clone;
         m_fatalError = false;
         m_consecHwErrors = 0u;
-        m_streamChangePending = false;
+        m_awaitingFormatReconfig = false;
 
         AvdH264Init(&m_h264, m_caps.Quirks);
         AvdHevcInit(&m_hevc, m_caps.Quirks);
@@ -544,6 +561,7 @@ public:
         m_codedHeight = hasSize ? h : 0u;
         m_dispWidth = m_codedWidth;
         m_dispHeight = m_codedHeight;
+        m_cropX = m_cropY = 0u;
         m_is10Bit = false;
         m_haveSpsGeometry = false;
 
@@ -581,6 +599,8 @@ public:
                         m_codedHeight = sps.CodedHeight;
                         m_dispWidth = sps.DisplayWidth;
                         m_dispHeight = sps.DisplayHeight;
+                        m_cropX = sps.CropLeft * 2u;
+                        m_cropY = sps.CropTop * 2u;
                         m_is10Bit = (sps.BitDepthLumaMinus8 != 0u);
                         m_haveSpsGeometry = true;
                     }
@@ -591,12 +611,15 @@ public:
                         m_codedHeight = sps.PicHeightInLumaSamples;
                         m_dispWidth = sps.DisplayWidth;
                         m_dispHeight = sps.DisplayHeight;
+                        m_cropX = sps.ConfWinLeft * 2u;
+                        m_cropY = sps.ConfWinTop * 2u;
                         m_is10Bit = (sps.BitDepthLumaMinus8 != 0u);
                         m_haveSpsGeometry = true;
                     }
                 }
             }
         }
+        SyncAdvertisedGeometryLocked();
         return S_OK;
     }
 
@@ -631,14 +654,14 @@ public:
         } else {
             if (!isNv12 && !isP010)
                 return MF_E_INVALIDMEDIATYPE;
-            if (m_haveSpsGeometry && (isP010 != m_is10Bit))
+            if (m_advHaveSpsGeometry && (isP010 != m_advIs10Bit))
                 return MF_E_INVALIDMEDIATYPE;
         }
 
         UINT32 w = 0, h = 0;
         if (SUCCEEDED(MFGetAttributeSize(pType, MF_MT_FRAME_SIZE, &w, &h))) {
-            uint32_t wantW = m_dispWidth ? m_dispWidth : m_codedWidth;
-            uint32_t wantH = m_dispHeight ? m_dispHeight : m_codedHeight;
+            uint32_t wantW = m_advDispWidth ? m_advDispWidth : m_advCodedWidth;
+            uint32_t wantH = m_advDispHeight ? m_advDispHeight : m_advCodedHeight;
             if (wantW != 0u && wantH != 0u && (w != wantW || h != wantH))
                 return MF_E_INVALIDMEDIATYPE;
         }
@@ -664,8 +687,8 @@ public:
             m_outWidth = w;
             m_outHeight = h;
         } else {
-            m_outWidth = m_dispWidth ? m_dispWidth : (m_codedWidth ? m_codedWidth : 128u);
-            m_outHeight = m_dispHeight ? m_dispHeight : (m_codedHeight ? m_codedHeight : 128u);
+            m_outWidth = m_advDispWidth ? m_advDispWidth : (m_advCodedWidth ? m_advCodedWidth : 128u);
+            m_outHeight = m_advDispHeight ? m_advDispHeight : (m_advCodedHeight ? m_advCodedHeight : 128u);
         }
 
         /* If we resumed after MF_E_TRANSFORM_STREAM_CHANGE, notify caller of pending output/input. */
@@ -673,7 +696,9 @@ public:
             m_awaitingFormatReconfig = false;
             if (!m_outQueue.empty()) {
                 QueueSimpleEventLocked(METransformHaveOutput);
-            } else if (!m_draining && !m_eos && !m_needInputPending) {
+            } else if (m_draining) {
+                QueueSimpleEventLocked(METransformDrainComplete);
+            } else if (!m_eos && !m_needInputPending) {
                 m_needInputPending = true;
                 QueueSimpleEventLocked(METransformNeedInput);
             }
@@ -716,7 +741,7 @@ public:
         if (!pdwFlags)
             return E_POINTER;
         CritLock lk(m_cs);
-        *pdwFlags = (m_outQueue.empty() && !m_streamChangePending && !m_fatalError)
+        *pdwFlags = (m_outQueue.empty() && !m_awaitingFormatReconfig && !m_fatalError)
             ? MFT_INPUT_STATUS_ACCEPT_DATA : 0u;
         return S_OK;
     }
@@ -726,7 +751,7 @@ public:
         if (!pdwFlags)
             return E_POINTER;
         CritLock lk(m_cs);
-        *pdwFlags = (!m_outQueue.empty() || m_streamChangePending)
+        *pdwFlags = (!m_outQueue.empty() || m_awaitingFormatReconfig)
             ? MFT_OUTPUT_STATUS_SAMPLE_READY : 0u;
         return S_OK;
     }
@@ -762,7 +787,7 @@ public:
                     return hr;
                 m_draining = false;
                 m_eos = false;
-                if (!m_needInputPending && m_outQueue.empty() && !m_streamChangePending) {
+                if (!m_needInputPending && m_outQueue.empty() && !m_awaitingFormatReconfig) {
                     m_needInputPending = true;
                     QueueSimpleEventLocked(METransformNeedInput);
                 }
@@ -775,15 +800,16 @@ public:
             AvdHevcResetDpb(&m_hevc);
             m_needInputPending = false;
             m_draining = false;
-            m_streamChangePending = false;
+            m_eos = false;
             m_awaitingFormatReconfig = false;
+            SyncAdvertisedGeometryLocked();
             return S_OK;
 
         case MFT_MESSAGE_COMMAND_DRAIN:
             m_needInputPending = false;
             m_draining = true;
             DrainDpbToOutputQueueLocked();
-            if (!m_outQueue.empty() || m_streamChangePending) {
+            if (!m_outQueue.empty()) {
                 QueueSimpleEventLocked(METransformHaveOutput);
             } else {
                 QueueSimpleEventLocked(METransformDrainComplete);
@@ -810,8 +836,9 @@ public:
             CloseAvdSessionLocked();
             m_needInputPending = false;
             m_draining = false;
-            m_streamChangePending = false;
+            m_eos = false;
             m_awaitingFormatReconfig = false;
+            SyncAdvertisedGeometryLocked();
             return S_OK;
 
         default:
@@ -835,7 +862,7 @@ public:
             return MF_E_TRANSFORM_TYPE_NOT_SET;
         if (m_fatalError)
             return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-        if (!m_needInputPending || !m_outQueue.empty() || m_streamChangePending)
+        if (!m_needInputPending || !m_outQueue.empty() || m_awaitingFormatReconfig)
             return MF_E_NOTACCEPTING;
 
         HRESULT hr = EnsureAvdDeviceLocked();
@@ -884,7 +911,7 @@ public:
         m_inputFrames++;
         m_needInputPending = false;
 
-        if (m_streamChangePending || !m_outQueue.empty()) {
+        if (!m_outQueue.empty()) {
             QueueSimpleEventLocked(METransformHaveOutput);
         } else if (!m_draining && !m_eos) {
             /* Picture buffered for B-frame reordering or parameter-set-only sample: ask for more. */
@@ -911,9 +938,7 @@ public:
         if (!IsAsyncUnlockedLocked())
             return MF_E_TRANSFORM_ASYNC_LOCKED;
 
-        if (m_streamChangePending) {
-            m_streamChangePending = false;
-            m_awaitingFormatReconfig = true;
+        if (m_awaitingFormatReconfig) {
             pOutputSamples[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
             pOutputSamples[0].pEvents = nullptr;
             return MF_E_TRANSFORM_STREAM_CHANGE;
@@ -922,13 +947,31 @@ public:
         if (m_outQueue.empty())
             return MF_E_TRANSFORM_NEED_MORE_INPUT;
 
-        IMFSample *ready = m_outQueue.front();
-        m_outQueue.pop_front();
+        /* Format-change sentinels are ordered strictly AFTER flushed old-format frames
+         * and BEFORE new-format frames so old samples are never delivered under the new type. */
+        if (m_outQueue.front().formatChange) {
+            OutputItem sentinel = m_outQueue.front();
+            m_outQueue.pop_front();
+            m_advCodedWidth = sentinel.newCodedW;
+            m_advCodedHeight = sentinel.newCodedH;
+            m_advDispWidth = sentinel.newDispW;
+            m_advDispHeight = sentinel.newDispH;
+            m_advIs10Bit = sentinel.newIs10Bit;
+            m_advHaveSpsGeometry = true;
+            m_awaitingFormatReconfig = true;
+            pOutputSamples[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
+            pOutputSamples[0].pEvents = nullptr;
+            return MF_E_TRANSFORM_STREAM_CHANGE;
+        }
+
+        IMFSample *ready = m_outQueue.front().sample;
 
         if (pOutputSamples[0].pSample == nullptr) {
             pOutputSamples[0].pSample = ready;
+            m_outQueue.pop_front();
         } else {
-            /* Copy CPU buffer into caller-provided output sample. */
+            /* Copy CPU buffer into caller-provided output sample before popping m_outQueue
+             * so a retryable failure (e.g. MF_E_BUFFERTOOSMALL) never drops the frame. */
             IMFMediaBuffer *srcBuf = nullptr;
             IMFMediaBuffer *dstBuf = nullptr;
             HRESULT hr = ready->ConvertToContiguousBuffer(&srcBuf);
@@ -962,9 +1005,10 @@ public:
             }
             if (srcBuf) srcBuf->Release();
             if (dstBuf) dstBuf->Release();
-            ready->Release();
             if (FAILED(hr))
                 return hr;
+            ready->Release();
+            m_outQueue.pop_front();
         }
 
         pOutputSamples[0].dwStatus = 0;
@@ -999,9 +1043,20 @@ private:
     void ClearOutputQueueLocked()
     {
         while (!m_outQueue.empty()) {
-            m_outQueue.front()->Release();
+            if (m_outQueue.front().sample)
+                m_outQueue.front().sample->Release();
             m_outQueue.pop_front();
         }
+    }
+
+    void SyncAdvertisedGeometryLocked()
+    {
+        m_advCodedWidth = m_codedWidth;
+        m_advCodedHeight = m_codedHeight;
+        m_advDispWidth = m_dispWidth;
+        m_advDispHeight = m_dispHeight;
+        m_advIs10Bit = m_is10Bit;
+        m_advHaveSpsGeometry = m_haveSpsGeometry;
     }
 
     /* ---------------- D3D11 / DXGI Device Manager ---------------- */
@@ -1447,11 +1502,35 @@ private:
         bool noReset = (m_caps.Quirks & APPLE_AVD_QUIRK_NO_RECOVERY_RESET) != 0u;
         bool recovered = false;
 
-        /* Only issue IOCTL_AVD_RESET when silicon allows recovery resets (AVD-MFT-F19). */
+        /* AppleAvd.sys already auto-recovers internally on timeout/fault, and
+         * IOCTL_AVD_RESET is restricted to Admin + single open handle. Probe
+         * IOCTL_AVD_GET_CAPS first so sandboxed/multi-tab clients keep playing. */
         if (!noReset && m_consecHwErrors < 3u) {
-            DWORD rbr = 0;
-            if (DeviceIoControl(m_hDev, IOCTL_AVD_RESET, nullptr, 0, nullptr, 0, &rbr, nullptr))
+            AVD_CAPS_OUT liveCaps{};
+            DWORD cbr = 0;
+            if (DeviceIoControl(m_hDev, IOCTL_AVD_GET_CAPS, nullptr, 0,
+                                &liveCaps, sizeof(liveCaps), &cbr, nullptr) &&
+                liveCaps.Ready != 0u && liveCaps.QfwActive != 0u) {
+                m_caps = liveCaps;
                 recovered = true;
+            } else {
+                DWORD rbr = 0;
+                if (DeviceIoControl(m_hDev, IOCTL_AVD_RESET, nullptr, 0, nullptr, 0, &rbr, nullptr)) {
+                    recovered = true;
+                } else {
+                    DWORD err = GetLastError();
+                    if (err == ERROR_ACCESS_DENIED || err == ERROR_BUSY) {
+                        memset(&liveCaps, 0, sizeof(liveCaps));
+                        cbr = 0;
+                        if (DeviceIoControl(m_hDev, IOCTL_AVD_GET_CAPS, nullptr, 0,
+                                            &liveCaps, sizeof(liveCaps), &cbr, nullptr) &&
+                            liveCaps.Ready != 0u && liveCaps.QfwActive != 0u) {
+                            m_caps = liveCaps;
+                            recovered = true;
+                        }
+                    }
+                }
+            }
         }
 
         if (!recovered || m_consecHwErrors >= 3u) {
@@ -1464,22 +1543,39 @@ private:
     }
 
     void UpdateGeometryAndCheckFormatChangeLocked(uint32_t codedW, uint32_t codedH,
-                                                  uint32_t dispW, uint32_t dispH, bool is10Bit)
+                                                  uint32_t dispW, uint32_t dispH,
+                                                  uint32_t cropX, uint32_t cropY,
+                                                  bool is10Bit)
     {
-        bool changed = !m_haveSpsGeometry ||
-                       m_dispWidth != dispW || m_dispHeight != dispH ||
-                       m_is10Bit != is10Bit ||
-                       (m_outType && (m_outWidth != dispW || m_outHeight != dispH || m_outIsP010 != is10Bit));
+        bool needStreamChange = m_outType &&
+            (m_outWidth != dispW || m_outHeight != dispH || m_outIsP010 != is10Bit);
+        /* Avoid duplicating identical trailing format-change sentinels. */
+        if (needStreamChange && !m_outQueue.empty() && m_outQueue.back().formatChange &&
+            m_outQueue.back().newDispW == dispW && m_outQueue.back().newDispH == dispH &&
+            m_outQueue.back().newIs10Bit == is10Bit) {
+            needStreamChange = false;
+        }
+
         m_codedWidth = codedW;
         m_codedHeight = codedH;
         m_dispWidth = dispW;
         m_dispHeight = dispH;
+        m_cropX = cropX;
+        m_cropY = cropY;
         m_is10Bit = is10Bit;
         m_haveSpsGeometry = true;
 
-        if (changed && m_outType &&
-            (m_outWidth != dispW || m_outHeight != dispH || m_outIsP010 != is10Bit)) {
-            m_streamChangePending = true;
+        if (needStreamChange) {
+            OutputItem sentinel{};
+            sentinel.formatChange = true;
+            sentinel.newCodedW = codedW;
+            sentinel.newCodedH = codedH;
+            sentinel.newDispW = dispW;
+            sentinel.newDispH = dispH;
+            sentinel.newIs10Bit = is10Bit;
+            m_outQueue.push_back(sentinel);
+        } else if (m_outQueue.empty()) {
+            SyncAdvertisedGeometryLocked();
         }
     }
 
@@ -1492,13 +1588,18 @@ private:
                 const AVD_ALLOC_BUF_OUT *ab = static_cast<const AVD_ALLOC_BUF_OUT *>(ds.UserCookie);
                 if (ab && ab->UserVa != 0) {
                     const uint8_t *base = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(ab->UserVa));
-                    const uint8_t *yPtr = base;
-                    const uint8_t *uvPtr = base + m_h264Layout.YSize;
+                    uint32_t cx = (m_cropX + m_dispWidth <= m_h264Layout.CodedWidth) ? (m_cropX & ~1u) : 0u;
+                    uint32_t cy = (m_cropY + m_dispHeight <= m_h264Layout.CodedHeight) ? (m_cropY & ~1u) : 0u;
+                    const uint8_t *yPtr = base + static_cast<size_t>(cy) * m_h264Layout.YStride + cx;
+                    const uint8_t *uvPtr = base + m_h264Layout.YSize +
+                                           static_cast<size_t>(cy / 2u) * m_h264Layout.YStride + cx;
                     IMFSample *samp = nullptr;
                     if (SUCCEEDED(CreateOutputSampleLocked(yPtr, uvPtr, m_h264Layout.YStride,
                                                            m_dispWidth, m_dispHeight, false,
                                                            ds.Pts, ds.Duration, &samp))) {
-                        m_outQueue.push_back(samp);
+                        OutputItem item{};
+                        item.sample = samp;
+                        m_outQueue.push_back(item);
                     }
                 }
                 AvdH264ReleaseOutputSlot(&m_h264, slot);
@@ -1510,13 +1611,19 @@ private:
                 const AVD_ALLOC_BUF_OUT *ab = static_cast<const AVD_ALLOC_BUF_OUT *>(ds.UserCookie);
                 if (ab && ab->UserVa != 0) {
                     const uint8_t *base = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(ab->UserVa));
-                    const uint8_t *yPtr = base;
-                    const uint8_t *uvPtr = base + m_hevcLayout.YSize;
+                    uint32_t cx = (m_cropX + m_dispWidth <= m_hevcLayout.CodedWidth) ? (m_cropX & ~1u) : 0u;
+                    uint32_t cy = (m_cropY + m_dispHeight <= m_hevcLayout.CodedHeight) ? (m_cropY & ~1u) : 0u;
+                    size_t xBytes = static_cast<size_t>(cx) * (m_is10Bit ? 2u : 1u);
+                    const uint8_t *yPtr = base + static_cast<size_t>(cy) * m_hevcLayout.YStride + xBytes;
+                    const uint8_t *uvPtr = base + m_hevcLayout.YSize +
+                                           static_cast<size_t>(cy / 2u) * m_hevcLayout.YStride + xBytes;
                     IMFSample *samp = nullptr;
                     if (SUCCEEDED(CreateOutputSampleLocked(yPtr, uvPtr, m_hevcLayout.YStride,
                                                            m_dispWidth, m_dispHeight, m_is10Bit,
                                                            ds.Pts, ds.Duration, &samp))) {
-                        m_outQueue.push_back(samp);
+                        OutputItem item{};
+                        item.sample = samp;
+                        m_outQueue.push_back(item);
                     }
                 }
                 AvdHevcReleaseOutputSlot(&m_hevc, slot);
@@ -1599,12 +1706,21 @@ private:
         const AVD_H264_PPS &pps = m_h264.Pps[slices[0].Hdr.PpsId];
         const AVD_H264_SPS &sps = m_h264.Sps[pps.SpsId];
 
-        /* Flush prior pending display outputs before re-allocating if resolution changes or IDR arrives. */
-        if (slices[0].Hdr.IsIdr && m_bufsAllocated)
+        /* Flush prior pending display outputs BEFORE updating geometry or reallocating
+         * buffers so old-resolution frames are queued ahead of any format-change sentinel. */
+        uint32_t newCropX = sps.CropLeft * 2u;
+        uint32_t newCropY = sps.CropTop * 2u;
+        uint32_t newBd = 8u + sps.BitDepthLumaMinus8;
+        bool geomChanged = m_bufsAllocated &&
+            (m_allocW != sps.CodedWidth || m_allocH != sps.CodedHeight ||
+             m_allocBitDepth != newBd || m_dispWidth != sps.DisplayWidth ||
+             m_dispHeight != sps.DisplayHeight || m_cropX != newCropX || m_cropY != newCropY);
+        if ((slices[0].Hdr.IsIdr || geomChanged) && m_bufsAllocated)
             PopReadyOutputsLocked(true);
 
         UpdateGeometryAndCheckFormatChangeLocked(sps.CodedWidth, sps.CodedHeight,
                                                  sps.DisplayWidth, sps.DisplayHeight,
+                                                 newCropX, newCropY,
                                                  sps.BitDepthLumaMinus8 != 0u);
 
         HRESULT hr = EnsureH264BuffersLocked(sps);
@@ -1712,11 +1828,19 @@ private:
         const AVD_HEVC_PPS &pps = m_hevc.Pps[slices[0].Hdr.PpsId];
         const AVD_HEVC_SPS &sps = m_hevc.Sps[pps.SpsId];
 
-        if (AvdHevcIsIdrNal(slices[0].Hdr.NalUnitType) && m_bufsAllocated)
+        uint32_t newCropX = sps.ConfWinLeft * 2u;
+        uint32_t newCropY = sps.ConfWinTop * 2u;
+        uint32_t newBd = 8u + sps.BitDepthLumaMinus8;
+        bool geomChanged = m_bufsAllocated &&
+            (m_allocW != sps.PicWidthInLumaSamples || m_allocH != sps.PicHeightInLumaSamples ||
+             m_allocBitDepth != newBd || m_dispWidth != sps.DisplayWidth ||
+             m_dispHeight != sps.DisplayHeight || m_cropX != newCropX || m_cropY != newCropY);
+        if ((AvdHevcIsIdrNal(slices[0].Hdr.NalUnitType) || geomChanged) && m_bufsAllocated)
             PopReadyOutputsLocked(true);
 
         UpdateGeometryAndCheckFormatChangeLocked(sps.PicWidthInLumaSamples, sps.PicHeightInLumaSamples,
                                                  sps.DisplayWidth, sps.DisplayHeight,
+                                                 newCropX, newCropY,
                                                  sps.BitDepthLumaMinus8 != 0u);
 
         HRESULT hr = EnsureHevcBuffersLocked(sps, pps);
@@ -1783,10 +1907,28 @@ private:
     uint32_t m_allocH = 0u;
     uint32_t m_allocBitDepth = 0u;
 
+    struct OutputItem {
+        IMFSample *sample = nullptr;
+        bool formatChange = false;
+        uint32_t newCodedW = 0u;
+        uint32_t newCodedH = 0u;
+        uint32_t newDispW = 0u;
+        uint32_t newDispH = 0u;
+        bool newIs10Bit = false;
+    };
+
     uint32_t m_codedWidth = 0u;
     uint32_t m_codedHeight = 0u;
     uint32_t m_dispWidth = 0u;
     uint32_t m_dispHeight = 0u;
+    uint32_t m_cropX = 0u;
+    uint32_t m_cropY = 0u;
+    uint32_t m_advCodedWidth = 0u;
+    uint32_t m_advCodedHeight = 0u;
+    uint32_t m_advDispWidth = 0u;
+    uint32_t m_advDispHeight = 0u;
+    bool m_advIs10Bit = false;
+    bool m_advHaveSpsGeometry = false;
     uint32_t m_outWidth = 0u;
     uint32_t m_outHeight = 0u;
     bool m_is10Bit = false;
@@ -1801,7 +1943,6 @@ private:
     bool m_draining = false;
     bool m_eos = false;
     bool m_shutdown = false;
-    bool m_streamChangePending = false;
     bool m_awaitingFormatReconfig = false;
     bool m_fatalError = false;
     uint32_t m_consecHwErrors = 0u;
@@ -1809,7 +1950,7 @@ private:
 
     std::vector<uint32_t> m_progWords;
     std::vector<uint8_t> m_submitScratch;
-    std::deque<IMFSample *> m_outQueue;
+    std::deque<OutputItem> m_outQueue;
 };
 
 /* ---------------- COM ClassFactory ---------------- */

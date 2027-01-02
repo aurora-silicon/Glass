@@ -962,7 +962,8 @@ bool AvdHevcParseSliceHeader(const AVD_HEVC_CTX *ctx, const uint8_t *nal, size_t
                 uint32_t n_lt_sps = (sps->NumLongTermRefPicsSps > 0u) ? AvdBrReadUe(&br) : 0u;
                 uint32_t n_lt_pics = AvdBrReadUe(&br);
                 if (br.Error || n_lt_sps > sps->NumLongTermRefPicsSps ||
-                    n_lt_sps + n_lt_pics > AVD_HEVC_MAX_REFS)
+                    n_lt_pics > AVD_HEVC_MAX_REFS ||
+                    n_lt_sps > AVD_HEVC_MAX_REFS - n_lt_pics)
                     return false;
                 out->NumLongTermPics = (uint8_t)(n_lt_sps + n_lt_pics);
                 uint32_t prev_msb_cycle = 0u;
@@ -989,13 +990,22 @@ bool AvdHevcParseSliceHeader(const AVD_HEVC_CTX *ctx, const uint8_t *nal, size_t
                         uint32_t dcycle = AvdBrReadUe(&br);
                         if (br.Error)
                             return false;
-                        msb_cycle = (i == 0u || i == n_lt_sps) ? dcycle : (prev_msb_cycle + dcycle);
+                        if (i == 0u || i == n_lt_sps) {
+                            msb_cycle = dcycle;
+                        } else {
+                            if (dcycle > UINT32_MAX - prev_msb_cycle)
+                                return false;
+                            msb_cycle = prev_msb_cycle + dcycle;
+                        }
                         prev_msb_cycle = msb_cycle;
                     }
                     if (br.Error)
                         return false;
-                    /* Store relative POC info: negative msb_cycle * max_poc_lsb + lsb (resolved with curr POC in BeginFrame). */
-                    out->LtPoc[i] = (int32_t)lsb - (int32_t)(msb_cycle * max_poc_lsb);
+                    /* Store relative POC delta in int32_t with overflow protection. */
+                    int64_t lt_delta = (int64_t)lsb - (int64_t)msb_cycle * (int64_t)max_poc_lsb;
+                    if (lt_delta < (int64_t)INT32_MIN || lt_delta > (int64_t)INT32_MAX)
+                        return false;
+                    out->LtPoc[i] = (int32_t)lt_delta;
                     out->LtUsedByCurrPic[i] = used;
                     if (used) num_pic_total_curr++;
                 }
@@ -1399,7 +1409,10 @@ bool AvdHevcBeginFrame(AVD_HEVC_CTX *ctx, const AVD_HEVC_SLICE_INPUT *slices, ui
     if (!is_idr) {
         const AVD_HEVC_ST_RPS *rps = &s0->ActiveStRps;
         for (uint32_t i = 0; i < rps->NumNegativePics; ++i) {
-            int32_t slot = AvdHevcFindSlotByPoc(ctx, curr_poc + rps->DeltaPocS0[i], -1);
+            int64_t ref_poc = (int64_t)curr_poc + (int64_t)rps->DeltaPocS0[i];
+            if (ref_poc < (int64_t)INT32_MIN || ref_poc > (int64_t)INT32_MAX)
+                continue;
+            int32_t slot = AvdHevcFindSlotByPoc(ctx, (int32_t)ref_poc, -1);
             if (slot >= 0) {
                 keep_ref[slot] = true;
                 if (rps->UsedByCurrPicS0[i] && n_bef < AVD_HEVC_MAX_REFS)
@@ -1407,18 +1420,23 @@ bool AvdHevcBeginFrame(AVD_HEVC_CTX *ctx, const AVD_HEVC_SLICE_INPUT *slices, ui
             }
         }
         for (uint32_t i = 0; i < rps->NumPositivePics; ++i) {
-            int32_t slot = AvdHevcFindSlotByPoc(ctx, curr_poc + rps->DeltaPocS1[i], -1);
+            int64_t ref_poc = (int64_t)curr_poc + (int64_t)rps->DeltaPocS1[i];
+            if (ref_poc < (int64_t)INT32_MIN || ref_poc > (int64_t)INT32_MAX)
+                continue;
+            int32_t slot = AvdHevcFindSlotByPoc(ctx, (int32_t)ref_poc, -1);
             if (slot >= 0) {
                 keep_ref[slot] = true;
                 if (rps->UsedByCurrPicS1[i] && n_aft < AVD_HEVC_MAX_REFS)
                     st_aft[n_aft++] = slot;
             }
         }
-        int32_t max_lsb = (int32_t)(1u << (sps->Log2MaxPicOrderCntLsbMinus4 + 4u));
-        int32_t curr_msb = curr_poc - (curr_poc & (max_lsb - 1));
+        int64_t max_lsb = (int64_t)1 << (sps->Log2MaxPicOrderCntLsbMinus4 + 4u);
+        int64_t curr_msb = (int64_t)curr_poc - ((int64_t)curr_poc & (max_lsb - 1));
         for (uint32_t i = 0; i < s0->NumLongTermPics; ++i) {
-            int32_t lt_poc = curr_msb + s0->LtPoc[i];
-            int32_t slot = AvdHevcFindSlotByPoc(ctx, lt_poc, -1);
+            int64_t lt_poc = curr_msb + (int64_t)s0->LtPoc[i];
+            if (lt_poc < (int64_t)INT32_MIN || lt_poc > (int64_t)INT32_MAX)
+                continue;
+            int32_t slot = AvdHevcFindSlotByPoc(ctx, (int32_t)lt_poc, -1);
             if (slot >= 0) {
                 keep_ref[slot] = true;
                 ctx->Dpb[slot].IsLongTerm = true;
@@ -1501,7 +1519,9 @@ bool AvdHevcBeginFrame(AVD_HEVC_CTX *ctx, const AVD_HEVC_SLICE_INPUT *slices, ui
 
     AVD_HEVC_DPB_SLOT *cur = &ctx->Dpb[curr_slot];
     cur->Allocated = true;
-    cur->IsShortTerm = true;
+    /* Marked as short-term reference only in AvdHevcEndFrame once decode succeeds,
+     * so AvdHevcReleaseOutputSlot on build/submit error frees the slot cleanly. */
+    cur->IsShortTerm = false;
     cur->IsLongTerm = false;
     cur->OutputNeeded = s0->PicOutputFlag;
     cur->IsIrap = is_irap;
@@ -1517,6 +1537,9 @@ void AvdHevcEndFrame(AVD_HEVC_CTX *ctx, const AVD_HEVC_SLICE_HDR *first_slice,
 {
     if (!ctx || !first_slice || !prep)
         return;
+
+    if (prep->CurrSlot >= 0 && (uint32_t)prep->CurrSlot < AVD_HEVC_MAX_DPB_SLOTS)
+        ctx->Dpb[prep->CurrSlot].IsShortTerm = true;
 
     /* H.265 8.3.1: update PrevTid0Pic only for TemporalId == 0 non-RASL/RADL/SLNR pictures. */
     uint8_t nt = first_slice->NalUnitType;
@@ -1775,7 +1798,10 @@ bool AvdHevcBuildProgram(const AVD_HEVC_CTX *ctx, const AVD_HEVC_BUF_LAYOUT *lay
                          (sps->StrongIntraSmoothingEnabledFlag ? (1u << 9) : 0u);
     AvdProgPush(pb, sps_flags);
 
-    /* Word 9: PPS flags */
+    /* Word 9: PPS flags — validate DiffCuQpDeltaDepth bounds before subtraction. */
+    if (pps->DiffCuQpDeltaDepth > sps->Log2DiffMaxMinCbSize ||
+        sps->Log2CtbSize < (uint32_t)pps->DiffCuQpDeltaDepth + 3u)
+        return false;
     uint32_t pps_flags = ((uint32_t)(sps->Log2CtbSize - 3u) << 3) |
                          ((uint32_t)(pps->Log2ParallelMergeLevelMinus2 & 0x07u) << 9) |
                          (pps->EntropyCodingSyncEnabledFlag ? (1u << 12) : 0u) |
