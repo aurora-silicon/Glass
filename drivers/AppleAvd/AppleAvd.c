@@ -194,7 +194,7 @@ AvdPopulateProfileFromDesc(
 #define AVD_DART2_PADDR_SHIFT         4u
 
 /* Multi-client & sandbox resource caps (anti-OOM / anti-IOVA-exhaustion). */
-#define AVD_MAX_OPEN_HANDLES          64u
+#define AVD_MAX_OPEN_HANDLES          256u
 #define AVD_MAX_BUFS_GLOBAL           1024u
 #define AVD_MAX_DMA_BYTES_PER_HANDLE  (256ULL * 1024ULL * 1024ULL)
 #define AVD_MAX_DMA_BYTES_GLOBAL      (768ULL * 1024ULL * 1024ULL)
@@ -335,9 +335,13 @@ typedef struct _AVD_HANDLE_CTX {
     FAST_MUTEX Lock;
     PEPROCESS OwnerProcess;
     uint64_t AllocatedBytes;
+    uint64_t DartBufGen;      /* Guarded by g_Avd.DartLock */
+    uint32_t DartBufCount;    /* Guarded by g_Avd.DartLock */
     BOOLEAN Closing;
     BOOLEAN CountedOpen;
-    AVD_USER_BUF Bufs[APPLE_AVD_MAX_BUFS_PER_HANDLE];
+    /* Lazily allocated on first IOCTL_AVD_ALLOC_BUF so idle pre-opened D3D11/D3D12
+     * handles (e.g. DWM/Explorer) do not consume 22 KiB of NonPagedPool each. */
+    AVD_USER_BUF *Bufs;
 } AVD_HANDLE_CTX;
 
 typedef struct _AVD_FILE_CTX {
@@ -2674,6 +2678,7 @@ AvdUnmapUserBufInCallerCtx(_Inout_ AVD_USER_BUF *Buf)
  */
 static void
 AvdFreeUserBufHardware(_Inout_ AVD_DEVICE_STATE *Dev,
+                       _Inout_opt_ AVD_HANDLE_CTX *OwnerCtx,
                        _Inout_ AVD_USER_BUF *Buf,
                        _In_ BOOLEAN HardwareActive,
                        _In_ BOOLEAN QuiesceHw)
@@ -2712,6 +2717,8 @@ AvdFreeUserBufHardware(_Inout_ AVD_DEVICE_STATE *Dev,
                     Dev->TotalUserDmaBytes = 0ULL;
                 if (Dev->TotalUserDmaBufs > 0u)
                     Dev->TotalUserDmaBufs--;
+                if (OwnerCtx && OwnerCtx->DartBufGen == Dev->HwGen && OwnerCtx->DartBufCount > 0u)
+                    OwnerCtx->DartBufCount--;
             }
             ExReleaseFastMutex(&Dev->DartLock);
             if (QuiesceHw)
@@ -2777,6 +2784,17 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    if (!Ctx->Bufs) {
+        Ctx->Bufs = (AVD_USER_BUF *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            sizeof(AVD_USER_BUF) * APPLE_AVD_MAX_BUFS_PER_HANDLE,
+            AVD_POOL_TAG);
+        if (!Ctx->Bufs) {
+            ExReleaseFastMutex(&Ctx->Lock);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+
     AVD_USER_BUF *slot = NULL;
     for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
         if (Ctx->Bufs[i].Handle == 0u) {
@@ -2815,6 +2833,11 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
             hwGen = Dev->HwGen;
             Dev->TotalUserDmaBytes += rounded;
             Dev->TotalUserDmaBufs++;
+            if (Ctx->DartBufGen != hwGen) {
+                Ctx->DartBufGen = hwGen;
+                Ctx->DartBufCount = 0u;
+            }
+            Ctx->DartBufCount++;
         }
     }
     ExReleaseFastMutex(&Dev->DartLock);
@@ -2850,14 +2873,14 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
         st = AvdDartMapContigLocked(Dev, iova, alignedPhys, rounded);
         ExReleaseFastMutex(&Dev->DartLock);
         if (!NT_SUCCESS(st)) {
-            AvdFreeUserBufHardware(Dev, &tmp, TRUE, FALSE);
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
             ExReleaseFastMutex(&Ctx->Lock);
             return st;
         }
 
         tmp.Mdl = IoAllocateMdl(alignedVa, (ULONG)rounded, FALSE, FALSE, NULL);
         if (!tmp.Mdl) {
-            AvdFreeUserBufHardware(Dev, &tmp, TRUE, FALSE);
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
             ExReleaseFastMutex(&Ctx->Lock);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -2871,7 +2894,7 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
             POOL_FLAG_NON_PAGED, sizeof(uint64_t) * pages16k, AVD_POOL_TAG);
         if (!tmp.Chunks || !physArr) {
             if (physArr) ExFreePoolWithTag(physArr, AVD_POOL_TAG);
-            AvdFreeUserBufHardware(Dev, &tmp, TRUE, FALSE);
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
             ExReleaseFastMutex(&Ctx->Lock);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -2881,7 +2904,7 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
                 AVD_DART_PAGE_SIZE, low, high, boundary, PAGE_READWRITE, MM_ANY_NODE_OK);
             if (!ch) {
                 ExFreePoolWithTag(physArr, AVD_POOL_TAG);
-                AvdFreeUserBufHardware(Dev, &tmp, TRUE, FALSE);
+                AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
                 ExReleaseFastMutex(&Ctx->Lock);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
@@ -2896,7 +2919,7 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
         ExReleaseFastMutex(&Dev->DartLock);
         if (!NT_SUCCESS(st)) {
             ExFreePoolWithTag(physArr, AVD_POOL_TAG);
-            AvdFreeUserBufHardware(Dev, &tmp, TRUE, FALSE);
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
             ExReleaseFastMutex(&Ctx->Lock);
             return st;
         }
@@ -2904,7 +2927,7 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
         tmp.Mdl = IoAllocateMdl(NULL, (ULONG)rounded, FALSE, FALSE, NULL);
         if (!tmp.Mdl) {
             ExFreePoolWithTag(physArr, AVD_POOL_TAG);
-            AvdFreeUserBufHardware(Dev, &tmp, TRUE, FALSE);
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
             ExReleaseFastMutex(&Ctx->Lock);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -2930,7 +2953,7 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
 
     if (!tmp.UserVa) {
         if (NT_SUCCESS(st)) st = STATUS_INSUFFICIENT_RESOURCES;
-        AvdFreeUserBufHardware(Dev, &tmp, TRUE, FALSE);
+        AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
         ExReleaseFastMutex(&Ctx->Lock);
         return st;
     }
@@ -2968,24 +2991,26 @@ AvdDrainHandleBufs(_Inout_ AVD_HANDLE_CTX *Ctx,
     for (;;) {
         AVD_USER_BUF local;
         BOOLEAN found = FALSE;
-        for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
-            if (Ctx->Bufs[i].Handle != 0u) {
-                if (InProcessCtx)
-                    AvdUnmapUserBufInCallerCtx(&Ctx->Bufs[i]);
-                local = Ctx->Bufs[i];
-                RtlZeroMemory(&Ctx->Bufs[i], sizeof(Ctx->Bufs[i]));
-                if (Ctx->AllocatedBytes >= local.Size)
-                    Ctx->AllocatedBytes -= local.Size;
-                else
-                    Ctx->AllocatedBytes = 0ULL;
-                found = TRUE;
-                break;
+        if (Ctx->Bufs != NULL) {
+            for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
+                if (Ctx->Bufs[i].Handle != 0u) {
+                    if (InProcessCtx)
+                        AvdUnmapUserBufInCallerCtx(&Ctx->Bufs[i]);
+                    local = Ctx->Bufs[i];
+                    RtlZeroMemory(&Ctx->Bufs[i], sizeof(Ctx->Bufs[i]));
+                    if (Ctx->AllocatedBytes >= local.Size)
+                        Ctx->AllocatedBytes -= local.Size;
+                    else
+                        Ctx->AllocatedBytes = 0ULL;
+                    found = TRUE;
+                    break;
+                }
             }
         }
         ExReleaseFastMutex(&Ctx->Lock);
         if (!found)
             break;
-        AvdFreeUserBufHardware(&g_Avd, &local, HardwareActive, TRUE);
+        AvdFreeUserBufHardware(&g_Avd, Ctx, &local, HardwareActive, TRUE);
         syncedHw = TRUE;
         ExAcquireFastMutex(&Ctx->Lock);
     }
@@ -3061,6 +3086,10 @@ AvdEvtFileClose(_In_ WDFFILEOBJECT FileObject)
     if (ctx->OwnerProcess) {
         ObDereferenceObject(ctx->OwnerProcess);
         ctx->OwnerProcess = NULL;
+    }
+    if (ctx->Bufs) {
+        ExFreePoolWithTag(ctx->Bufs, AVD_POOL_TAG);
+        ctx->Bufs = NULL;
     }
     ExFreePoolWithTag(ctx, AVD_POOL_TAG);
 }
@@ -3173,23 +3202,25 @@ AvdEvtIoInCallerContext(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request)
     RtlZeroMemory(&local, sizeof(local));
 
     ExAcquireFastMutex(&ctx->Lock);
-    for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
-        if (ctx->Bufs[i].Handle == handle && handle != 0u) {
-            AvdUnmapUserBufInCallerCtx(&ctx->Bufs[i]);
-            local = ctx->Bufs[i];
-            RtlZeroMemory(&ctx->Bufs[i], sizeof(ctx->Bufs[i]));
-            if (ctx->AllocatedBytes >= local.Size)
-                ctx->AllocatedBytes -= local.Size;
-            else
-                ctx->AllocatedBytes = 0ULL;
-            found = TRUE;
-            break;
+    if (ctx->Bufs != NULL) {
+        for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
+            if (ctx->Bufs[i].Handle == handle && handle != 0u) {
+                AvdUnmapUserBufInCallerCtx(&ctx->Bufs[i]);
+                local = ctx->Bufs[i];
+                RtlZeroMemory(&ctx->Bufs[i], sizeof(ctx->Bufs[i]));
+                if (ctx->AllocatedBytes >= local.Size)
+                    ctx->AllocatedBytes -= local.Size;
+                else
+                    ctx->AllocatedBytes = 0ULL;
+                found = TRUE;
+                break;
+            }
         }
     }
     ExReleaseFastMutex(&ctx->Lock);
 
     if (found) {
-        AvdFreeUserBufHardware(&g_Avd, &local, hasHw, TRUE);
+        AvdFreeUserBufHardware(&g_Avd, ctx, &local, hasHw, TRUE);
         status = STATUS_SUCCESS;
     } else {
         status = STATUS_NOT_FOUND;
@@ -3329,21 +3360,37 @@ AvdEvtIoDeviceControl(_In_ WDFQUEUE Queue,
     }
 
     case IOCTL_AVD_RESET: {
+        WDFFILEOBJECT fo = WdfRequestGetFileObject(Request);
+        AVD_HANDLE_CTX *ctx = fo ? AvdGetFileCtx(fo)->Handle : NULL;
+
         ExAcquireFastMutex(&g_Avd.HwLock);
         if (!g_Avd.HardwarePrepared || g_Avd.Suspended) {
             status = STATUS_DEVICE_NOT_READY;
-        } else if (InterlockedCompareExchange(&g_Avd.OpenHandleCount, 0, 0) > 1) {
-            status = STATUS_DEVICE_BUSY;
-        } else if (g_Avd.PermanentPark) {
-            status = STATUS_IO_DEVICE_ERROR;
-        } else if (g_Avd.ColdSuspended) {
-            status = AvdEnsureResumedLocked(&g_Avd);
-            if (g_Avd.DomainOn)
-                AvdTouchLocked(&g_Avd);
         } else {
-            status = AvdResetAndRebootLocked(&g_Avd);
-            if (g_Avd.DomainOn)
-                AvdTouchLocked(&g_Avd);
+            /*
+             * Block reset if any OTHER handle owns active DMA buffers (active decode
+             * client), while allowing reset when desktop processes (e.g. DWM/Explorer
+             * D3D11/D3D12 pre-open handles) merely hold idle 0-buffer handles.
+             * Both TotalUserDmaBufs and ctx->DartBufCount are mutated under DartLock.
+             */
+            ExAcquireFastMutex(&g_Avd.DartLock);
+            uint32_t callerBufs = (ctx && ctx->DartBufGen == g_Avd.HwGen) ? ctx->DartBufCount : 0u;
+            BOOLEAN otherClientsBusy = (g_Avd.TotalUserDmaBufs > callerBufs) ? TRUE : FALSE;
+            ExReleaseFastMutex(&g_Avd.DartLock);
+
+            if (otherClientsBusy) {
+                status = STATUS_DEVICE_BUSY;
+            } else if (g_Avd.PermanentPark) {
+                status = STATUS_IO_DEVICE_ERROR;
+            } else if (g_Avd.ColdSuspended) {
+                status = AvdEnsureResumedLocked(&g_Avd);
+                if (g_Avd.DomainOn)
+                    AvdTouchLocked(&g_Avd);
+            } else {
+                status = AvdResetAndRebootLocked(&g_Avd);
+                if (g_Avd.DomainOn)
+                    AvdTouchLocked(&g_Avd);
+            }
         }
         ExReleaseFastMutex(&g_Avd.HwLock);
         break;

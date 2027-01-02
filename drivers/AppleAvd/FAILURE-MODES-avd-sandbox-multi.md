@@ -15,7 +15,7 @@ Scope: production hardening of `AppleAvd.sys` for sandboxed Windows browsers (Mi
 - **Required behavior:**
   - Protected DACL on both FDO and PDO grants `SY`/`BA` `FILE_ALL_ACCESS` and `AU`/`AC (S-1-15-2-1)`/`LPAC (S-1-15-2-2)` `FILE_GENERIC_READ | FILE_GENERIC_WRITE`, with NULL guard in `AvdApplyLpacDeviceDacl`.
   - `IOCTL_AVD_RESET` authorization runs in `AvdEvtIoInCallerContext` (guaranteed caller thread context at `PASSIVE_LEVEL`): non-`KernelMode` callers must pass `SeTokenIsAdmin` with impersonation level `>= SecurityImpersonation`, else `STATUS_ACCESS_DENIED`.
-  - Under `HwLock`, `IOCTL_AVD_RESET` returns `STATUS_DEVICE_BUSY` whenever `OpenHandleCount > 1` so even an elevated diagnostic tool cannot reset shared AVD hardware while another client holds an open handle.
+  - Under `HwLock -> DartLock`, `IOCTL_AVD_RESET` returns `STATUS_DEVICE_BUSY` whenever any *other* handle owns active DMA buffers (`g_Avd.TotalUserDmaBufs > callerBufs` for the current `HwGen`), protecting active decode clients while still allowing admin reset when desktop D3D11/D3D12 processes (`dwm.exe`, `Explorer.exe`, etc.) hold idle 0-buffer pre-opened handles.
 
 ### FM-SM2 — Missing PnP Device Interface (`GUID_DEVINTERFACE_APPLE_AVD`) for Live Updates
 - **Failure:**
@@ -29,7 +29,7 @@ Scope: production hardening of `AppleAvd.sys` for sandboxed Windows browsers (Mi
   2. A single sandboxed tab can allocate up to `256 * 64 MiB = 16 GiB` of non-paged memory and exhaust the entire ~1 GiB CM3 DART IOVA window, OOMing the OS or starving other tabs.
   3. Under multi-tab interleaved alloc/free fragmentation, `AVD_MAX_IOVA_SPANS = 512` overflows and `AvdIovaFreeLocked` silently drops freed IOVA spans, permanently leaking DART address space.
 - **Required behavior:**
-  - Cap open handles at `AVD_MAX_OPEN_HANDLES = 64` (atomic increment/decrement, decremented synchronously in `EvtFileCleanup` with `EvtFileClose` fallback).
+  - Cap open handles at `AVD_MAX_OPEN_HANDLES = 256` (atomic increment/decrement, decremented synchronously in `EvtFileCleanup` with `EvtFileClose` fallback) and lazily allocate per-handle `AVD_USER_BUF[256]` arrays on first `IOCTL_AVD_ALLOC_BUF` so idle pre-opened D3D11/D3D12 desktop handles do not consume 22 KiB of NonPagedPool each.
   - Cap per-handle DMA memory at `AVD_MAX_DMA_BYTES_PER_HANDLE = 256 MiB`, global DMA memory at `AVD_MAX_DMA_BYTES_GLOBAL = 768 MiB`, and global live user DMA buffers at `AVD_MAX_BUFS_GLOBAL = 1024`.
   - Set `AVD_MAX_IOVA_SPANS = 2048` (`> AVD_MAX_BUFS_GLOBAL + 2`), making IOVA free-span overflow mathematically impossible; reserve quotas atomically and roll back completely on every allocation error path.
 

@@ -1073,19 +1073,44 @@ static void test_fm_sm1_and_sm2_dacl_interface_reset_auth(void)
     g_UseClientToken = FALSE;
     g_ImpLevel = SecurityImpersonation;
 
-    /* Elevated Admin with 2 open handles MUST get STATUS_DEVICE_BUSY */
-    CHECK(NT_SUCCESS(open_handle(&h2)), "open h2");
-    CHECK(send_ioctl(&h1, IOCTL_AVD_RESET, UserMode, NULL, 0, NULL, 0, NULL) == STATUS_DEVICE_BUSY,
-          "FM-SM1: admin reset rejected with STATUS_DEVICE_BUSY when >1 handle open");
-    CHECK(g_Avd.Resets == resetsBefore, "FM-SM1: hardware untouched while 2nd client open");
+    /* Idle 0-buffer handles (simulating DWM/Explorer D3D11/D3D12 pre-open handles!)
+     * MUST NOT block elevated admin IOCTL_AVD_RESET, and must not allocate Bufs[] eagerly. */
+    struct _SHIM_WDF_FILEOBJECT hIdleDesktop;
+    CHECK(NT_SUCCESS(open_handle(&hIdleDesktop)), "open idle desktop handle");
+    CHECK(hIdleDesktop.Ctx.Handle->Bufs == NULL,
+          "FM-SM3: idle pre-opened handle lazily defers Bufs[] allocation");
 
-    /* Close h2 (AvdEvtFileCleanup synchronously decrements OpenHandleCount) -> admin reset succeeds */
-    AvdEvtFileCleanup(&h2);
-    CHECK(g_Avd.OpenHandleCount == 1, "FM-SM1: EvtFileCleanup synchronously decrements OpenHandleCount");
+    AVD_ALLOC_BUF_IN ain = { .Size = 65536u };
+    AVD_ALLOC_BUF_OUT aout1, aout2;
+    CHECK(send_ioctl(&h1, IOCTL_AVD_ALLOC_BUF, UserMode, &ain, sizeof(ain),
+                     &aout1, sizeof(aout1), NULL) == STATUS_SUCCESS, "alloc on h1");
+
+    /* Elevated Admin reset succeeds while h1 is the sole active DMA client even though
+     * hIdleDesktop holds an open 0-buffer handle! */
     CHECK(send_ioctl(&h1, IOCTL_AVD_RESET, UserMode, NULL, 0, NULL, 0, NULL) == STATUS_SUCCESS,
-          "FM-SM1: admin reset succeeds with sole handle open");
+          "FM-SM1: admin reset succeeds with idle 0-buffer D3D11 desktop handle open");
+    CHECK(g_Avd.Resets == resetsBefore + 1u, "FM-SM1: hardware reset incremented");
+    resetsBefore = g_Avd.Resets;
+
+    /* Once a 2nd handle (h2) allocates an active DMA buffer, reset MUST get STATUS_DEVICE_BUSY */
+    CHECK(NT_SUCCESS(open_handle(&h2)), "open h2");
+    CHECK(send_ioctl(&h2, IOCTL_AVD_ALLOC_BUF, UserMode, &ain, sizeof(ain),
+                     &aout2, sizeof(aout2), NULL) == STATUS_SUCCESS, "alloc active buf on h2");
+    CHECK(send_ioctl(&h1, IOCTL_AVD_RESET, UserMode, NULL, 0, NULL, 0, NULL) == STATUS_DEVICE_BUSY,
+          "FM-SM1: admin reset rejected with STATUS_DEVICE_BUSY while peer holds active DMA buffer");
+    CHECK(send_ioctl(&hIdleDesktop, IOCTL_AVD_RESET, UserMode, NULL, 0, NULL, 0, NULL) == STATUS_DEVICE_BUSY,
+          "FM-SM1: 0-buffer admin handle also blocked when any peer holds active DMA buffers");
+    CHECK(g_Avd.Resets == resetsBefore, "FM-SM1: hardware untouched while active peer exists");
+
+    /* Close h2 (AvdEvtFileCleanup synchronously drains h2's buffers and decrements DartBufCount) ->
+     * admin reset on h1 succeeds even with hIdleDesktop still open! */
+    AvdEvtFileCleanup(&h2);
+    CHECK(g_Avd.OpenHandleCount == 2, "FM-SM1: EvtFileCleanup synchronously decrements OpenHandleCount");
+    CHECK(send_ioctl(&h1, IOCTL_AVD_RESET, UserMode, NULL, 0, NULL, 0, NULL) == STATUS_SUCCESS,
+          "FM-SM1: admin reset succeeds once active peer closes (idle peer still open)");
     CHECK(g_Avd.Resets == resetsBefore + 1u, "FM-SM1: hardware reset incremented");
     AvdEvtFileClose(&h2);
+    close_handle(&hIdleDesktop);
     close_handle(&h1);
 
     teardown_driver();
@@ -1095,12 +1120,12 @@ static void test_fm_sm3_caps_and_iova_coalescing(void)
 {
     setup_driver(0x8142u);
 
-    /* Handle cap = 64 */
+    /* Handle cap = AVD_MAX_OPEN_HANDLES (256) */
     struct _SHIM_WDF_FILEOBJECT handles[AVD_MAX_OPEN_HANDLES + 1u];
     for (uint32_t i = 0; i < AVD_MAX_OPEN_HANDLES; ++i)
         CHECK(NT_SUCCESS(open_handle(&handles[i])), "FM-SM3: open handle within cap");
     CHECK(open_handle(&handles[AVD_MAX_OPEN_HANDLES]) == STATUS_INSUFFICIENT_RESOURCES,
-          "FM-SM3: 65th open handle rejected");
+          "FM-SM3: handle beyond AVD_MAX_OPEN_HANDLES rejected");
     close_handle(&handles[AVD_MAX_OPEN_HANDLES - 1u]);
     CHECK(NT_SUCCESS(open_handle(&handles[AVD_MAX_OPEN_HANDLES - 1u])),
           "FM-SM3: handle slot reused after close");

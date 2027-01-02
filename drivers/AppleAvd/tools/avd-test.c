@@ -579,8 +579,8 @@ static int run_multi_client_test(HANDLE primary_h, int frames_per_client, int el
     if (args[0].rc != 0 || args[1].rc != 0)
         return args[0].rc ? args[0].rc : args[1].rc;
 
-    /* 2. Verify multi-handle reset protection (ERROR_BUSY / ERROR_ACCESS_DENIED)
-     *    and per-handle 256 MiB DMA cap isolation without starving the peer handle. */
+    /* 2. Verify active-peer reset protection (ERROR_BUSY / ERROR_ACCESS_DENIED)
+     *    and per-handle 256 MiB DMA cap isolation without starving the primary handle. */
     HANDLE peer = CreateFileA(APPLE_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -589,26 +589,27 @@ static int run_multi_client_test(HANDLE primary_h, int frames_per_client, int el
         return 26;
     }
 
-    DWORD br = 0;
-    BOOL reset_ok = DeviceIoControl(primary_h, IOCTL_AVD_RESET, NULL, 0, NULL, 0, &br, NULL);
-    DWORD reset_gle = reset_ok ? 0u : GetLastError();
-    DWORD expect_gle = elevated ? ERROR_BUSY : ERROR_ACCESS_DENIED;
-    if (reset_ok || reset_gle != expect_gle) {
-        printf("FAIL: MULTI_CLIENT reset guard expected gle=%lu, got ok=%d gle=%lu\n",
-               (unsigned long)expect_gle, (int)reset_ok, (unsigned long)reset_gle);
-        CloseHandle(peer);
-        return 27;
-    }
-
-    /* Fill peer handle to 256 MiB cap (4 x 64 MiB), verify 5th alloc fails,
-     * and verify primary_h can still allocate cleanly. */
+    /* Fill peer handle to 256 MiB cap (4 x 64 MiB), verify reset is blocked while peer
+     * holds active DMA buffers, verify 5th alloc fails, and verify primary_h still allocates. */
     AVD_ALLOC_BUF_OUT cap_bufs[4];
     memset(cap_bufs, 0, sizeof(cap_bufs));
     int cap_rc = 0;
+    DWORD br = 0;
+    DWORD reset_gle = 0u;
     for (int i = 0; i < 4; ++i) {
         if (alloc_buf(peer, 64ULL * 1024ULL * 1024ULL, &cap_bufs[i]) != 0) {
             cap_rc = 28;
             break;
+        }
+    }
+    if (cap_rc == 0) {
+        BOOL reset_ok = DeviceIoControl(primary_h, IOCTL_AVD_RESET, NULL, 0, NULL, 0, &br, NULL);
+        reset_gle = reset_ok ? 0u : GetLastError();
+        DWORD expect_gle = elevated ? ERROR_BUSY : ERROR_ACCESS_DENIED;
+        if (reset_ok || reset_gle != expect_gle) {
+            printf("FAIL: MULTI_CLIENT reset guard expected gle=%lu, got ok=%d gle=%lu\n",
+                   (unsigned long)expect_gle, (int)reset_ok, (unsigned long)reset_gle);
+            cap_rc = 27;
         }
     }
     if (cap_rc == 0) {
@@ -699,13 +700,15 @@ int main(int argc, char **argv)
 
     printf("AVD_CAPS: ready=%u hw=0x%x caps=0x%x quirks=0x%x qfw=%u fifos=%u multi_vp=%u "
            "vp_pool=[0x%x,0x%x,0x%x,0x%x] dart=v0x%x(va=%u,pa=%u,pg=%u) "
-           "decoded=%llu errs=%llu resets=%llu last_err=0x%x elevated=%d\n",
+           "decoded=%llu errs=%llu resets=%llu last_err=0x%x last_dart_err=0x%x "
+           "last_dart_addr=0x%llx elevated=%d\n",
            caps.Ready, caps.HwVersion, caps.Capabilities, caps.Quirks,
            caps.QfwActive, caps.FifoSlots, caps.MultiVp,
            caps.VpPool[0], caps.VpPool[1], caps.VpPool[2], caps.VpPool[3],
            caps.DartVersion, caps.DartVaWidth, caps.DartPaWidth, caps.DartPageSize,
            (unsigned long long)caps.FramesDecoded, (unsigned long long)caps.FrameErrors,
-           (unsigned long long)caps.Resets, caps.LastError, elevated);
+           (unsigned long long)caps.Resets, caps.LastError,
+           caps.LastDartError, (unsigned long long)caps.LastDartFaultAddr, elevated);
 
     if (!caps.Ready || !caps.QfwActive) {
         printf("FAIL: AVD not ready (ready=%u qfw=%u last_err=0x%x)\n",
