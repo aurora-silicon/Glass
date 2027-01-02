@@ -62,15 +62,17 @@ Scope: production hardening of `AppleAvd.sys` for sandboxed Windows browsers (Mi
   - Track monotonic `HwGen` on `AVD_DEVICE_STATE` (incremented on every `PrepareHardware`, preserved across `AvdResetHwFields`) and stamp `Buf->HwGen` at allocation.
   - Only unmap DART, return IOVA, and decrement global DMA counters when `HardwareActive && Buf->HwGen == Dev->HwGen`.
 
-### FM-SM7 — HVCI Non-Executable Memory & CPU Stall Compliance
+### FM-SM7 — HVCI Non-Executable Memory, Large-DMA Startup Latency, & CPU Stall Compliance
 - **Failure:**
   1. `MmMapLockedPagesSpecifyCache` in `AvdAllocUserBuf` omits `MdlMappingNoExecute`.
   2. `MmAllocateContiguousMemorySpecifyCache` lacks an explicit `Protect` argument (can produce RWX kernel mappings under HVCI Code Integrity checks).
-  3. `AvdQfwStreamWordsLocked` spins with `KeStallExecutionProcessor(20)` for up to 1 full second at `APC_LEVEL` when CM3 stalls, starving a CPU core.
-  4. `TimeoutMs` ceiling of 10 s lets a hostile tab stall all concurrent clients for 10 s.
+  3. Allocating large (`>= 1 MiB`) user DMA buffers solely via `MmAllocateContiguousNodeMemory` can spend multiple frame intervals scanning physical memory for a single contiguous run at decoder startup; conversely, mapping an `MmAllocatePagesForMdlEx` MDL without verifying 16 KiB PFN alignment and 4-consecutive-4 KiB-page runs per DART page would silently corrupt DART mappings, or freeing it with `IoFreeMdl` would leak its physical pages.
+  4. `AvdQfwStreamWordsLocked` spins with `KeStallExecutionProcessor(20)` for up to 1 full second at `APC_LEVEL` when CM3 stalls, starving a CPU core.
+  5. `TimeoutMs` ceiling of 10 s lets a hostile tab stall all concurrent clients for 10 s.
 - **Required behavior:**
   - Pass `NormalPagePriority | MdlMappingNoExecute` to `MmMapLockedPagesSpecifyCache`.
   - Replace all `MmAllocateContiguousMemorySpecifyCache` calls with `MmAllocateContiguousNodeMemory(..., PAGE_READWRITE [| PAGE_NOCACHE], MM_ANY_NODE_OK)` and free with `MmFreeContiguousMemory`.
+  - In `AvdAllocUserBuf` (PR #474), for rounded allocations `>= 1 MiB` (`1024ULL * 1024ULL`), first request zeroed 16 KiB-aligned DART pages within `[0, paLimit - 1]` via `MmAllocatePagesForMdlEx(..., SkipBytes = AVD_DART_PAGE_SIZE, ..., MmCached, MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS | MM_ALLOCATE_FULLY_REQUIRED)` (`MdlOwnsPages = TRUE`). Validate zero MDL byte offset, exact byte count, 16 KiB alignment, and 4 consecutive 4 KiB PFNs per DART page in `AvdMapUserMdl` before programming DART PTEs, and release MDL-owned pages via `MmFreePagesFromMdl` + `ExFreePool` in `AvdFreeUserBufHardware`. Fall back to `MmAllocateContiguousNodeMemory(..., PAGE_READWRITE, MM_ANY_NODE_OK)` (also used for `< 1 MiB` buffers) and then to individual 16 KiB-aligned NX chunks if `MmAllocatePagesForMdlEx` returns `NULL`.
   - In `AvdQfwStreamWordsLocked`, stall only for the first 3 ms then yield via `AvdDelayUs(200u)` against a 1000 ms QPC deadline.
   - Clamp `TimeoutMs` max to `5000u` in both CM3 and Kopsia submit paths.
 

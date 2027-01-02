@@ -1,52 +1,64 @@
-# Apple SPI HID Transport
+# Apple SPI HID Portable Transport and Trackpad Cores
 
-This directory holds the clean-source Apple SPI-HID transport work for the
-j316s internal keyboard and trackpad. It is intentionally separate from the
-read-only `AppleSpi3Diag` hardware probe.
+This directory holds the freestanding, WDK-free C11 portable modules for Apple
+Silicon SPI-HID transport and trackpad HID translation. They are host-tested
+under strict compiler warnings and Clang ASan/UBSan and linked directly into
+two shipping ARM64 KMDF/VHF drivers:
 
-`AppleSpiProtocol.c` is portable so packet construction and validation can be
-tested on the Linux bench before it is integrated into an ARM64 KMDF driver.
-`AppleSpiController.c` similarly isolates the Asahi-derived polled FIFO state
-machine behind MMIO/time callbacks so it can be exercised with a fake
-controller. `AppleGpio.c` provides the Asahi-derived pin read/modify/write and
-SPI-HID reset sequence behind the same kind of testable callbacks. Run the
-current host tests with:
+- **[`../AppleSpi3Diag`](../AppleSpi3Diag/README.md)** (`ACPI\NTAS0001`,
+  `DriverVer 0.25.1.2`): the shipping production driver for M1-generation SPI
+  internal keyboards and trackpads (`J313` M1 MacBook Air and `J316s`/`J316c`
+  M1 Pro/Max MacBook Pro), with interrupt-driven nub-GPIO readiness, SPI
+  completion interrupts, and full Windows Precision Touchpad support. It
+  compiles and links every `.c` module in this directory.
+- **[`../AppleMtpHid`](../AppleMtpHid/README.md)** (`ACPI\NTAS0050`,
+  `DriverVer 0.2.24.1`): the shipping DockChannel / T8152 SCM-over-RTKit driver
+  for M2–M6 laptops. It compiles and links `AppleTrackpadPrecision.c` and
+  `AppleTrackpadMouse.c` from this directory for its Precision Touchpad and
+  WinPE mouse fallback paths.
 
-```text
-tests/run-host-tests.sh
+## Modules
+
+- **`AppleSpiProtocol.c` / `.h`**: Apple SPI-HID packet framing, message header
+  encoding/decoding, and CRC-16 validation.
+- **`AppleSpiController.c` / `.h`**: Asahi-derived polled/interrupt SPI
+  controller FIFO state machine behind MMIO/time callbacks.
+- **`AppleGpio.c` / `.h`**: Asahi-derived Apple GPIO pin read-modify-write,
+  interrupt configuration, and SPI-HID reset sequence behind testable callbacks.
+- **`AppleSpiTransport.c` / `.h`**: composes the packet and controller layers
+  into the six-step SPI-HID discovery handshake (boot indication, CS timing,
+  write status, device info, interface info, and keyboard/trackpad report
+  descriptors).
+- **`AppleHidReport.c` / `.h`**: walks short and long HID descriptor items to
+  determine whether a hardware descriptor declares Report IDs so VHF can supply
+  `HID_XFER_PACKET.reportId` accurately.
+- **`AppleTrackpadPrecision.c` / `.h`**: full Windows Precision Touchpad
+  collection (up to 5 contacts, sensor dimensions Report `0xD9`, dynamic HID
+  descriptor builder, tap-to-click synthesis, palm rejection with
+  disable-while-typing, and Windows 11 haptic touchpad feature reports
+  `0x41`/`0x42`/`0x43`/`0x06`), supporting both SPI (`AppleSpi3Diag`) and
+  DockChannel/SCM (`AppleMtpHid`) contact frames.
+- **`AppleTrackpadMouse.c` / `.h`**: relative mouse pointer translator from
+  Apple's 46-byte prefix + 30-byte finger records, retained for WinPE mouse
+  fallback and calibration testing.
+
+## Running the Host Tests
+
+```sh
+sh drivers/AppleSpiHid/tests/run-host-tests.sh
+# or via the unified helper:
+tools/driver test spi-hid
 ```
 
-The runner uses strict warnings for every suite and repeats them with Clang
-ASan/UBSan when Clang is available.
+Builds and executes all 7 test suites (`AppleSpiProtocolTests.c`,
+`AppleSpiControllerTests.c`, `AppleGpioTests.c`, `AppleHidReportTests.c`,
+`AppleTrackpadMouseTests.c`, `AppleTrackpadPrecisionTests.c`,
+`AppleSpiTransportTests.c`) with `-std=c11 -Wall -Wextra -Wpedantic
+-Wconversion -Werror`, and repeats all 7 under Clang `-fsanitize=address,undefined`
+when `clang` is available.
 
-`AppleSpiTransport.c` composes the packet layer into the complete discovery
-handshake: boot indication, CS timing, write status, device information,
-interface information, and keyboard/trackpad report descriptors. Its test uses
-a fake Apple device and verifies the six-request exchange end to end.
+## License
 
-`AppleHidReport.c` walks short and long HID descriptor items to determine
-whether each hardware descriptor declares Report IDs. This lets the VHF
-adapter supply the separate `HID_XFER_PACKET.reportId` field without assuming
-that every Apple report begins with an ID.
-
-The j316s hardware now accepts reset, polled SPI, complete discovery, and both
-hardware report descriptors. `AppleSpi3Diag` version 0.7 proved keyboard input
-through two VHF children and a bounded passive one-shot polling timer. Version
-0.8 adds passive deferred VHF feature/output operations and sends the exact
-`02 01` trackpad multitouch-enable feature report used by public Asahi Linux
-for SPI product `05ac:0343`. Version 0.9 treats a bounded input-read timeout
-after non-input control traffic as an empty polling tick instead of disabling
-input. `AppleTrackpadMouse.c` provides the first Windows pointer proof by
-translating the Asahi-documented 46-byte prefix and 30-byte finger records into
-a conventional relative mouse report. Version 0.10 proved simultaneous
-built-in keyboard and one-finger trackpad motion in WinPE. Precision Touchpad
-semantics and the nub GPIO interrupt remain separate follow-on stages.
-Version 0.11 changes only the relative-pointer divisor from 8 to 3 after the
-first hardware test found the conservative scale too slow. The follow-up
-hardware test found divisor 3 too aggressive; retain it only as a calibration
-checkpoint, not the final pointer curve.
-Version 0.13 keeps the hardware-accepted high-resolution polling timer and
-uses divisor 5 as the next isolated sensitivity calibration.
-
-This directory is MIT-licensed. Packet layout and CRC-16 behavior implement the
-documented Apple SPI-HID wire protocol.
+This directory is MIT-licensed. Packet layout, CRC-16, controller, and GPIO
+behavior implement documented Apple SPI-HID hardware protocols; the Precision
+Touchpad collection follows Microsoft's public HID specification.

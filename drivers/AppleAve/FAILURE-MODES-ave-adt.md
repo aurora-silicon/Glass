@@ -12,7 +12,7 @@ Hardware facts cross-checked against real M1–M6 ADT dumps (`adt-collection`) a
 | M4 Pro | `0x6040` | `ave0` (1) | `v40` | `dart,t8110` (dual) | `9003.78.0` (`CRC 0x68d5f9f6`, `TextBootWordOff=0x4224`), `ps_fab0_soc +0x168`, `MboxIdleOff=0`, `{27,25}` | Supported |
 | M4 Max | `0x6041` | `ave0` (1; `ave1` unverified PMGR) | `v40` | `dart,t8110` (dual) | `9003.78.0` (`CRC 0x9a080cad`, `TextBootWordOff=0x4224`), `ps_fab0_soc +0x168`, `MboxIdleOff=0`, `{27,25}` | Supported |
 | M5 | `0x8142` | `ave` (1) | `v40` | `dart,t8110` (dual) | Strict `26A428` (`0x8a3784bd`) / `26B123` (`0x24eb4625` + `FrameControl`), `MboxIdleOff=0x118` | Supported (J813 exact parity) |
-| M5 Pro / Max | `0x6050` | `ave0`, `ave1` (2; `ave1` optional on Pro) | `v40` | `dart,t8110` (dual) | Strict `26A428` (`0x87279429` / `0xc25b4ddb`), `pmgr[46]` (`0x2380600000`), `ps_fab0_soc +0x1A8` / `ps_fab2_soc +0x1B8`, `MboxIdleOff=0x118`, `{28,28}` | Supported |
+| M5 Pro / Max | `0x6050` | `ave0`, `ave1` (2; `ave1` optional on Pro) | `v40` | `dart,t8110` (dual) | Strict `26A428` (`0x87279429`) / `26C5035` (`0xc25b4ddb`), `pmgr[46]` (`0x2380600000`), `ps_fab0_soc +0x1A8` / `ps_fab2_soc +0x1B8`, `MboxIdleOff=0x118`, `{28,28}` | Supported |
 | M6 | `0x8152` | `ave` (1) | `v40` | `dart,gen3` (single) | Stage-2 denied `__TEXT` -> `26B123`, PMGR2 PSD #51, `MboxIdleOff=0x118` | Supported |
 | M1 (`0x8103`, `0x6000..0x6002`) | — | — | — | `dart,t8020`/`t6000` | Needs `6070.11.1` wire ABI (unsupported) | **Fail Closed** |
 | M2 (`0x8112`, `0x6020..0x6022`) | — | — | — | `dart,t8110` | Needs `6070.11.1` wire ABI (unsupported) | **Fail Closed** |

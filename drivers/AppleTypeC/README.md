@@ -1,95 +1,126 @@
-# Apple Type-C (TI TPS6598x) Driver
+# Apple Type-C (Ace3 SPMI / ATCPHY / USB2PHY / DP / USB4) Driver
 
-ARM64 KMDF driver for the Apple Type-C / USB-PD / ATCPHY controller stack
-(TI TPS6598x / CD321x over I2C/SPMI, plus declarative SoC profiles for T8142
-`j813` and T6031 `j516c`).
+ARM64 KMDF driver (`AppleTypeC.sys`, `DriverVer 01/02/2027,0.3.7.5`) for the
+Apple Silicon USB-C PD, ATCPHY, USB2PHY, PIPEHANDLER, DisplayPort Alt-Mode, and
+built-in HDMI (`dp2hdmi`) controller stack across M3–M6 SoCs.
 
-> [!NOTE]
-> **Current status:** Portable register/command codecs (`AppleTypeCCore`) are
-> host-tested, and `AppleTypeC.sys` builds (`build-macos.sh`) and loads on live
-> J516c (`T6031` ATCPHY + dual SPMI) and J813 (`T8142`) bring-up profiles. Full
-> hot-plug, DisplayPort Alt-Mode, and USB4 tunnel policy remain in active
-> bring-up. The notes below preserve the original `ACPI\NTAS0041` / J414s core
-> contract history.
+## Hardware IDs and Supported SoCs
 
-## Layout
+`AppleTypeC.inx` binds `\_SB.TYPC` via:
 
-- **`AppleTypeCCore.c` / `AppleTypeCCore.h`** — the portable seam
-  (`apple_tps6598x`), ported from the MIT-licensed Aura (inherited Asahi m1n1)
-  driver (`src/tps6598x.c`,
-  `tps6598x.h`) — the second half of driver #8 in
-  `the driver roadmap` ("SPMI + tps6598x PMU/PD"); the SPMI
-  transport codec itself is `apple-spmi-core` (a separate driver directory,
-  `AppleSpmi`, not duplicated here). It models, with no MMIO/UEFI/WDK/
-  transport dependency:
-  - the seven register addresses (`MODE`, `CMD1`, `DATA1`, `INT_EVENT1`,
-    `INT_MASK1`, `INT_CLEAR1`, `POWER_STATE`) and the 9-byte IRQ bitmap
-    width, transcribed literally from `tps6598x.c`/`tps6598x.h`;
-  - the 4-character-code ("4CC") command codec — **little-endian**, byte
-    order confirmed (not guessed) from two places `tps6598x.c` itself builds
-    a 4CC in C (`TPS_MODE_DBMA`, `TPS_CMD_INVALID`) — the *opposite* byte
-    order from the sibling `apple-smc-core`'s 4CC key codec, so this seam
-    does not borrow that convention;
-  - the five named command 4CCs `tps6598x.c` actually constructs (including
-    that it is `"Gaid"`, not the guessable all-caps `"GAID"`);
-  - the command-response low-nibble decode (`out & 0xf`) and the `CMD1`
-    three-way idle/pending/invalid status classification, matching both of
-    `tps6598x.c`'s read sites.
-  - host-only CD321x connection-state decoding for USB, DisplayPort,
-    Thunderbolt, and USB4; strict rejection of contradictory modal flags;
-    DisplayPort pin-assignment decoding; and the Apple Host Router cable-info
-    word used by Asahi's January 2026 `sven/tbt-wip` ACIO/NHI work. These are
-    protocol/state codecs only. They do not power ACIO, boot RTKit, program an
-    NHI ring, touch an IOMMU, or expose USB4/DP devices to Windows.
+- `ACPI\AURAUSBC`
+- `ACPI\AURA8158`
+- `ACPI\AURA6038`
 
-  Left to the runtime (not part of this register/command contract, see the
-  seam's own README): the actual I2C or SPMI register read/write transfers,
-  ADT/board discovery, the poll/retry timing inside `tps6598x_command`'s
-  loop, and higher-level USB-PD/VDM semantics.
+SoC profiles are selected at runtime from Mu's CRC32-verified `'AUCT'`
+(`AURA_USBC_HANDOFF_MAGIC`) reserved-memory handoff table
+(`AppleTypeCProfileCore.h`, `AppleTypeC.c`). Unrecognized chip IDs (including
+M1/M2 I2C CD321x machines) **fail closed** instead of aliasing to another chip's
+register map.
 
-- **`AppleTypeC.c` / `.h`** — the KMDF skeleton, modeled on
-  `AppleSpi3Diag.c`. `EvtDevicePrepareHardware` walks the resource list the
-  PnP manager assigns from the `ACPI\NTAS0041` device's `_CRS` and detects
-  an `I2cSerialBus()` connection resource (`CmResourceTypeConnection`,
-  `CM_RESOURCE_CONNECTION_CLASS_SERIAL` /
-  `CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C`) — real, standard KMDF/SPB
-  resource-parsing code, no invented connection ID. It does **not** open a
-  `WDFIOTARGET` against that connection: doing so, and driving the actual
-  register reads/writes, belongs to `apple-i2c-core`'s PASemi I2C FIFO codec
-  (driver directory `AppleI2c`), not duplicated in this scaffold. The
-  SPMI-attached variant is entirely out of scope here — Windows has no
-  public generic SPMI connection-resource type, and the register-select
-  indirection lives in `apple-spmi-core` (`AppleSpmi`).
+| Chip ID | SoC | Profile | SPMI Gen | Notes |
+| --- | --- | --- | --- | --- |
+| `0x8122` | Apple M3 (`T8122`) | `AppleTypeCProfileT8122` | Gen 3 | Standard ATCPHY |
+| `0x6030` | Apple M3 Pro (`T6030`) | `AppleTypeCProfileT6030` | Gen 3 | T6030 compact `dpxbar` |
+| `0x6031` | Apple M3 Max (`T6031`) | `AppleTypeCProfileT6031` | Gen 3 | Dual SPMI (`nub-spmi-a0/a1`), T6030 `dpxbar` |
+| `0x6034` | Apple M3 Max (`T6034`) | `AppleTypeCProfileT6031` | Gen 3 | Shares `T6031` profile |
+| `0x8132` | Apple M4 (`T8132`) | `AppleTypeCProfileT8132` | Gen 3 | T6030 `dpxbar`, shifted `USB2PHY_SIG` |
+| `0x6040` | Apple M4 Pro (`T6040`) | `AppleTypeCProfileT6040` | Gen 3 | Shares `T6040/T6041` profile |
+| `0x6041` | Apple M4 Max (`T6041`) | `AppleTypeCProfileT6040` | Gen 3 | Shares `T6040/T6041` profile |
+| `0x8142` | Apple M5 (`T8142`) | `AppleTypeCProfileT8142` | Gen 4 | T8142 `dpxbar` & DP PHY (`AppleTypeCDpT8142.h`) |
+| `0x6050` | Apple M5 Pro (`T6050`) | `AppleTypeCProfileT6050` | Gen 4 | T6050 combo-PHY backend (`AppleTypeCT6050Phy.h`) |
+| `0x6051` | Apple M5 Max (`T6051`) | `AppleTypeCProfileT6050` | Gen 4 | Shares `T6050` combo-PHY profile |
+| `0x8152` | Apple M6 (`T8152`) | `AppleTypeCProfileT8152` | Gen 4 | T8142-family `dpxbar` |
 
-  Every command exchange therefore routes through `AppleTypeCIssueCommand`,
-  which encodes the 4CC with the ported codec (so the call shape is
-  demonstrably correct) and then fails closed with
-  `STATUS_NOT_IMPLEMENTED` — there is no open transport to carry it. The
-  interrupt ISR is wired up structurally but never claims a line: `INT1`
-  events are never unmasked, so nothing should assert it.
+## Architecture and Runtime Behavior
 
-## What's tested vs. what's a stub
+- **Zero compiled-in tunables:** Every ATCPHY, USB2PHY, and DWC3 tunable (plus
+  optional `AURA_USBC_ADT_HW_DESC` board metadata) is loaded at runtime from
+  Mu's `'AUCT'` handoff table and live ADT (`common/adt/AppleAdtWin.h`).
+- **Strict host-proxy isolation:** Only ports listed in `Hdr.GuestPortMask` are
+  managed. Any Aura debug proxy port (`ProxyUsb4PortMask`) keeps Aura in charge
+  of USB2PHY/DWC3/PIPE; optional hypervisor `AURAUSBP` HVC calls coordinate
+  proxy USB2 reattach/detach.
+- **Ace3 PD over SPMI:** Drives Apple Gen 3 (`nub-spmi-a0`/`a1`) and Gen 4
+  (`nub-spmi-a0`) SPMI controllers directly to read Ace3 status/data/power
+  registers, issue 4CC commands, and discover MagSafe 3 charge-only HPMs
+  (`port-type 0x11`).
+- **USB2 / USB3 hot-plug parity (PR #462):**
+  - Clock-safe USB2PHY quiesce/re-arm (`AppleTypeCUsb2Core.h`): keeps USB2PHY
+    clocked in `RUN` mode while quiescing only `USB2PHY_SIG` host/VBUS
+    signaling on idle/UFP so Windows `usbxhci.sys` does not hit 5 s Stop
+    Endpoint timeouts or `HCRST` Code 10 resets, then re-arms signaling and
+    pulses `USB2PHY_CTL_PORT_RESET` after ATCPHY/RCAL1 complete.
+  - Clean SuperSpeed U3 disconnect (`AtcPhyForceUsb3Disconnect`): briefly wakes
+    a selectively suspended U3 link onto `RxDetect` before parking
+    `PIPEHANDLER` on `DUMMY`.
+  - DWC3 USB3 PIPE3 soft reset (`Dwc3ResetUsb3Pipe`): maps the 4 KiB DWC3 global
+    page discovered from live ADT `/arm-io/usb-drd{p}` and pulses
+    `GUSB3PIPECTL.PHYSOFTRST` after `PIPEHANDLER` switches to USB3 host mode.
+  - 50 ms settle tracking in `FastCheckPortLocked()` for prompt USB3/USB2
+    commits after the 400 ms PD settle window.
+- **DisplayPort Alt Mode, built-in HDMI, and USB4 DP tunneling:** Programs
+  ATCPHY DP lanes, AUX power, and `dpxbar` (`T6030` and `T8142`/`T6050`
+  crossbars), manages fixed built-in HDMI (`dp2hdmi`, port-type 6, with SMC
+  power rails via `common/smc/AppleSmcClient.h`), notifies external display
+  consumers on `\Callback\AuroraTypecDpEvent`, and coordinates USB4 teardown /
+  DP tunnel state with [`AppleUsb4`](../AppleUsb4/README.md) (`\Device\AppleUsb4`,
+  `IOCTL_APPLE_USB4_QUIESCE`).
 
-| Component | Status |
-| --- | --- |
-| `AppleTypeCCore.c/.h` (register/4CC + alt-mode contract) | portable, host-tested: register addresses, sentinels, 4CC codec round-trip, named commands, response decode, `CMD1` classification, CD321x USB/DP/TBT/USB4 state, DP pins, Apple cable-info word |
-| `AppleTypeC.c` I2C connection-resource detection | real KMDF code, structurally correct, **unverified on host** (no WDK on macOS) |
-| `AppleTypeC.c` SPB target open / register I/O / command exchange | `NEEDS-HARDWARE` stub, `STATUS_NOT_IMPLEMENTED` |
-| SPMI-attached variant | out of scope for this driver (see `AppleSpmi`) |
-| ISR / DPC | wired up, never claims a line |
-| ACIO power/RTKit/tunables, Apple NHI rings/IRQs, USB4 DART, DP crossbar | deliberately host-only research; no runtime enablement |
+## IOCTL Surface
 
-## Running the host tests
+Exposed on `\Device\AppleTypeC` (`\DosDevices\AppleTypeC` / `\\.\AppleTypeC`,
+`FILE_DEVICE_UNKNOWN`, `METHOD_BUFFERED`, `FILE_ANY_ACCESS`), defined in
+`AppleTypeCIoctl.h`:
 
-```sh
-sh tests/run-host-tests.sh
-```
+| IOCTL | Function | Purpose |
+| --- | --- | --- |
+| `IOCTL_APPLE_TYPEC_GET_STATUS` | `0x801` | Read controller metadata, handoff validity, counters, and per-port snapshots (answered from context even while `Stopping`) |
+| `IOCTL_APPLE_TYPEC_SET_MODE` | `0x802` | Override a port's ATCPHY mode (`AUTO`, `OFF`, `USB2`, `USB3`, `USB4`, `DP`) and optional orientation flip |
+| `IOCTL_APPLE_TYPEC_SET_PIPE` | `0x803` | Switch `PIPEHANDLER` mux target (`DUMMY`, `USB3`, `USB4`), used by `AppleUsb4` during tunnel setup/teardown |
+| `IOCTL_APPLE_TYPEC_SEND_CMD` | `0x804` | Send a 4CC command with optional payload to a port's Ace3 HPM |
+| `IOCTL_APPLE_TYPEC_FORCE_POLL` | `0x805` | Trigger an immediate port re-poll |
+| `IOCTL_APPLE_TYPEC_GET_MAGSAFE` | `0x806` | Query MagSafe 3 HPM status/PDO/RDO telemetry |
+| `IOCTL_APPLE_TYPEC_DP_GET_STATE` | `0x810` | Read DisplayPort Alt Mode / `dp2hdmi` / USB4 DP tunnel state (v1 48 B, v2 64 B, v3 full struct; always answered from context) |
+| `IOCTL_APPLE_TYPEC_DP_SET_RATE` | `0x811` | Program DP link rate (`0`, `1620`, `2700`, `5400`, `8100`, `10000`, `20000` Mbps) and optional `dpxbar` bring-up |
+| `IOCTL_APPLE_TYPEC_DP_SET_DRIVE` | `0x812` | Program per-lane DP voltage swing and pre-emphasis presets |
+| `IOCTL_APPLE_TYPEC_DP_XBAR_LINK` | `0x813` | Bring `dpxbar` link down (`0`), route+link up (`1`), or route-only (`2`) |
+| `IOCTL_APPLE_TYPEC_DP_TUNNEL_NOTIFY` | `0x814` | Called by `AppleUsb4` when a USB4/Thunderbolt DP tunnel connects or tears down |
 
-Builds and runs `AppleTypeCCore.c` against `tests/AppleTypeCCoreTests.c` (a
-copy of the seam's `test_apple_tps6598x.c`, updated only to include
-`../AppleTypeCCore.h`) with `-std=c11 -Wall -Wextra -Wpedantic -Wconversion
--Werror`, then repeats it under Clang ASan/UBSan when `clang` is available.
-No WDK is required — this is the acceptance gate for this driver.
+## Directory Layout
+
+- `AppleTypeC.c`, `AppleTypeC.h`: multi-SoC KMDF driver (SPMI, Ace3 PD,
+  ATCPHY, USB2PHY, PIPEHANDLER, `dpxbar`, `dp2hdmi`, power/sleep, IOCTLs).
+- `AppleTypeC.inx`: Universal DCH INF (`ACPI\AURAUSBC`, `ACPI\AURA8158`,
+  `ACPI\AURA6038`, `DriverVer 01/02/2027,0.3.7.5`).
+- `AppleTypeCIoctl.h`: `'AUCT'` handoff ABI, `AURA_USBC_ADT_HW_DESC`,
+  `AURA_USB4_PCIE_POLICY`, and all 11 IOCTL definitions.
+- `AppleTypeCProfileCore.h`: portable, host-tested 11-SoC profile selector
+  (fail-closed on unknown chips).
+- `AppleTypeCUsb2Core.h`: portable, host-tested USB2PHY clock-state and
+  host/quiesce signaling helpers.
+- `AppleTypeCLinkLoss.h`: portable, host-tested Modern Standby PHY/PIPE link-loss
+  detector.
+- `AppleTypeCDpT8142.h`: T8142/T8122 DP Alt Mode PHY and `T6030`/`T8142`
+  display crossbar helpers.
+- `AppleTypeCT6050Phy.h`: T6050/T6051 combo-PHY USB2, USB3, CIO, and DP tunnel
+  clock sequences.
+- `AppleTypeCCore.c`, `AppleTypeCCore.h`: portable, host-tested TPS6598x/CD321x
+  register/4CC codec, connection-state decoder, and Apple cable-info word.
+- `AppleTypeCPhyCore.c`, `AppleTypeCPhyCore.h`, `AppleTypeCPortCore.h`:
+  standalone portable ATCPHY/PIPE/policy reference models.
+- `typec-status.c`: Win32 CLI (`typec-status.exe`) querying status, MagSafe,
+  DP state, mode/pipe overrides, and 4CC commands.
+- `build-macos.sh`: ARM64 KMDF + CLI cross-build (`KMDF_INTEGRITY_CHECK=1`).
+- `AppleTypeC.vcxproj`, `Build-Arm64.ps1`: legacy WDK/MSBuild project files
+  (note: `AppleTypeC.vcxproj` lists only 5 of the 14 `.c`/`.h` files in this
+  directory — `AppleTypeC.c`, `AppleTypeCCore.c`, `AppleTypeC.h`,
+  `AppleTypeCCore.h`, `AppleTypeCLinkLoss.h` — and is not used by the shipping
+  cross-build).
+- `tests/`: 5 freestanding host test suites (`AppleTypeCCoreTests.c`,
+  `AppleTypeCLinkLossTests.c`, `AppleTypeCUsb2Tests.c`,
+  `AppleTypeCProfileTests.c`, `AppleTypeCT6050DpTests.c`) and
+  `run-host-tests.sh`.
 
 ## Hibernation (failure model written before the change)
 
@@ -180,26 +211,27 @@ setup. If it did, the port state goes back to what PrepareHardware leaves and
 the poll applies the mode again, as after a hibernation. The T6050 combo PHY,
 the fixed HDMI port and a port shared with the loader are not checked.
 
-## Building the KMDF driver
+## Build and Test
 
-```text
-powershell -ExecutionPolicy Bypass -File .\Build-Arm64.ps1
+Run all five host test suites (strict C11 warnings + Clang ASan/UBSan):
+
+```sh
+sh drivers/AppleTypeC/tests/run-host-tests.sh
 ```
 
-Requires a Visual Studio Developer Command Prompt with the Windows 11 WDK —
-**not run here**; there is no WDK on this macOS host.
-`AppleTypeC.vcxproj` is well-formed (KMDF, ARM64 Debug/Release,
-`WindowsKernelModeDriver10.0`, `Level4` + `TreatWarningAsError`, every
-`.c`/`.h` listed, a fresh `ProjectGuid`, no `vhfkm.lib` dependency), but the
-KMDF build itself is **unverified-on-host**.
+Cross-build `AppleTypeC.sys`, `AppleTypeC.inf`, and `typec-status.exe` on macOS:
 
-## Provenance and license
+```sh
+drivers/AppleTypeC/build-macos.sh
+# or via the unified helper:
+tools/driver build typec
+tools/driver test typec
+```
 
-`AppleTypeCCore.c/.h` is ported, with its MIT SPDX header and m1n1
-provenance comments intact, from
-`~/Developer/WindowsASi/src/apple-tps6598x-core/` (itself ported from the
-MIT-licensed Aura (inherited Asahi m1n1) `tps6598x.c`/`tps6598x.h`). All new glue in
-`AppleTypeC.c/.h`, the `.inx`, and the build scripts is original and
-licensed MIT. This driver is **not production-ready**: it proves the
-register/command contract on the host and detects the ACPI-assigned I2C
-resource, but does not yet open a transport or issue a real command.
+## Provenance and License
+
+`AppleTypeCCore.{c,h}` is ported from the MIT-licensed Aura (inherited Asahi
+m1n1) `src/tps6598x.c`/`tps6598x.h`. ATCPHY, DP, crossbar, and T6050 combo-PHY
+sequences follow Linux `drivers/phy/apple/atc.c`, `atc-t8122-dp.h`,
+`usb-t6050/*`, and `drivers/mux/apple-display-crossbar.c`. All code in this
+directory is MIT-licensed.

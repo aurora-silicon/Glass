@@ -172,7 +172,7 @@ descriptor below.
 | ---: | ---: | --- |
 | `0x0000` | `0x4000` (16 KiB) | L1 page table (see below) |
 | `0x4000` | `0x4000` (16 KiB) | Dedicated MSI L2 page table |
-| `0x8000` | `0x4000` (16 KiB) | Reserved for the Windows-owned client L2 table. m1n1 never writes this page; it must read as all-zero until `AppleDart.sys` itself later publishes real client mappings here (a separate, still-unimplemented write path -- `AppleDart.sys` remains read-only today). |
+| `0x8000` | `0x4000` (16 KiB) | Reserved for the Windows-owned client L2 table. Aura/m1n1 never writes this page; it must read as all-zero at handoff validation time, before `AppleDart.sys` (`AppleDartClientServer.c` / `AppleDartClientTableCore.c`) installs `L1[16]` and populates client mappings here. |
 | `0xc000` | `0x4000` (16 KiB) | The 96-byte descriptor (below), followed by zero padding to the end of the page. |
 
 L1/MSI-L2 content: `L1[127]` points at the MSI L2 table; `MSI_L2[2047]`
@@ -270,70 +270,93 @@ cited above. A reimplementation targeting a different m1n1 tree should treat
 those three files as the reference implementation of everything in this
 section.
 
-## Consumer requirements (`AppleDart.sys`) -- implemented in this change
+## Consumer requirements (`AppleDart.sys`) -- current implementation
 
 `AppleDartEvtPrepareHardware` (`AppleDart.c`):
 
-1. Matches the T8110 register resource by exact physical identity
-   (`0x594000000`/`0x4000` -- a fixed silicon location, legitimately matched
-   by address).
-2. Matches the page-table carveout resource by **length only**
-   (`0x10000`) plus a 16 KiB alignment check on whatever physical base ACPI
-   assigned it -- never by comparing that base to a constant.
-3. Validates the three-page deny-all table shape
-   (`ntasi_dart_runtime_validate_inherited_deny_all`).
-4. Validates the descriptor (`ntasi_dart_wireless_handoff_validate`,
+1. Evaluates `DRT0`'s ACPI integer methods (`DRTB`/`DRTH`/`DRTL` and
+   `RSVB`/`RSVH`/`RSVS`) via `AppleDartDiscoverAcpiPlan()`, validates basic
+   alignment/length bounds (`>= 0x4000` for the register aperture, `0x10000`
+   for the reservation), and cross-checks `dart_base`/`dart_length` against the
+   running SoC's **live ADT** `/arm-io*/dart-*` inventory
+   (`AppleDartAdtDiscovery.h` + `ntasi_dart_acpi_plan_validate_adt()`, covering
+   dual-die Ultra `/arm-io0` and `/arm-io1`). It accepts any live-ADT-verified
+   DART aperture rather than hardcoding `0x594000000`, and records the matched
+   ADT compatible generation (`T8020`, `T6000`, `T8110`, or `Gen3`) without
+   collapsing `Gen3` into `T8110`.
+2. Matches the page-table carveout by **length and 16 KiB alignment only**
+   (`0x10000`, physical base `>= 4 GiB`), never by comparing its base to a
+   compiled constant.
+3. Validates the descriptor (`ntasi_dart_wireless_handoff_validate`,
    `AppleDartWirelessHandoffCore.c`): every field in the table above, in
    order, each with its own distinct status code and a specific `KdPrintEx`
    diagnostic naming the exact rejected field on failure.
-5. Only once the descriptor validates does it use the *discovered* carveout
-   physical base (not a macro) as the expected L1 physical address for the
-   existing T8110 domain/TTBR/TCR validation
-   (`ntasi_dart_t8110_domain_validate_inherited`).
-6. Any failure at any step fails closed exactly as before
-   (`STATUS_DEVICE_CONFIGURATION_ERROR`, resources unmapped, no state
-   retained) -- this discovery mechanism narrows *what* the driver trusts,
-   it does not relax *when* the driver refuses to proceed.
+4. Probes hardware `PARAMS1-4` via `common/dart/AppleDartCommon`
+   (`apple_dart_probe_hw()`). Rejects `Gen3` (`dart,gen3`/`dart,t8152`),
+   unknown, or conflicting generations with `STATUS_NOT_SUPPORTED` before
+   writing any register.
+5. Uses the *discovered* carveout physical base (not a macro) as the expected
+   L1 physical address to validate the live inherited SID-1 domain and
+   three-page deny-all table shape: `AppleDartValidateInheritedT8020Domain()`
+   for **T8020**/**T6000** or `ntasi_dart_t8110_domain_validate_inherited()`
+   for **T8110** (v1 and v2.2+/v2.4), paired with
+   `ntasi_dart_runtime_validate_inherited_deny_all_for_params()` using the
+   detected generation's `ntasi_dart_params`.
+6. Any failure at any step fails closed (`STATUS_DEVICE_CONFIGURATION_ERROR` or
+   `STATUS_NOT_SUPPORTED`, resources unmapped, no state retained) -- this
+   discovery mechanism narrows *what* the driver trusts, it does not relax
+   *when* the driver refuses to proceed.
 
-`AppleDart.sys` performs no MMIO write anywhere in this *discovery* path, and
-every check above reads only already-mapped memory.
+`AppleDart.sys` performs no MMIO write anywhere in this *discovery and
+validation* path; every check above reads only already-mapped memory.
 
-**Correction, and a narrowing of the original claim.** This section previously
-stated that `AppleDart.sys` "maps both resources `PAGE_READONLY`" and "never
-writes a T8110 register". That described the inventory-only driver. `AppleDart.sys`
-is now also the DART **provider** for the two wireless functions, which the
-region-layout table above already anticipated: the carveout's third page is
-reserved for "the Windows-owned client L2 table ... a separate,
-still-unimplemented write path". That path is now implemented, so both resources
-are mapped `PAGE_READWRITE | PAGE_NOCACHE`.
+### Writable mappings, normal runtime, and S4/D3 restore
 
-The guarantee is narrowed rather than dropped, and the narrowing is enforced in
-code rather than by convention:
+Because `AppleDart.sys` is the active DART **provider** for `AppleBcmWifi` and
+`AppleBcmBluetooth`, both resources are mapped `PAGE_READWRITE | PAGE_NOCACHE`
+and writes are constrained in code by host-tested predicates:
 
 - **Page tables.** Only the client L2 page (`+0x8000`) and the single L1 entry
-  that points at it are ever written -- `L1[16]`, because the client IOVA window
-  `0x20000000..0x21ffffff` is exactly one L2's worth of 16 KiB pages and
-  `0x20000000 >> 25 == 16`. `L1[127]`, the MSI L2 page and the descriptor page
-  are never touched.
-- **Registers.** Exactly one write exists, to `TLB_CMD` (`0x80`) with exactly
-  the SID-1 flush value `0x101`, gated by a host-tested predicate. `TCR`,
-  `TTBR`, `PROTECT` and the stream enable/disable aliases are never written, so
-  the inherited domain is still *adopted*, never reinstalled.
+  that points at it (`L1[16]`, covering the client IOVA window
+  `0x20000000..0x21ffffff`) are written. `L1[127]`, the MSI L2 page, and the
+  descriptor page are never modified.
+- **Normal runtime register writes.** `AppleDartClientServer.c` gates every
+  runtime MMIO write through `apple_dart_client_write_is_permitted()`
+  (`common/dart/AppleDartCommon.c`), which permits only generation-appropriate
+  SID-1 TLB invalidation (`T8020`/`T6000` `STREAM_SELECT` `0x34` +
+  `STREAM_COMMAND` `0x20`; `T8110` v1 `TLB_CMD` `0x80` = `0x101`; `T8110`
+  v2.2+/v2.4 `TLB_CMD` `0x80` = `0x8101`) plus T8110 v2.2+/v2.4 `FLUSH_UNLOCK`
+  (`0x400`) and bound-SID W1C exception-ack writes. `TCR`, `TTBR`, `PROTECT`,
+  and stream enable/disable aliases are never written during normal operation,
+  and `Gen3` is always rejected.
+- **Cold S4 / D3 resume register and L1 restore.** On warm S0ix resume,
+  `TRANSLATE_ENABLE` and `L1[16]` remain intact and `AppleDartEvtD0Entry` /
+  `AppleDartClientServerRestoreL1` perform zero writes. On cold S4/D3 resume
+  (where DART hardware registers reset to zero and firmware re-initializes the
+  reserved carveout back to deny-all), `AppleDartClientServerRestoreL1Locked()`
+  serializes recovery under `Server->Lock`: `AppleDartEnsureHardwareRestored()`
+  calls `ntasi_dart_resume_restore()` across `T8020`, `T6000`, `T8110` v1, and
+  `T8110` v2 to restore SID-1 `STREAM_ENABLE`/`ENABLED_STREAMS`, `TTBR`, `TCR`,
+  and TLB flush (gated by `AppleDartResume{T8110,T8110V2,T8020}WriteIsPermitted`
+  and never writing `PROTECT`/`CONFIG.LOCK`), then clears `ClientL2`, marks
+  pre-S4 client handles cold-cleared, restores `L1[16]`, and flushes SID 1.
 - **Reversibility.** `EvtDeviceReleaseHardware` retracts every client mapping,
   clears `L1[16]`, flushes, and then *proves* the carveout is byte-for-byte
   pristine again. This matters because the descriptor's `l1_crc32` covers the
-  whole L1 page and `ntasi_dart_runtime_validate_inherited_deny_all()` requires
-  the client L2 page to read as all-zero: a provider that left its entries
-  behind would fail its own validation on the next start, and that failure would
-  look like a corrupted m1n1 handoff rather than the self-inflicted wound it
-  actually is.
+  whole L1 page and `ntasi_dart_runtime_validate_inherited_deny_all_for_params()`
+  requires the client L2 page to read as all-zero: a provider that left its
+  entries behind would fail its own validation on the next start, and that
+  failure would look like a corrupted Aura/m1n1 handoff rather than a
+  self-inflicted one.
 
 Consequently the descriptor and deny-all validation above is a strict **one-shot
 gate**: it runs against a still-pristine carveout, and only once it has passed
 does the provider become usable. See
-`drivers/AppleDart/AppleDartClientServer.h` for the full ordering contract and
-`drivers/AppleBcmCommon/AppleDartClientAbi.h` for the client interface this
-enables.
+[`AppleDartClientServer.h`](AppleDartClientServer.h) for the full ordering
+contract and [`../AppleBcmCommon/AppleDartClientAbi.h`](../AppleBcmCommon/AppleDartClientAbi.h)
+for the client interface this enables. (Note: the sibling portable SART cores
+in `drivers/AppleDart/AppleSart*.{c,h}` are independent of this wireless DART
+handoff and support SART v0/v2/v3/v4 for `AppleNvme`.)
 
 ## What would need to change if the ABI itself changes
 
