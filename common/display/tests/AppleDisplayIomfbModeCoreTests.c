@@ -64,6 +64,20 @@ static void test_exact_gate(void)
               selected.color_mode_id == 0x124u &&
               selected.use_swap_timestamps == 1u,
           "true selects the exact 120 Hz catalog pair");
+    catalog.hz120.h_active = 3456u;
+    catalog.hz120.h_total = 3536u;
+    catalog.hz120.v_active = 2234u;
+    catalog.hz120.v_total = 2258u;
+    check(asi_disp_iomfb_mode_select(&catalog, true, 3456, 2234, &selected) ==
+              ASI_DISP_IOMFB_MODE_OK &&
+          asi_disp_iomfb_mode_select(&catalog, true, 3456, 2160, &selected) ==
+              ASI_DISP_IOMFB_MODE_ERR_RANGE,
+          "16-inch native timing cannot be substituted for a cropped raster");
+    catalog.hz120.v_active = 2160u;
+    catalog.hz120.v_total = 2184u;
+    check(asi_disp_iomfb_mode_select(&catalog, true, 3456, 2160, &selected) ==
+              ASI_DISP_IOMFB_MODE_OK && selected.use_swap_timestamps,
+          "16-inch cropped timing supports timestamped 120 Hz");
 }
 
 static void test_fail_closed(void)

@@ -47,6 +47,8 @@ static void test_single_owner_fifo(void)
               ASI_DISP_TRANSACTION_OK &&
               result == ASI_DISP_TRANSACTION_START,
           "first primary owns the command context");
+    two.l10r = true;
+    two.pq = true;
     check(asi_disp_transaction_submit(&core, &two, false, &result) ==
               ASI_DISP_TRANSACTION_OK &&
               result == ASI_DISP_TRANSACTION_QUEUED,
@@ -63,11 +65,13 @@ static void test_single_owner_fifo(void)
               ASI_DISP_TRANSACTION_OK &&
               has_next && next.host_token == 2u,
           "first finish starts the FIFO head");
+    check(next.l10r && next.pq, "queued HDR frame retains its own encoding");
     check(asi_disp_transaction_finish(&core, 0u, true, true, &next,
                                       &aux_generation, &has_next) ==
               ASI_DISP_TRANSACTION_OK &&
               has_next && next.host_token == 3u,
           "second finish preserves FIFO order");
+    check(!next.l10r && !next.pq, "following BGRA frame does not inherit HDR");
     check(asi_disp_transaction_finish(&core, 0u, true, true, &next,
                                       &aux_generation, &has_next) ==
               ASI_DISP_TRANSACTION_OK &&

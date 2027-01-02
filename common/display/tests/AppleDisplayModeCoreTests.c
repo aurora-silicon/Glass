@@ -224,7 +224,25 @@ static void test_fb_validate(void)
     check(asi_disp_fb_is_j414s_native(3024, 1964, 12096), "native match");
     check(!asi_disp_fb_is_j414s_native(3024, 1964, 12160), "padded not native");
     check(!asi_disp_fb_is_j414s_native(3456, 2234, 13824),
-          "j416 geometry not native");
+          "j416s geometry is not j414s");
+    check(asi_disp_fb_is_j416s_native(3456, 2234, 13824) &&
+          asi_disp_fb_is_j416s_native(3456, 2160, 13824) &&
+          !asi_disp_fb_is_j416s_native(3456, 2234, 13888) &&
+          !asi_disp_fb_is_j416s_native(3456, 2161, 13824),
+          "j416s accepts only the two packed GOP rasters");
+    {
+        struct asi_disp_timing t;
+        check(asi_disp_timing_j416s_fixed(3456, 2234, 120, &t) == ASI_DISP_OK &&
+              t.hactive == 3456 && t.vactive == 2234 &&
+              t.pclk_10khz == 3536u * 2258u * 120u / 10000u,
+              "j416s native 120 Hz timing keeps the wide pixel clock");
+        check(asi_disp_timing_j416s_fixed(3456, 2160, 60, &t) == ASI_DISP_OK &&
+              t.vactive == 2160 && t.pclk_10khz == 3536u * 2184u * 60u / 10000u,
+              "j416s cropped POST timing retains the inherited height");
+        check(asi_disp_timing_j416s_fixed(3456, 2234, 90, &t) == ASI_DISP_ERR_RANGE &&
+              asi_disp_timing_j416s_fixed(3456, 2161, 120, &t) == ASI_DISP_ERR_RANGE,
+              "j416s rejects unsupported refresh and geometry");
+    }
 
     check(asi_disp_fb_is_j815_native(2880, 1864, 11520), "j815 native match");
     check(!asi_disp_fb_is_j815_native(2560, 1664, 10240), "j813 not j815");

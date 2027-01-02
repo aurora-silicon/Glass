@@ -72,7 +72,9 @@ def snapshot(args):
         tools[name] = file_record(executable(value))
     inputs = [Path(args.script), Path(args.cross), Path(__file__)]
     if args.variant == "umd":
-        inputs += sorted((port / "patches").glob("*.patch"))
+        inputs += sorted(p for p in (port / "patches").glob("*.patch")
+                         if p.name != "0024-rgb10-scanout-primaries.patch"
+                         or os.environ.get("ASI_J416S_PANEL", "0") not in ("", "0"))
     return {
         "schema": "aurora-dxvk-build-inputs-v1", "architecture": args.arch,
         "variant": args.variant, "source": {"path": str(source),

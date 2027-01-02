@@ -1526,6 +1526,16 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
     int FailedCoreStatus = ASI_DCP_DCPEP_RUNTIME_OK;
     ULONG FailReason = 0u;
     uint32_t budget;
+#if ASI_J416S_PANEL
+    static ULONG LastPanelColor;
+    static ULONG LastPqRefusal;
+    ULONG PanelColor;
+    ULONG PqRefusal;
+    uint32_t PqRpcStatus;
+    static BOOLEAN SdrBlocksWritten;
+    uint8_t SdrBlocks[128];
+    BOOLEAN SdrBlocksRead = FALSE;
+#endif
 
     /* Published -> actually running.  Taken before the mutex so a wake that
      * was prompt but then queued behind a present is not misattributed. */
@@ -1597,7 +1607,29 @@ static VOID AppleDisplayRingWorker(_In_ PVOID Context)
             AppleDisplayCancelDcpepWatchdog();
         }
     }
+#if ASI_J416S_PANEL
+    PanelColor = AppleDisplayRtkitPanelColorStatus();
+    PqRefusal = AppleDisplayRtkitPqRefusal(&PqRpcStatus);
+    if (!SdrBlocksWritten)
+        SdrBlocksRead = AppleDisplayRtkitPanelSdrBlocks(SdrBlocks);
+#endif
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if ASI_J416S_PANEL
+    if (LastPanelColor != PanelColor) {
+        LastPanelColor = PanelColor;
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagPanelColor", PanelColor, FALSE);
+    }
+    if (SdrBlocksRead) {
+        SdrBlocksWritten = TRUE;
+        (VOID)AppleDisplayWriteDiagBinary(Device, L"AgxDiagPanelSdrBlocks",
+                                          SdrBlocks, sizeof(SdrBlocks), FALSE);
+    }
+    if (LastPqRefusal != PqRefusal) {
+        LastPqRefusal = PqRefusal;
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagPanelPqRefusal", PqRefusal, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagPanelPqRpc", PqRpcStatus, FALSE);
+    }
+#endif
     if (NeedRecovery)
         AppleDisplayRecoverRuntimeEpoch(Device, FailedCoreStatus, FailReason);
     AppleDisplayDrainPresentCallbacks(Device);

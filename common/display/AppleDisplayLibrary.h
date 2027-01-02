@@ -72,6 +72,13 @@ DXGKDDI_ENUMVIDPNCOFUNCMODALITY AppleDisplayLibraryEnumVidPnCofuncModality;
 DXGKDDI_SETVIDPNSOURCEVISIBILITY
     AppleDisplayLibrarySetVidPnSourceVisibility;
 DXGKDDI_COMMITVIDPN AppleDisplayLibraryCommitVidPn;
+#if ASI_J416S_PANEL
+BOOLEAN AppleDisplayLibrarySetTimingsSupported(
+    _In_ const DXGKARG_SETTIMINGSFROMVIDPN *Args);
+VOID AppleDisplayLibraryCompleteSetTimings(
+    _In_ const PVOID MiniportDeviceContext,
+    _Inout_ DXGKARG_SETTIMINGSFROMVIDPN *Args, _In_ NTSTATUS CommitStatus);
+#endif
 DXGKDDI_UPDATEACTIVEVIDPNPRESENTPATH
     AppleDisplayLibraryUpdateActiveVidPnPresentPath;
 DXGKDDI_RECOMMENDMONITORMODES AppleDisplayLibraryRecommendMonitorModes;

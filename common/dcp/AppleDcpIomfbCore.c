@@ -632,8 +632,14 @@ int asi_dcp_iomfb_parse_timing_elements(
     const uint8_t *data, size_t data_len,
     struct asi_dcp_iomfb_timing_catalog *result)
 {
-    return parse_timing_elements_internal(
+    int rc = parse_timing_elements_internal(
         data, data_len, IOMFB_J414S_WIDTH, IOMFB_J414S_HEIGHT, false, result);
+    if (rc == ASI_DCP_IOMFB_OK &&
+        result->hz60.valid == 0u && result->hz120.valid == 0u) {
+        rc = parse_timing_elements_internal(
+            data, data_len, 3456u, 2234u, false, result);
+    }
+    return rc;
 }
 
 int asi_dcp_iomfb_parse_timing_elements_for_size(
@@ -1330,10 +1336,29 @@ static int iomfb_cb_prop_end(struct asi_dcp_iomfb_client *client,
             status = asi_dcp_iomfb_parse_timing_elements_for_size(
                 client->chunk_data, client->chunk_length,
                 client->active_width, client->active_height, &parsed);
+            /* A below-notch 16-inch GOP (3456x2160) need not imply a cropped
+             * physical timing. Never mix rates from different rasters in one
+             * catalog: retry the full 3456x2234 raster only if neither rate
+             * matched the cropped height. */
+            if (status == ASI_DCP_IOMFB_OK && client->panel_16 != 0u &&
+                client->notch_cropped != 0u && !parsed.hz60.valid &&
+                !parsed.hz120.valid) {
+                memset(&parsed, 0, sizeof(parsed));
+                status = asi_dcp_iomfb_parse_timing_elements_for_size(
+                    client->chunk_data, client->chunk_length, 3456u, 2234u,
+                    &parsed);
+            }
         } else if (client->panel_16 != 0u) {
             status = asi_dcp_iomfb_parse_timing_elements_for_size(
                 client->chunk_data, client->chunk_length,
-                3456u, 2234u, &parsed);
+                3456u, client->notch_cropped != 0u ? 2160u : 2234u, &parsed);
+            if (status == ASI_DCP_IOMFB_OK && client->notch_cropped != 0u &&
+                !parsed.hz60.valid && !parsed.hz120.valid) {
+                memset(&parsed, 0, sizeof(parsed));
+                status = asi_dcp_iomfb_parse_timing_elements_for_size(
+                    client->chunk_data, client->chunk_length, 3456u, 2234u,
+                    &parsed);
+            }
         } else {
             status = asi_dcp_iomfb_parse_timing_elements(
                 client->chunk_data, client->chunk_length, &parsed);

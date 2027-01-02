@@ -133,6 +133,10 @@ VOID AppleDisplayPublishRuntimeTelemetry(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _In_ const struct apple_display_runtime_telemetry_v1 *Snapshot,
     _In_ BOOLEAN Flush);
+NTSTATUS AppleDisplayWriteDiagBinary(
+    _In_ PAPPLE_DISPLAY_DEVICE Device, _In_z_ PCWSTR Name,
+    _In_reads_bytes_(Size) const VOID *Data, _In_ ULONG Size,
+    _In_ BOOLEAN Flush);
 VOID AppleDisplayWriteDiagValue(
     _In_ PAPPLE_DISPLAY_DEVICE Device, _In_z_ PCWSTR Name, _In_ ULONG Value,
     _In_ BOOLEAN Flush);

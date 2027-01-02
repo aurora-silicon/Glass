@@ -315,7 +315,14 @@ tritonDxgiToD3dFormat(DXGI_FORMAT format, BOOL primary, uint32_t *out)
         if (tritonFdSharedBgraOnly())
             return FALSE;
         *out = (uint32_t)D3DDDIFMT_A2B10G10R10;
+#if ASI_J416S_PANEL
+        /* DXVK keeps a linear 10-bit primary in the order DCP scans out. */
+        if (primary)
+            *out = (uint32_t)D3DDDIFMT_A2R10G10B10;
+#endif
         return TRUE;
+    /* Only the runtime can choose a view for typeless shared textures.
+     * Preserve the DXGI tag instead of aliasing them to a scanout format. */
     case DXGI_FORMAT_B8G8R8A8_TYPELESS:
     case DXGI_FORMAT_B8G8R8X8_TYPELESS:
     case DXGI_FORMAT_R8G8B8A8_TYPELESS:
@@ -845,6 +852,9 @@ tritonIsDirectScanoutCandidate(const D3D11DDIARG_CREATERESOURCE *args,
     return args->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
            args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
            args->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+#if ASI_J416S_PANEL
+           args->Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+#endif
            args->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
 }
 
@@ -874,6 +884,9 @@ tritonLinearPrimaryOpenShape(const struct agxw_alloc_private *private_data,
         (format != DXGI_FORMAT_B8G8R8A8_UNORM &&
          format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
          format != DXGI_FORMAT_B8G8R8X8_UNORM &&
+#if ASI_J416S_PANEL
+         format != DXGI_FORMAT_R10G10B10A2_UNORM &&
+#endif
          format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB))
         return FALSE;
     /* Standard primaries retain their CPU-visible WC role. KMD owns their
@@ -1294,7 +1307,7 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     if (args->pPrimaryDesc != NULL)
         args->pPrimaryDesc->DriverFlags = 0u;
 
-    /* Only the exact packed BGRA primary can become a direct scanout image.
+    /* Only the exact packed primary can become a direct scanout image.
      * Triton allocates one runtime primary and Honeykrisp borrows that same
      * handle. The runtime-device bridge makes Honeykrisp issue residency/GPUVA
      * callbacks on pD->hRTDevice, the allocation's owner. */
@@ -1302,6 +1315,9 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
          desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
          desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+#if ASI_J416S_PANEL
+         desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+#endif
          desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
     if (linear_candidate) {
         BOOL pitch_align128 = (desc.Width & 31u) != 0u;
