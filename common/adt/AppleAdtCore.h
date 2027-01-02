@@ -1479,6 +1479,10 @@ typedef struct _APPLE_ADT_USB_TOPOLOGY {
     uint64_t AopGpioSize;
     uint32_t LstxPinValidMask;
     uint32_t LstxPins[APPLE_ADT_USB_MAX_PORTS];
+    uint32_t DrdDwc3ValidMask;
+    uint64_t DrdDwc3Bus[APPLE_ADT_USB_MAX_PORTS];
+    uint64_t DrdDwc3Pa[APPLE_ADT_USB_MAX_PORTS];
+    uint64_t DrdDwc3Size[APPLE_ADT_USB_MAX_PORTS];
     uint32_t RangeCount;
     APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
 } APPLE_ADT_USB_TOPOLOGY;
@@ -1523,6 +1527,28 @@ AppleAdtUsbTopologyCallback(
             t->PortMask |= (1u << idx);
             if (AppleAdtStrEq(propName, 32u, "tunable-lioa") && propSize > 0u)
                 t->HasLioa = 1u;
+        } else if (AppleAdtMatchIndexedNode(path[2], pathLen[2], "usb-drd",
+                                            APPLE_ADT_USB_MAX_PORTS, &idx)) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+                uint64_t bus = AppleAdtRd64(propVal + 0u);
+                uint64_t sz  = AppleAdtRd64(propVal + 8u);
+                if (sz >= 0xD000ULL) {
+                    t->DrdDwc3Bus[idx]   = bus;
+                    t->DrdDwc3Size[idx]  = sz;
+                    t->DrdDwc3ValidMask |= (1u << idx);
+                }
+            }
+        } else if (AppleAdtStrEq(path[2], pathLen[2], "usb-drd")) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u &&
+                (t->DrdDwc3ValidMask & 1u) == 0u) {
+                uint64_t bus = AppleAdtRd64(propVal + 0u);
+                uint64_t sz  = AppleAdtRd64(propVal + 8u);
+                if (sz >= 0xD000ULL) {
+                    t->DrdDwc3Bus[0]     = bus;
+                    t->DrdDwc3Size[0]    = sz;
+                    t->DrdDwc3ValidMask |= 1u;
+                }
+            }
         } else if (AppleAdtMatchIndexedNode(path[2], pathLen[2], "dcpext",
                                             APPLE_ADT_USB_MAX_PORTS, &idx)) {
             t->DcpExtMask |= (1u << idx);
@@ -1620,6 +1646,15 @@ AppleAdtQueryUsbTopology(const uint8_t *buf, uint32_t size, APPLE_ADT_USB_TOPOLO
     if (out->AopGpioValid) {
         out->AopGpioPa = AppleAdtTranslateArmIoAddr(
             out->Ranges, out->RangeCount, out->AopGpioBus, out->AopGpioSize);
+    }
+    for (uint32_t i = 0u; i < APPLE_ADT_USB_MAX_PORTS; ++i) {
+        if ((out->DrdDwc3ValidMask & (1u << i)) != 0u) {
+            out->DrdDwc3Pa[i] = AppleAdtTranslateArmIoAddr(
+                out->Ranges, out->RangeCount, out->DrdDwc3Bus[i], out->DrdDwc3Size[i]);
+            if (out->DrdDwc3Pa[i] == 0ULL) {
+                out->DrdDwc3ValidMask &= ~(1u << i);
+            }
+        }
     }
     return out->ChipId != 0u;
 }

@@ -17,6 +17,7 @@
 #include "../../common/adt/AppleAdtWin.h"
 #include "AppleTypeCDpT8142.h"
 #include "AppleTypeCLinkLoss.h"
+#include "AppleTypeCUsb2Core.h"
 #include "AppleTypeCT6050Phy.h"
 #include "../AppleUsb4/AppleUsb4Ioctl.h"
 #include "../../common/smc/AppleSmcClient.h"
@@ -276,11 +277,23 @@ static void NotifyUsb4Quiesce(uint32_t PortIndex)
 #define PIPE_LOCK_ACK               0x14u
 #define PIPE_LOCK_EN                (1u << 0)
 #define PIPE_AON_GEN                0x1Cu
+#define PIPE_AON_GEN_DWC3_RESET_N   (1u << 0)
+#define PIPE_AON_GEN_DWC3_CLAMP_EN  (1u << 4)
 #define PIPE_NONSELECTED_OVERRIDE   0x20u
 #define PIPE_NSO_NATIVE_PD_MASK     0x0Fu
 #define PIPE_NSO_NATIVE_RESET       (1u << 12)
 #define PIPE_NSO_DUMMY_PHY_EN       (1u << 15)
 #define PIPE_NSO_BOOT_HOLD          (1u << 16)
+
+/* DWC3 global page offsets (usb-drd{p} reg[0] + 0xC000) */
+#define DWC3_GLBL_PAGE_OFF          0xC000ULL
+#define DWC3_GLBL_PAGE_LEN          0x1000u
+#define DWC3_GLBL_GCTL_OFF          0x110u
+#define DWC3_GLBL_GSNPSID_OFF       0x120u
+#define DWC3_GLBL_GUSB3PIPECTL_OFF  0x2C0u
+#define DWC3_GCTL_PRTCAP_MASK       (3u << 12)
+#define DWC3_GCTL_PRTCAP_HOST       (1u << 12)
+#define DWC3_GUSB3PIPECTL_PHYSOFTRST (1u << 31)
 
 /* USB2PHY registers (0x402A90000 + p*0x8000000) */
 #define USB2PHY_USBCTL              0x00u
@@ -399,6 +412,8 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6031 = {
     .HpmUsid             = { 0x0Cu, 0x0Au, 0x08u, 0xFFu },
 };
 
+#define APPLE_TYPEC_USB4_SETTLE_MS 400ULL
+
 static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6030 = {
     .ChipId              = 0x6030u,
     .Name                = "T6030 (Apple M3 Pro)",
@@ -418,8 +433,10 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6030 = {
     .ParkPipeUnlocked    = TRUE,
     .WakeAndRcalAllModes = FALSE,
     .HasLioaAperture     = FALSE,
-    /* J514s bring-up: host mode forces VBUS detect only and leaves the VBUSVLDEXT
-     * forces (bits 2-3) clear. Only this chip; every other profile forces all four. */
+    /* J514s eUSB2 repeater host mode: force VBUSDET (0x03) only and quiesce
+     * USB2PHY_SIG (while keeping UTMI clocks running) on idle/OFF so each
+     * attach re-arms host signaling and pulses PORT_RESET after ATCPHY/RCAL1
+     * setup without cutting UTMI clocks underneath usbxhci.sys. */
     .Usb2HostVbusForce   = 0x03u,
     .PowerOffUsb2WhenIdle = TRUE,
     .SupportsDpAltMode   = TRUE,
@@ -644,6 +661,13 @@ ApplyLiveAdtOverlayTypec(APPLE_TYPEC_SOC_PROFILE *Prof, BOOLEAN OverlayUsbPorts)
                 if ((topo.PortMask & (1u << 3)) != 0u && Prof->DpXbarState[3] == 0u) {
                     Prof->DpXbarState[3] = ((topo.DcpExtMask & (1u << 3)) != 0u) ? 8u : 4u;
                 }
+            }
+        }
+        for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+            if ((topo.DrdDwc3ValidMask & (1u << p)) != 0u &&
+                topo.DrdDwc3Pa[p] != 0ULL &&
+                topo.DrdDwc3Size[p] >= 0xD000ULL) {
+                Prof->DrdDwc3Pa[p] = topo.DrdDwc3Pa[p];
             }
         }
         if (topo.MagSafeValid) {
@@ -1885,6 +1909,51 @@ static void PipeEnableDummyPhy(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_POR
     RegSet32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_DUMMY_PHY_EN);
 }
 
+static BOOLEAN Dwc3IsOutOfReset(PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Port->Pipe == NULL) {
+        return FALSE;
+    }
+    uint32_t aon = RegRead32(Port->Pipe, PIPE_AON_GEN);
+    return ((aon & (PIPE_AON_GEN_DWC3_RESET_N | PIPE_AON_GEN_DWC3_CLAMP_EN)) ==
+            PIPE_AON_GEN_DWC3_RESET_N) ? TRUE : FALSE;
+}
+
+static BOOLEAN Dwc3SnpsIdValid(uint32_t SnpsId) {
+    uint32_t hi = SnpsId >> 16;
+    return (hi == 0x5533u || hi == 0x3331u || hi == 0x3332u) ? TRUE : FALSE;
+}
+
+/*
+ * Reset DWC3's USB3 PIPE3 interface (GUSB3PIPECTL.PHYSOFTRST) after switching
+ * PIPEHANDLER onto a newly brought-up USB3 PHY underneath a running usbxhci.sys
+ * (matching Linux dwc3_reset_usb3_pipe()). Without this PIPE3 soft-reset, a
+ * running DWC3 core that previously parked on DUMMY (e.g. after DP Alt Mode or
+ * a prior disconnect) can miss SuperSpeed link detection until xHCI HCRST.
+ * USB2 (PORTSC0) and xHCI ring state are unaffected.
+ */
+static void Dwc3ResetUsb3Pipe(PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Port->Dwc3Global == NULL || Port->ProxyUsb4Only || Port->FixedHdmi) {
+        return;
+    }
+    if (!Dwc3IsOutOfReset(Port)) {
+        return;
+    }
+    uint32_t snpsId = RegRead32(Port->Dwc3Global, DWC3_GLBL_GSNPSID_OFF);
+    if (!Dwc3SnpsIdValid(snpsId)) {
+        return;
+    }
+    uint32_t gctl = RegRead32(Port->Dwc3Global, DWC3_GLBL_GCTL_OFF);
+    if ((gctl & DWC3_GCTL_PRTCAP_MASK) != DWC3_GCTL_PRTCAP_HOST) {
+        return;
+    }
+    uint32_t reg = RegRead32(Port->Dwc3Global, DWC3_GLBL_GUSB3PIPECTL_OFF);
+    RegWrite32(Port->Dwc3Global, DWC3_GLBL_GUSB3PIPECTL_OFF,
+               reg | DWC3_GUSB3PIPECTL_PHYSOFTRST);
+    DelayUs(1500);
+    RegWrite32(Port->Dwc3Global, DWC3_GLBL_GUSB3PIPECTL_OFF,
+               reg & ~DWC3_GUSB3PIPECTL_PHYSOFTRST);
+}
+
 static NTSTATUS PipeSwitchToDummy(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, BOOLEAN Lock) {
     if (Port->Pipe == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
@@ -1911,6 +1980,10 @@ static NTSTATUS PipeSwitchToDummy(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_
         TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: stale pipehandler lock before DUMMY\n", Port->PortIndex);
     }
 
+    /* Ensure dummy PHY is enabled before muxing onto it so DWC3 sees a live
+     * dummy responder once PIPE_OVERRIDE is released. */
+    PipeEnableDummyPhy(Ctx, Port);
+
     RegClear32(Port->Pipe, PIPE_OVERRIDE_VALUES, PIPE_OVERRIDE_VAL_RXDET0 | PIPE_OVERRIDE_VAL_RXDET1);
     RegSet32(Port->Pipe, PIPE_OVERRIDE, PIPE_OVERRIDE_RXVALID | PIPE_OVERRIDE_RXDETECT);
 
@@ -1930,7 +2003,6 @@ static NTSTATUS PipeSwitchToDummy(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_
 
     RegMask32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_NATIVE_PD_MASK, 2u);
     RegSet32(Port->Pipe, PIPE_NONSELECTED_OVERRIDE, PIPE_NSO_NATIVE_RESET);
-    PipeEnableDummyPhy(Ctx, Port);
 
     Port->PipeState = APPLE_TYPEC_PIPE_DUMMY;
     return STATUS_SUCCESS;
@@ -2055,6 +2127,7 @@ static NTSTATUS PipeSwitchToUsb3Host(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYP
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB3 mux readback 0x%x != 0x%x\n", Port->PortIndex, mux, muxExp);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
+    Dwc3ResetUsb3Pipe(Port);
     Port->PipeState = APPLE_TYPEC_PIPE_USB3;
     return STATUS_SUCCESS;
 }
@@ -2108,40 +2181,49 @@ static NTSTATUS PipeSwitchToUsb4Routed(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_T
     return STATUS_SUCCESS;
 }
 
-static void AtcPhyUsb2PowerOff(PAPPLE_TYPEC_PORT_STATE Port) {
+/*
+ * Keep USB2PHY clocked in RUN mode underneath live Windows usbxhci.sys (DWC3)
+ * and switch only USB2PHY_SIG between host signaling (EnableHost=TRUE) and
+ * quiesced/no-VBUS signaling (EnableHost=FALSE).
+ *
+ * Cutting UTMI clocks via SIDDQ/CLK_GATES/ISOLATION while DWC3 is running
+ * causes 5 s Stop Endpoint timeouts (controller internal reset) and xHCI
+ * PrepareHardware / HCRST Code 10 failures on idle, settling, or UFP ports.
+ */
+static void AtcPhySetUsb2State(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    PAPPLE_TYPEC_PORT_STATE Port,
+    BOOLEAN EnableHost
+    )
+{
     if (Port->Usb2Phy == NULL) {
         return;
     }
-    RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
-    DelayUs(10);
-    RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_RESET);
-    DelayUs(10);
-    RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
-    DelayUs(10);
-    RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
-    DelayUs(10);
-    RegSet32(Port->Usb2Phy, USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_CLK_GATES);
-    DelayUs(10);
-    RegClear32(Port->Usb2Phy, USB2PHY_SIG, USB2PHY_SIG_VBUS);
-    DelayUs(10);
-    RegMask32(Port->Usb2Phy, USB2PHY_USBCTL, 0x7u, USB2PHY_USBCTL_ISOLATION);
-    DelayUs(10);
-}
 
-static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
-    if (Port->Usb2Phy == NULL) {
-        return;
-    }
-    uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
-    uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
-    uint32_t vbusForce = Ctx->Profile->Usb2HostVbusForce;
-    uint32_t hostSig = (Ctx->Profile->Usb2HostSigMask != 0u)
-                           ? Ctx->Profile->Usb2HostSigMask
-                           : USB2PHY_SIG_HOST;
-    /* A profile that forces all four VBUS bits accepts any host-mode port as before; one that
-     * leaves some clear also needs those bits clear, or the port is reprogrammed. */
-    BOOLEAN vbusOk = (vbusForce == USB2PHY_SIG_VBUS) || ((sig & USB2PHY_SIG_VBUS) == vbusForce);
-    if (usbctl == USB2PHY_USBCTL_RUN && (sig & hostSig) == hostSig && vbusOk) {
+    uint32_t sigMask = 0u, sigVal = 0u;
+    ntasi_typec_usb2_sig_target(Ctx->Profile->Usb2HostSigMask,
+                                Ctx->Profile->Usb2HostVbusForce,
+                                EnableHost ? true : false,
+                                &sigMask, &sigVal);
+
+    ntasi_typec_usb2_regs regs;
+    regs.usbctl   = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL);
+    regs.ctl      = RegRead32(Port->Usb2Phy, USB2PHY_CTL);
+    regs.misctune = RegRead32(Port->Usb2Phy, USB2PHY_MISCTUNE);
+    if (ntasi_typec_usb2_is_clocked(&regs)) {
+        uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
+        BOOLEAN sigChanged = ((sig & sigMask) != sigVal) ? TRUE : FALSE;
+        if (sigChanged) {
+            RegMask32(Port->Usb2Phy, USB2PHY_SIG, sigMask, sigVal);
+            DelayUs(10);
+        }
+        if (EnableHost && sigChanged) {
+            /* Pulse USB2PHY_CTL_PORT_RESET briefly (20 us) when returning from
+             * UFP/quiesced state so eUSB2 repeaters re-arm host attach detection. */
+            RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+            DelayUs(20);
+            RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+        }
         return;
     }
 
@@ -2149,9 +2231,7 @@ static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC
                         Port->Usb2Phy, Port->Usb2PhyLen);
     ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_USB2_HOST, (uint16_t)Port->PortIndex,
                         Port->Usb2Phy, Port->Usb2PhyLen);
-    RegMask32(Port->Usb2Phy, USB2PHY_SIG,
-              hostSig | USB2PHY_SIG_VBUS,
-              hostSig | vbusForce);
+    RegMask32(Port->Usb2Phy, USB2PHY_SIG, sigMask, sigVal);
     DelayUs(10);
     RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
     DelayUs(10);
@@ -2168,6 +2248,14 @@ static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC
     RegClear32(Port->Usb2Phy, USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_CLK_GATES);
     DelayUs(5000);
     RegMask32(Port->Usb2Phy, USB2PHY_USBCTL, 0x7u, USB2PHY_USBCTL_RUN);
+}
+
+static void AtcPhyQuiesceUsb2Host(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
+    AtcPhySetUsb2State(Ctx, Port, FALSE);
+}
+
+static void AtcPhyEnsureUsb2HostOn(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
+    AtcPhySetUsb2State(Ctx, Port, TRUE);
 }
 
 static NTSTATUS AtcPhyPowerOff(PAPPLE_TYPEC_PORT_STATE Port) {
@@ -2473,8 +2561,83 @@ static void AtcPhyFinishDeferredUsb2Bringup(
     if (Usb2NeedsOffDelay) {
         DelayUs(1000);
     }
-    AtcPhyEnsureUsb2HostOn(Ctx, Port);
+    AtcPhySetUsb2State(Ctx, Port, TRUE);
     Port->ActiveUsb2Host = TRUE;
+}
+
+/*
+ * When leaving an active USB3 session (unplug or mode switch), a selectively
+ * suspended SuperSpeed device leaves DWC3's root port parked in U3 (0x263).
+ * Switching PIPE directly to DUMMY freezes DWC3 in U3 indefinitely because
+ * DUMMY does not signal far-end termination loss out of P3, and setting
+ * ACIOPHY_CROSSBAR_OFF disables USB3 PMA receiver detection.
+ *
+ * Briefly bringing up a fresh USB3 PHY on the opposite lane orientation
+ * (!ActiveFlipped, open circuit on physical unplug and on single-sided
+ * USB3/USB3+DP cables) wakes DWC3 out of U3 onto an unconnected receiver so
+ * xHCI cleanly transitions U3 -> RxDetect (CCS=0, CSC=1) (~46 ms on T6030)
+ * and tears down any suspended SuperSpeed hub before PIPE parks on DUMMY.
+ */
+static void AtcPhyForceUsb3Disconnect(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
+    if (Port->Core == NULL || Port->Pipe == NULL) {
+        return;
+    }
+    BOOLEAN pulseFlip = !Port->ActiveFlipped;
+    uint16_t p = (uint16_t)Port->PortIndex;
+
+    (void)PipeSwitchToDummy(Ctx, Port, TRUE);
+    (void)AtcPhyPowerOff(Port);
+    DelayUs(100);
+    if (!NT_SUCCESS(AtcPhyPowerOn(Port))) {
+        return;
+    }
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_AXI2AF, p,
+                              Port->Axi2af, Port->Axi2afLen);
+    (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p,
+                              Port->Core, Port->CoreLen);
+    (void)ApplyHandoffSection(Ctx,
+                              pulseFlip ? AURA_USBC_SEC_ATCPHY_LANE1_USB
+                                        : AURA_USBC_SEC_ATCPHY_LANE0_USB,
+                              p, Port->Core, Port->CoreLen);
+    if (Port->Lioa != NULL) {
+        (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_ATCPHY_LIOA, p,
+                                  Port->Lioa, Port->LioaLen);
+    }
+    AtcPhyWakeCommonT8122(Port);
+
+    uint32_t laneMode = pulseFlip ? ((2u << 0) | (2u << 3) | (1u << 6) | (1u << 9))
+                                  : ((1u << 0) | (1u << 3) | (2u << 6) | (2u << 9));
+    uint32_t crossbar = pulseFlip ? ACIOPHY_CROSSBAR_USB3_SWAP : ACIOPHY_CROSSBAR_USB3_DP;
+    RegMask32(Port->Core, ACIOPHY_LANE_MODE_T8122, 0xFFFu, laneMode);
+    RegMask32(Port->Core, ACIOPHY_CROSSBAR_T8122, 0x3FFFFu, crossbar);
+    if (pulseFlip) {
+        RegSet32(Port->Core, ATCPHY_MISC, (1u << 2));
+    } else {
+        RegClear32(Port->Core, ATCPHY_MISC, (1u << 2));
+    }
+
+    RegSet32(Port->Core, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+    if (!PollReg32(Port->Core, AUS_COMMON_DIG_RCAL1, AUS_COMMON_DIG_RCAL1_DONE,
+                   AUS_COMMON_DIG_RCAL1_DONE, 100000)) {
+        return;
+    }
+    if (NT_SUCCESS(PipeSwitchToUsb3Host(Ctx, Port))) {
+        /* 400 ms covers both U3->RxDetect (~46 ms) and U0->Polling->RxDetect (tPollingLFPS = 360 ms).
+         * Poll PlugPresent every 50 ms so rapid physical replugs break out after the initial
+         * 50 ms U3->RxDetect window instead of stalling on the opposite lane while VBUS is on. */
+        for (uint32_t step = 0u; step < 8u && !Ctx->Stopping; step++) {
+            LARGE_INTEGER settle;
+            settle.QuadPart = -(50LL * 10000LL);
+            KeDelayExecutionThread(KernelMode, FALSE, &settle);
+            if (Port->HpmUsid != 0xFFu) {
+                uint32_t stReg = 0u;
+                if (NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&stReg, 4)) &&
+                    (stReg & ACE3_STATUS_PLUG_PRESENT) != 0u) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static NTSTATUS AtcPhyConfigureMode(
@@ -2564,23 +2727,68 @@ static NTSTATUS AtcPhyConfigureMode(
             return STATUS_SUCCESS;
         }
     } else {
+        /* Adopt an already-live USB3 session on first configure (driver reload or
+         * boot handoff) instead of power-cycling ATCPHY underneath mounted xHCI
+         * SuperSpeed devices. */
+        if (Mode == APPLE_TYPEC_MODE_USB3 &&
+            EnableUsb2Host &&
+            Port->ReconfigCount == 0u &&
+            Port->Core != NULL &&
+            Port->Pipe != NULL) {
+            uint32_t wantLaneMode = Flipped ? ((2u << 0) | (2u << 3) | (1u << 6) | (1u << 9))
+                                            : ((1u << 0) | (1u << 3) | (2u << 6) | (2u << 9));
+            uint32_t wantCrossbar = Flipped ? ACIOPHY_CROSSBAR_USB3_SWAP : ACIOPHY_CROSSBAR_USB3_DP;
+            uint32_t misc = RegRead32(Port->Core, ATCPHY_MISC);
+            uint32_t pstat = RegRead32(Port->Core, ATCPHY_POWER_STAT);
+            uint32_t rcal = RegRead32(Port->Core, AUS_COMMON_DIG_RCAL1);
+            uint32_t curLane = RegRead32(Port->Core, ACIOPHY_LANE_MODE_T8122) & 0xFFFu;
+            uint32_t curXbar = RegRead32(Port->Core, ACIOPHY_CROSSBAR_T8122) & 0x3FFFFu;
+            uint32_t curMux = RegRead32(Port->Pipe, PIPE_MUX_CTRL) & Ctx->Profile->PipeMuxReadbackMask;
+            BOOLEAN curFlip = ((misc & (1u << 2)) != 0u) ? TRUE : FALSE;
+            if ((misc & ATCPHY_MISC_RESET_N) != 0u &&
+                curFlip == Flipped &&
+                (pstat & (ATCPHY_POWER_SLEEP_SMALL | ATCPHY_POWER_SLEEP_BIG)) ==
+                    (ATCPHY_POWER_SLEEP_SMALL | ATCPHY_POWER_SLEEP_BIG) &&
+                (rcal & AUS_COMMON_DIG_RCAL1_DONE) != 0u &&
+                curLane == wantLaneMode &&
+                curXbar == wantCrossbar &&
+                curMux == Ctx->Profile->PipeMuxUsb3Expected) {
+                AtcPhyEnsureUsb2HostOn(Ctx, Port);
+                Port->ActiveUsb2Host = TRUE;
+                Port->PipeState = APPLE_TYPEC_PIPE_USB3;
+                Port->ActivePhyMode = APPLE_TYPEC_MODE_USB3;
+                Port->ActiveFlipped = Flipped;
+                Port->ActiveDpTwoLane = FALSE;
+                Port->ReconfigCount++;
+                Port->LastError = 0;
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "port%u: adopted live USB3 PHY session (flip=%u mux=0x%x)\n",
+                          Port->PortIndex, Flipped ? 1u : 0u, curMux);
+                return STATUS_SUCCESS;
+            }
+        }
+
         /* Always park PIPE on DUMMY before changing high-speed lane mode. */
         if (Port->PipeState != APPLE_TYPEC_PIPE_DUMMY) {
+            if (Port->PipeState == APPLE_TYPEC_PIPE_USB3 &&
+                Mode != APPLE_TYPEC_MODE_USB3) {
+                AtcPhyForceUsb3Disconnect(Ctx, Port);
+            }
             (void)PipeSwitchToDummy(Ctx, Port, TRUE);
         }
 
         if (!EnableUsb2Host) {
-            AtcPhyUsb2PowerOff(Port);
+            AtcPhyQuiesceUsb2Host(Ctx, Port);
             Port->ActiveUsb2Host = FALSE;
         } else if (Ctx->Profile->PowerOffUsb2WhenIdle) {
             if (Mode == APPLE_TYPEC_MODE_OFF) {
-                AtcPhyUsb2PowerOff(Port);
+                AtcPhyQuiesceUsb2Host(Ctx, Port);
                 Port->ActiveUsb2Host = FALSE;
             } else {
                 if (Port->ActivePhyMode == APPLE_TYPEC_MODE_OFF ||
                     !Port->ActiveUsb2Host ||
                     Port->ReconfigCount == 0u) {
-                    AtcPhyUsb2PowerOff(Port);
+                    AtcPhyQuiesceUsb2Host(Ctx, Port);
                     Port->ActiveUsb2Host = FALSE;
                     usb2NeedsOffDelay = TRUE;
                 }
@@ -2589,8 +2797,12 @@ static NTSTATUS AtcPhyConfigureMode(
                  * powers downstream ports. */
                 deferUsb2Bringup = TRUE;
             }
+        } else if (Mode != APPLE_TYPEC_MODE_OFF && !Port->ActiveUsb2Host) {
+            /* Defer USB2 host re-enable until after ATCPHY/RCAL1 so ATCPHY
+             * power transitions do not glitch USB2 bring-up. */
+            deferUsb2Bringup = TRUE;
         } else {
-            AtcPhyEnsureUsb2HostOn(Ctx, Port);
+            AtcPhySetUsb2State(Ctx, Port, TRUE);
             Port->ActiveUsb2Host = TRUE;
         }
 
@@ -2725,19 +2937,21 @@ static NTSTATUS AtcPhyConfigureMode(
         return STATUS_IO_TIMEOUT;
     }
 
+    /* Finish deferred USB2 bring-up AFTER ATCPHY power-on and RCAL1 complete
+     * (so PHY rail transitions do not glitch USB2), and BEFORE
+     * PipeSwitchToUsb3Host() wakes the xHCI root hub out of D2. */
+    AtcPhyFinishDeferredUsb2Bringup(Ctx, Port, deferUsb2Bringup, usb2NeedsOffDelay);
+
     if (Mode == APPLE_TYPEC_MODE_USB3) {
         st = PipeSwitchToUsb3Host(Ctx, Port);
         if (!NT_SUCCESS(st)) {
             TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB3 PIPE switch failed 0x%08x; parking DUMMY\n",
                       Port->PortIndex, st);
             (void)PipeSwitchToDummy(Ctx, Port, FALSE);
-            AtcPhyFinishDeferredUsb2Bringup(Ctx, Port, deferUsb2Bringup, usb2NeedsOffDelay);
             Port->LastError = (uint32_t)st;
             return st;
         }
     }
-
-    AtcPhyFinishDeferredUsb2Bringup(Ctx, Port, deferUsb2Bringup, usb2NeedsOffDelay);
 
     Port->ActivePhyMode = Mode;
     Port->ActiveFlipped = Flipped;
@@ -3348,11 +3562,13 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     ULONGLONG nowQpc = (ULONGLONG)KeQueryPerformanceCounter(&qpcFreqLi).QuadPart;
     ULONGLONG qpcFreq = (qpcFreqLi.QuadPart > 0) ? (ULONGLONG)qpcFreqLi.QuadPart : 24000000ULL;
     if (!plugPresent) {
-        Port->PlugWasPresent = FALSE;
-        Port->PlugAttachQpc  = 0ULL;
+        Port->PlugWasPresent      = FALSE;
+        Port->AttachSettlePending = FALSE;
+        Port->PlugAttachQpc       = 0ULL;
     } else if (!Port->PlugWasPresent) {
-        Port->PlugWasPresent = TRUE;
-        Port->PlugAttachQpc  = ForceApply ? 0ULL : nowQpc;
+        Port->PlugWasPresent      = TRUE;
+        Port->PlugAttachQpc       = ForceApply ? 0ULL : nowQpc;
+        Port->AttachSettlePending = ForceApply ? FALSE : TRUE;
     }
 
     BOOLEAN isDfp = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
@@ -3368,8 +3584,6 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         if (!Port->ProxyUsb4Only && !Port->FixedHdmi) {
             if (desiredMode != APPLE_TYPEC_MODE_OFF) {
                 wantUsb2Host = TRUE;
-            } else if (Ctx->Profile != NULL && !Ctx->Profile->PowerOffUsb2WhenIdle) {
-                wantUsb2Host = Ctx->Profile->IsT6050ComboPhy ? Port->T6050Usb2Active : TRUE;
             }
         }
     } else if (plugPresent) {
@@ -3408,24 +3622,29 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         /*
          * On a fresh hotplug from OFF, Ace3 can briefly report USB2/USB3 before
          * USB-PD Discover Identity + Enter_USB(USB4) finishes (~150-400 ms).
-         * Wait 500 ms before committing OFF -> USB2/USB3 host bringup so a USB4
-         * or Thunderbolt peer/dock transitions cleanly OFF -> USB4 without
-         * exposing xHCI SuperSpeed Port 2 to lanes that are about to switch to
-         * USB4 mid-reset (which leaves USB\RESET_FAILURE in Device Manager).
+         * Wait APPLE_TYPEC_USB4_SETTLE_MS (tracked at 50 ms resolution in
+         * FastCheckPortLocked) before committing OFF -> USB2/USB3 host bringup
+         * so a USB4 or Thunderbolt peer/dock transitions cleanly OFF -> USB4
+         * without adding 250 ms poll-timer jitter to USB3 SSD attaches.
          */
         if (!ForceApply &&
             Port->ActivePhyMode == APPLE_TYPEC_MODE_OFF &&
             Port->PlugAttachQpc != 0ULL &&
             (desiredMode == APPLE_TYPEC_MODE_USB3 || desiredMode == APPLE_TYPEC_MODE_USB2)) {
-            ULONGLONG settleTicks = (qpcFreq + 1ULL) / 2ULL; /* 500 ms */
+            ULONGLONG settleTicks = (qpcFreq * APPLE_TYPEC_USB4_SETTLE_MS) / 1000ULL;
             if ((ULONGLONG)(nowQpc - Port->PlugAttachQpc) < settleTicks) {
+                Port->AttachSettlePending = TRUE;
                 desiredMode = APPLE_TYPEC_MODE_OFF;
                 if (Ctx->Profile != NULL && !Ctx->Profile->PowerOffUsb2WhenIdle) {
                     wantUsb2Host = Ctx->Profile->IsT6050ComboPhy ? Port->T6050Usb2Active : TRUE;
                 } else {
                     wantUsb2Host = FALSE;
                 }
+            } else {
+                Port->AttachSettlePending = FALSE;
             }
+        } else {
+            Port->AttachSettlePending = FALSE;
         }
     } else if (!Port->ProxyUsb4Only && !Port->FixedHdmi &&
                Ctx->Profile != NULL && !Ctx->Profile->PowerOffUsb2WhenIdle) {
@@ -3474,12 +3693,24 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     } else {
         Port->ModeRetryCooldown = 0u;
         Port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
+        BOOLEAN usb2LostClock = FALSE;
         if (!Port->ProxyUsb4Only && !Port->FixedHdmi &&
-            wantUsb2Host != Port->ActiveUsb2Host) {
+            Port->Usb2Phy != NULL &&
+            !(Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy)) {
+            ntasi_typec_usb2_regs u2regs;
+            u2regs.usbctl   = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL);
+            u2regs.ctl      = RegRead32(Port->Usb2Phy, USB2PHY_CTL);
+            u2regs.misctune = RegRead32(Port->Usb2Phy, USB2PHY_MISCTUNE);
+            if (!ntasi_typec_usb2_is_clocked(&u2regs)) {
+                usb2LostClock = TRUE;
+            }
+        }
+        if (!Port->ProxyUsb4Only && !Port->FixedHdmi &&
+            (wantUsb2Host != Port->ActiveUsb2Host || usb2LostClock)) {
             TYPEC_LOG(DPFLTR_INFO_LEVEL,
-                      "port%u: USB2 host PHY %s (STATUS=0x%08x DS=0x%08x mode=%u)\n",
+                      "port%u: USB2 host PHY %s (lost_clk=%u STATUS=0x%08x DS=0x%08x mode=%u)\n",
                       Port->PortIndex, wantUsb2Host ? "ON" : "OFF",
-                      status, dataStatus, Port->ActivePhyMode);
+                      usb2LostClock ? 1u : 0u, status, dataStatus, Port->ActivePhyMode);
             WdfWaitLockAcquire(Ctx->DpLock, NULL);
             if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
                 T6050_IO_CTX ioCtx;
@@ -3492,7 +3723,7 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                 AtcPhyEnsureUsb2HostOn(Ctx, Port);
                 Port->ActiveUsb2Host = TRUE;
             } else {
-                AtcPhyUsb2PowerOff(Port);
+                AtcPhyQuiesceUsb2Host(Ctx, Port);
                 Port->ActiveUsb2Host = FALSE;
             }
             WdfWaitLockRelease(Ctx->DpLock);
@@ -3636,6 +3867,7 @@ static void ResetPortAfterPowerLossLocked(PAPPLE_TYPEC_PORT_STATE port) {
     port->ActiveDpTwoLane       = FALSE;
     port->ActiveUsb2Host        = FALSE;
     port->PlugWasPresent        = FALSE;
+    port->AttachSettlePending   = FALSE;
     port->PlugAttachQpc         = 0ULL;
     port->PipeState             = APPLE_TYPEC_PIPE_DUMMY;
     port->ReconfigCount         = 0u;
@@ -3814,7 +4046,33 @@ static void FastCheckPortLocked(
     BOOLEAN fastUnplug = (!plugNow && Port->Snapshot.PlugPresent != 0u);
     BOOLEAN fastDpEdge = (Port->DpAuxOn || Port->Snapshot.DpConn != 0u) &&
                          (!dpNow || (hpdNow != Port->DpHpdLevel));
-    if (fastUnplug || fastDpEdge) {
+    BOOLEAN fastAttachReady = FALSE;
+    if (!plugNow && Port->PlugWasPresent && Port->Snapshot.PlugPresent == 0u) {
+        Port->PlugWasPresent      = FALSE;
+        Port->AttachSettlePending = FALSE;
+        Port->PlugAttachQpc       = 0ULL;
+    } else if (plugNow && Port->ActivePhyMode == APPLE_TYPEC_MODE_OFF) {
+        LARGE_INTEGER qpcFreqLi;
+        ULONGLONG nowQpc = (ULONGLONG)KeQueryPerformanceCounter(&qpcFreqLi).QuadPart;
+        ULONGLONG qpcFreq = (qpcFreqLi.QuadPart > 0) ? (ULONGLONG)qpcFreqLi.QuadPart : 24000000ULL;
+        if (!Port->PlugWasPresent) {
+            Port->PlugWasPresent      = TRUE;
+            Port->AttachSettlePending = TRUE;
+            Port->PlugAttachQpc       = nowQpc;
+        }
+        if (Port->AttachSettlePending) {
+            /* Short-circuit settle only for USB4/TBT (final negotiated mode);
+             * let multi-function USB3+DP hubs finish the 400 ms PD settle so
+             * they do not jump into 4-lane DP before USB3_CONN asserts. */
+            BOOLEAN isUsb4OrTbt = ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u);
+            ULONGLONG settleTicks = (qpcFreq * APPLE_TYPEC_USB4_SETTLE_MS) / 1000ULL;
+            if (isUsb4OrTbt ||
+                (Port->PlugAttachQpc != 0ULL && (ULONGLONG)(nowQpc - Port->PlugAttachQpc) >= settleTicks)) {
+                fastAttachReady = TRUE;
+            }
+        }
+    }
+    if (fastUnplug || fastDpEdge || fastAttachReady) {
         PollOnePortLocked(Ctx, Port, FALSE);
     }
 }
@@ -4545,6 +4803,25 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
                 !port->Usb2Phy || !port->Usb2Evt || !port->Pipe || !port->DrdCfg) {
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
+            if (prof->DrdDwc3Pa[p] != 0ULL) {
+                PHYSICAL_ADDRESS dwcGlblPa;
+                dwcGlblPa.QuadPart = (LONGLONG)(prof->DrdDwc3Pa[p] + DWC3_GLBL_PAGE_OFF);
+                port->Dwc3Global = MapMmio(dwcGlblPa, DWC3_GLBL_PAGE_LEN, FALSE);
+                if (port->Dwc3Global != NULL) {
+                    port->Dwc3GlobalLen = DWC3_GLBL_PAGE_LEN;
+                    if (Dwc3IsOutOfReset(port)) {
+                        uint32_t snpsId = RegRead32(port->Dwc3Global, DWC3_GLBL_GSNPSID_OFF);
+                        if (!Dwc3SnpsIdValid(snpsId)) {
+                            TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                                      "port%u: unexpected DWC3 GSNPSID=0x%08x at 0x%llx; skipping PIPE3 reset\n",
+                                      p, snpsId, (unsigned long long)prof->DrdDwc3Pa[p]);
+                            MmUnmapIoSpace((PVOID)port->Dwc3Global, port->Dwc3GlobalLen);
+                            port->Dwc3Global = NULL;
+                            port->Dwc3GlobalLen = 0;
+                        }
+                    }
+                }
+            }
         }
         port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
         port->PipeState     = APPLE_TYPEC_PIPE_DUMMY;
@@ -4786,6 +5063,7 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
         UnmapIf(&ctx->Ports[p].Usb2Evt, &ctx->Ports[p].Usb2EvtLen);
         UnmapIf(&ctx->Ports[p].Pipe,        &ctx->Ports[p].PipeLen);
         UnmapIf(&ctx->Ports[p].DrdCfg,      &ctx->Ports[p].DrdCfgLen);
+        UnmapIf(&ctx->Ports[p].Dwc3Global,  &ctx->Ports[p].Dwc3GlobalLen);
         UnmapIf(&ctx->Ports[p].HdmiHpdGpio, &ctx->Ports[p].HdmiHpdGpioLen);
         if (ctx->Ports[p].AdtAxiTunables != NULL) {
             ExFreePoolWithTag(ctx->Ports[p].AdtAxiTunables, APPLE_TYPEC_TAG);
