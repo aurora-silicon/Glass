@@ -331,7 +331,8 @@ typedef struct _AVD_USER_BUF {
     PVOID UserVa;
     PMDL Mdl;
     PEPROCESS MappedProcess;
-    /* Primary contiguous path */
+    BOOLEAN MdlOwnsPages; /* MmAllocatePagesForMdlEx instead of IoAllocateMdl */
+    /* Contiguous path */
     PVOID ContigAlloc;
     SIZE_T ContigAllocSize;
     /* Fallback chunked 16 KiB path */
@@ -2842,7 +2843,12 @@ AvdFreeUserBufHardware(_Inout_ AVD_DEVICE_STATE *Dev,
     }
 
     if (Buf->Mdl) {
-        IoFreeMdl(Buf->Mdl);
+        if (Buf->MdlOwnsPages) {
+            MmFreePagesFromMdl(Buf->Mdl);
+            ExFreePool(Buf->Mdl);
+        } else {
+            IoFreeMdl(Buf->Mdl);
+        }
         Buf->Mdl = NULL;
     }
     if (Buf->ContigAlloc) {
@@ -2866,6 +2872,43 @@ AvdFreeUserBufHardware(_Inout_ AVD_DEVICE_STATE *Dev,
     }
 
     RtlZeroMemory(Buf, sizeof(*Buf));
+}
+
+/* DART needs consecutive PFNs within each 16 KiB page, not across pages. */
+static NTSTATUS
+AvdMapUserMdl(_Inout_ AVD_DEVICE_STATE *Dev, _In_ const AVD_USER_BUF *Buf)
+{
+    const uint32_t perPage = AVD_DART_PAGE_SIZE / PAGE_SIZE;
+    const uint32_t count = (uint32_t)(Buf->Size / AVD_DART_PAGE_SIZE);
+    PMDL mdl = Buf->Mdl;
+    if (MmGetMdlByteOffset(mdl) != 0 || MmGetMdlByteCount(mdl) != Buf->Size)
+        return STATUS_INVALID_ADDRESS;
+
+    uint64_t *phys = (uint64_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*phys) * count, AVD_POOL_TAG);
+    if (!phys)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    NTSTATUS st = STATUS_INVALID_ADDRESS;
+    PPFN_NUMBER pfns = MmGetMdlPfnArray(mdl);
+    for (uint32_t i = 0; i < count; ++i) {
+        PPFN_NUMBER run = pfns + i * perPage;
+        uint64_t first = (uint64_t)run[0];
+        if ((first % perPage) != 0 || first > (~0ULL >> PAGE_SHIFT))
+            goto out;
+        for (uint32_t j = 1; j < perPage; ++j) {
+            if ((uint64_t)run[j] != first + j)
+                goto out;
+        }
+        phys[i] = first << PAGE_SHIFT;
+    }
+
+    ExAcquireFastMutex(&Dev->DartLock);
+    st = AvdDartMapPagesLocked(Dev, Buf->Iova, phys, count);
+    ExReleaseFastMutex(&Dev->DartLock);
+out:
+    ExFreePoolWithTag(phys, AVD_POOL_TAG);
+    return st;
 }
 
 static NTSTATUS
@@ -2968,11 +3011,29 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
     high.QuadPart = (LONGLONG)(paLimit - 1ULL);
     boundary.QuadPart = 0;
 
-    /* Primary path: single contiguous NX cached allocation aligned up to 16 KiB. */
+    /* A large contiguous allocation can spend multiple frame intervals looking
+     * for a run at decoder startup. Request zeroed, aligned DART pages in one
+     * call. Keep the old allocator for small buffers and low-memory fallback. */
+    if (rounded >= 1024ULL * 1024ULL) {
+        PHYSICAL_ADDRESS chunk;
+        chunk.QuadPart = AVD_DART_PAGE_SIZE;
+        tmp.Mdl = MmAllocatePagesForMdlEx(
+            low, high, chunk, (SIZE_T)rounded, MmCached,
+            MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS | MM_ALLOCATE_FULLY_REQUIRED);
+    }
+
     SIZE_T allocBytes = (SIZE_T)(rounded + AVD_DART_PAGE_SIZE);
-    PVOID contig = MmAllocateContiguousNodeMemory(
-        allocBytes, low, high, boundary, PAGE_READWRITE, MM_ANY_NODE_OK);
-    if (contig) {
+    PVOID contig = NULL;
+    if (tmp.Mdl) {
+        tmp.MdlOwnsPages = TRUE;
+        st = AvdMapUserMdl(Dev, &tmp);
+        if (!NT_SUCCESS(st)) {
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
+            ExReleaseFastMutex(&Ctx->Lock);
+            return st;
+        }
+    } else if ((contig = MmAllocateContiguousNodeMemory(
+                    allocBytes, low, high, boundary, PAGE_READWRITE, MM_ANY_NODE_OK)) != NULL) {
         RtlZeroMemory(contig, allocBytes);
         PHYSICAL_ADDRESS p = MmGetPhysicalAddress(contig);
         uint64_t alignedPhys = ((uint64_t)p.QuadPart + AVD_DART_PAGE_SIZE - 1ULL) &
