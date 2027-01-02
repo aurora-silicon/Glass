@@ -12,7 +12,7 @@
  *   - T6031 / T6034 (0x6031 / 0x6034): DIRECT_T6031 / DIRECT_T6034 (ISP15, >=9 _CRS)
  *   - T6050 (0x6050): DIRECT_T6050 (ISP17c, isp,isp-generic-ex, dart,t8110; J714s parity)
  *   - T8142 (0x8142): DIRECT_T8142 (ISP17a, isp,isp-generic-ex, dart,t8110; J813 parity)
- *   - T8152 (0x8152): T8152 (iop-isp,ascwrap-v8, dart,gen3, 12 _CRS windows)
+ *   - T8152 (0x8152): T8152 (iop-isp,ascwrap-v8, dart,gen3, 16 _CRS windows)
  *   - All other M1-M6 SoCs, desktop chassis missing /arm-io/isp*, incompatible
  *     DART/ISP compatibles, or conflicting _CRS: strictly fail closed.
  */
@@ -29,7 +29,7 @@
 #define APPLE_ISP_ADT_T6031_COPROC_PA   0x38c000000ULL
 #define APPLE_ISP_ADT_T6050_COPROC_PA   0x580000000ULL
 #define APPLE_ISP_ADT_T8142_COPROC_PA   0x4a0000000ULL
-#define APPLE_ISP_ADT_T8152_RES_COUNT   12u
+#define APPLE_ISP_ADT_T8152_RES_COUNT   16u
 #define APPLE_ISP_ADT_T6031_RES_MIN     9u
 
 #define APPLE_ISP_ADT_RES_COPROC        (1u << 0)

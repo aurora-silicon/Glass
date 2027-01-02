@@ -533,7 +533,7 @@ static void test_isp_f6_f8_f9_verified_backends_and_j813_parity(void)
         }
     }
 
-    /* T8152 (M6 J804) verified ASCWrap-v8 + Gen3 DART + 12-window _CRS */
+    /* T8152 (M6 J804) verified ASCWrap-v8 + Gen3 DART + 16-window _CRS */
     {
         AdtBuf adt;
         IspSynthSpec spec = {
@@ -552,17 +552,39 @@ static void test_isp_f6_f8_f9_verified_backends_and_j813_parity(void)
         APPLE_ISP_ADT_MMIO mmio;
         CHECK(AppleIspAdtQueryMmio(adt.buf, adt.len, &mmio) == 1, "T8152 ADT query ok");
 
-        uint64_t bases[12] = { 0x32c000000ULL };
-        uint64_t lens[12]  = { 0x10000ULL };
+        uint64_t bases[17] = {
+            0x32c000000ULL, 0x32d600000ULL, 0x32d050000ULL, 0x32e9a1000ULL,
+            0xf70010000ULL, 0x303a12200ULL, 0x32e940000ULL, 0x32e960000ULL,
+            0x32e980000ULL, 0x32e950000ULL, 0x36fb10000ULL, 0x35a000340ULL,
+            0x36e92c000ULL, 0x36e92a000ULL, 0x36d804000ULL, 0xf7000c000ULL,
+            0ULL,
+        };
+        uint64_t lens[17] = {
+            0x8000ULL, 0x74000ULL, 0x4000ULL, 0x20ULL,
+            0x80ULL,   0x400ULL,   0xc000ULL, 0xc000ULL,
+            0xc000ULL, 0x4000ULL,  0x8000ULL, 0x4ULL,
+            0x4000ULL, 0x2000ULL,  0x4000ULL, 0x4000ULL,
+            0ULL,
+        };
         APPLE_ISP_ADT_DECISION dec;
-        AppleIspAdtResolveBackend(1, &mmio, bases, lens, 12u, &dec);
+        AppleIspAdtResolveBackend(1, &mmio, bases, lens, 16u, &dec);
         CHECK(dec.Backend == APPLE_ISP_BACKEND_T8152 && dec.FailReason == APPLE_ISP_ADT_FAIL_NONE,
-              "T8152 12-window routes to APPLE_ISP_BACKEND_T8152");
+              "T8152 16-window routes to APPLE_ISP_BACKEND_T8152");
 
-        AppleIspAdtResolveBackend(1, &mmio, bases, lens, 11u, &dec);
+        AppleIspAdtResolveBackend(1, &mmio, bases, lens, 12u, &dec);
         CHECK(dec.Backend == APPLE_ISP_BACKEND_NONE &&
               dec.FailReason == APPLE_ISP_ADT_FAIL_CRS_MISMATCH,
-              "ISP-F5: T8152 wrong _CRS count fails closed");
+              "ISP-F5: T8152 legacy 12-window _CRS fails closed");
+
+        AppleIspAdtResolveBackend(1, &mmio, bases, lens, 15u, &dec);
+        CHECK(dec.Backend == APPLE_ISP_BACKEND_NONE &&
+              dec.FailReason == APPLE_ISP_ADT_FAIL_CRS_MISMATCH,
+              "ISP-F5: T8152 15-window _CRS fails closed");
+
+        AppleIspAdtResolveBackend(1, &mmio, bases, lens, 17u, &dec);
+        CHECK(dec.Backend == APPLE_ISP_BACKEND_NONE &&
+              dec.FailReason == APPLE_ISP_ADT_FAIL_CRS_MISMATCH,
+              "ISP-F5: T8152 17-window _CRS fails closed");
         adt_free(&adt);
     }
 
