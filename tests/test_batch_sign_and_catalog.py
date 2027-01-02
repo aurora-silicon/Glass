@@ -424,7 +424,8 @@ class InfParserAndRoleTests(unittest.TestCase):
     def test_fm8_parse_real_repo_inx_and_inf_files(self) -> None:
         mod = load_tool_module()
         expected = {
-            "AppleAvd/AppleAvd.inx": ("AppleAvd.cat", ["AppleAvd.sys"], False),
+            "AppleAvd/AppleAvd.inx": (
+                "AppleAvd.cat", ["AppleAvd.sys", "AuroraVideoDecMft.dll"], False),
             "AppleAve/AppleAve.inx": (
                 "AppleAve.cat", ["AppleAve.sys", "AuroraVideoEncMft.dll"], False),
             "AppleNvme/AppleNvme.inx": ("AppleNvme.cat", ["AppleNvme.sys"], False),
@@ -599,6 +600,7 @@ class PipelineAndBackendTests(unittest.TestCase):
         )
         # Deliberately test case-insensitive match: INF says AppleAvd.sys, disk has appleavd.SYS
         (avd / "appleavd.SYS").write_bytes(pe_bytes)
+        (avd / "AuroraVideoDecMft.dll").write_bytes(pe_bytes)
         (avd / "AppleAvd.cat").write_bytes(b"STALE-CAT-MUST-BE-IGNORED")
         (avd / "AppleAvd.unsigned.sys").write_bytes(pe_bytes)
         (avd / "AppleAvd.pdb").write_bytes(b"DEBUG")
@@ -676,7 +678,10 @@ class PipelineAndBackendTests(unittest.TestCase):
             self.assertEqual(by_name["AppleAvd"]["cert_role"], "driver")
             self.assertEqual(by_name["AppleAvd"]["pfx"], "OEM_Test_Cert_2017.pfx")
             # FM4: case-insensitive appleavd.SYS resolved to canonical INF name AppleAvd.sys
-            self.assertEqual(by_name["AppleAvd"]["catalogs"][0]["members"], ["AppleAvd.sys"])
+            self.assertEqual(
+                by_name["AppleAvd"]["catalogs"][0]["members"],
+                ["AppleAvd.sys", "AuroraVideoDecMft.dll"],
+            )
 
             # Also test --sku resolution against --build-root with --only subset.
             sku_root = tmp_path / "sku-build" / "profiles" / "j516c"
@@ -730,7 +735,7 @@ class PipelineAndBackendTests(unittest.TestCase):
             avd_out = out_dir / "AppleAvd"
             self.assertEqual(
                 sorted(p.name for p in avd_out.iterdir()),
-                ["AppleAvd.cat", "AppleAvd.cdf", "AppleAvd.inf", "AppleAvd.sys"],
+                ["AppleAvd.cat", "AppleAvd.cdf", "AppleAvd.inf", "AppleAvd.sys", "AuroraVideoDecMft.dll"],
             )
             # FM4: Canonical case filename on disk matches INF and CDF
             self.assertTrue((avd_out / "AppleAvd.sys").is_file())
@@ -744,6 +749,7 @@ class PipelineAndBackendTests(unittest.TestCase):
                 set(sign_calls.keys()),
                 {
                     "AppleAvd.sys",
+                    "AuroraVideoDecMft.dll",
                     "AppleAvd.cat",
                     "HalExtAppleInterruptController.dll",
                     "HalExtAppleInterruptController.cat",
@@ -859,7 +865,7 @@ class QemuBatchScriptAndSecurityTests(unittest.TestCase):
                 inf_name="AppleAvd.inf",
                 cdf_name="AppleAvd.cdf",
                 catalog_name="AppleAvd.cat",
-                members=["AppleAvd.sys"],
+                members=["AppleAvd.sys", "AuroraVideoDecMft.dll"],
             ),
             mod.CatalogJob(
                 package_name="AppleAve",
@@ -1265,6 +1271,7 @@ class PeOnlyAndFullSkuSigningTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (avd / "AppleAvd.sys").write_bytes(pe_bytes)
+            (avd / "AuroraVideoDecMft.dll").write_bytes(pe_bytes)
 
             # Test flat build slug discovery (apple-cpufreq-pep) with unified AppleCpuFreqPep.inf
             # and junk artifacts that must not leak.
@@ -1332,6 +1339,7 @@ class PeOnlyAndFullSkuSigningTests(unittest.TestCase):
                 signed_inputs,
                 {
                     "AppleAvd.sys",
+                    "AuroraVideoDecMft.dll",
                     "AppleAvd.cat",
                     "AppleCpuFreqPep.sys",
                     "AppleCpuFreqPep.cat",
