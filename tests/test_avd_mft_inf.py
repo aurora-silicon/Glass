@@ -34,6 +34,7 @@ FOURCC = {
     "AURORA_MFVideoFormat_HEVC_ES": b"HEVS",
     "AURORA_MFVideoFormat_HVC1": b"HVC1",
     "AURORA_MFVideoFormat_VP90": b"VP90",
+    "AURORA_MFVideoFormat_AV1": b"AV01",
 }
 MEDIA_GUID = {
     "AURORA_MFVideoFormat_H264_ES": "3f40f4f0-5622-4ff8-b6d8-a17a584bee5e",
@@ -108,7 +109,7 @@ def registry_from_source(source: str) -> Registry:
         r'RegisterOneDecoder\((\w+),\s*L"([^"]+)",\s*L"([^"]+)",\s*(\w+),\s*(\d+),\s*(true|false),\s*dllPath\)',
         server,
     )
-    assert len(decoders) == 3
+    assert len(decoders) == 4
     for clsid, name, url, in_arr, in_count, support_p010 in decoders:
         inputs = in_arrays[in_arr]
         assert int(in_count) == len(inputs)

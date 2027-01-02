@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * AuroraVideoDecMft.cpp - Windows Media Foundation Hardware Video Decoder MFT
- * (H.264, HEVC, and VP9) backed by AppleAvd.sys (M3-M6 Apple Silicon AVD).
+ * (H.264, HEVC, VP9, and AV1) backed by AppleAvd.sys (M3-M6 Apple Silicon AVD).
  *
  * Implements:
  *   - IMFTransform (Async Hardware MFT model, MF_TRANSFORM_ASYNC = TRUE)
@@ -44,6 +44,9 @@
 
 #include "../AppleAvdIoctl.h"
 #include "../tools/AvdWddmUtil.h"
+#include "AvdAv1Core.h"
+#include "AvdAv1Grain.h"
+#include "AvdAv1Parse.h"
 #include "AvdBitReader.h"
 #include "AvdH264Core.h"
 #include "AvdHevcCore.h"
@@ -64,6 +67,10 @@ DEFINE_GUID(CLSID_AuroraAvdHevcDec,
 DEFINE_GUID(CLSID_AuroraAvdVp9Dec,
     0xa5d81420, 0x5650, 0x3930, 0x80, 0x03, 0x41, 0x55, 0x52, 0x4f, 0x52, 0x41);
 
+/* CLSID_AuroraAvdAv1Dec:  {A5D81420-4156-3031-8004-4155524F5241} */
+DEFINE_GUID(CLSID_AuroraAvdAv1Dec,
+    0xa5d81420, 0x4156, 0x3031, 0x80, 0x04, 0x41, 0x55, 0x52, 0x4f, 0x52, 0x41);
+
 /* Matches DXGI adapter vendor ID 0x41525541 ("AURA"). */
 static const wchar_t kHardwareVendorId[] = L"VEN_41525541";
 
@@ -80,6 +87,8 @@ DEFINE_GUID(AURORA_MFVideoFormat_AVC1,
     0x31435641, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 DEFINE_GUID(AURORA_MFVideoFormat_VP90,
     0x30395056, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+DEFINE_GUID(AURORA_MFVideoFormat_AV1,
+    0x31305641, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 DEFINE_GUID(AURORA_MFVideoFormat_P010,
     0x30313050, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 
@@ -140,6 +149,7 @@ static uint32_t CodecRequiredCap(uint32_t codec)
     case APPLE_AVD_CODEC_H264: return APPLE_AVD_CAP_H264;
     case APPLE_AVD_CODEC_HEVC: return APPLE_AVD_CAP_HEVC;
     case APPLE_AVD_CODEC_VP9:  return APPLE_AVD_CAP_VP9;
+    case APPLE_AVD_CODEC_AV1:  return APPLE_AVD_CAP_AV1;
     default:                   return 0u;
     }
 }
@@ -521,6 +531,8 @@ public:
         m_hevc.HwVersion = m_caps.HwVersion;
         AvdVp9Init(&m_vp9, m_caps.Quirks);
         m_vp9.HwVersion = m_caps.HwVersion;
+        AvdAv1Init(&m_av1, m_caps.Quirks);
+        m_av1.HwVersion = m_caps.HwVersion;
 
         HRESULT hr = MFCreateAttributes(&m_attrs, 10);
         if (FAILED(hr))
@@ -544,6 +556,8 @@ public:
             url = L"AuroraAppleAvdHevc";
         else if (m_codec == APPLE_AVD_CODEC_VP9)
             url = L"AuroraAppleAvdVp9";
+        else if (m_codec == APPLE_AVD_CODEC_AV1)
+            url = L"AuroraAppleAvdAv1";
         (void)m_attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute, url);
         (void)m_attrs->SetString(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, kHardwareVendorId);
 
@@ -673,6 +687,8 @@ public:
             ReleaseD3DManagerLocked();
             ClearOutputQueueLocked();
             ReleaseSlotSamplesLocked();
+            ClearVp9CachesLocked();
+            ClearAv1CachesLocked();
             if (m_inType) { m_inType->Release(); m_inType = nullptr; }
             if (m_outType) { m_outType->Release(); m_outType = nullptr; }
             m_needInputPending = false;
@@ -822,6 +838,9 @@ public:
         } else if (m_codec == APPLE_AVD_CODEC_VP9) {
             if (dwTypeIndex == 0)      sub = AURORA_MFVideoFormat_VP90;
             else return MF_E_NO_MORE_TYPES;
+        } else if (m_codec == APPLE_AVD_CODEC_AV1) {
+            if (dwTypeIndex == 0)      sub = AURORA_MFVideoFormat_AV1;
+            else return MF_E_NO_MORE_TYPES;
         } else {
             return MF_E_NO_MORE_TYPES;
         }
@@ -850,7 +869,8 @@ public:
             return MF_E_TRANSFORM_TYPE_NOT_SET;
 
         GUID sub{};
-        if (m_codec == APPLE_AVD_CODEC_HEVC || m_codec == APPLE_AVD_CODEC_VP9) {
+        if (m_codec == APPLE_AVD_CODEC_HEVC || m_codec == APPLE_AVD_CODEC_VP9 ||
+            m_codec == APPLE_AVD_CODEC_AV1) {
             if (m_advHaveSpsGeometry) {
                 if (m_advIs10Bit) {
                     /* Native 10-bit P010 first, plus NV12 10->8 fallback for SDR sinks */
@@ -921,6 +941,47 @@ public:
                                 m_advVui.VideoFullRange ? MFNominalRange_0_255 : MFNominalRange_16_235);
         }
 
+        /* Apply in-band HDR10 metadata (AV1 OBU_METADATA CLL/MDCV) before container overlay. */
+        if (m_advHdrMeta.HasCll) {
+            if (m_advHdrMeta.MaxCll != 0u)
+                (void)mt->SetUINT32(AURORA_MF_MT_MAX_LUMINANCE_LEVEL, m_advHdrMeta.MaxCll);
+            if (m_advHdrMeta.MaxFall != 0u)
+                (void)mt->SetUINT32(AURORA_MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL, m_advHdrMeta.MaxFall);
+        }
+        if (m_advHdrMeta.HasMdcv) {
+            UINT32 maxNits = (m_advHdrMeta.LuminanceMax + 128u) >> 8;
+            UINT32 minNits10k = static_cast<UINT32>(
+                (static_cast<uint64_t>(m_advHdrMeta.LuminanceMin) * 10000ULL + 8192ULL) >> 14);
+            if (maxNits != 0u)
+                (void)mt->SetUINT32(AURORA_MF_MT_MAX_MASTERING_LUMINANCE, maxNits);
+            if (minNits10k != 0u)
+                (void)mt->SetUINT32(AURORA_MF_MT_MIN_MASTERING_LUMINANCE, minNits10k);
+            if (m_advHdrMeta.WhiteX != 0u && m_advHdrMeta.WhiteY != 0u) {
+                uint32_t rIdx = 0u, gIdx = 0u;
+                for (uint32_t i = 1u; i < 3u; ++i) {
+                    if (m_advHdrMeta.PrimaryX[i] > m_advHdrMeta.PrimaryX[rIdx])
+                        rIdx = i;
+                    if (m_advHdrMeta.PrimaryY[i] > m_advHdrMeta.PrimaryY[gIdx])
+                        gIdx = i;
+                }
+                if (rIdx != gIdx) {
+                    uint32_t bIdx = 3u - rIdx - gIdx;
+                    float prim[8] = {
+                        static_cast<float>(m_advHdrMeta.PrimaryX[rIdx]) / 65536.0f,
+                        static_cast<float>(m_advHdrMeta.PrimaryY[rIdx]) / 65536.0f,
+                        static_cast<float>(m_advHdrMeta.PrimaryX[gIdx]) / 65536.0f,
+                        static_cast<float>(m_advHdrMeta.PrimaryY[gIdx]) / 65536.0f,
+                        static_cast<float>(m_advHdrMeta.PrimaryX[bIdx]) / 65536.0f,
+                        static_cast<float>(m_advHdrMeta.PrimaryY[bIdx]) / 65536.0f,
+                        static_cast<float>(m_advHdrMeta.WhiteX) / 65536.0f,
+                        static_cast<float>(m_advHdrMeta.WhiteY) / 65536.0f,
+                    };
+                    (void)mt->SetBlob(AURORA_MF_MT_CUSTOM_VIDEO_PRIMARIES,
+                                      reinterpret_cast<const UINT8 *>(prim), sizeof(prim));
+                }
+            }
+        }
+
         static const GUID *const kUint32PassthroughAttrs[] = {
             &MF_MT_VIDEO_PRIMARIES,
             &MF_MT_TRANSFER_FUNCTION,
@@ -973,6 +1034,7 @@ public:
                 m_cropX = m_cropY = 0u;
                 m_is10Bit = false;
                 memset(&m_vui, 0, sizeof(m_vui));
+                memset(&m_hdrMeta, 0, sizeof(m_hdrMeta));
                 SyncAdvertisedGeometryLocked();
                 m_awaitingFormatReconfig = false;
                 m_haveOutputPending = false;
@@ -1002,17 +1064,58 @@ public:
         } else if (m_codec == APPLE_AVD_CODEC_VP9) {
             if (!IsEqualGUID(sub, AURORA_MFVideoFormat_VP90))
                 return MF_E_INVALIDMEDIATYPE;
+        } else if (m_codec == APPLE_AVD_CODEC_AV1) {
+            if (!IsEqualGUID(sub, AURORA_MFVideoFormat_AV1))
+                return MF_E_INVALIDMEDIATYPE;
         } else {
             return MF_E_INVALIDMEDIATYPE;
         }
 
         UINT32 w = 0, h = 0;
+        uint32_t maxH = (m_codec == APPLE_AVD_CODEC_AV1) ? AVD_AV1_MAX_FRAME_DIM : AVD_MAX_CODED_HEIGHT;
         bool hasSize = SUCCEEDED(MFGetAttributeSize(pType, MF_MT_FRAME_SIZE, &w, &h));
         if (hasSize && w == 0u && h == 0u) {
-            hasSize = false; /* (0,0) unknown size: resolved from in-band SPS / VP9 header */
+            hasSize = false; /* (0,0) unknown size: resolved from in-band SPS / VP9 / AV1 header */
         } else if (hasSize && (w < AVD_MIN_CODED_DIM || w > AVD_MAX_CODED_WIDTH ||
-                               h < AVD_MIN_CODED_DIM || h > AVD_MAX_CODED_HEIGHT)) {
+                               h < AVD_MIN_CODED_DIM || h > maxH)) {
             return MF_E_INVALIDMEDIATYPE;
+        }
+
+        /* Extract optional out-of-band extradata (avcC / hvcC / len2 / vpcC / av1C). */
+        std::vector<uint8_t> extra;
+        UINT32 blobLen = 0u;
+        if (SUCCEEDED(pType->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &blobLen)) && blobLen > 0u) {
+            extra.resize(blobLen);
+            if (FAILED(pType->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, extra.data(), blobLen, &blobLen)))
+                extra.clear();
+        }
+        if (extra.empty() && SUCCEEDED(pType->GetBlobSize(MF_MT_USER_DATA, &blobLen)) && blobLen > 0u) {
+            extra.resize(blobLen);
+            if (FAILED(pType->GetBlob(MF_MT_USER_DATA, extra.data(), blobLen, &blobLen)))
+                extra.clear();
+        }
+        if (m_codec == APPLE_AVD_CODEC_AV1) {
+            uint32_t probeBitDepth = 8u;
+            if (!extra.empty()) {
+                /* Fail closed even on MFT_SET_TYPE_TEST_ONLY if av1C declares an unsupported
+                 * profile (non-Main), 12-bit, monochrome, or non-4:2:0 subsampling. */
+                AVD_AV1_AV1C_INFO probeAv1c{};
+                AVD_AV1_CTX *probeCtx = new (std::nothrow) AVD_AV1_CTX{};
+                if (!probeCtx)
+                    return E_OUTOFMEMORY;
+                AvdAv1Init(probeCtx, m_caps.Quirks);
+                AVD_AV1_PARSE_RESULT pr = AvdAv1ParseExtradata(probeCtx, extra.data(), extra.size(), &probeAv1c);
+                delete probeCtx;
+                if (pr == AVD_AV1_PARSE_UNSUPPORTED)
+                    return MF_E_INVALIDMEDIATYPE;
+                if (pr == AVD_AV1_PARSE_FRAME && (probeAv1c.BitDepth == 8u || probeAv1c.BitDepth == 10u))
+                    probeBitDepth = probeAv1c.BitDepth;
+            }
+            if (hasSize) {
+                AVD_AV1_FRAME_LAYOUT probeFlay{};
+                if (!AvdAv1CalcFrameLayout(w, h, probeBitDepth, &probeFlay))
+                    return MF_E_INVALIDMEDIATYPE;
+            }
         }
 
         if (dwFlags & MFT_SET_TYPE_TEST_ONLY)
@@ -1068,6 +1171,10 @@ public:
         m_hevc.HwVersion = m_caps.HwVersion;
         AvdVp9Init(&m_vp9, m_caps.Quirks);
         m_vp9.HwVersion = m_caps.HwVersion;
+        AvdAv1Init(&m_av1, m_caps.Quirks);
+        m_av1.HwVersion = m_caps.HwVersion;
+        ClearVp9CachesLocked();
+        ClearAv1CachesLocked();
 
         m_codedWidth = hasSize ? w : 0u;
         m_codedHeight = hasSize ? h : 0u;
@@ -1077,6 +1184,7 @@ public:
         m_is10Bit = false;
         m_haveSpsGeometry = false;
         memset(&m_vui, 0, sizeof(m_vui));
+        memset(&m_hdrMeta, 0, sizeof(m_hdrMeta));
 
         UINT32 fn = 30u, fd = 1u;
         if (SUCCEEDED(MFGetAttributeRatio(pType, MF_MT_FRAME_RATE, &fn, &fd)) && fn > 0u && fd > 0u) {
@@ -1100,19 +1208,7 @@ public:
             m_inHasPar = false;
         }
 
-        /* Parse optional out-of-band sequence header (Annex-B / avcC / hvcC / len2 / vpcC). */
-        std::vector<uint8_t> extra;
-        UINT32 blobLen = 0u;
-        if (SUCCEEDED(pType->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &blobLen)) && blobLen > 0u) {
-            extra.resize(blobLen);
-            if (FAILED(pType->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, extra.data(), blobLen, &blobLen)))
-                extra.clear();
-        }
-        if (extra.empty() && SUCCEEDED(pType->GetBlobSize(MF_MT_USER_DATA, &blobLen)) && blobLen > 0u) {
-            extra.resize(blobLen);
-            if (FAILED(pType->GetBlob(MF_MT_USER_DATA, extra.data(), blobLen, &blobLen)))
-                extra.clear();
-        }
+        /* Apply optional out-of-band sequence header parsed above (Annex-B / avcC / hvcC / len2 / vpcC / av1C). */
         if (!extra.empty()) {
             if (m_codec == APPLE_AVD_CODEC_H264) {
                 if (AvdH264ParseExtradata(&m_h264, extra.data(), extra.size()) && m_h264.ActiveSpsId >= 0) {
@@ -1147,6 +1243,27 @@ public:
                     if (hasSize)
                         m_haveSpsGeometry = true;
                     ApplyVuiLocked(vpcc.Vui);
+                }
+            } else if (m_codec == APPLE_AVD_CODEC_AV1) {
+                AVD_AV1_AV1C_INFO av1c{};
+                if (AvdAv1ParseExtradata(&m_av1, extra.data(), extra.size(), &av1c) == AVD_AV1_PARSE_FRAME) {
+                    m_is10Bit = (av1c.BitDepth > 8u);
+                    if (av1c.HasSeqHdr) {
+                        ApplyVuiLocked(av1c.SeqHdr.Vui);
+                        if (!hasSize &&
+                            av1c.SeqHdr.MaxFrameWidth >= AVD_AV1_MIN_FRAME_DIM &&
+                            av1c.SeqHdr.MaxFrameWidth <= AVD_AV1_MAX_FRAME_DIM &&
+                            av1c.SeqHdr.MaxFrameHeight >= AVD_AV1_MIN_FRAME_DIM &&
+                            av1c.SeqHdr.MaxFrameHeight <= AVD_AV1_MAX_FRAME_DIM) {
+                            m_codedWidth = m_dispWidth = av1c.SeqHdr.MaxFrameWidth;
+                            m_codedHeight = m_dispHeight = av1c.SeqHdr.MaxFrameHeight;
+                            hasSize = true;
+                        }
+                    }
+                    if (m_av1.HdrMeta.HasCll || m_av1.HdrMeta.HasMdcv)
+                        m_hdrMeta = m_av1.HdrMeta;
+                    if (hasSize)
+                        m_haveSpsGeometry = true;
                 }
             }
         }
@@ -1354,7 +1471,9 @@ public:
                 AvdH264ResetDpb(&m_h264);
                 AvdHevcResetDpb(&m_hevc);
                 AvdVp9ResetState(&m_vp9);
+                AvdAv1ResetState(&m_av1);
                 ClearVp9CachesLocked();
+                ClearAv1CachesLocked();
                 m_deferredMarkers.clear();
                 m_needInputPending = false;
                 m_haveOutputPending = false;
@@ -1406,6 +1525,7 @@ public:
                 ClearOutputQueueLocked();
                 ReleaseSlotSamplesLocked();
                 ClearVp9CachesLocked();
+                ClearAv1CachesLocked();
                 m_deferredMarkers.clear();
                 CloseAvdSessionLocked();
                 AbandonTexturePoolLocked();
@@ -1509,6 +1629,8 @@ public:
                             hr = DecodeHevcSampleLocked(srcData, srcLen, hasTime, pts, sampleDur, batch);
                         else if (m_codec == APPLE_AVD_CODEC_VP9)
                             hr = DecodeVp9SampleLocked(srcData, srcLen, hasTime, pts, sampleDur, batch);
+                        else if (m_codec == APPLE_AVD_CODEC_AV1)
+                            hr = DecodeAv1SampleLocked(srcData, srcLen, hasTime, pts, sampleDur, batch);
                         else
                             hr = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
 
@@ -1593,6 +1715,7 @@ public:
                 m_advParNum = sentinel.newParNum;
                 m_advParDen = sentinel.newParDen;
                 m_advVui = sentinel.newVui;
+                m_advHdrMeta = sentinel.newHdrMeta;
                 m_advHaveSpsGeometry = true;
                 m_awaitingFormatReconfig = true;
                 pOutputSamples[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
@@ -1705,6 +1828,7 @@ private:
         uint32_t newParNum = 1u;
         uint32_t newParDen = 1u;
         AVD_VUI_INFO newVui{};
+        AVD_AV1_HDR_META newHdrMeta{};
 
         /* Deferred raw cropped pixels used ONLY across an in-band format change boundary */
         std::vector<uint8_t> deferredRaw;
@@ -1826,6 +1950,17 @@ private:
         }
     }
 
+    void ClearAv1CachesLocked()
+    {
+        for (uint32_t i = 0; i < AVD_AV1_MAX_DPB_SLOTS; ++i) {
+            m_av1SlotCache[i].valid = false;
+            m_av1SlotCache[i].pixels.clear();
+            m_av1SlotCache[i].pixels.shrink_to_fit();
+        }
+        m_av1GrainBuf.clear();
+        m_av1GrainBuf.shrink_to_fit();
+    }
+
     void ApplyVuiLocked(const AVD_VUI_INFO &vui)
     {
         if (vui.HasColor)
@@ -1853,6 +1988,7 @@ private:
         m_advParNum = m_parNum;
         m_advParDen = m_parDen;
         m_advVui = m_vui;
+        m_advHdrMeta = m_hdrMeta;
     }
 
     /* ---------------- D3D11 / DXGI Device Manager & Tracked Pool ---------------- */
@@ -2571,6 +2707,8 @@ private:
         m_slotBufs.clear();
         for (uint32_t i = 0; i < AVD_VP9_MAX_DPB_SLOTS; ++i)
             FreeAvdBufLocked(&m_vp9SlotBufs[i]);
+        for (uint32_t i = 0; i < AVD_AV1_MAX_DPB_SLOTS; ++i)
+            FreeAvdBufLocked(&m_av1SlotBufs[i]);
         for (uint32_t i = 0; i < AVD_H264_MAX_DPB_SLOTS; ++i)
             memset(&m_h264.Dpb[i], 0, sizeof(m_h264.Dpb[i]));
         m_h264.DpbSlotCount = 0u;
@@ -2579,6 +2717,9 @@ private:
         m_hevc.DpbSlotCount = 0u;
         for (uint32_t i = 0; i < AVD_VP9_MAX_DPB_SLOTS; ++i)
             memset(&m_vp9.Dpb[i], 0, sizeof(m_vp9.Dpb[i]));
+        for (uint32_t i = 0; i < AVD_AV1_MAX_DPB_SLOTS; ++i)
+            memset(&m_av1.Dpb[i], 0, sizeof(m_av1.Dpb[i]));
+        AvdAv1ResetState(&m_av1);
         m_bufsAllocated = false;
         m_allocW = m_allocH = m_allocBitDepth = 0u;
         m_allocHevcTiles = false;
@@ -2632,6 +2773,8 @@ private:
         m_hevc.HwVersion = m_caps.HwVersion;
         m_vp9.Quirks = m_caps.Quirks;
         m_vp9.HwVersion = m_caps.HwVersion;
+        m_av1.Quirks = m_caps.Quirks;
+        m_av1.HwVersion = m_caps.HwVersion;
 
         if (!m_wddmTried) {
             m_wddmTried = true;
@@ -2836,6 +2979,44 @@ private:
         return S_OK;
     }
 
+    HRESULT EnsureAv1BuffersLocked(const AVD_AV1_FRAME &frame, int32_t currSlot,
+                                   AVD_AV1_FRAME_LAYOUT *outFrameLayout,
+                                   AVD_AV1_WORK_LAYOUT *outWorkLayout)
+    {
+        if (!AvdAv1CalcFrameLayout(frame.UpscaledW, frame.CodedH, frame.BitDepth, outFrameLayout))
+            return MF_E_INVALIDMEDIATYPE;
+
+        AvdAv1WorkLayout(&frame, outWorkLayout);
+        if (outWorkLayout->Total == 0u || outWorkLayout->Total > AVD_AV1_MAX_BUF_BYTES)
+            return MF_E_INVALIDMEDIATYPE;
+
+        if (m_scratchBuf.Handle == 0 || m_scratchBuf.Size < outWorkLayout->Total) {
+            FreeAvdBufLocked(&m_scratchBuf);
+            if (!AllocAvdBufLocked(outWorkLayout->Total, &m_scratchBuf))
+                return E_OUTOFMEMORY;
+        }
+        memset(reinterpret_cast<void *>(static_cast<uintptr_t>(m_scratchBuf.UserVa)),
+               0, outWorkLayout->Total);
+
+        if (!EnsureLinearOutBufLocked(outFrameLayout->LinearBufSize))
+            return E_OUTOFMEMORY;
+
+        /* Reallocate ONLY the overwritten decoupled Comp+MotionField+SegMap slot so
+         * active references at other resolutions survive dynamic resolution changes. */
+        AVD_ALLOC_BUF_OUT &slotBuf = m_av1SlotBufs[currSlot];
+        if (slotBuf.Handle == 0 || slotBuf.Size < outFrameLayout->RefSlotBufSize) {
+            FreeAvdBufLocked(&slotBuf);
+            if (!AllocAvdBufLocked(outFrameLayout->RefSlotBufSize, &slotBuf))
+                return E_OUTOFMEMORY;
+            memset(reinterpret_cast<void *>(static_cast<uintptr_t>(slotBuf.UserVa)),
+                   0, static_cast<size_t>(slotBuf.Size));
+        }
+        AvdAv1BindRefSlot(&m_av1, static_cast<uint32_t>(currSlot), slotBuf.Iova,
+                          outFrameLayout, &slotBuf);
+        m_bufsAllocated = true;
+        return S_OK;
+    }
+
     HRESULT SubmitAvdProgramLocked(uint32_t codec, const uint32_t *words, uint32_t count,
                                    uint32_t ppKicks, PendingEventBatch &batch)
     {
@@ -2963,6 +3144,7 @@ private:
             sentinel.newParNum = m_parNum;
             sentinel.newParDen = m_parDen;
             sentinel.newVui = m_vui;
+            sentinel.newHdrMeta = m_hdrMeta;
             m_outQueue.push_back(std::move(sentinel));
         } else if (m_outQueue.empty() && !m_awaitingFormatReconfig) {
             SyncAdvertisedGeometryLocked();
@@ -3511,6 +3693,16 @@ private:
                                           hdr.Width, hdr.Height, flay.AlignedHeight,
                                           is10, hasPts, pts, dur);
             }
+            /* Evict host pixel caches for slots no longer referenced by RefMap[0..7] BEFORE
+             * budget accounting so replaced slots never falsely trip the 256 MiB cap. */
+            for (uint32_t s = 0; s < AVD_VP9_MAX_DPB_SLOTS; ++s) {
+                if (m_vp9SlotCache[s].valid && !AvdVp9SlotIsReferenced(&m_vp9, static_cast<int32_t>(s))) {
+                    m_vp9SlotCache[s].valid = false;
+                    m_vp9SlotCache[s].pixels.clear();
+                    m_vp9SlotCache[s].pixels.shrink_to_fit();
+                }
+            }
+
             /* Cache cropped linear pixels ONLY when the frame refreshes at least one reference
              * slot (invisible altrefs at any resolution, plus <=1080p visible frames), capped at
              * 256 MiB total and guarded against std::bad_alloc crossing the COM ABI. */
@@ -3559,14 +3751,286 @@ private:
                 m_vp9SlotCache[currSlot].pixels.clear();
                 m_vp9SlotCache[currSlot].pixels.shrink_to_fit();
             }
+        }
+        return S_OK;
+    }
 
-            /* Free host pixel caches for any DPB slot no longer referenced by RefMap[0..7]. */
-            for (uint32_t s = 0; s < AVD_VP9_MAX_DPB_SLOTS; ++s) {
-                if (m_vp9SlotCache[s].valid && !AvdVp9SlotIsReferenced(&m_vp9, static_cast<int32_t>(s))) {
-                    m_vp9SlotCache[s].valid = false;
-                    m_vp9SlotCache[s].pixels.clear();
-                    m_vp9SlotCache[s].pixels.shrink_to_fit();
+    /* ---------------- AV1 Sample Decode (Temporal Units + Altref + Film Grain) ---------------- */
+
+    void EmitAv1VisibleFrameLocked(const uint8_t *cleanY, const uint8_t *cleanUv,
+                                   uint32_t srcStride, uint32_t outW, uint32_t outH,
+                                   uint32_t alignedH, bool src10Bit,
+                                   const AVD_AV1_FILM_GRAIN *fg,
+                                   bool hasPts, int64_t pts, int64_t dur)
+    {
+        if (fg && fg->ApplyGrain) {
+            uint32_t bpc = src10Bit ? 2u : 1u;
+            uint32_t rowBytes = AvdAlignUpU32(((outW + 1u) & ~1u) * bpc, 16u);
+            uint32_t uvRows = (outH + 1u) / 2u;
+            size_t yBytes = static_cast<size_t>(rowBytes) * outH;
+            size_t uvBytes = static_cast<size_t>(rowBytes) * uvRows;
+            size_t planeBytes = static_cast<size_t>(AvdAlignUpU64(yBytes + uvBytes, 16ULL));
+            size_t workBytes = AvdAv1GrainWorkSize(outW);
+            size_t totalBytes = planeBytes + workBytes;
+            bool grainOk = false;
+            try {
+                if (m_av1GrainBuf.size() < totalBytes)
+                    m_av1GrainBuf.resize(totalBytes);
+                AVD_AV1_GRAIN_IMAGE srcImg{};
+                srcImg.Y = const_cast<uint8_t *>(cleanY);
+                srcImg.Uv = const_cast<uint8_t *>(cleanUv);
+                srcImg.Pitch = srcStride;
+                AVD_AV1_GRAIN_IMAGE dstImg{};
+                dstImg.Y = m_av1GrainBuf.data();
+                dstImg.Uv = m_av1GrainBuf.data() + yBytes;
+                dstImg.Pitch = rowBytes;
+                /* Synthesize strictly into separate m_av1GrainBuf so cleanY/cleanUv
+                 * (reference / cached pixels) are NEVER mutated! */
+                grainOk = AvdAv1ApplyGrain(fg, src10Bit ? 10u : 8u, outW, outH,
+                                           &srcImg, &dstImg,
+                                           m_av1GrainBuf.data() + planeBytes);
+            } catch (const std::bad_alloc &) {
+                grainOk = false;
+            }
+            if (grainOk) {
+                EmitVp9VisibleFrameLocked(m_av1GrainBuf.data(),
+                                          m_av1GrainBuf.data() + yBytes,
+                                          rowBytes, outW, outH, outH,
+                                          src10Bit, hasPts, pts, dur);
+                return;
+            }
+        }
+        EmitVp9VisibleFrameLocked(cleanY, cleanUv, srcStride, outW, outH, alignedH,
+                                  src10Bit, hasPts, pts, dur);
+    }
+
+    HRESULT DecodeAv1SampleLocked(const uint8_t *data, size_t len,
+                                  bool hasPts, int64_t pts, int64_t dur,
+                                  PendingEventBatch &batch)
+    {
+        if (!data || len == 0u)
+            return S_OK;
+
+        /* Stage entire Temporal Unit once in m_sliceBuf so every tile in every
+         * frame of the TU addresses m_sliceBuf.Iova + tile.DataOffset directly. */
+        if (!EnsureSliceBufLocked(len + 256u))
+            return E_OUTOFMEMORY;
+        uint8_t *bsCpu = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(m_sliceBuf.UserVa));
+        memcpy(bsCpu, data, len);
+        memset(bsCpu + len, 0, 64u);
+
+        AVD_AV1_TU_ITER tu{};
+        AvdAv1TuIterInit(&tu, bsCpu, len);
+
+        for (;;) {
+            AVD_AV1_PARSE_RESULT pr = AvdAv1ParseNextFrame(&m_av1, &tu, &m_av1Parsed);
+            if (pr == AVD_AV1_PARSE_EOF)
+                break;
+            if (pr == AVD_AV1_PARSE_UNSUPPORTED)
+                return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+            if (pr != AVD_AV1_PARSE_FRAME)
+                return MF_E_INVALID_FORMAT;
+
+            if (m_av1.HdrMeta.HasCll || m_av1.HdrMeta.HasMdcv)
+                m_hdrMeta = m_av1.HdrMeta;
+
+            if (m_av1Parsed.Pic.ShowExistingFrame) {
+                int32_t slot = -1;
+                if (AvdAv1CommitShowExistingFrame(&m_av1, &m_av1Parsed.Pic, &slot) &&
+                    slot >= 0 && slot < static_cast<int32_t>(AVD_AV1_MAX_DPB_SLOTS) &&
+                    m_av1SlotCache[slot].valid) {
+                    const Vp9AltrefCache &c = m_av1SlotCache[slot];
+                    UpdateGeometryAndCheckFormatChangeLocked(c.w, c.h, c.w, c.h, 0u, 0u,
+                                                             c.is10Bit,
+                                                             m_av1Parsed.HasVui ? &m_av1Parsed.Vui : nullptr);
+                    EmitAv1VisibleFrameLocked(c.pixels.data(), c.pixels.data() + c.uvOff,
+                                              c.stride, c.w, c.h, c.h,
+                                              c.is10Bit, &m_av1Parsed.Pic.FilmGrain,
+                                              hasPts, pts, dur);
                 }
+                for (uint32_t s = 0u; s < AVD_AV1_MAX_DPB_SLOTS; ++s) {
+                    if (m_av1SlotCache[s].valid && !AvdAv1SlotIsReferenced(&m_av1, static_cast<int32_t>(s))) {
+                        m_av1SlotCache[s].valid = false;
+                        m_av1SlotCache[s].pixels.clear();
+                        m_av1SlotCache[s].pixels.shrink_to_fit();
+                    }
+                }
+                continue;
+            }
+
+            int32_t currSlot = AvdAv1PickFreeSlot(&m_av1);
+            if (currSlot < 0 || currSlot >= static_cast<int32_t>(AVD_AV1_MAX_DPB_SLOTS))
+                return E_FAIL;
+            m_av1Parsed.Pic.CurrSlot = static_cast<uint8_t>(currSlot);
+
+            const char *why = AvdAv1CheckFrame(&m_av1Parsed.Pic, m_av1Parsed.Tiles,
+                                               m_av1Parsed.TileCount, len, &m_av1Frame);
+            if (why)
+                return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+
+            AVD_AV1_PROGRAM_INFO pinfo{};
+            pinfo.HwVersion = m_caps.HwVersion;
+            pinfo.Frame = &m_av1Frame;
+
+            bool anyValidRef = false;
+            for (uint32_t i = 0u; i < AVD_AV1_REFS; ++i) {
+                uint8_t rsurf = m_av1Frame.RefSurface[i];
+                if (rsurf >= AVD_AV1_MAX_DPB_SLOTS || !m_av1.Dpb[rsurf].Pic.Valid)
+                    continue;
+                anyValidRef = true;
+                if (AvdAv1CheckRef(&m_av1Frame, &m_av1.Dpb[rsurf].Pic) != nullptr)
+                    return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+                pinfo.Ref[i] = &m_av1.Dpb[rsurf].Pic;
+                for (uint32_t k = 0u; k < 4u; ++k)
+                    pinfo.RefAddr[i].Comp[k] = m_av1.Dpb[rsurf].CompIova + m_av1.Dpb[rsurf].Comp.Offsets[k];
+                pinfo.RefAddr[i].MotionField = m_av1.Dpb[rsurf].MotionFieldIova;
+            }
+            if (!m_av1Frame.Intra && !anyValidRef) {
+                /* Skip unreferenceable inter frame cleanly after seek/flush until next keyframe. */
+                continue;
+            }
+
+            AVD_AV1_FRAME_LAYOUT flay{};
+            AVD_AV1_WORK_LAYOUT wlay{};
+            HRESULT hr = EnsureAv1BuffersLocked(m_av1Frame, currSlot, &flay, &wlay);
+            if (FAILED(hr))
+                return hr;
+
+            AVD_AV1_PICTURE *curPic = &m_av1.Dpb[currSlot].Pic;
+            curPic->Valid = false;
+            AvdAv1InitPicture(&m_av1Frame, pinfo.Ref, curPic);
+
+            uint8_t *scCpu = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(m_scratchBuf.UserVa));
+            uint8_t *cdfInCpu = scCpu + wlay.CdfIn;
+            uint8_t *cdfOutCpu = scCpu + wlay.CdfOut;
+            AvdAv1LoadCdfs(&m_av1Frame, pinfo.Ref, &curPic->Cdfs);
+            memcpy(cdfInCpu, &curPic->Cdfs, sizeof(curPic->Cdfs));
+            memcpy(cdfOutCpu, &curPic->Cdfs, sizeof(curPic->Cdfs));
+
+            int prevSegRef = AvdAv1PrevSegmentRef(&m_av1Frame, pinfo.Ref);
+            uint8_t *slotCpu = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(m_av1SlotBufs[currSlot].UserVa));
+            uint8_t *segCpu = slotCpu + flay.SegMapOff;
+            if (!m_av1Frame.Pic.SegEnabled || (!m_av1Frame.Pic.SegUpdateMap && prevSegRef < 0)) {
+                memset(segCpu, 0, flay.SegMapSize);
+            } else if (!m_av1Frame.Pic.SegUpdateMap) {
+                uint8_t prSlot = m_av1Frame.RefSurface[prevSegRef];
+                const uint8_t *prCpu = reinterpret_cast<const uint8_t *>(
+                    static_cast<uintptr_t>(m_av1SlotBufs[prSlot].UserVa));
+                uint32_t copySz = AvdAv1SegmentMapSize(m_av1Frame.CodedW, m_av1Frame.CodedH);
+                if (copySz > flay.SegMapSize)
+                    copySz = flay.SegMapSize;
+                if (copySz > m_av1.Dpb[prSlot].SegMapSize)
+                    copySz = m_av1.Dpb[prSlot].SegMapSize;
+                memcpy(segCpu, prCpu + m_av1.Dpb[prSlot].SegMapOff, copySz);
+            }
+
+            pinfo.Cur = curPic;
+            for (uint32_t k = 0u; k < 4u; ++k)
+                pinfo.CurAddr.Comp[k] = m_av1.Dpb[currSlot].CompIova + m_av1.Dpb[currSlot].Comp.Offsets[k];
+            pinfo.CurAddr.MotionField = m_av1.Dpb[currSlot].MotionFieldIova;
+            pinfo.Bitstream = m_sliceBuf.Iova;
+            pinfo.Y = m_linearOutBuf.Iova;
+            pinfo.Uv = m_linearOutBuf.Iova + flay.YSize;
+            pinfo.BytesPerLine = flay.YStride;
+            pinfo.Seg = m_av1.Dpb[currSlot].SegMapIova;
+            pinfo.PrevSeg = (prevSegRef >= 0)
+                ? m_av1.Dpb[m_av1Frame.RefSurface[prevSegRef]].SegMapIova
+                : (m_scratchBuf.Iova + wlay.NoPrevSeg);
+            pinfo.Work = m_scratchBuf.Iova;
+            pinfo.WorkLayout = &wlay;
+
+            m_progWords.resize(APPLE_AVD_MAX_PROG_WORDS);
+            uint32_t ppKicks = 1u;
+            uint32_t progCount = AvdAv1BuildProgram(&pinfo, m_progWords.data(),
+                                                    static_cast<uint32_t>(m_progWords.size()),
+                                                    &ppKicks);
+            if (progCount == 0u)
+                return E_OUTOFMEMORY;
+
+            hr = SubmitAvdProgramLocked(APPLE_AVD_CODEC_AV1, m_progWords.data(), progCount, ppKicks, batch);
+            if (FAILED(hr))
+                return hr;
+
+            AvdAv1EndFrame(&m_av1, &m_av1Parsed.Pic, currSlot,
+                           reinterpret_cast<const AVD_AV1_CDFS *>(cdfOutCpu));
+            m_decodedFrames++;
+
+            /* Evict cached pixels for slots no longer referenced by RefMap[0..7] BEFORE
+             * budget accounting so replaced slots never falsely trip the 256 MiB cap. */
+            for (uint32_t s = 0u; s < AVD_AV1_MAX_DPB_SLOTS; ++s) {
+                if (m_av1SlotCache[s].valid && !AvdAv1SlotIsReferenced(&m_av1, static_cast<int32_t>(s))) {
+                    m_av1SlotCache[s].valid = false;
+                    m_av1SlotCache[s].pixels.clear();
+                    m_av1SlotCache[s].pixels.shrink_to_fit();
+                }
+            }
+
+            const uint8_t *linCpu =
+                reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(m_linearOutBuf.UserVa));
+            const uint8_t *yPtr = linCpu;
+            const uint8_t *uvPtr = linCpu + flay.YSize;
+            uint32_t dispW = m_av1Frame.UpscaledW;
+            uint32_t dispH = m_av1Frame.CodedH;
+            bool is10 = (m_av1Frame.BitDepth > 8u);
+
+            /* Cache CLEAN (grain-free!) cropped linear pixels for showable_frame /
+             * invisible altref slots within 256 MiB budget, exception-safe across COM ABI. */
+            static constexpr size_t kMaxAv1CacheBytes = 256u * 1024u * 1024u;
+            bool wantCache = (m_av1Parsed.Pic.RefreshFrameFlags != 0u) &&
+                             (!m_av1Parsed.Pic.ShowFrame ||
+                              (m_av1Parsed.Pic.ShowableFrame &&
+                               static_cast<uint64_t>(dispW) * dispH <= 1920ULL * 1088ULL));
+            if (wantCache) {
+                Vp9AltrefCache &c = m_av1SlotCache[currSlot];
+                uint32_t bpc = is10 ? 2u : 1u;
+                uint32_t cacheStride = AvdAlignUpU32(((dispW + 1u) & ~1u) * bpc, 16u);
+                uint32_t uvRows = (dispH + 1u) / 2u;
+                size_t yBytes = static_cast<size_t>(cacheStride) * dispH;
+                size_t needBytes = yBytes + static_cast<size_t>(cacheStride) * uvRows;
+
+                size_t otherBytes = 0u;
+                for (uint32_t s = 0u; s < AVD_AV1_MAX_DPB_SLOTS; ++s) {
+                    if (static_cast<int32_t>(s) != currSlot && m_av1SlotCache[s].valid)
+                        otherBytes += m_av1SlotCache[s].pixels.size();
+                }
+
+                if (needBytes <= kMaxAv1CacheBytes && otherBytes + needBytes <= kMaxAv1CacheBytes) {
+                    try {
+                        c.pixels.resize(needBytes);
+                        CopyPlane8Or16(c.pixels.data(), cacheStride, yPtr, flay.YStride,
+                                       dispW, dispH, dispW, dispH, is10, is10);
+                        CopyPlane8Or16(c.pixels.data() + yBytes, cacheStride, uvPtr, flay.YStride,
+                                       (dispW + 1u) & ~1u, uvRows, (dispW + 1u) & ~1u, uvRows, is10, is10);
+                        c.w = dispW;
+                        c.h = dispH;
+                        c.stride = cacheStride;
+                        c.is10Bit = is10;
+                        c.uvOff = yBytes;
+                        c.valid = true;
+                    } catch (const std::bad_alloc &) {
+                        c.valid = false;
+                        c.pixels.clear();
+                        c.pixels.shrink_to_fit();
+                    }
+                } else {
+                    c.valid = false;
+                    c.pixels.clear();
+                    c.pixels.shrink_to_fit();
+                }
+            } else {
+                m_av1SlotCache[currSlot].valid = false;
+                m_av1SlotCache[currSlot].pixels.clear();
+                m_av1SlotCache[currSlot].pixels.shrink_to_fit();
+            }
+
+            if (m_av1Parsed.Pic.ShowFrame) {
+                UpdateGeometryAndCheckFormatChangeLocked(dispW, dispH, dispW, dispH,
+                                                         0u, 0u, is10,
+                                                         m_av1Parsed.HasVui ? &m_av1Parsed.Vui : nullptr);
+                EmitAv1VisibleFrameLocked(yPtr, uvPtr, flay.YStride,
+                                          dispW, dispH, flay.AlignedHeight,
+                                          is10, &m_av1Parsed.Pic.FilmGrain,
+                                          hasPts, pts, dur);
             }
         }
         return S_OK;
@@ -3609,12 +4073,19 @@ private:
     AVD_VP9_SCRATCH_LAYOUT m_vp9Scratch{};
     bool m_vp9ScratchValid = false;
 
+    AVD_AV1_CTX m_av1{};
+    AVD_AV1_PARSED_FRAME m_av1Parsed{};
+    AVD_AV1_FRAME m_av1Frame{};
+
     AVD_ALLOC_BUF_OUT m_sliceBuf{};
     AVD_ALLOC_BUF_OUT m_scratchBuf{};
     AVD_ALLOC_BUF_OUT m_linearOutBuf{};
     std::vector<AVD_ALLOC_BUF_OUT> m_slotBufs;
     AVD_ALLOC_BUF_OUT m_vp9SlotBufs[AVD_VP9_MAX_DPB_SLOTS]{};
     Vp9AltrefCache m_vp9SlotCache[AVD_VP9_MAX_DPB_SLOTS]{};
+    AVD_ALLOC_BUF_OUT m_av1SlotBufs[AVD_AV1_MAX_DPB_SLOTS]{};
+    Vp9AltrefCache m_av1SlotCache[AVD_AV1_MAX_DPB_SLOTS]{};
+    std::vector<uint8_t> m_av1GrainBuf;
 
     IMFSample *m_slotSamples[kMaxDpbSlotSamples]{};
     bool m_slotHasPts[kMaxDpbSlotSamples]{};
@@ -3666,6 +4137,8 @@ private:
     bool m_inHasPar = false;
     AVD_VUI_INFO m_vui{};
     AVD_VUI_INFO m_advVui{};
+    AVD_AV1_HDR_META m_hdrMeta{};
+    AVD_AV1_HDR_META m_advHdrMeta{};
 
     bool m_needInputPending = false;
     bool m_haveOutputPending = false;
@@ -3865,6 +4338,8 @@ extern "C" HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID
         codec = APPLE_AVD_CODEC_HEVC;
     else if (IsEqualCLSID(rclsid, CLSID_AuroraAvdVp9Dec))
         codec = APPLE_AVD_CODEC_VP9;
+    else if (IsEqualCLSID(rclsid, CLSID_AuroraAvdAv1Dec))
+        codec = APPLE_AVD_CODEC_AV1;
     else
         return CLASS_E_CLASSNOTAVAILABLE;
 
@@ -3905,6 +4380,9 @@ extern "C" HRESULT WINAPI DllRegisterServer()
     static const MFT_REGISTER_TYPE_INFO kVp9InTypes[1] = {
         { MFMediaType_Video, AURORA_MFVideoFormat_VP90 },
     };
+    static const MFT_REGISTER_TYPE_INFO kAv1InTypes[1] = {
+        { MFMediaType_Video, AURORA_MFVideoFormat_AV1 },
+    };
 
     HRESULT hr = RegisterOneDecoder(CLSID_AuroraAvdH264Dec,
                                     L"Apple Silicon Hardware H.264 Decoder",
@@ -3924,6 +4402,13 @@ extern "C" HRESULT WINAPI DllRegisterServer()
                             L"Apple Silicon Hardware VP9 Decoder",
                             L"AuroraAppleAvdVp9",
                             kVp9InTypes, 1, true, dllPath);
+    if (FAILED(hr))
+        return hr;
+
+    hr = RegisterOneDecoder(CLSID_AuroraAvdAv1Dec,
+                            L"Apple Silicon Hardware AV1 Decoder",
+                            L"AuroraAppleAvdAv1",
+                            kAv1InTypes, 1, true, dllPath);
     return hr;
 }
 
@@ -3932,8 +4417,10 @@ extern "C" HRESULT WINAPI DllUnregisterServer()
     MFTUnregister(CLSID_AuroraAvdH264Dec);
     MFTUnregister(CLSID_AuroraAvdHevcDec);
     MFTUnregister(CLSID_AuroraAvdVp9Dec);
+    MFTUnregister(CLSID_AuroraAvdAv1Dec);
     UnregisterComClsid(CLSID_AuroraAvdH264Dec);
     UnregisterComClsid(CLSID_AuroraAvdHevcDec);
     UnregisterComClsid(CLSID_AuroraAvdVp9Dec);
+    UnregisterComClsid(CLSID_AuroraAvdAv1Dec);
     return S_OK;
 }
