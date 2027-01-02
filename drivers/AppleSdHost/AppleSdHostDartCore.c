@@ -312,10 +312,15 @@ sd_adt_walk_cb(const char *const *path, const uint32_t *pathLen,
     if (depth == 1u) {
         if (AppleAdtHasPrefix(path[1], pathLen[1], "arm-io")) {
             if (w->cur_armio_ptr != path[1]) {
-                if (w->pass == 0u)
+                if (w->pass == 0u) {
                     sd_adt_commit_endpoint(w);
-                else
+                    if (w->target_phandle != 0u || w->target_has_iommus)
+                        return 0;
+                } else {
                     sd_adt_commit_dart(w);
+                    if (w->matched != 0u)
+                        return 0;
+                }
                 w->cur_armio_ptr = path[1];
                 w->cur_armio_range_count = 0u;
             }
@@ -325,10 +330,15 @@ sd_adt_walk_cb(const char *const *path, const uint32_t *pathLen,
                     APPLE_ADT_MAX_ARMIO_RANGES);
             }
         } else if (w->cur_armio_ptr != NULL) {
-            if (w->pass == 0u)
+            if (w->pass == 0u) {
                 sd_adt_commit_endpoint(w);
-            else
+                if (w->target_phandle != 0u || w->target_has_iommus)
+                    return 0;
+            } else {
                 sd_adt_commit_dart(w);
+                if (w->matched != 0u)
+                    return 0;
+            }
             w->cur_armio_ptr = NULL;
             w->cur_armio_range_count = 0u;
         }
@@ -344,6 +354,8 @@ sd_adt_walk_cb(const char *const *path, const uint32_t *pathLen,
             uint32_t leafLen = pathLen[depth];
             if (leaf != w->cur_ep_ptr) {
                 sd_adt_commit_endpoint(w);
+                if (w->target_phandle != 0u || w->target_has_iommus)
+                    return 0;
                 w->cur_ep_ptr = leaf;
                 if (AppleAdtStrEq(leaf, leafLen, "pcie-sdreader") ||
                     AppleAdtStrEq(leaf, leafLen, "sdxc")) {
@@ -367,6 +379,8 @@ sd_adt_walk_cb(const char *const *path, const uint32_t *pathLen,
             }
         } else if (w->cur_ep_ptr != NULL) {
             sd_adt_commit_endpoint(w);
+            if (w->target_phandle != 0u || w->target_has_iommus)
+                return 0;
         }
         return 1;
     }
@@ -374,6 +388,8 @@ sd_adt_walk_cb(const char *const *path, const uint32_t *pathLen,
     if (AppleAdtHasPrefix(path[2], pathLen[2], "dart-apcie")) {
         if (path[2] != w->cur_dart_ptr) {
             sd_adt_commit_dart(w);
+            if (w->matched != 0u)
+                return 0;
             w->cur_dart_ptr = path[2];
         }
         if (depth == 2u) {
@@ -414,6 +430,8 @@ sd_adt_walk_cb(const char *const *path, const uint32_t *pathLen,
         }
     } else if (w->cur_dart_ptr != NULL) {
         sd_adt_commit_dart(w);
+        if (w->matched != 0u)
+            return 0;
     }
 
     return 1;

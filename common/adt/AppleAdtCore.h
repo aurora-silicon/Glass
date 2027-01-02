@@ -132,7 +132,7 @@ AppleAdtValidateAuraQueryResult(
 }
 #define APPLE_ADT_MAP_BYTES_M1       0x60000u /* 384 KiB (M1 / T8103) */
 #define APPLE_ADT_MAP_BYTES_DEFAULT  0x7C000u /* 496 KiB (compact SoCs) */
-#define APPLE_ADT_MAP_BYTES_LARGE    0x98000u /* 608 KiB (Max/Pro SoCs) */
+#define APPLE_ADT_MAP_BYTES_LARGE    0xB0000u /* 704 KiB (Max/Pro & M4/M5 SoCs; J616c/T6041 = 0x9c4c0 / 0xA0000) */
 #define APPLE_ADT_MAP_BYTES_EL2_MAX  0xB8000u /* 736 KiB (Aura ADT_EL2_WINDOW_SIZE ceiling) */
 #define APPLE_ADT_MAP_BYTES_T6050    APPLE_ADT_MAP_BYTES_EL2_MAX /* 736 KiB (T6050/T6051 M5 Pro/Max) */
 #define APPLE_ADT_MAP_BYTES_ULTRA    APPLE_ADT_MAP_BYTES_EL2_MAX /* 736 KiB (dual-die Ultra SoCs) */
@@ -2990,8 +2990,17 @@ AppleAdtSdxcDartCallback(
 
     if (depth == 1u) {
         if (w->Pass == 0u) {
+            if (w->CurEpPtr != NULL) {
+                AppleAdtSdxcCommitEndpoint(w);
+                if (w->TargetPhandle != 0u)
+                    return 0;
+            }
             (void)AppleAdtHandleArmIoRootProp(&w->Root, path, pathLen, depth,
                                               propName, propVal, propSize);
+        } else if (w->CurDartPtr != NULL) {
+            AppleAdtSdxcCommitDart(w);
+            if (w->Matched != 0u)
+                return 0;
         }
         return 1;
     }
@@ -3005,6 +3014,8 @@ AppleAdtSdxcDartCallback(
             uint32_t leafLen = pathLen[depth];
             if (leaf != w->CurEpPtr) {
                 AppleAdtSdxcCommitEndpoint(w);
+                if (w->TargetPhandle != 0u)
+                    return 0;
                 w->CurEpPtr = leaf;
                 if (AppleAdtStrEq(leaf, leafLen, "pcie-sdreader") ||
                     AppleAdtStrEq(leaf, leafLen, "sdxc")) {
@@ -3022,6 +3033,8 @@ AppleAdtSdxcDartCallback(
             }
         } else if (w->CurEpPtr != NULL) {
             AppleAdtSdxcCommitEndpoint(w);
+            if (w->TargetPhandle != 0u)
+                return 0;
         }
         return 1;
     }
@@ -3030,6 +3043,8 @@ AppleAdtSdxcDartCallback(
     if (AppleAdtHasPrefix(path[2], pathLen[2], "dart-apcie")) {
         if (path[2] != w->CurDartPtr) {
             AppleAdtSdxcCommitDart(w);
+            if (w->Matched != 0u)
+                return 0;
             w->CurDartPtr = path[2];
         }
         if (depth == 2u) {
@@ -3051,6 +3066,8 @@ AppleAdtSdxcDartCallback(
         }
     } else if (w->CurDartPtr != NULL) {
         AppleAdtSdxcCommitDart(w);
+        if (w->Matched != 0u)
+            return 0;
     }
 
     return 1;
