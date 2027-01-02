@@ -1,18 +1,65 @@
 # gputriage — routine tools for "the screen went black again"
 
-The table below covers diagnostics. The deployment and hot-swap scripts change
-the guest. Use them only on the legacy NTAS0024 lab configuration. See the
+The tables below cover diagnostics, probing/benchmarking, and deployment/boot
+scripts under `tools/gputriage/`. The deployment and hot-swap scripts change
+the guest; use them only on the legacy `NTAS0024` lab configuration. See the
 [native D3D11 guide](../../integration/agx-native-d3d11/) for unified adapters.
+
+> [!WARNING]
+> **Known `abg` plaintext-default breakage (`fb-capture.sh` & `hv-timer-diag.sh`):**
+> Since `auroradbg` commit `0c1fe059`, `abg` emits structured plaintext by
+> default and requires `--json` for JSON output. `fb-capture.sh` and
+> `hv-timer-diag.sh` still invoke `abg` without `--json` and pipe the result
+> into Python's `json.load(sys.stdin)`, so both scripts currently fail as-is.
+> Use `abg fb /tmp/abgfb.png` for a PNG framebuffer capture, or invoke
+> `abg --json hv call debug win_capture_framebuffer` /
+> `abg --json hv eval ... | python3 tools/gputriage/hv-timer-diag-decode.py`
+> manually until those scripts pass `--json`.
+
+## Diagnostics & capture
 
 | script | what it does |
 |---|---|
-| `gpu-triage.sh` | **start here.** One pass over the whole display chain, naming the first broken link. `--fast` skips the probe rebuild and the hv capture. |
-| `guest-ps.sh` | Runs PowerShell on the guest, quoting-safe. |
-| `pull-telemetry.sh` | Pulls an AppleDisplay REG_BINARY record off the live devnode and decodes it locally. |
+| `gpu-triage.sh` | **Start here.** One pass over the whole display chain, naming the first broken link. `--fast` skips the probe rebuild and the hv capture. |
+| `guest-ps.sh` | Runs PowerShell on the guest, quoting-safe via `-EncodedCommand`. |
 | `agx-probe.sh` | Rebuilds + deploys the AGX diagnostics probe and reads the paging/CDD record. |
-| `fb-capture.sh` | Captures the real DCP scanout buffer via Aura hv and says whether it has any pixels. |
-| `d3d11selftest/repeat-flip.ps1` | Runs 12 native-resolution D3D11 flip chains in separate processes and records each result. |
-| `edge-structured-probe.ps1` | Starts one isolated Edge instance on the interactive desktop and records CDP, WebGL, WebGPU and GPU-process evidence as JSON. |
+| `diag-delta.py` | Diffs two `agx-probe` `--paging-diagnostics` captures and computes per-second rates. |
+| `pull-telemetry.sh` | Pulls an AppleDisplay/AGX `REG_BINARY` record (`runtime`, `start`, `srccensus`, `tgtcensus`) off the live devnode and decodes it locally. **Auto-discovery caveat:** without an explicit devnode argument, it matches only `InstanceId -like "ACPI\NTAS*"`; on unified adapters (e.g. `ACPI\AURAAGX0\0`), pass the devnode explicitly: `pull-telemetry.sh runtime 'ACPI\AURAAGX0\0'`. |
+| `pull-all-logs.sh` | Pulls guest-side GPU/UMD/DXVK/compositor logs to the host and summarizes failures. |
+| `fb-capture.sh` | Captures the inherited DCP scanout buffer via Aura hv and reports pixel content (currently requires `abg --json`; see warning above and Trap 2 below). |
+| `check-compositor-health.sh` | Checks whether `dwm.exe` is alive or crash-looping (guarding against truncated per-restart DXVK logs). |
+| `diag-interrupt-stall.sh` | Captures EL2 + guest CPU/MSI/HAL state when interrupt delivery wedges (`HalProcessorIdle` stall); run **before** rebooting. |
+| `hv-timer-diag.sh` / `hv-timer-diag-decode.py` | Dumps and decodes Aura's per-CPU `native_aic_timer_diag` array for `0x101` (`CLOCK_WATCHDOG_TIMEOUT`) root-cause analysis (currently requires `abg --json`; see warning above). |
+| `windows/start-gpu-boot-trace.cmd` | Guest-side one-shot early-boot DxgKrnl circular ETW trace for pre-SSH GPU resets. |
+
+## Probing, selftests & benchmarks
+
+| script / source | what it does |
+|---|---|
+| `d3d11-selftest.sh` | Cross-builds and runs userland D3D11/Vulkan flip/present/compute probes (`d3d11selftest/*.c`) without compositor interference. |
+| `d3d11selftest/repeat-flip.ps1` | Runs 12 native-resolution D3D11 flip chains (`fspresent.exe`) in separate processes and records each result. |
+| `edge-structured-probe.ps1` / `.html` | Starts one isolated Edge instance on the interactive desktop and records CDP, WebGL, WebGPU, and GPU-process evidence as JSON. |
+| `alloc-pair-probe.sh` | Runs the interactive-session `AllocateCb` donor/adopter probe and correlates UMD verdicts with KMD counters. |
+| `desktop-bench.sh` | Brackets a desktop workload between two `agx-probe` captures so counters are reported as rates/deltas. |
+| `build-triangle-macos.sh` | Cross-builds the windowed D3D11 triangle benchmark for the guest. |
+| `run-in-session.sh` | Launches a Windows binary in the interactive desktop session (avoiding Session 0 / SSH D3D11 failures) and returns its output. |
+| `d3d11-format-probe.c`, `j316s-frame-check.cpp`, `j316s-render-check.cpp` | Standalone D3D11 format, windowed vsynced presentation, and D3D11/D2D1 render check probes. |
+
+## Deployment, hot-swap, signing & boot helpers
+
+| script | what it does |
+|---|---|
+| `verify-artifacts.sh` | Content-verifies a staged `AppleAgxWddm` directory (backend selection, package membership, markers) before deployment. |
+| `check-driver-imports.sh` | Fails if a built `AppleAgxWddm.sys` introduces a kernel import absent from the last known-loading build. |
+| `make-catalog-on-guest.sh` | Runs `MakeCat` on the Windows guest to produce `AppleAgxWddm.cat` when QEMU WinPE cataloging is unavailable. |
+| `deploy-agx.sh` | Safe offline-devnode driver deployment (`install -> purge -> prove Best Ranked`); refuses to run while the GPU devnode is live. |
+| `hotswap-agx.sh` | Disables the GPU devnode, installs + purges packages, and re-enables PnP without a full reboot. |
+| `hotswap-umd.sh` | Stages new user-mode DLLs to a scratch directory, repoints UMD registrations, and restarts the compositor without touching the KMD devnode. |
+| `repoint-registrations.sh` | Updates `AppleAgxWddm` DriverStore registrations to point at the currently installed package. |
+| `set-agx-tunable.sh` | Reads or writes one `AppleAgxWddm` `PLUGPLAY_REGKEY_DRIVER` DWORD tunable. |
+| `set-dcp-mode.sh` | Selects the DCP client path (`iboot` vs direct) for the next boot. |
+| `reboot-into.sh` | Cleanly shuts down the guest, cold-boots a named `abg` profile, and waits for SSH. |
+| `run-step.sh` | Wrapper that executes a build/deploy/boot step and gates strictly on its exit code. |
 
 ## D3D11 swap-chain lifetime
 
@@ -85,12 +132,18 @@ perfectly healthy GPU as having done nothing at all. `agx-probe.sh` rebuilds
 from the current header and hard-fails when the returned `version`/`size` do not
 match the tree. Never read a counter that did not pass that check.
 
-**2. A healthy-looking Windows says nothing about what the panel shows.**
-Windows will happily report an OK adapter, a committed VidPn, a visible source
-and a running DWM at the right resolution while the buffer the panel actually
-scans out is all zeros. `fb-capture.sh` is the only ground truth. An all-zero
-buffer means nothing ever reached the primary — look at the present path, not at
-scanout geometry, timing or backlight.
+**2. A healthy-looking Windows says nothing about what the panel shows — and direct scanout changes which buffer is ground truth.**
+Windows will happily report an OK adapter, a committed VidPn, a visible source,
+and a running DWM at the right resolution while nothing reaches the panel.
+However, `fb-capture.sh` (and `abg fb`) reads the **inherited framebuffer**,
+which is ground truth **only on the `DIAGNOSTIC_CPU` path (`mode=1`)**. Under
+`AGXW_DISPLAY_SCANOUT_DIRECT_V3` (`mode=2`), DCP scans out the WDDM primary
+directly instead, so the inherited framebuffer holds stale pre-takeover content
+and proves nothing about what is on screen (see `fb-capture.sh:44-50`). Check
+`tools/gputriage/agx-probe.sh | grep DISPLAY_SCANOUT` first: on `mode=1`, an
+all-zero capture means nothing reached the primary (look at the present path);
+on `mode=2`, inspect `CDD_VA_CONTENT byte_or` / `nonzero_pages` to verify what
+the compositor actually wrote.
 
 ## Quoting
 
@@ -115,8 +168,9 @@ deliberately stops there. Two rules it enforces:
 
 - **Deploy with the GPU absent.** `pnputil /install` auto-restarts the devnode,
   which races the driver's own start and cancels it (`STATUS_CANCELLED`) — that
-  looks exactly like a driver bug. Boot `internal-storage-gpu-noacpi
-  --no-gpu-initdata` first; the script refuses to run against a live GPU node.
+  looks exactly like a driver bug. Boot
+  `abg boot run --profile internal-storage-gpu-noacpi --no-gpu-initdata` first;
+  the script refuses to run against a live GPU node.
 - **Delete older packages, don't just outrank them.** Windows binds the Best
   Ranked match at enumeration. A leftover equal-or-higher-version package wins
   silently, and you then measure the OLD driver and conclude your fix did

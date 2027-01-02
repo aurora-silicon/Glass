@@ -2,14 +2,15 @@
 
 The program: tools/one-tree/gears-test, built by its own build.sh with the
 toolchain the package build uses for the off-screen test, into
-aurora-gears-test.exe. It is not in the package until the coordinator says so.
-An original Direct3D 11 gears program: three meshed involute gears turning,
+aurora-gears-test.exe. `tools/one-tree/build-package.py` unconditionally builds
+and packages `aurora-gears-test.exe` whenever `build.sh` is present in the
+commit. An original Direct3D 11 gears program: three meshed involute gears turning,
 flat-shaded with one light, a depth buffer, feature level 11_0, through
 Microsoft's System32 runtime, our AuroraD3D11Triton.dll, DXVK (the translator)
 and our Vulkan driver (vulkan_asahi.dll). The tooth profile, the extrusion, the
 normals, the layout, the colours and the shader bytecode are this folder's own.
 
-Two modes of one exe:
+Three modes of one exe:
 
 - Mode 1, off-screen (`--out <folder> [--frames n] [--timeout-ms n]`): what the
   guest agent runs in its own session, as it runs the off-screen test. N frames
@@ -429,7 +430,7 @@ judged); anything in mode 2.
     buffer, the staging copy, the vertex and constant buffers, every one with
     MiscFlags 0 and without a present binding, no primary; under
     umd/compat/tritonResource.c's rule (tritonResourceNeedsExternalMemory,
-    lines 1831-1845: BIND_PRESENT, MISC_SHARED, the keyed-mutex and
+    lines 2015-2028: BIND_PRESENT, MISC_SHARED, the keyed-mutex and
     GDI-compatible bits 0x100 and 0x200, REMOTE, the restricted bits, or a
     primary) none of them needs external memory. The pixels reach GDI through
     our own CPU-side DIB, never a GDI-compatible surface. Check: source (no

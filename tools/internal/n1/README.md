@@ -15,9 +15,10 @@ WDK_ROOT=/path/to/wdk/c SDK_ROOT=/path/to/sdk/c OUT_DIR=/path/to/out \
  tools/internal/n1/build-startup-linux.sh
 ```
 
-`startup-winpe.cmd` is the RAM-only integration entry point. It expects the
-qualified Control/Wifi/Bluetooth driver packages, catalog installation scripts,
-standard Bluetooth inbox dependency and LE Enumerator (`install-bthle.cmd`), diagnostic helpers and private signing
+`startup-winpe.cmd` (staged into WinPE as `X:\n1\startup.cmd`) is the RAM-only
+integration entry point. It expects the qualified Control/Wifi/Bluetooth driver
+packages, catalog installation scripts, standard Bluetooth inbox dependency and
+LE Enumerator (`install-bthle.cmd`), diagnostic helpers and private signing
 tools staged under `X:\mtp`, and this executable at `X:\n1\ControlStartup.exe`.
 Those private/test artifacts are not redistributed by this source directory.
 The command acquires `X:\n1\startup-attempt` before touching packages. A failed
@@ -42,11 +43,14 @@ the results and original receipt hashes; `STARTUP-FAILURES.md` explains the
 initial boot-order failure. This helper does not complete native Windows WLAN/WiFiCx,
 automatic reconnect, suspend/resume or Bluetooth pairing/profile support.
 
-Build `WifiInspect` for read-only transport and link-session counters, `WifiScan`
-for an explicit scan, and `WifiDisconnect` for one administrative disconnect
-request. The disconnect helper never retries or restarts the driver. The v14
-Wi-Fi driver supports explicit disconnect/rescan/reconnect in the same firmware
-session; see the [driver qualification](../../../drivers/AppleCentauriWifi/README.md).
+Build `WifiDisconnect` (`WifiDisconnect.c`) for one administrative disconnect
+request; it never retries or restarts the driver. Note that `build-startup-linux.sh`
+still lists `WifiInspect` and `WifiScan` targets pointing at
+`drivers/AppleCentauriWifi/CentauriWifiInspect.c`, which is **not present in
+this repository**, so those two targets cannot currently be built from this
+tree. The v14 Wi-Fi driver supports explicit disconnect/rescan/reconnect in the
+same firmware session; see the
+[driver qualification](../../../drivers/AppleCentauriWifi/README.md).
 When staging a generic build INF, preserve the target-specific `WifiAddress`
 and `WifiCountry` provisioning from the qualified package. A missing address
 causes AddDevice phase 5 to refuse the device before transport initialization.
@@ -71,7 +75,16 @@ or connects. A separate deadline thread terminates only this probe process after
 45 seconds if an API call blocks; this is not a controller reset or recovery.
 Build `BluetoothDiagnosticInspect` for the administrator-only,
 read-only N1 transport counters; compare those before and after each scanner.
-`BLE_WAIT_TRACE=1` builds an opt-in probe that captures its own waiting thread's
+Build `BluetoothRuntimeLoad` (`BluetoothRuntimeLoad.c`) for an isolated,
+read-only WinPE loader and WinRT activation probe: under a 15-second
+self-termination guard it checks `deviceassociation.dll`,
+`Microsoft.Bluetooth.Service.dll` (verifying ordinal 100 without invoking any
+service entry point), 8 Bluetooth/Foundation WinRT activation factories, and
+`WinTypes.dll` `RoGetMetaDataFile`.
+For `BluetoothLeScan`, set `BLE_EXTENDED=1` when running
+`build-startup-linux.sh` to compile with `/DBLUETOOTH_SCAN_EXTENDED=1` (enabling
+the watcher's extended-advertisement option), or set `BLE_WAIT_TRACE=1` to build
+an opt-in probe that captures its own waiting thread's
 control context after 15 seconds. It resumes that thread before printing or
 reading a bounded frame-pointer chain within its own stack. This is a
 non-atomic diagnostic snapshot, not a guaranteed stack unwind. The normal probe

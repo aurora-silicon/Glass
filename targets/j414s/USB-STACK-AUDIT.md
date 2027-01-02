@@ -1,5 +1,15 @@
 # J414s USB-C / USB3 / USB4 stack audit
 
+> [!NOTE]
+> **Historical pre-bring-up audit (`2026-08-02`).** This document is retained as
+> a point-in-time record of the first left-port USB3 acceptance gate before
+> hardware bring-up. It predates the shipped `AppleTypeC`, `AppleUsb4`, and
+> `AppleUsb4Net` runtime drivers, the `abg usb4` ladder/preflight commands and
+> `--usb4-left` boot option, and the retirement/removal of `AppleUsbDwc3`. For
+> current runtime USB-C/USB4 status, see [`drivers/AppleTypeC/`](../../drivers/AppleTypeC/),
+> [`drivers/AppleUsb4/`](../../drivers/AppleUsb4/), and
+> [`auroradbg/docs/REFERENCE.md`](../../auroradbg/docs/REFERENCE.md).
+
 Last host-only review: 2026-08-02. No ABG, VDM, serial, hypervisor, webcam,
 shutdown, reboot, deployment, or other target-hardware command was run during
 this review.

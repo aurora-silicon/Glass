@@ -31,9 +31,14 @@ Generate a new key with owner-only permissions, then build the separate image:
 ```sh
 umask 077
 openssl rand -hex 32 > /secure/path/j414s-winpe-recovery.key
+WINDOWS_SETUP_TREE=/path/to/windows-arm64-setup-tree \
 AURORA_WINPE_SERIAL_KEY_FILE=/secure/path/j414s-winpe-recovery.key \
   ./tools/build-j414s-serial-recovery-winpe.sh
 ```
+
+`WINDOWS_SETUP_TREE` (pointing to an extracted Windows ARM64 setup tree used by
+`tools/build-winpe-fat-ramdisk.sh`) and `AURORA_WINPE_SERIAL_KEY_FILE` are both
+required.
 
 The builder verifies the signed `build/apple-serial-stage` package, cross-builds
 and audits the ARM64 server, injects only the new recovery shell and sealed

@@ -5,8 +5,8 @@ runs as the guest of Aura with Mu as its firmware, booted over USB-C DFU.
 
 ## Status
 
-✅ works on hardware · 🟡 partial · ❌ not yet (the same legend as the
-[top-level README](../../README.md#hardware-support)).
+Legend: ✅ works on hardware · 🟡 partial · ❌ not yet (see also the
+[top-level hardware support matrix](../../README.md#hardware-support)).
 
 | Subsystem | State |
 |---|---|
@@ -14,8 +14,8 @@ runs as the guest of Aura with Mu as its firmware, booted over USB-C DFU.
 | CPU and interrupts | ✅ `AicHal` with AIC3 and the T6030 MSI bank |
 | CPU frequency & power | ✅ `AppleCpuFreqPep` (ADT P-state ladder), `ApplePmp`, and `AppleTso` automatic x86/x64/Prism hardware TSO (`#213`) |
 | Internal & external display | ✅ 120 Hz ProMotion internal display (`AppleAgxWddm`), built-in HDMI 2.1 (`#175`/`#277`), and USB-C DP Alt-Mode (`AppleDisplayExt` / `AppleDisplayExtIdd`) |
-| GPU acceleration | ✅ `AppleAgxWddm` (G15S; native Mesa D3D11 default, D3D12, Vulkan 1.4, OpenGL 4.6 via Zink; G15S watchdog recovery `#303`, <24 GiB VRAM cap & UMA reclaim `#328`) |
-| Hardware video | ✅ `AppleAvd` hardware decode (H.264/HEVC/AV1) & `AppleAve` hardware encode (HEVC) via Media Foundation |
+| GPU acceleration | ✅ `AppleAgxWddm` (G15S; native Mesa D3D11 default, D3D12, Vulkan 1.4; G15S watchdog recovery `#303`, <24 GiB VRAM cap & UMA reclaim `#328`) |
+| Hardware video & imaging | ✅ `AppleAvd` hardware decode (H.264/HEVC/VP9/AV1 via `AuroraVideoDecMft.dll`), `AppleAve` hardware encode (HEVC) via Media Foundation, `AppleJpeg` (WIC hardware JPEG decode), `AppleProRes` (Media Foundation decode), and `AppleScaler` |
 | Camera & NPU | ✅ `AppleIsp` FaceTime camera and `AppleAne` Neural Engine |
 | Keyboard and trackpad | ✅ `AppleMtpHid` (keyboard, Force Touch trackpad) & `AppleKbdBacklight` |
 | Audio | ✅ 6-amp `AppleMcaAudio` speakers with board-calibrated 2-way LR4 DSP (`#257`/`#363`) & `speakerguardd` v2, CS42L84 3.5 mm jack (`#177`), `AppleAopAudio` 3-mic array/broker (`#170`/`#350`), SIO-DMA DP/HDMI audio (`#176`), and Bluetooth HFP voice (`#187`) |
@@ -28,7 +28,7 @@ runs as the guest of Aura with Mu as its firmware, booted over USB-C DFU.
 
 | Path | What |
 |---|---|
-| `target.json` | the `aurora.target.v2` manifest `abg` reads |
+| `target.json` | board-specific `aurora.target.j514s.v1` manifest (hardware metadata, Mu/Aura profile hints, and a 24-driver bring-up baseline; **not** `aurora.target.v2` and not loaded by `abg` — see [`targets/README.md`](../README.md)). For the full 36-driver `j514s` SKU profile (adding `ApplePmp`, `AppleDisplayExt`, `AppleDisplayExtIdd`, `AppleDpAudio`, `AuroraUasp`, `AppleMesaBio`, `AppleDart`, `AppleAopAudio`, `AppleSepAttest`, `AppleJpeg`, `AppleProRes`, and `AppleScaler`), run `python3 tools/driver profile show j514s` |
 | `tools/prepare-disk-macos.sh` | from macOS: shrink APFS, create WINESP/WINDOWS/WINSRC, stage `install.wim`, drivers and `winpe/` on WINSRC (dry run unless `--apply`) |
 | `tools/build-winpe.sh` | the installer RAMdisk: `boot.wim` with the AIC HAL extension, AppleNvme and `aurora-j514s-install.cmd`, a test-signing BCD, then `tools/build-winpe-fat-ramdisk.sh` for the FAT/GPT image and its appended form |
 | `tools/generate-catalogs-qemu.sh` | driver catalogs from one throwaway QEMU WinPE pass |
