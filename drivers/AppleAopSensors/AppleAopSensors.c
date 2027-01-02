@@ -3217,6 +3217,7 @@ NTSTATUS DriverEntry(
     _In_ PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG cfg;
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     WDF_DRIVER_CONFIG_INIT(&cfg, AopEvtDeviceAdd);
     cfg.DriverPoolTag = AOP_POOL_TAG;
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);

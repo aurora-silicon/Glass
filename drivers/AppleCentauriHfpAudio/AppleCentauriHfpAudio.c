@@ -1018,6 +1018,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     WDFDRIVER driver;
     NTSTATUS status;
 
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     WDF_DRIVER_CONFIG_INIT(&config, HfpEvtDeviceAdd);
     status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config,
                              &driver);

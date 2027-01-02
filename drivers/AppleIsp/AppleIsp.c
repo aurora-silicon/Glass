@@ -2177,6 +2177,7 @@ DRIVER_INITIALIZE DriverEntry;
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
                      _In_ PUNICODE_STRING RegistryPath)
 {
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     /*
      * KsInitializeDriver installs AddDevice and the whole major-function table.
      * There is no WdfDriverCreate here and there cannot be one -- see the

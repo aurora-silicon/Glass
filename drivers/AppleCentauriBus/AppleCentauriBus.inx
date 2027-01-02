@@ -41,6 +41,7 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 [DriverFiles]
 AppleCentauriBus.sys
 [DestinationDirs]
+DefaultDestDir = 13
 DriverFiles = 13
 [SourceDisksNames]
 1 = %Disk%,,,

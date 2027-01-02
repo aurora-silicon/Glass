@@ -496,8 +496,10 @@ print("tdr-recovery-stack: OK (" + ", ".join(frames) + ")")
 PY
 
 print "  LD  AppleAgxWddm.sys"
-"$LINKER" /driver /machine:arm64 /subsystem:native,10.0 /guard:cf \
+"$LINKER" /driver /machine:arm64 /subsystem:native,10.0 /osversion:10.0 \
+    /align:0x1000 /nxcompat /dynamicbase /highentropyva /guard:cf \
     /nodefaultlib /tsaware:no /entry:DriverEntry \
+    /merge:_guard_check_icall_=.rdata /merge:_guard_dispatch_icall_=.rdata \
     /libpath:"$wdk_lib" \
     /out:"$out/AppleAgxWddm.sys" \
     /map:"$out/AppleAgxWddm.map" \

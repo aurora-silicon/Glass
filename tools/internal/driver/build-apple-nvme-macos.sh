@@ -83,7 +83,7 @@ flags=(
     /clang:-Wno-deprecated-declarations
     /clang:-Wno-microsoft-anon-tag
     /clang:-Wno-unused-but-set-variable
-    /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
+    /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE /DPOOL_NX_OPTIN=1
     /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00
 )
 sart2_start_type=3
@@ -154,9 +154,11 @@ done
 
 "$linker" \
     /driver /machine:arm64 /subsystem:native,10.0 /osversion:10.0 \
+    /align:0x1000 /nxcompat /dynamicbase /highentropyva \
     /stack:0x40000 /guard:cf /nodefaultlib /tsaware:no \
     /merge:memcmp_=.text /merge:memcpy_=.text \
     /merge:memmove_=.text /merge:memset_=.text /merge:strlen_=.text \
+    /merge:_guard_check_icall_=.rdata /merge:_guard_dispatch_icall_=.rdata \
     /section:.text,ERP /section:.rdata,RP /section:.data,RWP \
     /section:.pdata,RP \
     /entry:DriverEntry /debug:full /timestamp:0 \

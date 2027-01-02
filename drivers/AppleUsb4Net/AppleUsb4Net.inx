@@ -51,6 +51,7 @@ AppleUsb4Net.sys
 AppleUsb4Net.sys = 1
 
 [DestinationDirs]
+DefaultDestDir = 13
 AppleUsb4Net.CopyFiles = 13
 
 [Strings]

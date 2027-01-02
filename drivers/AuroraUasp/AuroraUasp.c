@@ -3242,6 +3242,7 @@ DriverEntry(
     HW_INITIALIZATION_DATA init;
     ULONG status;
 
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     UASP_LOG("DriverEntry: AuroraUasp 0.1.6.4\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL &&
         RegistryPath->Length < sizeof(gAuroraServiceKeyPath)) {

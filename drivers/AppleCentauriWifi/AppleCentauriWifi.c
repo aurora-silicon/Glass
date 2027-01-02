@@ -1916,6 +1916,8 @@ NTSTATUS WifiAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     return status;
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Registry) {
-    WDF_DRIVER_CONFIG config; WDF_DRIVER_CONFIG_INIT(&config, WifiAdd);
+    WDF_DRIVER_CONFIG config;
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+    WDF_DRIVER_CONFIG_INIT(&config, WifiAdd);
     return WdfDriverCreate(Driver, Registry, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
 }

@@ -4298,6 +4298,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
 {
     SDPORT_INITIALIZATION_DATA initialization;
 
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     RtlZeroMemory(&initialization, sizeof(initialization));
     initialization.StructureSize = sizeof(initialization);
 

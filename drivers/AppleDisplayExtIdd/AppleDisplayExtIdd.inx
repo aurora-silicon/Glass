@@ -46,6 +46,7 @@ ServiceBinary = %13%\AppleDisplayExtIdd.dll
 UmdfExtensions = IddCx0102
 
 [DestinationDirs]
+DefaultDestDir = 13
 UMDriverCopy = 13
 
 [UMDriverCopy]

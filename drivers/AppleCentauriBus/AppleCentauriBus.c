@@ -1228,6 +1228,8 @@ NTSTATUS BusAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
     WDF_OBJECT_ATTRIBUTES_INIT(&a);a.ParentObject=device;return WdfWaitLockCreate(&a,&b->Lock);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver,PUNICODE_STRING Registry) {
-    WDF_DRIVER_CONFIG config;WDF_DRIVER_CONFIG_INIT(&config,BusAdd);
+    WDF_DRIVER_CONFIG config;
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+    WDF_DRIVER_CONFIG_INIT(&config,BusAdd);
     return WdfDriverCreate(Driver,Registry,WDF_NO_OBJECT_ATTRIBUTES,&config,WDF_NO_HANDLE);
 }

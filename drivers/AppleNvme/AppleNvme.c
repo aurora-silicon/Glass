@@ -7577,6 +7577,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     HW_INITIALIZATION_DATA initialization;
     NTSTATUS status;
 
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     /*
      * First line of evidence on any boot: the image loaded and DriverEntry
      * ran.  Absence of this line means winload never loaded the boot-start

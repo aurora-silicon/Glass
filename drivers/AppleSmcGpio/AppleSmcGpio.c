@@ -629,6 +629,7 @@ DriverEntry(
     WDFDRIVER driver;
     NTSTATUS status;
 
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     WDF_DRIVER_CONFIG_INIT(&config, AppleSmcGpioEvtDeviceAdd);
     config.EvtDriverUnload = AppleSmcGpioEvtDriverUnload;
     status = WdfDriverCreate(DriverObject, RegistryPath,
