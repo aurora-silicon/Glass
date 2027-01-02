@@ -1,5 +1,14 @@
 # J813 N1 port cycle: follow the measured Linux sequence
 
+> [!NOTE]
+> **Historical root-cause & failure-model record (landed and hardware-verified):**
+> Both the Linux-matched port-cycle sequence (`CentauriPcieCore.c`) and the
+> N1-09 link-down recovery path (`AppleCentauriBus.c`) documented below have
+> landed and been hardware-verified on J813/J815 (`T8142`) and J714s (`T6050`)
+> N1 Wi-Fi/Bluetooth bring-up, and extended for multi-SoC `T8152` (`j804`) in
+> `AppleCentauriBus.c`. The notes below are preserved verbatim as the failure
+> model and hardware evidence behind those changes.
+
 `AppleCentauriBus` failed to start on J813 hardware (Windows N1-06 and N1-07):
 Code 10, `0xC0000483` (`STATUS_DEVICE_HARDWARE_ERROR`). This note records why,
 the failure model written before the change, and the offline evidence for it.

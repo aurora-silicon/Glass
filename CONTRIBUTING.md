@@ -22,9 +22,11 @@ the unified model and preserve compatibility across other devices:
    verified SoC/board/ADT properties, keep shared defaults safe, and never
    silently change behavior for other Macs.
 4. **Verify cross-device impact before opening a PR.** Run
-   `python3 tests/check-kernel-safety.py` and `tools/driver test all` (plus
-   any affected driver/contract tests), and clearly state which Macs/SoCs can
-   be affected in the PR's `Risk:` line.
+   `python3 tests/check-kernel-safety.py`,
+   `python3 tests/check-whql-hvci-readiness.py`,
+   `python3 tests/check-cross-repo-contracts.py`, and `tools/driver test all`
+   (plus any affected driver/contract tests), and clearly state which Macs/SoCs
+   can be affected in the PR's `Risk:` line.
 
 ## Code, provenance, and licensing standards
 

@@ -10,7 +10,7 @@ System32 DLL when needed.
 
 - Pin the signed candidate, its SHA-256, the accepted installed preimage
   SHA-256 values, the known-good rollback HAL, read gate, WinPE WIM, BCD,
-  m1n1 artifacts, and Mu artifacts.
+  Aura artifacts, and Mu artifacts.
 - Keep `winpeshl.ini` on `cmd.exe /k`; every success and failure must remain
   visible. The installer must not reboot, shut down, or modify BCD.
 - Load only AppleNvme, run `aurora-readgate.exe --locate-windows`, and require
@@ -33,7 +33,7 @@ Build and sign the hardware candidate, then construct the canary:
 AURORA_ASAHI_WORKSPACE=/path/to/asahi-workspace \
   tools/internal/driver/build-aic2-halext-macos.sh
 tools/sign-aic2-halext-macos.sh
-python3 -m unittest -v tests.test_aic_hal_canary_winpe_contract
+sh drivers/AppleAic/tests/run-host-tests.sh
 tools/build-j414s-aic-hal-canary-winpe.sh
 ```
 
@@ -48,14 +48,15 @@ equivalent OSEDB value and must be rejected. The canary action writes only to
 present; loading the HAL must be proven independently from live kernel state.
 
 The FAT image uses 32 MiB rather than 128 MiB of build slack, and the WIM
-contains only the boot image. m1n1 sends checksum-free USB memory writes in
+contains only the boot image. Aura sends checksum-free USB memory writes in
 1 MiB chunks and emits progress only every 16 MiB; a canary upload must not
 regress to one persisted event per 8 KiB.
 
 ## Boot the RAM-only canary
 
 Reboot the current guest with a separate host action, then launch the exact
-image and sealed m1n1/Mu pair:
+image and sealed Aura/Mu pair (`abg boot start` still names the Aura artifact
+flag `--m1n1-artifacts`):
 
 ```sh
 abg boot start --profile internal-storage-gpu-noacpi \
@@ -105,7 +106,7 @@ Update the pinned hashes and candidate path in:
 Then run:
 
 ```sh
-python3 -m unittest -v tests.test_aic_hal_candidate_winpe_contract
+sh drivers/AppleAic/tests/run-host-tests.sh
 ./tools/build-j414s-aic-hal-candidate-winpe.sh
 ```
 
@@ -145,7 +146,7 @@ Proceed only after the framebuffer reports
 
 ## Boot and validate Windows
 
-Reboot only after the installer pass marker, then launch the same pinned m1n1
+Reboot only after the installer pass marker, then launch the same pinned Aura
 and Mu artifacts without `--winpe-image`, retaining the
 `internal-storage-gpu-noacpi` profile until native AIC passes sustained
 hardware validation. Do not use the PowerShell agent. Require raw `ssh j414s`,

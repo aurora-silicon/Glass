@@ -19,7 +19,7 @@ and continuously gated by `tests/check-whql-hvci-readiness.py` (wired into
 
 | Verification Layer | Scope | Baseline Before Audit | Current Status |
 |---|---|---|---|
-| **Kernel Source HVCI Scan** | 942 C/C++ files (`drivers/`, `common/`) | 3 RWX MDL bugs (`MdlMappingNoExecute`) + 30 missing `ExInitializeDriverRuntime(DrvRtPoolNxOptIn)` | **100% Clean (0 errors)** |
+| **Kernel Source HVCI Scan** | 944 C/C++ files (`drivers/`, `common/`) | 3 RWX MDL bugs (`MdlMappingNoExecute`) + 30 missing `ExInitializeDriverRuntime(DrvRtPoolNxOptIn)` | **100% Clean (0 errors)** |
 | **Build Script HVCI Flags** | 42 build scripts (`kmdf-build-common.sh` + standalone) | Missing `/DPOOL_NX_OPTIN=1` (2), cleared `/guard:cf` (1), missing `/merge:_guard_*` & explicit `/align:0x1000` / mitigations | **100% Clean (0 errors)** |
 | **ARM64 PE Binary HVCI Verification** | 49 freshly built ARM64 `.sys`/`.dll` binaries (40/40 targets) | 30+ binaries emitted orphan `Characteristics == 0x0` sections; `AppleDisplayExtIdd.dll` lacked `GUARD_CF` | **49 / 49 PASS (0 RWX, 0 orphan sections, 100% `0x1000` alignment)** |
 | **Universal DCH INF (`InfVerif /w /h`)** | 44 INF/INX packages (`43 .inx + 1 .inf`) | 6 INFs lacked `DefaultDestDir = 13`; 1 arbitrary `HKLM\SOFTWARE\NTASP\*` write | **44 / 44 PASS default gate; 40 / 44 PASS `--strict-whcp`** |
@@ -59,7 +59,7 @@ images**. All 44 INFs set `PnpLockdown = 1`.
 | `AppleAne` | `AppleAne.inx` | ComputeAcceleratorA | Yes (both entries) | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 0 | **100% Clean** |
 | `AppleAopAudio` | `AppleAopAudio.inx` | MEDIA | Yes | `0x4160` (`CFG=Y`, `FI=N`) | `13` | 0 | **100% Clean** |
 | `AppleAopSensors` | `AppleAopSensors.inx` | System | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 0 | **100% Clean** |
-| `AppleAvd` | `AppleAvd.inx` | System | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 19 sanctioned (Hardware MFT) | **Sanctioned Class Exception** |
+| `AppleAvd` | `AppleAvd.inx` | System | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 37 sanctioned (Hardware MFT: H.264/HEVC/VP9/AV1) | **Sanctioned Class Exception** |
 | `AppleAve` | `AppleAve.inx` | System | Yes | `0x41e0` (`CFG=Y`, `FI=Y`) | `13` | 19 sanctioned (Hardware MFT) | **Sanctioned Class Exception** |
 | `AppleBcmBluetooth` | `AppleBcmBluetooth.inx` | Bluetooth | Yes | `0x4160` (`CFG=Y`, `FI=N`) | `13` | 0 | **100% Clean** |
 | `AppleBcmBluetooth` | `AppleBcmBtHfpAudio.inx` | MEDIA | Yes (parent) | INF-only (raw PDO) | no-copy | 0 | **100% Clean** |
@@ -104,15 +104,18 @@ images**. All 44 INFs set `PnpLockdown = 1`.
 loaded by `winload.efi` before `ntoskrnl` initializes Control Flow Guard
 dispatch tables, so omitting `/guard:cf` is intentional and required.*
 
-Companion user-mode DLLs verified in the same 49-binary PE pass:
-- `AppleMesaBioAdapter.dll` (WinBio plug-in): `align=0x1000`, `DllChars=0x01e0` (`NX_COMPAT | DYNAMIC_BASE | HIGH_ENTROPY_VA | FORCE_INTEGRITY`), 0 RWX, 0 orphan sections.
-- `AuroraVideoEncMft.dll` (AVE Media Foundation MFT): `align=0x1000`, `DllChars=0x0160`, 0 RWX, 0 orphan sections.
-- `AuroraCameraMft.dll` (ISP Camera MFT): `align=0x1000`, `DllChars=0x0160`, 0 RWX, 0 orphan sections.
+Companion user-mode DLLs:
+- `AppleMesaBioAdapter.dll` (WinBio plug-in, verified in the 49-binary PE pass): `align=0x1000`, `DllChars=0x01e0` (`NX_COMPAT | DYNAMIC_BASE | HIGH_ENTROPY_VA | FORCE_INTEGRITY`), 0 RWX, 0 orphan sections.
+- `AuroraVideoEncMft.dll` (AVE Media Foundation MFT, verified in the 49-binary PE pass): `align=0x1000`, `DllChars=0x0160`, 0 RWX, 0 orphan sections.
+- `AuroraCameraMft.dll` (ISP Camera MFT, verified in the 49-binary PE pass): `align=0x1000`, `DllChars=0x0160`, 0 RWX, 0 orphan sections.
+- `AuroraVideoDecMft.dll` (AVD Media Foundation Hardware Decoder MFT for H.264/HEVC/VP9/AV1, added after the 49-binary pass in `#456`/`#465`/`#467`): `drivers/AppleAvd/mft/build-macos.sh` explicitly passes `-mguard=cf`, `-Wl,--dynamicbase`, `-Wl,--high-entropy-va`, `-Wl,--nxcompat`, and `-Wl,--no-insert-timestamp` (re-run `--pe-dir` after cross-build to confirm PE headers).
+- `AuroraJpegWic.dll` (JPEG WIC COM decoder, added to `AppleJpeg/build-macos.sh` in `#452`): `drivers/AppleJpeg/wic/build.sh` currently passes only `-Wl,--no-insert-timestamp` (omitting explicit `-Wl,--dynamicbase`, `-Wl,--high-entropy-va`, `-Wl,--nxcompat`, and `-mguard=cf`, relying on `llvm-mingw` linker defaults for ASLR/NX/HEVA and omitting CFG; tracked follow-up to add explicit mitigation flags and verify with `--pe-dir`).
 
 ### Note on `/INTEGRITYCHECK` (`FORCE_INTEGRITY = 0x0080`)
 
-Sixteen kernel `.sys` drivers plus `AppleMesaBioAdapter.dll` currently set
-`IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY (0x0080)`. The remaining 25 kernel
+Seventeen kernel `.sys` drivers (16 INF-packaged drivers plus `AppleTso.sys`)
+plus `AppleMesaBioAdapter.dll` currently set
+`IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY (0x0080)`. The remaining 24 kernel
 `.sys` drivers omit `0x0080` so local unsigned or catalog-only developer builds
 continue to function without breaking existing verification harnesses. Standard
 WHQL/HVCI certification does not require `FORCE_INTEGRITY` on general PnP
@@ -139,7 +142,7 @@ class-specific InfVerif allowances:
    - `AdapterCopyFiles = 11,WinBioPlugIns` and 8 `HKLM\SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{...}` entries.
    - Matches Microsoft's WBDI `Class=Biometric` INF specification (`WbioSrvc` loads plug-in DLLs only from `%SystemRoot%\System32\WinBioPlugIns\`). The kernel driver `AppleMesaBio.sys` runs from DIRID `13`.
 3. **`drivers/AppleAvd/AppleAvd.inx`**
-   - 19 `HKLM` entries under `SOFTWARE\Microsoft\Windows Media Foundation\HardwareMFT`, `SOFTWARE\Classes\CLSID\{A5D81420-...}`, and `SOFTWARE\Classes\MediaFoundation\Transforms\...`, with `InprocServer32` pointing directly into the DriverStore (`%13%\AuroraVideoDecMft.dll`).
+   - 37 `HKLM` entries under `SOFTWARE\Microsoft\Windows Media Foundation\HardwareMFT`, `SOFTWARE\Classes\CLSID\{A5D81420-...}` (H.264, HEVC, VP9 `#465`, and AV1 `#467`), and `SOFTWARE\Classes\MediaFoundation\Transforms\...`, with `InprocServer32` pointing directly into the DriverStore (`%13%\AuroraVideoDecMft.dll`).
    - Verified byte-for-byte against `DllRegisterServer` by `tests/test_avd_mft_inf.py`. Same optional `AddComServer` migration path as `AppleAve`.
 4. **`drivers/AppleAve/AppleAve.inx`**
    - 19 `HKLM` entries under `SOFTWARE\Microsoft\Windows Media Foundation\HardwareMFT`, `SOFTWARE\Classes\CLSID\{...}`, and `SOFTWARE\Classes\MediaFoundation\Transforms\...`, with `InprocServer32` pointing directly into the DriverStore (`%13%\AuroraVideoEncMft.dll`).

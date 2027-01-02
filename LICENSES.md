@@ -16,7 +16,7 @@ specific file header.
 | Microsoft Windows ISO/WDK | exact Microsoft distribution terms | Proprietary | Do not redistribute Microsoft binaries through this source tree. Record hashes and obtain media/tools from Microsoft. |
 | Asahi `macvdmtool` | `b22ae518be4a8024fa82fd4309ce1510c2025aec` | Apache-2.0 | `auroradbg/native/vdm/apple_hpm_lib.h` is adapted from `AppleHPMLib.h`; `hpm_recover_reboot.cpp` derives the fixed HPM operation from `main.cpp`. Retain `auroradbg/native/vdm/NOTICE` and `LICENSES/Apache-2.0.txt`. |
 | Asahi `avd-fw` | open-source MIT AVD CM3 firmware (`avd-fw-v5-t2.bin`, `avd-fw-v4-t0.bin`) | MIT | `drivers/AppleAvd/avd_fw_v5_t2.h` (T8142 / M5) and `drivers/AppleAvd/avd_fw_v4_t0.h` (T6031 / M3 Max) embed the open-source MIT Cortex-M3 queue firmware (Copyright The Asahi Linux Contributors). Retain MIT notice and `LICENSES/MIT.txt`. |
-| Asahi Linux DCP (`apple-dcp`) | MIT / dual-licensed protocol headers | MIT | `drivers/AppleDcp/AppleDcpIomfb*Core.{c,h}` and DCP test references retain `Copyright 2021 Alyssa Rosenzweig` and `Copyright The Asahi Linux Contributors` under MIT (`LICENSES/MIT.txt`). |
+| Asahi Linux DCP (`apple-dcp`) | MIT / dual-licensed protocol headers | MIT | `common/dcp/AppleDcpIomfb*Core.{c,h}` and DCP test references retain `Copyright 2021 Alyssa Rosenzweig` and `Copyright The Asahi Linux Contributors` under MIT (`LICENSES/MIT.txt`). |
 | Asahi `asahi-audio` | `f5b118a8a2fb150b145cb667b4738cdab0304eb0` (`v4.2`) | MIT | `drivers/AppleMcaAudio/AppleMcaSpeakerDspCore.{c,h}` fits fixed-point biquad voicing cascades and woofer dynamics parameters from the MIT-licensed `v4.2` UMIK-1 speaker calibrations (`firs/{j314,j316,j415}`, `Copyright The Asahi Linux Contributors`, MIT). Post-`v4.2` GPL-2.0 revisions are not used. |
 | Asahi `speakersafetyd` | `813c6c24439bbe32c7fa9025b133d3bd9cf84c38` | MIT | `drivers/AppleMcaAudio/AppleSpeakerSafetyCore.{c,h}` ports the thermal model and carries the speaker constants of `conf/apple/{j314,j316}.conf` (`Copyright The Asahi Linux Contributors`, MIT). Later GPL-2.0 revisions are not used. |
 | `chadmed/bankstown` | `8e6f96f06d0e51c2a1dc513cf2fdf57ab32a2a64` | MIT | `drivers/AppleMcaAudio/AppleMcaSpeakerDspCore.{c,h}` ports the psychoacoustic bass harmonic enhancement algorithm (`src/lib.rs`, `Copyright 2023 James Calligeros`, MIT) into pure integer fixed-point C11. |
@@ -35,11 +35,13 @@ extracts per-machine/per-model firmware into `ESP:\vendorfw\firmware.tar` +
 every SHA-256 digest and stages files into
 `C:\Windows\System32\drivers\aurora-firmware\` at runtime:
 
-- **Apple ISP (`AppleIsp`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat` (J813 IMX958 setfile) and `isp_1921_01XX.dat` (J516c IMX558 setfile), with in-driver clean-room stride handling.
-- **Apple AOP Ambient Light (`AppleAopSensors`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\aop-als-cal.bin` (user-extracted per-machine VD6286 `CalibrationData` on J813 and J516c).
-- **Apple N1 Wireless (`AppleCentauriBus`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\centauri\j813-ftab.bin` (verified against device-key `FirmwareSha256`; legacy fallback `AppleN1-25G76.ftab`).
+- **Apple ISP (`AppleIsp`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\isp_2224_01XX.dat` (`j813`/`j804` IMX958), `isp_2226_02XX.dat` (`j815`/`j714s`), `isp_2226_01XX.dat` (`j704`), and `isp_1921_01XX.dat` (`j516c`/`j514s` IMX558), with in-driver clean-room H17 stride fixup where required.
+- **Apple AOP Ambient Light (`AppleAopSensors`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\aop-als-cal.bin` and `<board>-aop-als-cal.bin` (user-extracted per-machine VD6286 `CalibrationData`).
+- **Apple N1 Wireless (`AppleCentauriBus`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\centauri\<board>-ftab.bin` (for example `j813-ftab.bin`, `j815-ftab.bin`, `j714s-ftab.bin`, `j804-ftab.bin`, verified against device-key `FirmwareSha256`; legacy fallback `AppleN1-25G76.ftab`).
+- **Apple Touch ID (`AppleMesaBio`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\mesacal-<board>.bin` and `msrk-<board>.bin` (user-extracted per-machine factory calibration and sensor root key; J704 FDR3 extraction via `tools/extract-j704-mesa-calibration.py`).
+- **Speaker tuning (`AppleMcaAudio` / `AppleAopAudio` / `speakerguardd`)**: `C:\Windows\System32\drivers\aurora-firmware\apple\audio-tuning\` (user-extracted per-Mac speaker tuning bundle compiled at runtime by `speakerguardd`).
 - **Apple ANE test harness (`AppleAne/tools/ane-test.c`)**: user-compiled `.hwx` + aux sections supplied via `--fixture-dir <dir>` at runtime.
-- **Broadcom wireless (`AppleBcmWifi`, `AppleBcmBluetooth`)**: user-extracted firmware staged under `C:\NTASI\wireless\` (`manifest.json` / `FirmwarePackagePath`).
+- **Broadcom wireless (`AppleBcmWifi`, `AppleBcmBluetooth`)**: user-extracted firmware staged under `C:\NTASI\wireless\` (`manifest.json`; registry `FirmwarePackagePath` uses NT object-manager syntax such as `\??\C:\NTASI\wireless`; J704 extraction via `tools/extract-j704-wireless-from-macos.py`).
 - **Apple MTP trackpad (`AppleMtpHid`)**: user-extracted `tpmtfw.bin` staged outside source control (`FirmwarePath`).
 
 Per-file `SPDX-License-Identifier` headers and `PROVENANCE.txt`/`NOTICE` files

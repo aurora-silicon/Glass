@@ -8,10 +8,13 @@
 > [`common/display/`](../common/display/) and [`common/dcp/`](../common/dcp/) and
 > link directly into the unified [`drivers/AppleAgxWddm/`](../drivers/AppleAgxWddm/)
 > miniport (`ACPI\AURAAGX0` / `AURA*`, plus legacy `ACPI\NTAS0024` compatibility on
-> J414s/J416s and J316s). Sections §1–§9 below are preserved verbatim as the
-> J414s (`T6020`) hardware, DART, IRQ, and DCP v13.5 protocol reference cited by
-> `common/display/` source comments. See [`docs/driver-unification.md`](driver-unification.md)
-> for the current unified display/GPU architecture.
+> J414s/J416s and J316s). Sections §1–§4 are preserved as the J414s (`T6020`)
+> hardware, DART, IRQ, and DCP v13.5 protocol reference cited by `common/display/`
+> source comments; **sections §5–§9 (staged rungs, effort estimates, interrupt
+> gating status, hardware run plans, and gap tables) are frozen August 2026
+> historical status snapshots** superseded by the unified WDDM/DCP stack. See
+> [`docs/driver-unification.md`](driver-unification.md) for current display/GPU
+> status.
 
 Target: **J414s = MacBook Pro 14" (Mac14,9), M2 Pro, T6020**, internal panel
 3024×1964 at 120 Hz. This is the historical architecture document for the

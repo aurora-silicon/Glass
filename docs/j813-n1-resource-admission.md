@@ -1,5 +1,28 @@
 # J813 N1 Windows resource admission
 
+> [!NOTE]
+> **Historical J813 bring-up record — superseded by the shipped unified N1 stack:**
+> This document preserves the failure model and replay evidence for the original
+> `BusPrepare` `CmResourceTypeDevicePrivate` fix. Current `unified-windows`
+> behavior has moved well beyond the early bring-up deployment steps and
+> "remaining work" listed below:
+> - **Multi-SoC live-ADT admission:** `AppleCentauriBus` now discovers N1 MMIO
+>   windows and DART/PCIe profiles dynamically from the live ADT across
+>   `T8142` (`j813`/`j815`), `T6050`/`T6051` (`j714s`), and `T8152` (`j804`,
+>   including Gen3 DART) rather than checking six hardcoded J813 bases only.
+> - **Firmware path:** Primary staged FTAB paths are
+>   `\SystemRoot\System32\drivers\aurora-firmware\apple\centauri\<board>-ftab.bin`
+>   (via `tools/stage-aurora-vendorfw.ps1 -ProvisionCentauriHash`), keeping
+>   `AppleN1-25G76.ftab` only as a J813/J815 fallback.
+> - **Zero-touch identity:** `AppleWifiCommon` resolves Wi-Fi MAC addresses
+>   (`#421`) and dual-boot-safe LAA Bluetooth BD_ADDRs (`#468`) automatically from
+>   the live ADT; manual registry `WifiAddress`/`BluetoothAddress` entries are
+>   overrides only.
+> - **Native WiFiCx, IRQ, 6 GHz & S4:** `AppleCentauriWifi` now ships as a
+>   native WiFiCx adapter with interrupt-driven RX (`#419`), 6 GHz + local EAPOL
+>   (`#330`), and S4 resume (`#380`). `CentauriWifiControl.exe connect` was
+>   removed in ABI 2 (`status`, `scan`, and `disconnect` only).
+
 ## Failure model recorded before the change
 
 Windows can attach `CmResourceTypeDevicePrivate` descriptors to an ACPI memory

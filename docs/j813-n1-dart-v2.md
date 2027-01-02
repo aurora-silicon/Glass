@@ -1,5 +1,16 @@
 # N1 Windows DART v2 fault-state admission
 
+> [!NOTE]
+> **Current status note (post-J813 bring-up & T8152 Gen3 expansion):**
+> The DART v2 fault-admission sequence below landed and is hardware-verified on
+> J813/J815 (`T8142`) and J714s (`T6050`). In addition,
+> `drivers/AppleCentauriCommon/CentauriPlatformCore.c` has since been extended
+> beyond the original `1.0 <= version < 3.0` ceiling described below: on Gen3
+> targets (`CEN_CORE_PROFILE_GEN3` / `T8152`), `cen_core_init()` admits Gen3
+> DART versions `0x300..0x3ff` (while retaining `0x100..0x2ff` on known Gen2
+> targets `T8142`/`T6050`/`T6051`). The historical DART v2 failure model and
+> replay evidence are preserved below.
+
 ## Failure model written before implementation
 
 The physical N1 census reports `PARAMS3=0x2a2a0204` (42-bit PA/VA, v2.4),
@@ -19,9 +30,13 @@ The bounded Windows adaptation must account for these failures:
 
 - Never enter diagnostics or acknowledge anything for rejected board/profile,
   protected DART, inherited SID0 TCR/TTBR, invalid page/address widths, invalid
-  version, or stream count outside 1..256. Keep the existing 1.0 <= version <3.0
-  admission range. Only versions >=2.2 have the v2 exception/diagnostic sequence;
-  only versions >=2.3 have the block-summary register.
+  version, or stream count outside 1..256. *(Historical v2 baseline: the
+  original change kept the `1.0 <= version < 3.0` admission range; subsequent
+  multi-SoC work in `CentauriPlatformCore.c` extended Gen3 `T8152` targets to
+  admit `0x300 <= version < 0x400` while retaining `0x100..0x2ff` for
+  `T8142`/`T6050`/`T6051`.)* Only versions >=2.2 have the v2
+  exception/diagnostic sequence; only versions >=2.3 have the block-summary
+  register.
 - The exception register at `0x4000 + 4*i` is one bitmap word per 32 SIDs, not
   one register per SID. N1's 19 streams require only word 0. Never read outside
   `ceil(num_streams/32)` or outside the eight-word architectural maximum.

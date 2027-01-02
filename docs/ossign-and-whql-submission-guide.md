@@ -36,7 +36,7 @@ qualifying open-source projects.
 | --- | --- | --- |
 | Open-source license | **Met** | `MIT` license (`LICENSE` at repository root; `SPDX-License-Identifier: MIT` across tooling and drivers) |
 | >= 6 months account, org, and project activity | **Eligible Feb 3, 2027** | `aurora-silicon/Glass` created **August 3, 2026** -> 6-month milestone reached **February 3, 2027** |
-| Public build pipeline linking every release artifact to source | **Met** | [`.github/workflows/release-drivers-arm64.yml`](../.github/workflows/release-drivers-arm64.yml) builds unsigned ARM64 drivers on GitHub-hosted `windows-latest` with pinned WDK/SDK `10.0.26100.6584` and LLVM `19.1.7`, runs Microsoft `infverif.exe /u /w`, packs a deterministic `.cab`, verifies extraction via Windows `expand.exe`, and publishes SLSA provenance via `actions/attest-build-provenance@v2` |
+| Public build pipeline linking every release artifact to source | **Met** | [`.github/workflows/release-drivers-arm64.yml`](../.github/workflows/release-drivers-arm64.yml) builds unsigned ARM64 drivers on GitHub-hosted `windows-latest` with pinned WDK/SDK `10.0.26100.6584` and LLVM `19.1.7`, runs Microsoft `infverif.exe /u /w`, packs a deterministic `.cab`, verifies extraction via Windows `expand.exe`, and publishes SLSA provenance via `actions/attest-build-provenance@v2` *(standalone Glass CI skips `agx-wddm` and `mesa-bio`, which require sibling Mesa UMDs / ARM64 `llvm-mingw`, leaving 11 of 12 Tier-1 packages in standalone Tier-1 CI CABs)* |
 | Verifiable artifact provenance | **Met** | Every release publishes `glass-<tier>-arm64.cab`, `SUBMISSION-MANIFEST.json` (git SHA, clean flag, WDK version, per-driver versions/HIDs/PE HVCI flags/SHA-256s), `SHA256SUMS.txt`, `infverif-reports/`, `toolchain-digests.txt`, and GitHub SLSA attestation |
 | OSSign intake queue | **Monitor** | Applications are periodically paused during backlog sweeps; prepare a tagged `v*` release using `release-drivers-arm64.yml` so the application is submission-ready the day intake opens |
 
@@ -97,9 +97,9 @@ python3 tools/internal/driver/build-partner-center-cab.py --list-tiers --tier al
 | **1B** | `AppleCentauriWifi` | Apple N1 Wi-Fi 7 (WiFiCx / NetAdapterCx) | `Net` | `PCI\VEN_106B&DEV_1902`, `AURORA\N1ALPHA` | Native Windows WLAN connectivity |
 | **1B** | `AppleCentauriBluetooth` | Apple N1 Bluetooth HCI transport | `Bluetooth` | `PCI\VEN_106B&DEV_1903`, `DEV_1181`, `AURORA\N1BETA` | Native Windows Bluetooth transport |
 | **1B** | `AppleSmcBattery` | Battery charge, AC status, charge limit | `Battery` | `ACPI\NTAS0053` | Taskbar battery reporting & power state |
-| **1B** | `AppleSmcSensors` | SMC thermal/power/lid HID sensor hub | `System` (VHF) | `ACPI\AURA8155` | Lid switch & platform telemetry |
-| **1B** | `AppleSmcButtons` | Power / Touch ID button HID collection | `System` (VHF) | `ACPI\NTAS0054` | Hardware power button |
-| **1C** | `AppleAgxWddm` | Apple AGX GPU & DCP display WDDM miniport | `Display` | `ACPI\AURAAGX0`, `AURA6xxx`/`AURA8xxx`, `NTAS0024` | Requires staging the companion Mesa ARM64 UMD DLLs (`AuroraD3D11.dll`, `AuroraD3D12*.dll`, `vulkan_asahi.dll`) referenced in `[SourceDisksFiles]` before CAB packing |
+| **1B** | `AppleSmcSensors` | SMC WMI thermal & platform telemetry hub | `System` | `ACPI\AURA8155` | 8 WMI thermal zones & platform telemetry |
+| **1B** | `AppleSmcButtons` | Power / Touch ID button & lid switch HID collection | `System` (VHF) | `ACPI\NTAS0054` | Hardware power button (`bHLD`) & lid switch (`MSLD` / `GUID_DEVICE_LID`) |
+| **1C** | `AppleAgxWddm` | Apple AGX GPU & DCP display WDDM miniport | `Display` | `ACPI\AURAAGX0`, `AURA6xxx`/`AURA8xxx`, `NTAS0024` | Requires staging the companion Mesa ARM64 UMD DLLs (`AuroraD3D11.dll`, `AuroraD3D12*.dll`, `vulkan_asahi.dll`) referenced in `[SourceDisksFiles]` before CAB packing; skipped in standalone Glass CI runs unless sibling Mesa UMD artifacts are staged |
 | **1C** | `AppleAopAudio` | AOP internal speakers, headphone jack & mic array | `MEDIA` (ACX) | `ACPI\NTAS0081`, `ACPI\AURA8157` | ACX audio driver (speakers gated by `speakerguardd` protection lease) |
 
 ### 3.2 Tier-2 Full Platform Drivers (`--tier all`)
@@ -111,6 +111,17 @@ Once Tier-1 is Microsoft-signed, expand to `--tier all` (resolved per SKU via
 - **USB-C / USB4 / Storage:** `AppleTypeC`, `AppleUsb4`, `AppleUsb4Net`, `AuroraUasp`, `AppleSdHost`
 - **External Display & Audio:** `AppleDisplayExt`, `AppleDisplayExtIdd`, `AppleDpAudio`, `AppleMcaAudio`, `AppleCentauriHfpAudio`
 - **Media, Camera, NPU & Platform:** `AppleAne`, `AppleAvd`, `AppleAve`, `AppleIsp`, `AppleJpeg`, `AppleProRes`, `AppleScaler`, `AppleAopSensors`, `ApplePmp`, `AppleSepAttest`, `AppleMesaBio`, `AppleKbdBacklight`, `AppleSerial`, `AppleSpi3Diag`
+
+> **Standalone CI toolchain note:** In `.github/workflows/release-drivers-arm64.yml`,
+> standalone Glass CI runs skip `agx-wddm` (requires sibling Mesa UMD DLLs) and
+> `mesa-bio` (requires an ARM64 `llvm-mingw` sysroot). Building `--tier all`
+> additionally includes `avd` (`AuroraVideoDecMft.dll`), `ave`
+> (`AuroraVideoEncMft.dll`), `jpeg` (`AuroraJpegWic.dll`), and optional `isp`
+> (`AuroraCameraMft.dll`), all of which require an ARM64 `llvm-mingw` toolchain
+> (`AURORA_LLVM_MINGW_BIN` / `MINGW_SYSROOT`) not currently installed on the
+> standalone `windows-latest` job. Until `llvm-mingw` is provisioned in
+> `release-drivers-arm64.yml`, run `--tier all` via local cross-build with
+> `llvm-mingw` installed.
 
 ### 3.3 Special Case: `AicHal` (`HalExtAppleInterruptController.dll`)
 
@@ -148,6 +159,13 @@ Partner Center submission (run automatically by `release-drivers-arm64.yml` on
 ```powershell
 & "$env:WDK_ROOT\tools\10.0.26100.0\x64\infverif.exe" /u /w path\to\Driver.inf
 ```
+
+See [`docs/signing-and-hvci-readiness.md`](signing-and-hvci-readiness.md) (§3.1
+and §3.2) for the exact classification of the 5 Microsoft-sanctioned OS/class
+exceptions (`AicHal`, `AppleMesaBio`, `AppleAvd`, `AppleAve`, `AppleJpeg`) and
+the 4 INFs with 13 tracked `--strict-whcp` / `InfVerif` remediation items
+(`AppleAgxWddm`, `ApplePmp`, `AppleCpuFreqPep`, `AppleSdHost`) that must be
+closed before strict WHQL certification.
 
 ### Step 3: Validate & Pack the Partner Center `.cab`
 
@@ -272,21 +290,24 @@ Much of the hardest WHQL groundwork is already enforced in Glass CI:
 
 | WHQL / HLK Requirement | Existing Glass Gate | Status |
 | --- | --- | --- |
-| **HVCI — zero RWX MMIO & NX pool allocations** | `tests/check-kernel-safety.py` (scans 996+ kernel C/C++ files for `MmMapIoSpace(`, legacy pool allocators, and `ExInitializeDriverRuntime(DrvRtPoolNxOptIn)`) | **Automated in CI** |
-| **HVCI — PE section & flag hygiene** | `tools/internal/driver/build-partner-center-cab.py` enforces `IMAGE_FILE_MACHINE_ARM64`, `NX_COMPAT`, `DYNAMIC_BASE`, `SectionAlignment >= 0x1000`, zero `RWX` sections, no `TSAWARE` | **Automated in CI** |
-| **Universal / DCH INF compliance** | `infverif.exe /u /w` in `.github/workflows/release-drivers-arm64.yml` + `PnpLockdown = 1` and `DriverVer` validation in `build-partner-center-cab.py` | **Automated in CI** |
+| **HVCI — zero RWX MMIO, NX pool opt-in, build flags & Universal DCH INFs** | `tests/check-whql-hvci-readiness.py` (`#455`/`#458`: scans all 944 C/C++ files, 42 `DriverEntry` points, 42 build scripts, and 44 INFs) + `tests/check-kernel-safety.py` (full-tree RWX `MmMapIoSpace(` scan across `drivers/` and `common/`, plus strict legacy-pool / `DrvRtPoolNxOptIn` enforcement on 10 guarded directories / 8 driver entry points) | **Automated in CI (`host-tests.yml`)** |
+| **HVCI — PE section & flag hygiene** | `tools/internal/driver/build-partner-center-cab.py` and `tests/check-whql-hvci-readiness.py --pe-dir` enforce `IMAGE_FILE_MACHINE_ARM64`, `NX_COMPAT`, `DYNAMIC_BASE`, `SectionAlignment >= 0x1000`, zero `RWX` sections, zero orphan `0x0` sections, and no `TSAWARE` on `.sys` | **Automated in CI / CAB build** |
+| **Universal / DCH INF compliance** | `tests/check-whql-hvci-readiness.py` (default + `--strict-whcp` tracking 13 remediation items across `AppleAgxWddm`, `ApplePmp`, `AppleCpuFreqPep`, and `AppleSdHost`) + `infverif.exe /u /w` in `.github/workflows/release-drivers-arm64.yml` + `PnpLockdown = 1` and `DriverVer` validation in `build-partner-center-cab.py` | **Automated in CI** |
 | **Reproducible source-to-binary traceability** | `.github/workflows/release-drivers-arm64.yml` + `SUBMISSION-MANIFEST.json` + `actions/attest-build-provenance@v2` | **Automated in CI** |
 | **Cross-repo ACPI/HID parity** | `tests/check-cross-repo-contracts.py` (`mu` ACPI HIDs <-> `Glass` INFs <-> `tools/profiles/`) | **Automated in CI** |
 | **Static Tools Logo Test (`.dvl.xml`)** | Microsoft CodeQL (`windows_driver_recommended`) + Static Driver Verifier (SDV) | **Planned (Q1–Q2 2027)** |
-| **`/integritycheck` on all kernel `.sys` images** | Enabled on 9 drivers (`AppleCpuFreqPep`, `AppleAne`, `AppleAvd`, `AppleAve`, `AppleIsp`, `AppleTypeC`, `AppleUsb4`, `AppleDpAudio`, `AppleDisplayExt`); roll out to remaining Tier-1 drivers | **In progress** |
+| **`/integritycheck` on all kernel `.sys` images** | Enabled on **17** kernel `.sys` drivers (`AppleAne`, `AppleAopSensors`, `AppleAvd`, `AppleAve`, `AppleCpuFreqPep`, `AppleDisplayExt`, `AppleDpAudio`, `AppleIsp`, `AppleJpeg`, `AppleProRes`, `AppleScaler`, `AppleSepAttest`, `AppleSmcSensors`, `AppleTso`, `AppleTypeC`, `AppleUsb4`, `AppleUsb4Net`) plus `AppleMesaBioAdapter.dll`; remaining 24 kernel `.sys` drivers omit `0x0080` for local unsigned developer builds (see [`docs/signing-and-hvci-readiness.md`](signing-and-hvci-readiness.md)) | **In progress (17/41 `.sys` + `AppleMesaBioAdapter.dll`)** |
 | **Physical ARM64 HLK Controller + Client runs** | Windows Server HLK 24H2 Controller + Apple Silicon ARM64 HLK Client (J813 / J516c / J414s) generating `.hlkx` packages | **Planned (Q2–Q3 2027)** |
 
 ### 5.3 Concrete Milestones Before H2 2027
 
 1. **Q1 2027 (Feb–Mar):** Submit Tier-1 Wave 1A/1B/1C for Attestation Signing
    via OSSign (after Feb 3, 2027 6-month milestone) using tagged releases from
-   `release-drivers-arm64.yml`. Enable `/integritycheck` across all Tier-1
-   `.sys` drivers.
+   `release-drivers-arm64.yml` (11/12 Tier-1 packages in standalone CI, plus
+   `AppleAgxWddm` once companion Mesa UMD DLLs are staged). Optionally enable
+   `KMDF_INTEGRITY_CHECK=1` (`/integritycheck`) for the remaining Tier-1 `.sys`
+   release builds if desired alongside the 17 kernel `.sys` drivers +
+   `AppleMesaBioAdapter.dll` already enabling it.
 2. **Q2 2027 (Apr–Jun):** Add a GitHub Actions CodeQL driver-verification job
    generating `.dvl.xml` logs for Tier-1 drivers; bring up a reproducible
    Windows HLK 24H2 Controller VM paired with a J813/J516c ARM64 HLK Client and

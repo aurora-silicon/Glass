@@ -1,5 +1,20 @@
 # DWM acceleration and the WDDM gap — architectural assessment
 
+> [!NOTE]
+> **Historical / archival architectural record (2026-08-05):**
+> This document is preserved verbatim as the decision record explaining why
+> app-local DXVK cannot replace the system WDDM D3D11 UMD DDI for DWM. Its
+> current-state statements ("display-only KMDOD only", "WARP-only DWM", "no
+> WDDM render miniport", "no D3D11/D3D12 UMD") have since been **superseded**:
+> Glass now ships the unified display+render WDDM miniport
+> [`drivers/AppleAgxWddm/`](../../drivers/AppleAgxWddm/) (`0.1.999.0`, linking
+> `common/display/` and `common/dcp/`) alongside native Mesa
+> `AuroraD3D11.dll`, ARM64X `AuroraD3D12.dll`, and `vulkan_asahi.dll`, and has
+> retired the standalone `drivers/AppleDisplay/` (`#310`/`#311`) and
+> `drivers/AppleAgxGpu/` (`#305`) drivers cited below. See
+> [`docs/driver-unification.md`](../driver-unification.md) for current GPU and
+> display architecture.
+
 **Verdict, up front: DXVK cannot become "the system D3D11 driver DWM uses."**
 Not by any supported or unsupported mechanism. DXVK replaces the D3D11
 *runtime*; the system's driver plug-in point is the D3D11 *UMD DDI*, a
@@ -16,9 +31,9 @@ through a runtime replacement.
 **Provenance.** Section 3 of task #9's DXVK report, 2026-08-05, moved here
 verbatim so the verdict does not live only in a scratchpad. The measurements in
 §3.1a were taken on J414s on that date with
-`gpu/dxvk-port/dwm-evidence.cmd`, which is checked in next to this document —
-re-run it after any display or driver change to re-confirm those facts. Line
-and file references are to the trees as they stood on 2026-08-05.
+[`gpu/dxvk-port/dwm-evidence.cmd`](../../gpu/dxvk-port/dwm-evidence.cmd)
+(checked in under `gpu/dxvk-port/`). Line and file references are to the trees
+as they stood on 2026-08-05.
 
 ---
 
