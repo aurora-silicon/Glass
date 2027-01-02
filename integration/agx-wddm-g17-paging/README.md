@@ -27,7 +27,7 @@ AURORA_ASAHI_WORKSPACE=/path/to/aurora-silicon/asahi-workspace \
 `build-macos.sh`, the pinned WDK/SDK headers and the production clang-cl
 target with `/O2`. Two flags differ: `/GS` and `/guard:cf` are left out, and
 `RELOCATABLE_USER_SHARED_DATA` is added. One source file is replaced:
-`km/AppleAgxWddmG17.c`, the firmware session, becomes a running,
+`km/AppleAgxWddmUnifiedGpu.c` *(formerly `km/AppleAgxWddmG17.c`)*, the firmware session, becomes a running,
 hardware-free session in `replay.c`.
 
 The build links with:

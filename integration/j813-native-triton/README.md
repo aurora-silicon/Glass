@@ -1,3 +1,13 @@
+# J813 offline registered native Triton candidate (`0.19.23.1`)
+
+> [!NOTE]
+> **Historical Nov 2026 bring-up candidate (superseded on `unified-windows`).**
+> Glass now defaults to the native Mesa D3D11 UMD (`AuroraD3D11.dll`, see
+> [`integration/agx-native-d3d11/README.md`](../agx-native-d3d11/README.md))
+> shipped inside the Display-class `AppleAgxWddm.inx` (`0.1.999.0`) package;
+> Triton+DXVK is retained only as the optional `AGX_WDDM_D3D11_BACKEND=triton`
+> fallback (`umd/`).
+
 This is an **offline registered native Triton candidate**, not an installation or Windows qualification. It keeps the signed AppleAgxWddm **0.19.23.0 SYS byte-identical** and derives INF package **0.19.23.1** solely for DriverStore copy/registration. System class, hardware ID, service, security, G17R/profile and one-shot activation remain unchanged. No `.24`, primary, scanout or sharing changes are included.
 
 From this checkout, with existing cached tools only:

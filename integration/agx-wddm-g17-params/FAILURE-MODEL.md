@@ -1,6 +1,6 @@
 # G17G device parameters (GET_PARAMS escape): failure model (written before the C)
 
-Scope: `drivers/AppleAgxWddm/core/agxw_g17_params.{h,c}`, the WDK-free builder of
+Scope: `drivers/AppleAgxWddm/core/agxw_agx3_params.{h,c}` *(formerly `agxw_g17_params.{h,c}`)*, the WDK-free builder of
 the 616-byte `drm_asahi_params_global` the KMD returns from the GET_PARAMS escape
 on a G17 render-only adapter, the adapter identity derived from it, and the shared
 escape validator (`core/agxw_contract.c`). Reference: public Linux

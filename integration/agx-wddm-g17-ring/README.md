@@ -17,7 +17,7 @@ The pieces under test are production C:
 - `core/agxw_agx3_sksm.c`: `agxw_g17_graphics_pointer_head`;
 - `core/agxw_agx3_refusal.c` and the DDI journal.
 
-The miniport (`km/AppleAgxWddmG17Render.c`) is mirrored by the compute-km
+The miniport (`km/AppleAgxWddmUnifiedRender.c`, formerly `km/AppleAgxWddmG17Render.c`) is mirrored by the compute-km
 E2E's `km_*`. That file is included whole, so routing, refusal evidence, TIB
 lines, the TDR path and the stall probe are the same code in both suites. The
 firmware model is the job suite's. Its pointer heads now wrap at 0x500, the

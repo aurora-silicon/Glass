@@ -1,5 +1,19 @@
 # Refusals where Windows treats failure as fatal
 
+> [!NOTE]
+> **Historical J813 bring-up audit (`2026-11-21`, commit `69d866d`).** Written
+> against WDDM 2.1 (`0x6003`) prior to multi-SoC unification. On
+> `unified-windows` HEAD (`DriverVer 0.1.999.0`), `AppleAgxWddm.sys` targets
+> WDDM 2.4 (`0x9006`, opt-in WDDM 2.5 `0xA00B`), ships unified display+render
+> (PR #310/#311) with `AgxwStartMode=2` and Pure Dynamic UMA default, and sets
+> `FlipCaps.FlipImmediateMmIo = FALSE` (`km/AppleAgxWddmCaps.c:323`). Several
+> KM files cited below have since been renamed: `km/AppleAgxWddmJ813.c` →
+> `km/AppleAgxWddmUnified.c`, `km/AppleAgxWddmG17.c` →
+> `km/AppleAgxWddmUnifiedGpu.c`, and `km/AppleAgxWddmG17Render.c` →
+> `km/AppleAgxWddmUnifiedRender.c` (`HARDWARE-ITERATIONS.md` is an archived
+> external log not in this repository). The refusal invariants and paging-model
+> tests remain valuable engineering reference.
+
 Step 1.4 of the agreed design (2026-11-21); the agreement it belongs to is core/agxw_agreement.h, section 6. Every place the kernel returns a failure from a DDI where Windows treats failure as fatal (paging operations, the submit path, flips, fence queries, reset), each with its mark. The item-by-item list below is the read-only audit of commit 69d866d (line numbers are at that commit; 9708e45 moved MAP_APERTURE_SEGMENT's lines by a few), copied whole. The audit's classes map onto the marks like this:
 
 - class 1 means **"cannot happen, because ..."**: the audit gives the reason with each item;
@@ -317,7 +331,7 @@ That is the behaviour boots 164 and 165 ran through an armed dwm restart loop an
   - DxgkDdiControlInterrupt's enable still answers DEVICE_NOT_READY while poisoned, kept for boot 178 (it ran on boots 164-166). An owed completion then has no vblank: a stuck present queue on an already frozen picture, not a stop. Counted (VsyncEnableRefusedPoisoned, VsyncEnableRefusedOwed). Microsoft's page for DxgkDdiControlInterrupt lists STATUS_SUCCESS and STATUS_NOT_IMPLEMENTED and says nothing of what dxgkrnl does with another failure.
 - SetVidPnSourceAddressWithMultiPlaneOverlay3 (4514):
   - 4535 (PlaneCount != 1) and 4543 (post-composition): class 1, because Check3 (4470-4512) refuses both shapes.
-  - 4546-4551 refuses plane->InputFlags.FlipImmediate and any input flag outside 0x1D, but Check3 never tests input flags and the caps advertise FlipImmediateMmIo (Caps.c:313). Class 3, likely 2: an independent-flip or tearing present (sync interval 0) can send an MPO3 FlipImmediate the check already approved. No counter records this refusal; MpoSetAddressCount (4534) counts entries only.
+  - 4546-4551 refuses plane->InputFlags.FlipImmediate and any input flag outside 0x1D, but Check3 never tests input flags and the caps at `69d866d` advertised FlipImmediateMmIo (Caps.c:313). *(Resolved on HEAD: `km/AppleAgxWddmCaps.c:323` now sets `caps->FlipCaps.FlipImmediateMmIo = FALSE`.)* Class 3, likely 2 at `69d866d`: an independent-flip or tearing present (sync interval 0) could send an MPO3 FlipImmediate the check already approved. No counter records this refusal; MpoSetAddressCount (4534) counts entries only.
   - 4559-4566, no context data, or the allocation fails AgxwMpoAllocationIsScanoutCompatible. Class 1, because Check3 tests the same predicate (4501). It becomes class 3 if the allocation changes between check and flip.
   - The plane-off (AgxwDisplayQueueMpoPlaneDisable) **drops** in the same four states (success, counted, PlaneOff too). Its PresentId is completed the same way, and the plane is published disabled.
 - SetVidPnSourceAddressWithMultiPlaneOverlay (base, 4922): 4939 and 4949 for PlaneCount != 1 or a NULL allocation. Class 1, because the base check (4847) refuses those shapes (4779-4791). Microsoft's MPO pages carry no "If non-NULL" sentence for a plane's allocation, so these stay refusals.

@@ -105,7 +105,10 @@ Options:
 - `--submit-version 5|1` (default 5): 1 sends the 24-byte header only
 - `--dma-va HEX` (default `0x4000000000`, 64 KiB aligned)
 - `--pnp ID` (default `ACPI\AURA8170\0`), `--description TEXT` (default
-  `Apple M5 GPU`)
+  `Apple M5 GPU`). **Unified J813 boots:** the default `ACPI\AURA8170\0` was
+  the legacy render-only node and does not exist on unified boots; pass
+  `--pnp ACPI\AURA8171\0` (J813 `_CID`) or `--pnp ACPI\AURAAGX0\0` (canonical
+  unified `_HID`).
 - `--ro-as-rw`: map RO runs writable (recorded fidelity downgrade)
 - `--no-exec`: no `Execute`/`AGXW_VAPROT_USC` on USC-window runs
 - `--repeat N` (1..64, default 1): run the job N times on the same device;
@@ -273,27 +276,22 @@ version, struct size, contract version, params size), GET_PARAMS not issued;
 generation, variant or revision differs from the identity; 16 GET_PARAMS VM
 window is not a well-formed layout (`agxw_va_layout_from_params`).
 
-## What the driver side must accept (as of this commit)
+## Historical KMD blockers (all 5 resolved on `unified-windows` HEAD)
 
-The advisory block (`kmd_validators_today`) shows that the shared validators
-compiled today refuse this request; the G17 kernel glue has to change them,
-not the client:
+*(Originally written before G17 render bring-up; all five items below have
+since been resolved in `drivers/AppleAgxWddm/`:)*
 
-- `agxw_context_private_validate` (called with a zero window at
-  `km/AppleAgxWddmContext.c:499`) checks `usc_exec_base` with the 39-bit
-  `agxw_va_range_is_user` (`core/agxw_contract.c:113`, `AGXW_VM_USER_END`
-  `core/agxw_contract.h:3440`): `0x100_0000_0000` is refused.
-- `agxw_submit_private_validate` (`core/agxw_contract.c:539,567`, reached via
-  `core/agxw_submit.c:52`) refuses the 17 read/clean ranges in the USC window
-  for the same reason.
-- The J813 profile (`core/agxw_profile.c:15-22`) makes
-  `[0x10_0000_0000, 0x18_0000_0000)` driver-private, while Linux
-  (`m5-drm-render.c:281`, native VA) and `core/agxw_agx3_job.c:36` start the
-  kernel range at `0x10_0040_0000`; 18 of the 35 runs are in the first 4 MiB.
-- The existing submit path completes a packet without executing it when
-  `WRITE_SET_COMPLETE` is absent and fallback pages exist
-  (`km/AppleAgxWddmSubmit.c:8335-8360`). The client does not claim a complete
-  write set (it has no attachment records); this would read as `untouched`.
-- The J813 INF still starts the G17 boot probe (`AgxwStartMode 0x47313742`),
-  whose `StartDevice` returns before any WDDM render backend exists
-  (`km/AppleAgxWddm.c:1389-1394`).
+- **Resolved:** `agxw_context_private_validate_layout` (`core/agxw_contract.c`)
+  validates `usc_exec_base` against the profile's 42-bit layout instead of the
+  39-bit G14 limit.
+- **Resolved:** `agxw_submit_private_validate_layout` (`core/agxw_contract.c`)
+  accepts 42-bit read/clean ranges in the USC window.
+- **Resolved:** `core/agxw_profile.c` and `core/agxw_contract.h` set
+  `AGXW_J813_DRIVER_START = 0x10_0040_0000`, keeping the first 4 MiB
+  (`[0x10_0000_0000, 0x10_0040_0000)`) in the user window.
+- **Resolved:** unified G17 submission routes through
+  `km/AppleAgxWddmUnifiedRender.c` (no G14 fallback-shadow early completion).
+- **Resolved:** `AppleAgxWddm.inx` now ships `AgxwStartMode = 2` (FULL mode)
+  on unified `ACPI\AURA8171` / `ACPI\AURAAGX0` adapters rather than the
+  one-shot boot probe. Pass `--pnp ACPI\AURA8171\0` or `--pnp ACPI\AURAAGX0\0`
+  when targeting a unified boot.

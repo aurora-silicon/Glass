@@ -118,8 +118,8 @@ KeBugCheckEx is already imported (AppleAgxWddm.c:4357).
 ### How the program checks it
 
 The program is a new one, `lost`. It is built by run.py from the REAL code of
-km/AppleAgxWddmG17Render.c (the ten sites, the loss helpers, the service, NotifyHeads and the reset)
-and of AgxwG17SessionGpuOffLocked (km/AppleAgxWddmG17.c), copied unchanged. It is linked with the real
+`km/AppleAgxWddmUnifiedRender.c` *(formerly `km/AppleAgxWddmG17Render.c`)* (the ten sites, the loss helpers, the service, NotifyHeads and the reset)
+and of AgxwG17SessionGpuOffLocked (`km/AppleAgxWddmUnifiedGpu.c`, formerly `km/AppleAgxWddmG17.c`), copied unchanged. It is linked with the real
 core/agxw_agx3_boot.c (the stop, its readback and the power-off), core/agxw_vm.c (the fence ring) and
 their dependencies. The model, in fence-cases-boot2.c, stands in for:
 - the register file (both roles' CPU_CONTROL and CPU_STATUS, the GFX and GPX PS words, as in
@@ -179,7 +179,7 @@ finished with the GPU, so VidMm may move or free its memory while the hung job c
 ## M3's three calls (W): which processes the GPU walked, and which may still run
 
 The paging worker's M3 design calls these with DeviceLock held. All three are non-blocking and
-written in km/AppleAgxWddmG17Render.c:
+written in `km/AppleAgxWddmUnifiedRender.c` *(formerly `km/AppleAgxWddmG17Render.c`)*:
 - (a) `AgxwG17RenderProcessWalkedLocked(Adapter, Process)`;
 - (b) `AgxwG17RenderProcessInflightLocked(Adapter, Process)`;
 - (c) the rule that a walked TTBAT context goes to no other VM until reboot.

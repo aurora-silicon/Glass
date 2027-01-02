@@ -66,3 +66,30 @@ which layout it speaks (`AgxwHandoverVersion`) before the old driver lets go.
 
 `query-remove` is accepted only when U1-U5, U8 and U22 pass; everything else ends in
 the restart that was needed before this change.
+
+## Handover v4 update (dual-ASC AGX3 multi-SoC & `HasDisplay=0`)
+
+`AGXW_HANDOVER_VERSION` is now `4` (`core/agxw_handover.h`, `AppleAgxWddm.inx`,
+361 tracked types in `tests/handover-layout.json`):
+
+- **Dual-ASC AGX3 multi-SoC eligibility:** Live update handover is no longer
+  locked to base M5 (`T8142` / J813). All dual-ASC AGX3 Macs (`T8142` M5,
+  `T6050`/`T6051` M5 Pro/Max, `T8140` A18 Pro) are eligible via the
+  `supports_handover` capability bit on `g_agx3_boot_ops` (with single-ASC
+  unified owners excluded in `AgxwG17SessionHandoverReadyLocked`), while
+  `slept != 0` remains fail-closed on SoCs whose `soc_restart()` is not yet
+  generalized.
+- **Desktop / DisplayExt-only Macs (`HasDisplay=0`):** `AGXW_HANDOVER_RECORD`
+  carries `uint32_t HasDisplay` (`km/AppleAgxWddmHandover.h`), latched from
+  `AppleDisplayDirectOwnerActive()` at `AgxwHandoverQuery` (`km/AppleAgxWddmHandover.c`).
+  When `HasDisplay == 0` (no built-in Direct DCP owner, e.g. Mac mini / Mac
+  Studio using `AppleDisplayExt` + `AppleDisplayExtIdd`), Query, Hold, Save,
+  Claim, Accept, and Free skip the `Display` Direct DCP handover state instead
+  of refusing live update.
+- **Power Stack reconciliation & dynamic primary pool:** Hold reports GPU idle
+  to `AppleMemoryFloorGpu` and clears cross-driver `memory_floor` pointers
+  before release; Adopt re-attaches `AppleMemoryFloorGpu` and syncs the LPM
+  power cap while preserving `boot.power_target_*`. Dynamic `G17PrimaryPool`
+  and `VideoShare` chunk sizing and `MmWriteCombined` pool coherency are
+  covered by `tests/handover-layout.json` and exercised in
+  `integration/agx-wddm-g17-boot/replay.c` and `integration/j813-unified-power/e2e.c`.

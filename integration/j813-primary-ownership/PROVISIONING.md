@@ -1,5 +1,14 @@
 # Primary pool and bounded CPU producers (activation closed)
 
+> [!NOTE]
+> **Historical Nov 2026 bring-up record (superseded on `unified-windows`).**
+> Written before unified FULL activation and Wave 5C dynamic primary-pool
+> sizing. On `unified-windows` HEAD, `AppleAgxWddm.sys` (`0.1.999.0`) activates
+> unified FULL mode (`AgxwStartMode=2`) with dynamic `G17PrimaryPool` /
+> `VideoShare` sizing, `MmWriteCombined` pool coherency, Pure Dynamic UMA, and
+> full GPU-composited DWM. See
+> [`drivers/AppleAgxWddm/README.md`](../../drivers/AppleAgxWddm/README.md).
+
 This extends the frozen producer/lease checkpoint without changing its archives
 or components. The new pool is128MiB in32 Windows-owned noncached chunks,
 provisioned at PASSIVE before adapter publication. It is distinct from AGBP and

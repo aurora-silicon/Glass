@@ -62,7 +62,7 @@ A stock DXVK Windows build cannot be loaded inside a UMD under its normal
 can recurse back into the UMD or select the wrong adapter.
 
 The backend artifacts therefore have private names, and DXVK D3D11 links to
-the private DXGI. `aurora_d3d11_factory.c` resolves the UMD's own directory
+the private DXGI. `compat/aurora_d3d11_factory.c` resolves the UMD's own directory
 and loads the backend by absolute path. Never replace this with a bare
 `LoadLibrary` search: application directories are attacker-controlled.
 
@@ -110,8 +110,11 @@ runtime-owned resource.
 
 ## Directory layout
 
-- `compat/` — Triton integration and Aurora D3D11/DXGI/resource seams
+- `compat/` — Triton integration and Aurora D3D11/DXGI/resource/bridge/gate seams
+- `core/` — portable, WDK-free UMD DDI, format, object-size, and registration logic
 - `ddi/` — adapter and device DDI implementation
+- `dlist/` — legacy `AuroraDList.dll` hybrid-preference helper
+- `inf/` — shared INF registration snippet (`aurora-umd-registration.inc`)
 - `probe/` — runtime/KMT diagnostics
 - `tests/` — host and packaging contract tests
 - `tools/` — PE/import/registration verification
@@ -139,12 +142,11 @@ Build success proves PE shape and static contracts. A real acceptance run must
 also prove adapter open, device creation, resource aliasing, submission,
 completion, and present on the target.
 
-## Next gate
+## Role relative to native Mesa D3D11
 
-Prove the direct-or-copy present bridge through a finite WinSta0 swapchain run
-on the target: device-and-swapchain creation, repeated `Present`, clean
-wrapper-before-owner teardown, exact linear-layout logging, real fence
-retirement, and no scheduler fault. Then connect that allocation to the KMD's
-direct AppleDisplay scanout interface, enable the same registered UMD path for
-DWM, and prove the accelerated desktop rather than inferring it from offscreen
-rendering.
+The Triton + DXVK present bridge, direct-scanout primary path, and
+GPU-composited DWM milestones are complete. Glass now ships the
+[native Mesa D3D11 driver](../integration/agx-native-d3d11/) (`AuroraD3D11.dll`)
+as the default production D3D11 UMD; this `umd/` Triton + DXVK stack is
+retained as the optional fallback/A/B backend selected via
+`AGX_WDDM_D3D11_BACKEND=triton`.

@@ -1,5 +1,14 @@
 # Reversible embedded resource ownership
 
+> [!NOTE]
+> **Historical Nov 2026 bring-up record (superseded on `unified-windows`).**
+> Captures the intermediate embedded J813 display owner and quiesce milestone
+> (pre-live-update handover). On `unified-windows` HEAD, `AppleAgxWddm.sys`
+> (`0.1.999.0`) ships unified display+render across M1–M6 with `AgxwHandoverVersion=4`
+> zero-reboot live driver updates (see
+> [`drivers/AppleAgxWddm/FAILURE-MODES-live-update.md`](../../drivers/AppleAgxWddm/FAILURE-MODES-live-update.md))
+> and `integration/j813-unified-power/` host E2E coverage.
+
 The unified resource preflight can fail before entering the J813 platform.
 Successful RemoveEmbedded now releases that inventory claim after ordinary
 cleanup, allowing a distinct device to claim the same normalized resources.

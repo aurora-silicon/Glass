@@ -1,9 +1,21 @@
 # AGX WDDM — status board
 
-Small, current, and edited in place. Not a changelog: if a line is stale, fix it.
+> [!NOTE]
+> **Historical bring-up status board (superseded).** The body of this file was
+> frozen at driver `0.1.466` (`2026-08-17`, diag v65) during early J414s
+> bring-up, with a later `j316s-gpu` summary prepended at the top. On
+> `unified-windows` HEAD, `AppleAgxWddm.sys` (`DriverVer 0.1.999.0`,
+> diagnostics v143, handover v4) is the shipped unified WDDM 2.4 (opt-in 2.5)
+> display+render miniport across M1–M6 (`G13`–`G18`) with GPU-composited DWM,
+> 120 Hz ProMotion HDR, hardware MPO3 video planes, Pure Dynamic UMA, native
+> Mesa `AuroraD3D11.dll` + ARM64X `AuroraD3D12.dll`, and zero-reboot live
+> updates. For current architecture, ABI, and build/test instructions, see
+> [`README.md`](README.md) and [`CONTRACT.md`](CONTRACT.md).
+
+Small, current, and edited in place *(historical header — retained as bring-up record)*.
 Deep write-ups live next to the code they describe.
 
-Updated: 2026-08-17 · driver 0.1.466 (on HW) · probe v65 · diag v65
+Last live update to historical board below: 2026-08-17 · driver 0.1.466 (on HW) · probe v65 · diag v65
 
 ## J316s, T6000/G13S (branch `j316s-gpu`)
 
@@ -194,8 +206,9 @@ call site (`vulkan_asahi.dll` rva 0xf5564), plus 168 `INVALID_PARAMETER` at the
 DEVICEREMOVED means hk keeps allocating through a runtime device the runtime
 has already torn down -- the known bridge TOCTOU. Fix belongs in
 `gpu/honeykrisp-port/bridge/` (needs an ICD rebuild from the detached mesa-pin
-worktree). See [[bridge-destroy-allocation-use-after-free]] and
-[[bridge-revoked-device-removed-cascade]].
+worktree). *(Historical external notes `bridge-destroy-allocation-use-after-free`
+and `bridge-revoked-device-removed-cascade` are not in this repository; see
+[`gpu/honeykrisp-port/bridge/LIFECYCLE-CONTRACT-AND-FAILURES.md`](../../gpu/honeykrisp-port/bridge/LIFECYCLE-CONTRACT-AND-FAILURES.md).)*
 
 **RESOLVED: the D3D11 runtime was rejecting the driver.** `D3D11CreateDevice`
 failed `0x887a0020` DXGI_ERROR_DRIVER_INTERNAL_ERROR at finalization, so DWM's
@@ -298,7 +311,8 @@ keep in mind if the layout changes: `_CLAIMED` (range_is_claimed) and
 ## Invariants — do not relearn these
 
 - **Measure with a logged-in session.** At the logon screen DWM has nothing to
-  composite and `Present1=0` is CORRECT. Autologon: `auroratest` / `AurGpuef16Aa1`.
+  composite and `Present1=0` is CORRECT. Configure lab autologon locally on the
+  test machine rather than storing credentials in the repository.
 - **Cold boot every deploy.** No hot reload. `reboot-into.sh` → `deploy-agx.sh`
   → `reboot-into.sh`. If the guest is unreachable, `abg vdm reboot` FIRST.
 - **Never trust `dwm_d3d11.log` counts while crash-looping** — it truncates per

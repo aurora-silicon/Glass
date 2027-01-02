@@ -1,9 +1,19 @@
 # GPU performance checklist
 
+> [!NOTE]
+> **Historical J414s performance log (frozen at `0.1.874`).** Measurements
+> below cover the legacy J414s (`T6020`) Triton+DXVK / AGBP bring-up series
+> (`0.1.819`–`0.1.874`); `HARDWARE-ITERATIONS.md` referenced below is an
+> archived external log not committed in Glass. On `unified-windows` HEAD,
+> `AppleAgxWddm.sys` (`DriverVer 0.1.999.0`, WDDM 2.4 `0x9006` / opt-in 2.5
+> `0xA00B`, `AgxwStartMode=2`) runs unified display+render (PR #310/#311) with
+> Pure Dynamic UMA default and native Mesa `AuroraD3D11.dll` + ARM64X
+> `AuroraD3D12.dll` across M1–M6 (`G13`–`G18`). See [`README.md`](README.md).
+
 This is the measured optimization queue for the Apple M2 Pro WDDM stack. A
 box is checked only after the implementation has passed its stated gate.
-Hardware-negative changes stay recorded in `HARDWARE-ITERATIONS.md` and do not
-become performance claims.
+Hardware-negative changes were recorded in an external `HARDWARE-ITERATIONS.md`
+log (not in this repository) and do not become performance claims.
 
 ## Current measured budget
 

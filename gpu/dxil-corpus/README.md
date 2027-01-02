@@ -1,8 +1,20 @@
 # DXIL corpus — authentic signed test vectors for `dxil2agx`
 
+> [!NOTE]
+> **Repository scope note (Glass):** Only `hlsl/`, `golden/`, `run.sh`, and
+> this `README.md` live in `aurora-silicon/Glass`. The standalone
+> `gpu/d3d12-agx/` compiler tools (`dxil2agx` / `dxil2spirv` / `spirv2agx`),
+> compiled `dxil/` blobs, `disasm-dxil/` dumps, and `docs/driver-porting-map.md`
+> referenced below are **not** committed in Glass (native D3D12 now ships via
+> Mesa `AuroraD3D12.dll`). Running `gpu/dxil-corpus/run.sh` therefore requires
+> an external checkout providing `dxil2agx`/`dxil2spirv` and compiled `.dxil`
+> inputs; the `hlsl/` sources and `golden/` execution oracles remain valid
+> references for D3D12 compute testing (`gpu/vkprobe/d3dcompute.c`,
+> `d3dgolden.c`).
+
 Eight hand-written HLSL shaders compiled to **real, signed DXIL** by Microsoft's
-own `dxc.exe`, used as the acceptance suite for the DXIL→AGX compiler in
-`gpu/d3d12-agx/dxil2agx/`.
+own `dxc.exe`, originally used as the acceptance suite for the external
+`dxil2agx` DXIL→AGX compiler (`gpu/d3d12-agx/dxil2agx/`).
 
 ## Why this exists
 

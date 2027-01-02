@@ -1,5 +1,13 @@
 # g17-triangle-client: failure model
 
+> [!NOTE]
+> **Current HEAD note (`origin/unified-windows`):** All 5 early KMD blockers
+> referenced in §2 and §5 below (42-bit context/submit layout validation,
+> `AGXW_J813_DRIVER_START = 0x10_0040_0000`, unified G17 submit routing, and
+> `AgxwStartMode = 2` FULL start in `AppleAgxWddm.inx`) are now resolved.
+> On unified J813 boots, override the legacy default `--pnp ACPI\AURA8170\0`
+> with `--pnp ACPI\AURA8171\0` or `--pnp ACPI\AURAAGX0\0`.
+
 Written before the code. Each entry says how the client could produce a
 **false pass** (claims the GPU drew the triangle when it did not, or claims
 fidelity it does not have) or a **confusing failure** (fails, but the log does
@@ -33,8 +41,10 @@ output `ce4e527e…0a13`.
 
 ## 2. Driver not in a render-capable start mode
 
-- The J813 INF today starts the adapter as the one-shot G17 boot probe. In
-  that mode `CreateDevice`/`CreateContextVirtual` are expected to fail.
+- *(Historical pre-FULL note: `AppleAgxWddm.inx` now ships `AgxwStartMode = 2`
+  FULL mode on unified `ACPI\AURA8171` / `ACPI\AURAAGX0` adapters.)* If the
+  adapter is booted in a one-shot probe mode, `CreateDevice`/`CreateContextVirtual`
+  are expected to fail.
 - *Detected*: the failing call and its NTSTATUS are the last JSON line;
   exit 4. Nothing later runs, so no later step can be blamed.
 
@@ -82,11 +92,9 @@ Four separate ABIs, each checked independently:
 ## 5. VA outside what the driver admits
 
 The bundle uses two 4 MiB windows, `0x10_0000_0000` and `0x100_0000_0000`
-(the USC window base). Several shared validators the KMD uses today assume the
-J414s 39-bit layout (`AGXW_VM_USER_END = 0x7f_ffff_8000`), and the J813 profile
-classifies `[0x10_0000_0000, 0x18_0000_0000)` as driver-private while Linux
-(`m5-drm-render.c --native-va`) and `agxw_agx3_job.c` put the kernel range at
-`[0x10_0040_0000, 0x18_0000_0000)`.
+(the USC window base). *(Historical note: the 39-bit validator and
+`0x10_0000_0000` driver-range blockers from initial bring-up are now resolved
+on HEAD via `agxw_*_validate_layout` and `AGXW_J813_DRIVER_START = 0x10_0040_0000`.)*
 
 - *Confusing failure*: a submit or context refusal that looks like a client
   bug.
@@ -94,8 +102,8 @@ classifies `[0x10_0000_0000, 0x18_0000_0000)` as driver-private while Linux
   validators (`agxw_context_private_validate`, `agxw_submit_private_validate`,
   `agxw_va_protection_validate`, `agxw_profile_user_range(J813)`) in
   **advisory** mode and records each verdict in the receipt
-  (`kmd_validators_today`). They never block the run (they would block a
-  correct G17 run today); they explain a refusal when one comes.
+  (`kmd_validators_today`). They never block the run; they explain a refusal
+  when one comes.
 
 ## 6. Partial upload / wrong CPU mapping
 

@@ -1,7 +1,18 @@
 # J414s Vulkan + vkd3d-proton bring-up bundle
 
-This bundle contains the ARM64 Windows binaries needed to exercise the current
-Asahi-derived graphics stack:
+> [!NOTE]
+> **Historical bring-up packager (superseded on `unified-windows`).**
+> `AppleAgxGpu.sys` (`ACPI\NTAS0023`) was retired in PR #305 and replaced by
+> the unified display+render WDDM miniport `AppleAgxWddm.sys`
+> (`drivers/AppleAgxWddm/`), which ships native Mesa `AuroraD3D11.dll`, ARM64X
+> `AuroraD3D12.dll` (`AuroraD3D12_arm64.dll` + `AuroraD3D12_ec.dll`), and
+> `vulkan_asahi.dll` — all hardware-verified on Windows ARM64 across M1–M6.
+> `gpu/vkd3d-port/package-runtime.sh` remains a legacy app-local vkd3d-proton
+> packager still wired to the retired `AppleAgxGpu` layout; retain this doc as
+> bring-up provenance rather than the active shipping D3D12 deployment path.
+
+This bundle contains the ARM64 Windows binaries originally assembled for the
+early Asahi-derived graphics bring-up stack:
 
 - `driver/AppleAgxGpu.sys` and its test-signed catalog, INF, and PDB;
 - Khronos `vulkan-1.dll`;
@@ -12,21 +23,15 @@ Asahi-derived graphics stack:
 - the exact Microsoft-signed DXIL corpus used by the compute probes; and
 - a deterministic, headless ICD → Vulkan → D3D12 → compute execution ladder.
 
-## Current proof level
+## Historical proof level (at original bring-up)
 
-Every binary is built from a pinned clean source archive and has passed PE
-architecture, required-export, and runtime-import audits. The KMD also compiles
-and links against WDK 26100, and its portable suites pass on the macOS host.
-
-The ARM64 stack has **not executed on Windows or J414s hardware**. The KMD
-catalog is signed only by the pinned lab OEM test certificate; it is not
-WHQL/production signed. This is a
-bring-up bundle, not a production release. Firmware boot, measured parameters,
-UAT bindings, GPU submission, completion interrupts, timeout/reset,
-production signing, and installation remain hardware-gated or unfinished. In
-particular, the KMD
-returns provisional identity values before firmware boot and deliberately
-refuses to present them as measured values afterward.
+Every binary was built from a pinned clean source archive and passed PE
+architecture, required-export, and runtime-import audits. At the time this
+legacy bundle doc was written, the ARM64 stack had not yet executed on
+Windows or J414s hardware *(subsequently superseded by hardware-verified
+Vulkan, D3D11, and native ARM64X `AuroraD3D12.dll` runs on `AppleAgxWddm.sys`)*.
+The KMD catalog is signed only by the pinned lab OEM test certificate; it is
+not WHQL/production signed.
 
 ## First hardware run order
 

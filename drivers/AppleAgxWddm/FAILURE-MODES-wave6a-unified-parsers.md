@@ -66,11 +66,12 @@ host / integration / cross-repo verification.
     `agxw_profile_uses_post_office(Adapter->HardwareProfile)` locks out M6
     Pro/Max (`T606x`) and future G18+/G19+ SoCs from ASCWrap-v8 post-office
     IRQ draining.
-- **BF3 — `AGXW_ADAPTER` offset / v3 handover layout break**:
-  - Removing the three legacy `BOOLEAN` flags must keep all
-    `_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, ...))` intact and keep
-    `AppleAgxWddmHandoverLayoutTests.py` passing at
-    `version 3, 359 definitions unchanged`.
+- **BF3 — `AGXW_ADAPTER` offset / handover layout break**:
+  - Removing the three legacy `BOOLEAN` flags kept all
+    `_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, ...))` intact and kept
+    `AppleAgxWddmHandoverLayoutTests.py` passing (at Wave 6A: `version 3, 359
+    definitions`; on `unified-windows` HEAD, `AGXW_HANDOVER_VERSION` is now
+    `4` with `361` types in `tests/handover-layout.json`).
 
 ## 3. Orphan `ACPI\AURA6034` Removal & `DriverVer` Monotonicity
 
@@ -82,5 +83,6 @@ host / integration / cross-repo verification.
     `AppleAgxWddm.inx` and `AppleAgxWddmUnified.c` must restore `errors=0`
     while keeping T6034 live-ADT profile selection intact.
 - **INF2 — Non-monotonic `DriverVer`**:
-  - `AppleAgxWddm.inx` `DriverVer` must advance strictly monotonically from
-    `01/01/2027,0.1.996.0` to `01/01/2027,0.1.997.0`.
+  - `AppleAgxWddm.inx` `DriverVer` advanced strictly monotonically from
+    `01/01/2027,0.1.996.0` to `01/01/2027,0.1.997.0` in Wave 6A (and is now
+    `01/01/2027,0.1.999.0` on `unified-windows` HEAD).

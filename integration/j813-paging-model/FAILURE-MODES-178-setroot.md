@@ -73,7 +73,7 @@ Lines marked (desk) cannot be driven by the harness; they are read.
 
 ## Cases (setroot-cases.c, the seventh program `setroot` since the rebase onto 6a843137)
 
-The program compiles the paging program's code (the real Paging.c and Process.c functions) with the real `AgxwG17RenderSetRootLocked`, `AgxwG17RenderBindsDroppedLocked` and `AgxwG17rState` of km/AppleAgxWddmG17Render.c, copied by name. The G17 render state and the boot session's TTBAT are stand-ins carrying the members those functions read; model.c's stand-ins of the two G17 functions are renamed away for this program only.
+The program compiles the paging program's code (the real Paging.c and Process.c functions) with the real `AgxwG17RenderSetRootLocked`, `AgxwG17RenderBindsDroppedLocked` and `AgxwG17rState` of `km/AppleAgxWddmUnifiedRender.c` *(formerly `km/AppleAgxWddmG17Render.c`)*, copied by name. The G17 render state and the boot session's TTBAT are stand-ins carrying the members those functions read; model.c's stand-ins of the two G17 functions are renamed away for this program only.
 
 - s1 desired-empty, a system-memory root page with no twin: S1, S2, S6, S7, S24, S25.
 - s2 desired-empty, a second SetRoot of the same root: S3.

@@ -1,6 +1,14 @@
 # J813 read-only DCP probe: failure model
 
-Written before `AppleDisplayJ813ProbeCore.c` and its AppleDisplay hook.
+> [!NOTE]
+> **File renames & unification note:** Originally written before
+> `AppleDisplayJ813ProbeCore.c` and standalone `AppleDisplay.sys`. Those files
+> are now `common/display/AppleDisplayDirectCore.{c,h}` and
+> `common/display/tests/AppleDisplayDirectCoreTests.c`, and standalone
+> `AppleDisplay.sys` has been retired into `AppleAgxWddm.sys` (built with
+> `/DAPPLE_DISPLAY_DIRECT_SESSION=1` in `drivers/AppleAgxWddm/build-macos.sh`).
+
+Written before `AppleDisplayDirectCore.{c,h}` *(originally `AppleDisplayJ813ProbeCore.c`)* and its display hook.
 
 ## What the probe is for
 
@@ -60,7 +68,8 @@ panel exactly as today.
 
 ## Tests
 
-`tests/AppleDisplayJ813ProbeCoreTests.c` replays the probe against a scripted
+`common/display/tests/AppleDisplayDirectCoreTests.c` *(formerly
+`tests/AppleDisplayJ813ProbeCoreTests.c`)* replays the probe against a scripted
 register file and synthetic page tables: a running DCP with a framebuffer run
 shared by streams 23 and 0, a run inside "Windows RAM", a four-level stream, an
 invalid TTBR, a misaligned PTE, a map failure, run-list overflow, a register

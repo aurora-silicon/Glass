@@ -17,13 +17,18 @@ a local, already-patched Honeykrisp Mesa checkout.
 | `agxw_bridge_ddi.h` | Vendored WDDM DDI **callback** ABI subset (D3DDDICB_*, the device-callback table). Reuses `agx_d3dkmt.h`'s already-conformance-tested `agx_kmt_*` for the shared `D3DDDI_*` structs. |
 | `agxw_bridge_core.c/.h` | Portable, WDK-free multi-device state: the per-device provider registry and the per-provider context token↔HANDLE table. Host-tested. |
 | `agx_d3dkmt_bridge.c/.h` | The Windows half: the Aurora-UMD bridge consumer, SRW locking, the per-slot **thunk pool**, and callback-backed implementations of every **device-scope** `agx_d3dkmt_fns` member. |
+| `agxw_bridge_escape.c/.h` | Escape dispatch helper: routes device-scoped escapes (such as `AGXW_ESC_QUERY_ALLOCATION`) through the runtime callback `pfnEscapeCb` while keeping adapter-only escapes (`GET_PARAMS`, `GET_TIME`, `GET_POOL`) on the raw KMT adapter handle. |
 | `agx_bridge_vma.c/.h` | **Shared GPU-VA arena** per process/adapter root: one `main_heap`/`usc_heap` for every runtime device sharing the WDDM TTBR0. Exact fixed claims and bootstrap aliases fail closed on collision. Plus `agx_bridge_valog` — a console-free breadcrumb to `C:\ProgramData\AuroraSilicon\honeykrisp-va.log`. |
 | `agx_bridge_vma_core.c/.h` / `agx_bridge_vma_core_tests.c` | Portable, sanitizer-tested physical-identity ownership model for the three bootstrap aliases. It proves a second BO cannot adopt or partly overlap a live fixed mapping and that teardown releases only the owner. |
 | `agx_va.bridge.diff` / `agx_device.bridge.diff` | Delegate `agx_va.c`'s allocator to the shared arena, and join/leave it at device open/close. Self-gated by `__has_include`, so inert in the AGXKMD build. |
+| `agx_adopt_hardening.bridge.diff` | Bridge-mode export-degrade tolerance in `agx_device_d3dkmt.c`: accepts resourceless fallback allocations when no Triton resource handoff is pending instead of failing compositor allocates. |
+| `hk_device_memory.bridge.diff` | Console-free `vkAllocateMemory` failure breadcrumbs via `agx_bridge_valog` (gated by `HK_HAVE_BRIDGE_HOOKS`). |
+| `hk_runtime_resource.bridge.diff` | Consumes Triton runtime-owned resource handoffs in `hk_device_memory.c` (gated by `HK_HAVE_BRIDGE_HOOKS`). |
+| `hk_win32_export_suppress.bridge.diff` | Suppresses unsatisfiable Win32 handle exports in `hk_image.c` / `hk_device_memory.c` when running in callback bridge mode. |
 | `agxw_bridge_core_tests.c` | Native host test: many concurrent providers, per-provider tokens, independent teardown, graceful exhaustion. |
-| `agx_device_d3dkmt.bridge.diff` | The ~20-line open/close-device hook: branch `agx_d3dkmt_open_device` onto the bridge instead of `D3DKMTCreateDevice` when enabled. |
+| `agx_device_d3dkmt.bridge.diff` | The open/close-device hook: branch `agx_d3dkmt_open_device` onto the bridge instead of `D3DKMTCreateDevice` when enabled. |
 | `agxw_bridge_conformance.cpp` | Host `static_assert` gate: every vendored callback struct offset/size and every device-callback table slot vs the real WDK 26100.6584. |
-| `apply-bridge.sh` / `run-conformance.sh` | Overlay and ABI-gate runners. |
+| `apply-bridge.sh` / `run-conformance.sh` / `run-vma-tests.sh` | Overlay, ABI-gate, and VMA host-test runners. |
 
 ## Design in one paragraph
 
@@ -40,10 +45,12 @@ forwarding functions that bind the constant N, so eight concurrent DWM devices
 each route to their own provider with their own context-token table and tear
 down independently. `AuroraGpuBridgeAcquireCurrentThread` binds each
 `vkCreateDevice` to the D3D device creating it on that thread.
-**Adapter-scope** members (EnumAdapters2, QueryAdapterInfo, `Escape` for
-GET_PARAMS/GET_TIME) keep using the gdi32 thunks on Honeykrisp's own adapter
-handle, because `pfnEscapeCb` is adapter-scoped and enumeration/identity do not
-change. Two translations are load-bearing:
+**Adapter-scope** members (`EnumAdapters2`, `QueryAdapterInfo`, and adapter-only
+`Escape` ops `GET_PARAMS`/`GET_TIME`/`GET_POOL`) keep using the gdi32 thunks on
+Honeykrisp's own adapter handle, while **device-scope** escapes (such as
+`AGXW_ESC_QUERY_ALLOCATION`) route through the runtime callback `pfnEscapeCb`
+via `agxw_bridge_escape.c` (forwarding the bridge device sentinel to raw gdi32
+is invalid). Two translations are load-bearing:
 
 - **Context handle width.** Every callback names a context as pointer-width
   `HANDLE`, but the winsys stores contexts as 32-bit `agx_kmt_handle`. The
@@ -113,7 +120,7 @@ that have no stderr.
 
 ## Build & land
 
-1. Have a local patched Honeykrisp tree (0004–0072 applied), e.g. the one
+1. Have a local patched Honeykrisp tree (0004–0094 applied), e.g. the one
    `build-windows.sh` leaves under `/tmp/honeykrisp-mesa.*` when
    `KEEP_SCRATCH=1`, or a checkout of the pin at `/tmp/mesa-pin`.
 
@@ -160,15 +167,14 @@ that have no stderr.
 - **Hardware, multi-device install:** PROVEN on 0.1.331 — `slot=0 live=1`,
   `slot=1 live=2`, `vkDevFail=0` everywhere, shared-handle failures 0, KMD
   `vms=1`. The single-device-per-process refusal is gone.
-- **Not yet hardware-tested, shared VA:** the shared dynamic arena and
-  fail-closed bootstrap diagnostics await a boot. The `honeykrisp-va.log`
-  breadcrumb will confirm arena formation and report `VMA FIXED COLLISION` or
-  `BOOTSTRAP COLLISION` with both runtime-device/allocation identities.
+- **Hardware-verified & shipped:** the runtime-device bridge, shared dynamic
+  VA arena, `pfnEscapeCb` routing, and bootstrap ownership model are shipped
+  and hardware-verified across G13–G18 (`AppleAgxWddm.inx` enables
+  `AgxwRuntimeDeviceBridge = 0x4631334A` by default). For the shipped D3D11
+  default, Glass has since moved to the native Mesa `AuroraD3D11.dll` UMD,
+  while retaining this bridge for the optional Triton+DXVK fallback
+  (`AGX_WDDM_D3D11_BACKEND=triton`) and G13/G14 runtime-bridge paths.
 - **Scope:** up to 64 concurrent Honeykrisp devices per process (DWM creates 8
   and each may open more than one winsys; the bound is generous and a 65th open
   fails gracefully rather than aliasing another device). Keyed per runtime
   device via the current-thread handoff, not per process.
-- **Adoption:** once this lands green, the scanout-donor adoption
-  (`AGXW_ALLOC_SCANOUT_DONOR`/`ADOPT_EXISTING`) is unnecessary for the desktop
-  primary and can be deleted; keep it until the bridge is confirmed on
-  hardware.

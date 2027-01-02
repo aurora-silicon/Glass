@@ -1,5 +1,15 @@
 # J813 primary recording and retained ownership
 
+> [!NOTE]
+> **Historical Nov 2026 bring-up record (superseded on `unified-windows`).**
+> Written while `G17PrimaryWriteContract` and v6 submission were behind a
+> closed activation gate. On `unified-windows` HEAD, `AppleAgxWddm.sys`
+> (`0.1.999.0`, `AgxwStartMode=2`) ships unified display+render with v6
+> submission, shared/direct-scanout primaries, GPU-composited DWM, and native
+> Mesa `AuroraD3D11.dll` + ARM64X `AuroraD3D12.dll`. See
+> [`drivers/AppleAgxWddm/README.md`](../../drivers/AppleAgxWddm/README.md) and
+> [`drivers/AppleAgxWddm/CONTRACT.md`](../../drivers/AppleAgxWddm/CONTRACT.md).
+
 This is production producer/miniport code behind a closed integration gate.
 `G17PrimaryWriteContract` is initialized false and has no enabling start path or
 registry switch. The advertised submit maximum remains v5. Existing G17R and

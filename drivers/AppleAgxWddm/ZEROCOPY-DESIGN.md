@@ -1,6 +1,17 @@
 # Zero-copy UMA memory backing — implementation plan (AppleAgxWddm)
 
-STATUS: the direct-only design below was disproven by live WDDM 2.0 paging
+> [!NOTE]
+> **Historical design record (superseded on unified adapters).** On
+> `unified-windows` HEAD (`DriverVer 0.1.999.0`, WDDM 2.4 `0x9006` / opt-in
+> 2.5 `0xA00B`, unified display+render PR #310/#311, `AgxwStartMode=2`),
+> **Pure Dynamic UMA** (dynamic VidMm backing in Segment 1 with zero static
+> firmware VRAM carveout) is the default on unified M1–M6 adapters. The legacy
+> AGBP v1 resource-15 pool described in the note below remains on legacy
+> `NTAS0024` G13/G14 configurations; see [`README.md`](README.md) and
+> [`CONTRACT.md`](CONTRACT.md).
+
+STATUS (2026-08-14 legacy AGBP note): the direct-only design below was
+disproven by live WDDM 2.0 paging
 evidence. Direct native leaves remain zero-copy, but Microsoft permits VidMm to
 return fragmented 4-KiB PTEs. The production fallback now maps the authenticated
 AGBP v1 resource-15 reservation at StartDevice. Its data extent is divided
@@ -34,9 +45,9 @@ coherency needs NOTHING — the firmware/ring path already does this (CPU MmCach
 the submit path). AGX shared mappings are IO-coherent with CPU caches (Asahi
 PROT_GPU_SHARED). The core encoders already exist and are already used in the
 `!HasPlan` branch:
-- agxw_pte_expand_64k (core/agx_paging.c:256-287): 64K source -> four 16K UAT
+- agxw_pte_expand_64k (`core/agxw_paging.c`): 64K source -> four 16K UAT
   PTEs at pa+i*16K; enforces 64K alignment.
-- agxw_pte_group_coalesce (core/agx_paging.c:211-235): 4x4K path; enforces 4x4K
+- agxw_pte_group_coalesce (`core/agxw_paging.c`): 4x4K path; enforces 4x4K
   contiguity + attribute uniformity; all-invalid -> 0 (unmap).
 
 ## The change (leaf encoding)

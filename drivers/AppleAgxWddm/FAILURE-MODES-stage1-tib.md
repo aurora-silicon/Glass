@@ -163,5 +163,6 @@ further generation. The check refuses a command whose width, height, layers,
 
 Width, height and utile per submit (2a/2b); 16-byte formats (tib 8, needs a
 probe of +0x1fb0 = 16); MSAA; journaling one line per tib change in
-`km/AppleAgxWddmG17Render.c` (the generation record carries the tib; the
-WDDM path does not persist generation records).
+`km/AppleAgxWddmUnifiedRender.c` *(formerly `km/AppleAgxWddmG17Render.c`; the
+generation record carries the tib; the WDDM path does not persist generation
+records)*.

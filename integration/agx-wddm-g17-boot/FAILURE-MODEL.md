@@ -1,7 +1,7 @@
 # J813 G17 two-processor startup: failure model
 
 Written before the startup implementation, as the workspace rules require for
-code tested in isolation. Baseline: AuroraSilicon `6650209` (G17 graph and
+code tested in isolation. Baseline: Glass `6650209` (G17 graph and
 42-bit kernel UAT). The reference is public Linux
 `e50ba38b24140fc0751b811ea093c8f843bcec76`, `drivers/gpu/drm/asahi/m5/live_boot.rs`
 plus the mailbox, RTKit, register and MMU code it calls. The startup is

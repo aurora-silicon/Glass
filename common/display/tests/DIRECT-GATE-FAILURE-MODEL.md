@@ -1,5 +1,17 @@
 # J813 DCP session gates 5b/5c (kernel side): failure model
 
+> [!NOTE]
+> **Unification & file-name note:** Written during standalone `AppleDisplay.sys`
+> (`ACPI\AURA8180`) bring-up. Standalone `AppleDisplay.sys` was retired in PR
+> #310/#311; these session modules now live under `common/display/`
+> (`AppleDisplayDirectCore.{c,h}`, `AppleDisplayDirectSessionCore.{c,h}`,
+> `AppleDisplayDirectSessionPlatform.{c,h}`, tested by
+> `tests/AppleDisplayDirectCoreTests.c` and
+> `tests/AppleDisplayDirectSessionCoreTests.c`) and are compiled directly into
+> `AppleAgxWddm.sys` with `/DAPPLE_DISPLAY_DIRECT_SESSION=1` in
+> `drivers/AppleAgxWddm/build-macos.sh`. Items 15 and 53 below describe the
+> pre-merge compile split.
+
 Written before AppleDisplayDirectSessionPlatform. The kernel side hands the
 portable session core (AppleDisplayDirectSessionCore) its registers, the three
 inherited DART root tables, physically contiguous memory, TLB flushes, a clock
@@ -49,9 +61,11 @@ Gate levels (one-shot arm, REG_DWORD Parameters\DcpSessionArm):
     DxgkCbAcquirePostDisplayOwnership, like the probe.
 14. Clocks: now_us from KeQueryInterruptTimePrecise; D209 gets Unix epoch
     milliseconds from KeQuerySystemTime.
-15. AppleAgxWddm compiles AppleDisplayDirectPlatform.c but not the session
-    files: the gate call exists only under APPLE_DISPLAY_DIRECT_SESSION, which
-    only AppleDisplay's build defines, so AppleAgxWddm links unchanged.
+15. *(Historical pre-merge note)* Originally `AppleAgxWddm` compiled
+    `AppleDisplayDirectPlatform.c` without the session files. Following PR
+    #310/#311, `drivers/AppleAgxWddm/build-macos.sh` defines
+    `/DAPPLE_DISPLAY_DIRECT_SESSION=1` and compiles the direct session directly
+    into `AppleAgxWddm.sys`.
 
 ## Tests
 

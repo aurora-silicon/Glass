@@ -5,7 +5,7 @@ are clear-only passes and the WSI present copy. The WDDM KMD must turn
 Honeykrisp's `drm_asahi_cmd_compute` into the queue-12 job the public Linux
 M5 backend (J813, GPU G17G, firmware 25G76) builds.
 
-`drivers/AppleAgxWddm/core/agxw_g17_compute.{h,c}` is a WDK-free C11 port of
+`drivers/AppleAgxWddm/core/agxw_agx3_compute.{h,c}` *(formerly `agxw_g17_compute.{h,c}`)* is a WDK-free C11 port of
 aurora-silicon/linux `e50ba38b24140fc0751b811ea093c8f843bcec76`
 `drivers/gpu/drm/asahi/m5` (GPL-2.0-only OR MIT; MIT option). It includes only
 `<stdint.h>`, `<stddef.h>`, `<string.h>` and project headers. It allocates
@@ -127,12 +127,12 @@ answer:
 Wired in driver 0.19.20.0: `agxw_g17_job_check_compute`,
 `agxw_g17_job_submit_compute` and the compute phases of
 `agxw_g17_job_service` in `core/agxw_agx3_job.c`, the routing in
-`km/AppleAgxWddmG17Render.c`. Its failure modes are section N of
+`km/AppleAgxWddmUnifiedRender.c` *(formerly `km/AppleAgxWddmG17Render.c`)*. Its failure modes are section N of
 `FAILURE-MODES-g17-compute.md`; its E2E is `integration/agx-wddm-g17-compute-km`.
 The hooks as planned (line numbers from before the wiring), in the order a
 compute submit needs them:
 
-1. **`km/AppleAgxWddmG17Render.c` `AgxwG17RenderSubmitLocked` (~1553).**
+1. **`km/AppleAgxWddmUnifiedRender.c` *(formerly `AppleAgxWddmG17Render.c`)* `AgxwG17RenderSubmitLocked`.**
    - Route by type instead of refusing every `cmd_type != RENDER`.
    - For `NTASI_KMD_UAPI_CMD_COMPUTE`, keep the same framing (one header, `size == CmdbufSize - 8`, `agxw_g17_single_command_barriers`).
    - Refuse compute while `vm->Job == NULL`: Linux needs a retired render first (`live_boot.rs:449`; `agxw_g17_compute_session_admit` returns ENOTSUPP).

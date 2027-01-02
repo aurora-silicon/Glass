@@ -3,7 +3,7 @@
 Written 2026-11-17 after boot 160. The armed start (0bba7fe, package 0.20.1.0)
 was admitted, then the GPU boot stopped in its first stage: AgxwG17BootTrace
 v3, stage 1 ADMIT, failed_stage 1, status -1, detail 0xC0F000003B9ACA00
-(core/agxw_agx3_boot.c:699-701, counter_hz != 24 MHz). km/AppleAgxWddmG17.c:1164
+(core/agxw_agx3_boot.c:699-701, counter_hz != 24 MHz). `km/AppleAgxWddmUnifiedGpu.c` *(formerly `km/AppleAgxWddmG17.c:1164`)*
 read CNTFRQ_EL0 = 1,000,000,000.
 
 The counter really runs at 1 GHz:

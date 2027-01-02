@@ -268,7 +268,7 @@ Coverage status of items the reviewer listed as without a case:
   and the refusing stub makes none.
 - FP16: a source check only. It proves the gate precedes the later calls
   in AgxwG17RenderSubmitLocked, not that it is the only gate site.
-- FP17: a source check over AppleAgxWddmG17Render.c and AppleAgxWddm.c only
+- FP17: a source check over `AppleAgxWddmUnifiedRender.c` *(formerly `AppleAgxWddmG17Render.c`)* and `AppleAgxWddm.c` only
   (the gate worker extends it).
 - FP19: stated; the hardware evidence is the DDI journal.
 - FP22: covered as listed above.

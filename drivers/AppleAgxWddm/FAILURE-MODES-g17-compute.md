@@ -13,7 +13,8 @@ KMD exactly as the public Linux M5 backend does at aurora-silicon/linux
 - `m5/resources.rs:496-588`: the outer record and the retired-graphics gate;
 - `m5/live_boot.rs:447-513`: install-then-dispatch sequencing.
 
-The portable port is `core/agxw_g17_compute.{h,c}`. The differential harness
+The portable port is `core/agxw_agx3_compute.{h,c}` *(formerly
+`core/agxw_g17_compute.{h,c}`)*. The differential harness
 is `integration/agx-wddm-g17-compute`. Kernel-mode wiring (`km/`, `job.c`) is
 not part of it; the rows marked **KM** say what that wiring must do, and
 section N (0.19.20.0) lists how the wiring can fail. Each row
@@ -205,7 +206,8 @@ Then:
 ## N. Kernel-mode wiring (0.19.20.0)
 
 Written before the code (repo AGENTS.md), for the rows above marked **KM**:
-`km/AppleAgxWddmG17Render.c` (`AgxwG17RenderSubmitLocked`, `AgxwG17rPublish`,
+`km/AppleAgxWddmUnifiedRender.c` *(formerly `km/AppleAgxWddmG17Render.c`)*
+(`AgxwG17RenderSubmitLocked`, `AgxwG17rPublish`,
 the pending queue, the refusal evidence) and `core/agxw_agx3_job.c`
 (`agxw_g17_job_check_compute`, `agxw_g17_job_submit_compute`, the compute
 phases of `agxw_g17_job_service`). "E2E" names the case in

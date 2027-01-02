@@ -1,5 +1,22 @@
 # J813 display through WDDM: plan
 
+> [!NOTE]
+> **Historical J813 bring-up plan (superseded by PR #310 / PR #311).** The
+> standalone `AppleDisplay.sys` KMDOD (`ACPI\AURA8180`) described in this
+> bring-up log has been retired and merged into unified `AppleAgxWddm.sys`
+> (`ACPI\AURAAGX0` / `ACPI\AURA8171`), which links `common/display/` and
+> `common/dcp/` directly (formerly `drivers/AppleDisplay/` and
+> `drivers/AppleDcp/`). Furthermore:
+> - DCP mailbox reception is now **IRQ-driven** via
+>   `AppleDisplayDirectInterruptRoutine` in
+>   `common/display/AppleDisplayDirectSessionPlatform.c` (no longer polled-only).
+> - Hardware brightness keys (F1/F2 Consumer Control usages `0x70`/`0x6F`) are
+>   **shipped** in `drivers/AppleMtpHid/AppleKeyboardFn.c` (superseding the
+>   "UNFINISHED" section below).
+> - Multi-SoC dynamic display board synthesis now supports M1–M6; see
+>   [`common/display/README.md`](README.md) and
+>   [`common/dcp/README.md`](../dcp/README.md).
+
 Goal: the J813 internal panel is driven by our own WDDM display path (the
 AppleDisplay library, embedded in AppleAgxWddm as on J414s) instead of
 Microsoft Basic Display, so that Windows' "turn off my screen" really turns the
@@ -19,7 +36,7 @@ Chosen by the user on 2026-11-09 over a standalone sleep driver.
 - Primary plane scans out on IOMFB slot 2. Panel ceiling 500 nits.
 - Under Aura, Windows receives no DCP interrupts (only MTP, ANS and USB lines
   are aliased). Device MMIO is passed through; guest IPA == PA.
-- No firmware-facing code in AuroraSilicon matched H17G before this branch.
+- No firmware-facing code in Glass matched H17G before this branch.
   The v27 codec (64dbe33) is 26A428/27.0 only; the x1n1 DART reader talks to a
   different hypervisor's ABI.
 
@@ -482,9 +499,13 @@ The exact firmware reason is still unknown. It matters for AppleAgxWddm
 later, which must map new allocations while scanning (Linux does), so the
 same hazard needs root-causing before the merge.
 
-## Brightness keys (investigation only, UNFINISHED, 2026-11-09)
+## Brightness keys (historical investigation — now shipped)
 
-Nothing is implemented. Findings so far:
+*(Superseded: brightness key translation into HID Consumer Control usages
+`0x006F`/`0x0070` is now implemented and shipped in
+`drivers/AppleMtpHid/AppleKeyboardFn.c`.)*
+
+Nothing is implemented *(as of 2026-11-09)*. Findings so far:
 
 - Windows 8 and later handle the HID Consumer page usages Display
   Brightness Increment (0x006F) and Decrement (0x0070) on battery-powered
@@ -523,8 +544,9 @@ separate KMDOD was measured unusable (LogonUI chose AGX while DWM stayed on
 WARP), which is why J414s FULL became one adapter
 (AppleAgxWddm.c, comment before AppleDisplayLibrarySetResourceInventory).
 
-## File ownership
+## File ownership *(historical branch note)*
 
-This branch touches only drivers/AppleDcp and drivers/AppleDisplay. Changes to
-drivers/AppleAgxWddm and to the Mu AURA8170 ASL belong to the GPU session's
-branches and must be coordinated with it.
+At the time of this bring-up log, work lived under `drivers/AppleDcp` and
+`drivers/AppleDisplay`; both directories were subsequently consolidated into
+`common/dcp/` and `common/display/` (PR #310 / PR #311) and linked directly
+into `drivers/AppleAgxWddm/`.

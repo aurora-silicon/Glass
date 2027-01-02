@@ -1,4 +1,21 @@
-# vkprobe — minimal headless Vulkan enumeration probe
+# vkprobe — minimal headless Vulkan & Direct3D probe suite
+
+A family of **7** pure-C99 console diagnostics built by `gpu/vkprobe/Makefile`
+for both Windows x64 (`*-x64.exe`) and Windows ARM64 (`*-arm64.exe`), all
+audited by `make check` for architecture and zero static graphics-DLL or
+non-system runtime imports:
+
+| Binary | Source | What it proves |
+| --- | --- | --- |
+| `vkprobe-{arm64,x64}.exe` | `vkprobe.c` | Headless Vulkan loader init (`LoadLibraryA("vulkan-1.dll")`), ICD discovery, instance creation, physical-device enumeration, queue families, and memory heaps. |
+| `icdprobe-{arm64,x64}.exe` | `icdprobe.c` | Loads a Vulkan ICD DLL directly (bypassing `vulkan-1.dll` / elevated-session `VK_DRIVER_FILES` filtering) and exercises its `vk_icd*` entry points. |
+| `loadprobe-{arm64,x64}.exe` | `loadprobe.c` | Isolates which stage of `LoadLibrary` fails (malformed image, relocations, static TLS, `DllMain`/TLS callback fault) when a DLL fails to load (e.g. `ERROR_NOACCESS` 998). |
+| `d3dprobe-{arm64,x64}.exe` | `d3dprobe.c` | Headless DXGI, D3D11 (DXVK), and D3D12 (vkd3d-proton, or `--d3d12-only`) device creation and direct command queue probe via explicit sibling DLL paths. |
+| `d3dcompute-{arm64,x64}.exe` | `d3dcompute.c` | Executes a real signed DXIL compute shader (`01_cs_buffer_add`) end-to-end through D3D12 (root signature, PSO, `ExecuteCommandLists`, fence wait, readback) and verifies `Out[i] == 3i`. |
+| `d3dgolden-{arm64,x64}.exe` | `d3dgolden.c` | Generalizes `d3dcompute` across the 5 compute shaders in `gpu/dxil-corpus/` to generate/check golden readback results. |
+| `d3d11probe-{arm64,x64}.exe` | `d3d11probe.c` | Headless D3D11 compute + offscreen raster + numerical readback probe (sibling app-local DXVK by default, `--control-warp` for WARP oracle, `--system-hardware` for registered `AuroraD3D11`, plus `--compute-only`, `--graphics-only`, `--inter-rung-delay-ms N`). |
+
+## `vkprobe` — minimal headless Vulkan enumeration probe
 
 A single-file, pure-C99 diagnostic that answers one question: **is the Vulkan
 stack on this machine actually working, and what does it see?**
