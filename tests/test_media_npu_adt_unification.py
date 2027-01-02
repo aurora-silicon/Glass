@@ -9,7 +9,7 @@ Compiles and runs a native C11 host harness directly against:
   - drivers/AppleAve/AppleAveAdt.h
 
 Covers:
-  1. Real J516c ADT (DeviceTree.j516cap.adt, both raw and padded to 608 KiB
+  1. Real J516c ADT (DeviceTree.j516cap.adt, both raw and padded to 704 KiB
      APPLE_ADT_MAP_BYTES_LARGE) for /arm-io/ane0, /arm-io/avd0, /arm-io/ave0,
      /arm-io/ave1, /arm-io/dart-*, and /arm-io/pmgr.
   2. Synthetic ADTs for T6030, T6031/T6034, T8142, and T8152 (including shifted
@@ -34,7 +34,7 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[1]
-APPLE_ADT_MAP_BYTES_LARGE = 0x98000  # 608 KiB
+APPLE_ADT_MAP_BYTES_LARGE = 0xB0000  # 704 KiB
 
 
 def _resolve_j516c_adt_path() -> Path | None:
@@ -560,7 +560,7 @@ int main(int argc, char **argv)
         assert(padded != NULL && padded_len == APPLE_ADT_MAP_BYTES_LARGE);
         check_j516c_buffer(padded, padded_len);
         free(padded);
-        puts("J516c real ADT (raw + 608 KiB): PASS");
+        puts("J516c real ADT (raw + 704 KiB): PASS");
     }
 
     check_synthetic_shifted(argv[2], argv[3], argv[4], argv[5], argv[6]);
@@ -952,7 +952,7 @@ class MediaNpuAdtUnificationTests(unittest.TestCase):
                 f"host C harness failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
             )
             if j516c_arg != "NONE":
-                self.assertIn("J516c real ADT (raw + 608 KiB): PASS", run.stdout)
+                self.assertIn("J516c real ADT (raw + 704 KiB): PASS", run.stdout)
             self.assertIn("Synthetic shifted + fail-closed + naming: PASS", run.stdout)
 
     def test_apple_ane_fail_closed_and_no_default_t8142_branding(self) -> None:

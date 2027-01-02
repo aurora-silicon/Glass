@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "../AppleSdHostDartCore.h"
+#include "../../../common/adt/AppleAdtCore.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define REG_WORDS (0x1800u / 4u)
@@ -402,6 +404,117 @@ static void test_adt_sid_and_multigen_discovery(void)
     check(ntasi_sd_dart_discover_from_adt(adt, len, &info) == 1 &&
               info.gen == APPLE_DART_GEN_GEN3,
           "FM-S7: dart,gen3 classified distinctly for fail-closed PIO");
+
+    /*
+     * Glass#302: Large synthetic T6041 (0x6041) ADT (>= 0x9c4c0 bytes) with
+     * dart-apcie1 placed beyond the old 0x98000 map window, plus early-stop on
+     * unrelated trailing truncation and fail-closed on target truncation.
+     */
+    {
+        const uint32_t chip_map = AppleAdtMapBytesForChip(0x6041u);
+        uint8_t *big = (uint8_t *)calloc(1u, APPLE_ADT_MAP_BYTES_EL2_MAX);
+        struct adt_writer w;
+        uint8_t ranges[24];
+        uint8_t reg[16];
+        uint32_t dart_off, mapper_off;
+
+        check(big != NULL && chip_map >= 0xA0000u &&
+                  chip_map <= APPLE_ADT_MAP_BYTES_EL2_MAX,
+              "Glass#302: T6041 map window covers 0xA0000 within EL2 max");
+        memset(&w, 0, sizeof(w));
+        w.buf = big;
+        w.cap = APPLE_ADT_MAP_BYTES_EL2_MAX;
+
+        put64(ranges + 0, 0x0ULL);
+        put64(ranges + 8, UINT64_C(0x400000000));
+        put64(ranges + 16, UINT64_C(0x200000000));
+        put64(reg + 0, UINT64_C(0x11000000));
+        put64(reg + 8, UINT64_C(0x4000));
+
+        adt_node(&w, 1u, 3u);
+        adt_str(&w, "name", "device-tree");
+        adt_node(&w, 2u, 0u);
+        adt_str(&w, "name", "chosen");
+        adt_u32(&w, "chip-id", 0x6041u);
+
+        adt_node(&w, 2u, 4u);
+        adt_str(&w, "name", "arm-io");
+        adt_prop(&w, "ranges", ranges, sizeof(ranges));
+
+        /* Push apcie0 + dart-apcie1 past 0x98000. */
+        adt_node(&w, 2u, 0u);
+        adt_str(&w, "name", "pad-before-sdxc");
+        {
+            uint32_t pad_sz = 0x98400u;
+            uint8_t *zeros = (uint8_t *)calloc(1u, pad_sz);
+            check(zeros != NULL, "Glass#302: alloc pad");
+            adt_prop(&w, "blob", zeros, pad_sz);
+            free(zeros);
+        }
+
+        adt_node(&w, 1u, 1u);
+        adt_str(&w, "name", "apcie0");
+        adt_node(&w, 1u, 1u);
+        adt_str(&w, "name", "pci-bridge1");
+        adt_node(&w, 2u, 0u);
+        adt_str(&w, "name", "pcie-sdreader");
+        adt_u32(&w, "iommu-parent", 0x99u);
+
+        dart_off = (uint32_t)w.pos;
+        adt_node(&w, 4u, 1u);
+        adt_str(&w, "name", "dart-apcie1");
+        adt_str(&w, "compatible", "dart,t8110");
+        adt_prop(&w, "reg", reg, sizeof(reg));
+        adt_u32(&w, "AAPL,phandle", 0x98u);
+        mapper_off = (uint32_t)w.pos;
+        adt_node(&w, 3u, 0u);
+        adt_str(&w, "name", "mapper-apcie1");
+        adt_str(&w, "compatible", "iommu-mapper");
+        adt_u32(&w, "AAPL,phandle", 0x99u);
+
+        adt_node(&w, 1u, 0u);
+        adt_str(&w, "name", "usb-drd0");
+
+        adt_node(&w, 2u, 0u);
+        adt_str(&w, "name", "product");
+        {
+            uint32_t tail_sz = 0x4200u;
+            uint8_t *zeros = (uint8_t *)calloc(1u, tail_sz);
+            check(zeros != NULL, "Glass#302: alloc tail");
+            adt_prop(&w, "blob", zeros, tail_sz);
+            free(zeros);
+        }
+
+        check(dart_off > 0x98000u && w.pos >= 0x9c4c0u && w.pos <= chip_map,
+              "Glass#302: synthetic T6041 ADT exceeds 0x9c4c0 and fits chip_map");
+        check(ntasi_sd_dart_discover_from_adt(big, chip_map, &info) == 1 &&
+                  info.found == 1u && info.gen == APPLE_DART_GEN_T8110 &&
+                  info.dart_pa == UINT64_C(0x411000000) &&
+                  info.dart_size == 0x4000u && info.sid == 1u,
+              "Glass#302: ntasi_sd_dart_discover_from_adt finds T6041 dart-apcie1 past 0x98000");
+
+        /* Truncation inside dart-apcie1 / mapper-apcie1 must fail closed. */
+        check(ntasi_sd_dart_discover_from_adt(big, dart_off + 16u, &info) == 0 &&
+                  info.found == 0u,
+              "Glass#302: truncation inside dart-apcie1 fails closed");
+        check(ntasi_sd_dart_discover_from_adt(big, mapper_off + 16u, &info) == 0 &&
+                  info.found == 0u,
+              "Glass#302: truncation inside mapper-apcie1 fails closed");
+
+        /* Truncation inside unrelated trailing /product still succeeds via early-stop. */
+        {
+            uint32_t trunc_len = (uint32_t)(w.pos - 0x2000u);
+            uint8_t *trunc = (uint8_t *)malloc(trunc_len);
+            check(trunc != NULL, "Glass#302: alloc truncated copy");
+            memcpy(trunc, big, trunc_len);
+            check(ntasi_sd_dart_discover_from_adt(trunc, trunc_len, &info) == 1 &&
+                      info.found == 1u && info.dart_pa == UINT64_C(0x411000000),
+                  "Glass#302: unrelated trailing truncation still resolves dart-apcie1");
+            free(trunc);
+        }
+
+        free(big);
+    }
 }
 
 static void test_t6000_bypass_and_sibling_preservation(void)
