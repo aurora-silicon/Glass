@@ -8089,6 +8089,7 @@ NTSTATUS DriverEntry(
     _In_ PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG Config;
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     WDF_DRIVER_CONFIG_INIT(&Config, DispExtEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
 }

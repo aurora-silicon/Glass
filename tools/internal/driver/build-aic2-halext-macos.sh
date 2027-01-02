@@ -94,6 +94,10 @@ done
 
 "$linker" \
     /dll /machine:arm64 /subsystem:native /nodefaultlib \
+    /align:0x1000 /nxcompat /dynamicbase /highentropyva /tsaware:no \
+    /merge:memcmp_=.text /merge:memcpy_=.text /merge:memmove_=.text \
+    /merge:memset_=.text /merge:strlen_=.text \
+    /merge:_guard_check_icall_=.rdata /merge:_guard_dispatch_icall_=.rdata \
     /entry:HalExtensionInit /debug:full /timestamp:0 \
     /release \
     "/pdb:$out/HalExtAppleInterruptController.pdb" \

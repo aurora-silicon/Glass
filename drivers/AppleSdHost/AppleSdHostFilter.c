@@ -661,6 +661,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ULONG index;
 
     UNREFERENCED_PARAMETER(RegistryPath);
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     for (index = 0; index <= IRP_MJ_MAXIMUM_FUNCTION; index++)
         DriverObject->MajorFunction[index] = AppleSdHostFilterDispatchPass;
     DriverObject->MajorFunction[IRP_MJ_PNP] = AppleSdHostFilterDispatchPnp;

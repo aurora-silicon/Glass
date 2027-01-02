@@ -40,7 +40,7 @@ if m:
 open(sys.argv[2], "w").write(src)
 PY
 
-"$compiler" --target=aarch64-pc-windows-msvc /nologo /c /O2 /Z7 /W3 /GS- /Zl \
+"$compiler" --target=aarch64-pc-windows-msvc /nologo /c /O2 /Z7 /W3 /GS- /guard:cf /Zl \
     /D_ARM64_ /DARM64 /D_WIN64 /DUMDF_VERSION_MAJOR=2 /DUMDF_VERSION_MINOR=33 \
     /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=10 \
     /I "$shim" /I "$umdf_include" /I "$iddcx_include" /I "$wdk_include/um" /I "$wdk_include/shared" \
@@ -64,6 +64,7 @@ do
 done
 
 "$linker" /nologo /machine:ARM64 /dll /subsystem:windows,6.0 /entry:DllMain /nodefaultlib /debug \
+    /align:0x1000 /nxcompat /dynamicbase /highentropyva /guard:cf \
     /merge:_guard_check_icall_=.rdata /merge:_guard_dispatch_icall_=.rdata \
     /section:.data,RW \
     /libpath:"$sdk_lib" /libpath:"$wdk/Lib/10.0.26100.0/um/ARM64" \

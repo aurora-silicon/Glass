@@ -36,6 +36,9 @@ jobs:
       - name: Check kernel safety across driver sources
         run: python3 tests/check-kernel-safety.py
 
+      - name: Check WHQL, HVCI, and Universal DCH readiness
+        run: python3 tests/check-whql-hvci-readiness.py
+
       - name: Check cross-repo and packaging contract parity
         run: python3 tests/check-cross-repo-contracts.py
 

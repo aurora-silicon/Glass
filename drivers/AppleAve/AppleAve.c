@@ -1665,7 +1665,8 @@ AveDmaAlloc(_Inout_ AVE_DEVICE_STATE *Dev,
             }
             if (NeedCpuMap) {
                 Buf->Cpu = (PUCHAR)MmMapLockedPagesSpecifyCache(
-                    Buf->Mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
+                    Buf->Mdl, KernelMode, MmCached, NULL, FALSE,
+                    NormalPagePriority | MdlMappingNoExecute);
                 if (!Buf->Cpu) {
                     ExFreePoolWithTag(physArr, AVE_POOL_TAG);
                     AveDmaFree(Dev, Buf, MapToUser);

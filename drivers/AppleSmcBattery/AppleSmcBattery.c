@@ -307,6 +307,7 @@ DriverEntry(
 {
     WDF_DRIVER_CONFIG config;
 
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     WDF_DRIVER_CONFIG_INIT(&config, AppleSmcBatteryEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath,
                            WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);

@@ -2124,7 +2124,8 @@ static NTSTATUS AgxwPagingTransferSideBegin(
 
         if (Mdl == NULL)
             return STATUS_INVALID_PARAMETER;
-        base = (PUCHAR)MmGetSystemAddressForMdlSafe(Mdl, NormalPagePriority);
+        base = (PUCHAR)MmGetSystemAddressForMdlSafe(
+            Mdl, NormalPagePriority | MdlMappingNoExecute);
         if (base == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
         mdl_bytes = MmGetMdlByteCount(Mdl);

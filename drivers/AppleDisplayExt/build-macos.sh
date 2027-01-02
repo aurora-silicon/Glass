@@ -7,9 +7,7 @@ source "${0:A:h:h:h}/tools/internal/driver/kmdf-build-common.sh"
 aurora_kmdf_init "${0:A:h}" apple-display-ext
 KMDF_OPT_FLAGS=(/O2 /Z7)
 KMDF_WARN_FLAGS=(/W3)
-KMDF_GUARD_CF=
 KMDF_INTEGRITY_CHECK=1
-KMDF_EXTRA_LDFLAGS=(/merge:_guard_check_icall_=.rdata /merge:_guard_dispatch_icall_=.rdata)
 KMDF_EXTRA_INCLUDES=(
     "$project_dir/common/adt" "$project_dir/common/dcp"
     "$project_dir/common/display" "$project_dir/drivers/AppleDart"

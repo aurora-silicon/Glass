@@ -46,6 +46,7 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 [DriverFiles]
 AppleCentauriBluetooth.sys
 [DestinationDirs]
+DefaultDestDir = 13
 DriverFiles = 13
 [SourceDisksNames]
 1 = %Disk%,,,

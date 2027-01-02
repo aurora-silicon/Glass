@@ -172,9 +172,11 @@ aurora_kmdf_compile_and_link() {
 
     local -a ldflags=(
         /driver /machine:arm64 /subsystem:native,10.0 /osversion:10.0
+        /align:0x1000 /nxcompat /dynamicbase /highentropyva
         /stack:0x40000 /guard:cf /nodefaultlib /tsaware:no
         /merge:memcmp_=.text /merge:memcpy_=.text /merge:memmove_=.text
         /merge:memset_=.text /merge:strlen_=.text
+        /merge:_guard_check_icall_=.rdata /merge:_guard_dispatch_icall_=.rdata
         /section:.text,ERP /section:.rdata,RP /section:.data,RWP /section:.pdata,RP
         "/entry:$entry" /debug:full /timestamp:0
     )

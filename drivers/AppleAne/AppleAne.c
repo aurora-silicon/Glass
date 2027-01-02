@@ -1560,7 +1560,8 @@ AneDmaAlloc(_Inout_ ANE_DEVICE_STATE *Dev, _In_ uint64_t FixedIova, _In_ uint64_
     ExFreePoolWithTag(physArr, ANE_POOL_TAG);
 
     Buf->Cpu = (PUCHAR)MmMapLockedPagesSpecifyCache(
-        Buf->Mdl, KernelMode, MmWriteCombined, NULL, FALSE, NormalPagePriority);
+        Buf->Mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+        NormalPagePriority | MdlMappingNoExecute);
     if (!Buf->Cpu) {
         AneDmaFree(Dev, Buf);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -5210,6 +5211,7 @@ NTSTATUS
 DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     UNREFERENCED_PARAMETER(RegistryPath);
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
 
     ANE_DEVICE_STATE *dev = (ANE_DEVICE_STATE *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(ANE_DEVICE_STATE), ANE_POOL_TAG);

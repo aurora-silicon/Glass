@@ -1267,6 +1267,7 @@ static VOID MiniportDriverUnload(PDRIVER_OBJECT DriverObject)
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     NDIS_MINIPORT_DRIVER_CHARACTERISTICS mpChar;
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     RtlZeroMemory(&mpChar, sizeof(mpChar));
     gDriverObject = DriverObject;
 

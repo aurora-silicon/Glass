@@ -2165,6 +2165,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
 
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     WIFI_LOG(DPFLTR_INFO_LEVEL, "%s", "DriverEntry\n");
     WDF_DRIVER_CONFIG_INIT(&config, AppleBcmWifiEvtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath,

@@ -152,7 +152,7 @@ def build(out: Path) -> None:
     flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/W4", "/WX", "/showIncludes",
              "/kernel", "/GS", "/guard:cf", "/Zl", "/std:c17", "/Brepro",
              "/clang:-mstrict-align",  # byte reads of device memory stay byte reads
-             "/D_ARM64_", "/DARM64", "/D_WIN64", "/D_KERNEL_MODE", "/DDBG=1",
+             "/D_ARM64_", "/DARM64", "/D_WIN64", "/D_KERNEL_MODE", "/DPOOL_NX_OPTIN=1", "/DDBG=1",
              "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33",
              "/DNET_VERSION_MAJOR=2", "/DNET_VERSION_MINOR=5",
              "/DWIFI_VERSION_MAJOR=1", "/DWIFI_VERSION_MINOR=0",
@@ -204,10 +204,12 @@ def build(out: Path) -> None:
         if component == "AppleCentauriBus":
             linked = [*linked, archive]
         run([linker, "/driver", "/machine:arm64", "/subsystem:native,10.0",
-             "/osversion:10.0", "/stack:0x40000", "/guard:cf", "/nodefaultlib",
+             "/osversion:10.0", "/align:0x1000", "/nxcompat", "/dynamicbase",
+             "/highentropyva", "/stack:0x40000", "/guard:cf", "/nodefaultlib",
              "/tsaware:no", "/entry:FxDriverEntry", "/timestamp:0", "/Brepro",
              "/merge:memcmp_=.text", "/merge:memcpy_=.text", "/merge:memmove_=.text",
-             "/merge:memset_=.text", "/section:.text,ERP", "/section:.rdata,RP",
+             "/merge:memset_=.text", "/merge:_guard_check_icall_=.rdata",
+             "/merge:_guard_dispatch_icall_=.rdata", "/section:.text,ERP", "/section:.rdata,RP",
              "/section:.data,RWP", "/section:.pdata,RP", f"/out:{binary}",
              *objects, *map(str, linked)], log)
         headers = inspect(binary, readobj, log)

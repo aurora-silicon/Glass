@@ -22,6 +22,7 @@ CatalogFile = AppleSdHost.cat
 PnpLockdown = 1
 
 [DestinationDirs]
+DefaultDestDir = 13
 AppleSdHost_CopyFiles = 13
 AppleSdHostFilter_CopyFiles = 12
 
@@ -131,7 +132,7 @@ LoadOrderGroup = System Bus Extender
 
 [AppleSdHost_Breadcrumb_Driver]
 HKR,,"NtasiSdHostInstallSection",0x00010001,0x00010000
-HKLM,"SOFTWARE\NTASP\AppleSdHost","PackageVersion",0x00010001,0x00010000
+HKR,,"NtasiSdHostPackageVersion",0x00010001,0x00010000
 
 [AppleSdHost_Breadcrumb_HW]
 HKR,,"NtasiSdHostHwSection",0x00010001,0x00010000
