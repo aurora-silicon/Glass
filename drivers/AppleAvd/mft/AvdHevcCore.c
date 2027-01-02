@@ -1201,34 +1201,42 @@ bool AvdHevcCalcBufferLayout(const AVD_HEVC_SPS *sps, const AVD_HEVC_PPS *pps,
     out->CompOffset = AvdAlignUpU32(out->YSize + out->UvSize, 256u);
     AvdCalcComp420(w, h, bd, &out->Comp);
 
-    /* Colocated MV buffer per picture */
+    /* Colocated MV buffer per picture (>= 32 KiB floor matching macOS AVD sps_tile). */
     uint32_t mv_units = ((w + 15u) / 16u) * ((h + 15u) / 16u);
     out->MvOffset = AvdAlignUpU32(out->CompOffset + out->Comp.TotalSize, 256u);
-    out->MvSize = AvdAlignUpU32(mv_units * 64u + 16384u, 16384u);
+    uint32_t mv_raw = AvdAlignUpU32(mv_units * 64u + 16384u, 16384u);
+    out->MvSize = (mv_raw < 0x8000u) ? 0x8000u : mv_raw;
     out->FrameBufSize = AvdAlignUpU32(out->MvOffset + out->MvSize, 16384u);
 
-    /* Tile-aware, bit-depth-scaled scratch buffer sizes (AVD-MFT-F14):
-     * Scale sw_left (27 * bd per 4 rows), lf_left (+144 B extra), lf_above, and az_above by bd. */
+    /* Tile-aware, bit-depth-scaled scratch buffer sizes (AVD-MFT-F14) with >= 32 KiB floor. */
     uint32_t ctb_sz = 1u << sps->Log2CtbSize;
     uint32_t max_row_px = AvdAlignUpU32(h, ctb_sz);
     uint32_t w_aligned = AvdAlignUpU32(w, ctb_sz);
     bool tiles = (pps && pps->Valid && pps->TilesEnabledFlag);
 
-    uint32_t sz_pipe     = 0x4000u;
+    uint32_t sz_pipe     = 0x8000u;
     uint32_t sz_az_above = AvdAlignUpU32(((w_aligned / 4u) * 2u * bd) + 0x4000u, 0x4000u);
     uint32_t sz_ip_above = AvdAlignUpU32((w_aligned * 4u * bpc) + 0x4000u, 0x4000u);
     uint32_t sz_lf_above = AvdAlignUpU32(((w_aligned / 4u) * 32u * bd / 8u) + 0x4000u, 0x4000u);
     uint32_t sz_lf_left  = tiles
         ? AvdAlignUpU32(((max_row_px / 16u) * 144u * bd / 8u) + 144u + 0x4000u, 0x4000u)
-        : 0x4000u;
+        : 0x8000u;
     uint32_t sz_lf_linfo = tiles
         ? AvdAlignUpU32(((max_row_px / 4u) * 16u) + 0x4000u, 0x4000u)
-        : 0x4000u;
+        : 0x8000u;
     uint32_t sz_lf_ainfo = AvdAlignUpU32(((w_aligned / 4u) * 16u) + 0x4000u, 0x4000u);
     uint32_t sz_sw_left  = tiles
         ? AvdAlignUpU32(((max_row_px / 4u) * 27u * bd) + 0x4000u, 0x4000u)
-        : 0x4000u;
+        : 0x8000u;
     uint32_t sz_ref_info = AvdAlignUpU32(((w_aligned / 4u) * 16u) + 0x4000u, 0x4000u);
+    if (sz_az_above < 0x8000u) sz_az_above = 0x8000u;
+    if (sz_ip_above < 0x8000u) sz_ip_above = 0x8000u;
+    if (sz_lf_above < 0x8000u) sz_lf_above = 0x8000u;
+    if (sz_lf_left  < 0x8000u) sz_lf_left  = 0x8000u;
+    if (sz_lf_linfo < 0x8000u) sz_lf_linfo = 0x8000u;
+    if (sz_lf_ainfo < 0x8000u) sz_lf_ainfo = 0x8000u;
+    if (sz_sw_left  < 0x8000u) sz_sw_left  = 0x8000u;
+    if (sz_ref_info < 0x8000u) sz_ref_info = 0x8000u;
 
     uint32_t off = 0u;
     out->PipeStateOff    = off; off += sz_pipe;

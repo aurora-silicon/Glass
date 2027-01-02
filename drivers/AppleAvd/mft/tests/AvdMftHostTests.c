@@ -283,8 +283,19 @@ static void TestH264MultiFrameGopAndQuirks(void)
                                                   APPLE_AVD_QUIRK_H264_MV_128, 0u, &layout_m5));
                     CHECK(AvdH264CalcBufferLayout(&ctx.Sps[ctx.ActiveSpsId],
                                                   0u, 0u, &layout_m3));
-                    /* Verify AVD-MFT-F5: MV_128 doubles per-MB MV storage (64*128 vs 64*64). */
-                    CHECK(layout_m5.MvSize > layout_m3.MvSize);
+                    /* Verify >= 32 KiB macOS hardware floor on 128x128 and AVD-MFT-F5 MV_128
+                     * scaling (128 B/MB vs 64 B/MB) at 1080p where MV size exceeds the floor. */
+                    CHECK(layout_m5.MvSize >= 0x8000u && layout_m3.MvSize >= 0x8000u);
+                    AVD_H264_SPS sps1080 = ctx.Sps[ctx.ActiveSpsId];
+                    sps1080.PicWidthInMbs = 120u;
+                    sps1080.PicHeightInMapUnits = 68u;
+                    sps1080.CodedWidth = 1920u;
+                    sps1080.CodedHeight = 1088u;
+                    AVD_H264_BUF_LAYOUT l1080_m5, l1080_m3;
+                    CHECK(AvdH264CalcBufferLayout(&sps1080, APPLE_AVD_QUIRK_H264_MV_128, 0u, &l1080_m5));
+                    CHECK(AvdH264CalcBufferLayout(&sps1080, 0u, 0u, &l1080_m3));
+                    CHECK(l1080_m5.MvSize > l1080_m3.MvSize);
+                    CHECK(l1080_m5.MvSize >= 120u * 68u * 128u);
                     for (uint32_t s = 0; s < AVD_H264_MAX_DPB_SLOTS; ++s) {
                         AvdH264BindSlot(&ctx, s, 0x01000000ULL + (uint64_t)s * layout_m5.FrameBufSize,
                                         &layout_m5, NULL);
@@ -823,6 +834,214 @@ static void TestMalformedAndTruncatedFuzz(void)
     printf("  [PASS] TestMalformedAndTruncatedFuzz (20,000 H.264/HEVC/NAL fuzz iterations, 0 crashes/UB)\n");
 }
 
+typedef struct _SIM_DART_BUF {
+    bool     Mapped;
+    uint64_t Iova;
+    uint64_t Size;
+    uint8_t *Data;
+} SIM_DART_BUF;
+
+static void SimDartAlloc(SIM_DART_BUF *table, uint32_t max_entries, uint64_t *next_iova,
+                         uint64_t size, SIM_DART_BUF **out_ref)
+{
+    uint64_t aligned = AvdAlignUpU64(size, 16384ULL);
+    for (uint32_t i = 0; i < max_entries; ++i) {
+        if (!table[i].Mapped) {
+            table[i].Mapped = true;
+            table[i].Iova = *next_iova;
+            table[i].Size = aligned;
+            table[i].Data = (uint8_t *)calloc(1u, (size_t)aligned);
+            CHECK(table[i].Data != NULL);
+            *next_iova += aligned + 16384ULL; /* guard page between mappings */
+            *out_ref = &table[i];
+            return;
+        }
+    }
+    CHECK(false);
+}
+
+static void SimDartFree(SIM_DART_BUF **ref)
+{
+    if (*ref && (*ref)->Mapped) {
+        free((*ref)->Data);
+        memset(*ref, 0, sizeof(**ref));
+    }
+    *ref = NULL;
+}
+
+static const SIM_DART_BUF *SimDartCheckMapped(const SIM_DART_BUF *table, uint32_t max_entries,
+                                              uint64_t iova, uint64_t len)
+{
+    for (uint32_t i = 0; i < max_entries; ++i) {
+        if (!table[i].Mapped)
+            continue;
+        if (iova >= table[i].Iova &&
+            iova - table[i].Iova <= table[i].Size &&
+            len <= table[i].Size - (iova - table[i].Iova))
+            return &table[i];
+    }
+    return NULL;
+}
+
+/*
+ * Regression test for live-M5 slice-buffer unmap bug:
+ * Verifies that staging slice NALs in slice_buf BEFORE allocating scratch/DPB
+ * buffers leaves slice_buf mapped in DART and that every AVD_OP_CODED_DATA
+ * IOVA, scratch pointer, comp pointer, and Y/UV/MV pointer emitted for BOTH
+ * H.264 (proven IDR + 5-frame GOP) and HEVC (4-frame GOP) resolves to a live,
+ * in-bounds DART mapping with the exact expected slice payload bytes!
+ */
+static void TestDartIovaLifecycleAndSubmissionAudit(void)
+{
+    SIM_DART_BUF dart[64];
+    memset(dart, 0, sizeof(dart));
+    uint64_t next_iova = 0x00400000ULL;
+
+    /* --- 1. H.264 exact MFT decode order: stage slice_buf -> allocate frame/scratch -> submit --- */
+    AVD_H264_CTX hctx;
+    AvdH264Init(&hctx, APPLE_AVD_QUIRK_H264_MV_128);
+    CHECK(AvdH264ParseSps(&hctx, g_AvdVecIdrSps, sizeof(g_AvdVecIdrSps), NULL));
+    CHECK(AvdH264ParsePps(&hctx, g_AvdVecIdrPps, sizeof(g_AvdVecIdrPps), NULL));
+
+    SIM_DART_BUF *slice_buf = NULL, *scratch_buf = NULL, *slots[4] = {NULL};
+    SimDartAlloc(dart, 64u, &next_iova, 256u * 1024u, &slice_buf);
+
+    AVD_H264_SLICE_INPUT hsl;
+    memset(&hsl, 0, sizeof(hsl));
+    CHECK(AvdH264ParseSliceHeader(&hctx, g_AvdVecH264Idr, sizeof(g_AvdVecH264Idr), &hsl.Hdr));
+    memcpy(slice_buf->Data, g_AvdVecH264Idr, sizeof(g_AvdVecH264Idr));
+    hsl.NalIova = slice_buf->Iova;
+
+    /* Allocate scratch + DPB slots AFTER staging slice_buf (preserving slice_buf!). */
+    const AVD_H264_SPS *hsps = &hctx.Sps[hctx.ActiveSpsId];
+    AVD_H264_BUF_LAYOUT hlay;
+    CHECK(AvdH264CalcBufferLayout(hsps, hctx.Quirks, 0u, &hlay));
+    CHECK(hlay.MvSize >= 0x8000u);
+    CHECK(hlay.ScratchBufSize >= 6u * 0x8000u);
+    SimDartAlloc(dart, 64u, &next_iova, hlay.ScratchBufSize, &scratch_buf);
+    AVD_H264_SCRATCH_IOVAS hscr;
+    AvdH264FillScratchIovas(scratch_buf->Iova, &hlay, &hscr);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        SimDartAlloc(dart, 64u, &next_iova, hlay.FrameBufSize, &slots[i]);
+        AvdH264BindSlot(&hctx, i, slots[i]->Iova, &hlay, slots[i]);
+    }
+
+    AVD_H264_FRAME_PREP hprep;
+    CHECK(AvdH264BeginFrame(&hctx, &hsl, 1u, 0, 0, &hprep));
+    uint32_t hwords[512];
+    AVD_PROG_BUILDER hpb;
+    AvdProgInit(&hpb, hwords, 512u);
+    CHECK(AvdH264BuildProgram(&hctx, &hlay, &hscr, &hsl, 1u, &hprep, &hpb, NULL));
+
+    /* Verify every AVD_OP_CODED_DATA IOVA in the emitted H.264 program points into mapped slice_buf
+     * with the exact expected slice payload bytes at offset AVD_VEC_SLICE_DATA_OFF! */
+    bool checked_coded = false;
+    for (uint32_t i = 0; i + 2u < hpb.Count; ++i) {
+        if ((hwords[i] & 0xfff00000u) == AVD_OP_CODED_DATA) {
+            uint64_t hi = (uint64_t)(hwords[i] & 0x1fffu);
+            uint64_t va = (hi << 32) | (uint64_t)hwords[i + 1u];
+            uint32_t len = hwords[i + 2u];
+            const SIM_DART_BUF *b = SimDartCheckMapped(dart, 64u, va, len);
+            CHECK(b == slice_buf);
+            CHECK(len == sizeof(g_AvdVecH264Idr) - AVD_VEC_SLICE_DATA_OFF);
+            CHECK(memcmp(b->Data + (va - b->Iova),
+                         g_AvdVecH264Idr + AVD_VEC_SLICE_DATA_OFF, len) == 0);
+            checked_coded = true;
+        }
+    }
+    CHECK(checked_coded);
+    CHECK(SimDartCheckMapped(dart, 64u, hscr.AboveInfo, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, hscr.PipeState, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, hscr.IpAbove, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, hscr.LfAbove, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, hscr.LfAboveInfo, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, hscr.RefAboveInfo, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, hctx.Dpb[hprep.CurrSlot].YIova, hlay.YSize) == slots[hprep.CurrSlot]);
+    CHECK(SimDartCheckMapped(dart, 64u, hctx.Dpb[hprep.CurrSlot].UvIova, hlay.UvSize) == slots[hprep.CurrSlot]);
+    CHECK(SimDartCheckMapped(dart, 64u, hctx.Dpb[hprep.CurrSlot].CompIova, hlay.Comp.TotalSize) == slots[hprep.CurrSlot]);
+    CHECK(SimDartCheckMapped(dart, 64u, hctx.Dpb[hprep.CurrSlot].MvIova, hlay.MvSize) == slots[hprep.CurrSlot]);
+
+    SimDartFree(&scratch_buf);
+    for (uint32_t i = 0; i < 4u; ++i) SimDartFree(&slots[i]);
+
+    /* --- 2. HEVC v5 exact MFT decode order: stage slice_buf -> allocate frame/scratch -> submit --- */
+    AVD_HEVC_CTX ectx;
+    AvdHevcInit(&ectx, APPLE_AVD_QUIRK_HEVC_V5_HEADER);
+    AVD_NAL_ITER it;
+    AVD_NAL_SLICE nal;
+    AvdNalIterInitAnnexB(&it, g_MftVecHevcGopEs, g_MftVecHevcGopAuLen[0]);
+    AVD_HEVC_SLICE_INPUT esl;
+    memset(&esl, 0, sizeof(esl));
+    bool got_esl = false;
+    while (AvdNalIterNext(&it, &nal)) {
+        if (nal.Size < 2u) continue;
+        uint8_t nt = (nal.Data[0] >> 1) & 0x3fu;
+        if (nt == AVD_HEVC_NAL_VPS) CHECK(AvdHevcParseVps(&ectx, nal.Data, nal.Size, NULL));
+        else if (nt == AVD_HEVC_NAL_SPS) CHECK(AvdHevcParseSps(&ectx, nal.Data, nal.Size, NULL));
+        else if (nt == AVD_HEVC_NAL_PPS) CHECK(AvdHevcParsePps(&ectx, nal.Data, nal.Size, NULL));
+        else if (AvdHevcIsVclSliceNal(nt)) {
+            CHECK(AvdHevcParseSliceHeader(&ectx, nal.Data, nal.Size, NULL, &esl.Hdr));
+            memcpy(slice_buf->Data, nal.Data, nal.Size);
+            memset(slice_buf->Data + nal.Size, 0, 64u);
+            esl.NalIova = slice_buf->Iova;
+            got_esl = true;
+        }
+    }
+    CHECK(got_esl);
+
+    const AVD_HEVC_SPS *esps = &ectx.Sps[ectx.ActiveSpsId];
+    const AVD_HEVC_PPS *epps = &ectx.Pps[ectx.ActivePpsId];
+    AVD_HEVC_BUF_LAYOUT elay;
+    CHECK(AvdHevcCalcBufferLayout(esps, epps, 0u, &elay));
+    CHECK(elay.MvSize >= 0x8000u);
+    CHECK(elay.ScratchBufSize >= 9u * 0x8000u);
+    SimDartAlloc(dart, 64u, &next_iova, elay.ScratchBufSize, &scratch_buf);
+    AVD_HEVC_SCRATCH_IOVAS escr;
+    AvdHevcFillScratchIovas(scratch_buf->Iova, &elay, &escr);
+    SIM_DART_BUF *eslots[6] = {NULL};
+    for (uint32_t i = 0; i < 6u; ++i) {
+        SimDartAlloc(dart, 64u, &next_iova, elay.FrameBufSize, &eslots[i]);
+        AvdHevcBindSlot(&ectx, i, eslots[i]->Iova, &elay, eslots[i]);
+    }
+
+    AVD_HEVC_FRAME_PREP eprep;
+    CHECK(AvdHevcBeginFrame(&ectx, &esl, 1u, 0, 0, &eprep));
+    uint32_t ewords[512];
+    AVD_PROG_BUILDER epb;
+    AvdProgInit(&epb, ewords, 512u);
+    CHECK(AvdHevcBuildProgram(&ectx, &elay, &escr, &esl, 1u, &eprep, &epb, NULL));
+
+    checked_coded = false;
+    for (uint32_t i = 0; i + 2u < epb.Count; ++i) {
+        if ((ewords[i] & 0xfff00000u) == AVD_OP_CODED_DATA) {
+            uint64_t hi = (uint64_t)(ewords[i] & 0x1fffu);
+            uint64_t va = (hi << 32) | (uint64_t)ewords[i + 1u];
+            uint32_t len = ewords[i + 2u];
+            const SIM_DART_BUF *b = SimDartCheckMapped(dart, 64u, va, len);
+            CHECK(b == slice_buf);
+            CHECK(len == esl.Hdr.DataByteLength);
+            checked_coded = true;
+        }
+    }
+    CHECK(checked_coded);
+    CHECK(SimDartCheckMapped(dart, 64u, escr.PipeState, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, escr.AzAbove, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, escr.IpAbove, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, escr.LfAbove, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, escr.LfAboveInfo, 0x8000u) == scratch_buf);
+    CHECK(SimDartCheckMapped(dart, 64u, ectx.Dpb[eprep.CurrSlot].YIova, elay.YSize) == eslots[eprep.CurrSlot]);
+    CHECK(SimDartCheckMapped(dart, 64u, ectx.Dpb[eprep.CurrSlot].UvIova, elay.UvSize) == eslots[eprep.CurrSlot]);
+    CHECK(SimDartCheckMapped(dart, 64u, ectx.Dpb[eprep.CurrSlot].CompIova, elay.Comp.TotalSize) == eslots[eprep.CurrSlot]);
+    CHECK(SimDartCheckMapped(dart, 64u, ectx.Dpb[eprep.CurrSlot].MvIova, elay.MvSize) == eslots[eprep.CurrSlot]);
+
+    SimDartFree(&scratch_buf);
+    for (uint32_t i = 0; i < 6u; ++i) SimDartFree(&eslots[i]);
+    SimDartFree(&slice_buf);
+
+    g_tests_passed++;
+    printf("  [PASS] TestDartIovaLifecycleAndSubmissionAudit (H.264 + HEVC DART IOVAs & 32K scratch floor)\n");
+}
+
 int main(void)
 {
     printf("=== AppleAvd MFT Codec Core Host Tests ===\n");
@@ -831,6 +1050,7 @@ int main(void)
     TestH264MultiFrameGopAndQuirks();
     TestHevcMultiFrameV4VsV5And10Bit();
     TestMalformedAndTruncatedFuzz();
+    TestDartIovaLifecycleAndSubmissionAudit();
     printf("ALL %u HOST TEST SUITES PASSED!\n", g_tests_passed);
     return 0;
 }

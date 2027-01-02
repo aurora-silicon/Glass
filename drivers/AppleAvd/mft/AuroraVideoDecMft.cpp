@@ -33,6 +33,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <new>
@@ -1323,15 +1324,26 @@ private:
         memset(buf, 0, sizeof(*buf));
     }
 
-    void FreeAvdBuffersLocked()
+    void FreeFrameAndScratchBuffersLocked()
     {
-        FreeAvdBufLocked(&m_sliceBuf);
         FreeAvdBufLocked(&m_scratchBuf);
         for (auto &sb : m_slotBufs)
             FreeAvdBufLocked(&sb);
         m_slotBufs.clear();
+        for (uint32_t i = 0; i < AVD_H264_MAX_DPB_SLOTS; ++i)
+            memset(&m_h264.Dpb[i], 0, sizeof(m_h264.Dpb[i]));
+        m_h264.DpbSlotCount = 0u;
+        for (uint32_t i = 0; i < AVD_HEVC_MAX_DPB_SLOTS; ++i)
+            memset(&m_hevc.Dpb[i], 0, sizeof(m_hevc.Dpb[i]));
+        m_hevc.DpbSlotCount = 0u;
         m_bufsAllocated = false;
         m_allocW = m_allocH = m_allocBitDepth = 0u;
+    }
+
+    void FreeAvdBuffersLocked()
+    {
+        FreeAvdBufLocked(&m_sliceBuf);
+        FreeFrameAndScratchBuffersLocked();
     }
 
     void CloseAvdSessionLocked()
@@ -1396,7 +1408,9 @@ private:
         if (!AvdH264CalcBufferLayout(&sps, m_caps.Quirks, 0u, &m_h264Layout))
             return MF_E_INVALIDMEDIATYPE;
 
-        FreeAvdBuffersLocked();
+        /* Preserve m_sliceBuf (current access unit's slice payloads and NalIova
+         * pointers are already staged in it); only reallocate scratch and DPB slots. */
+        FreeFrameAndScratchBuffersLocked();
         AvdH264ResetDpb(&m_h264);
 
         if (!AllocAvdBufLocked(m_h264Layout.ScratchBufSize, &m_scratchBuf))
@@ -1412,7 +1426,7 @@ private:
         m_slotBufs.resize(slots);
         for (uint32_t i = 0; i < slots; ++i) {
             if (!AllocAvdBufLocked(m_h264Layout.FrameBufSize, &m_slotBufs[i])) {
-                FreeAvdBuffersLocked();
+                FreeFrameAndScratchBuffersLocked();
                 return E_OUTOFMEMORY;
             }
             memset(reinterpret_cast<void *>(static_cast<uintptr_t>(m_slotBufs[i].UserVa)),
@@ -1437,7 +1451,8 @@ private:
         if (!AvdHevcCalcBufferLayout(&sps, &pps, 0u, &m_hevcLayout))
             return MF_E_INVALIDMEDIATYPE;
 
-        FreeAvdBuffersLocked();
+        /* Preserve m_sliceBuf (staged slice NALs/NalIovas); only reallocate scratch and DPB slots. */
+        FreeFrameAndScratchBuffersLocked();
         AvdHevcResetDpb(&m_hevc);
 
         if (!AllocAvdBufLocked(m_hevcLayout.ScratchBufSize, &m_scratchBuf))
@@ -1453,7 +1468,7 @@ private:
         m_slotBufs.resize(slots);
         for (uint32_t i = 0; i < slots; ++i) {
             if (!AllocAvdBufLocked(m_hevcLayout.FrameBufSize, &m_slotBufs[i])) {
-                FreeAvdBuffersLocked();
+                FreeFrameAndScratchBuffersLocked();
                 return E_OUTOFMEMORY;
             }
             memset(reinterpret_cast<void *>(static_cast<uintptr_t>(m_slotBufs[i].UserVa)),
@@ -1496,6 +1511,19 @@ private:
         if (ok && subOut.Status == 0u && subOut.DartError == 0u) {
             m_consecHwErrors = 0u;
             return S_OK;
+        }
+
+        {
+            DWORD gle = ok ? 0u : GetLastError();
+            char dbg[256];
+            snprintf(dbg, sizeof(dbg),
+                     "AuroraVideoDecMft: IOCTL_AVD_SUBMIT failed codec=%u words=%u kicks=%u "
+                     "ok=%d gle=%lu status=%u vp=%u desc=0x%x notify=0x%x dart=0x%x fault=0x%llx us=%u\n",
+                     codec, count, subIn->PpKicks, ok ? 1 : 0, static_cast<unsigned long>(gle),
+                     subOut.Status, subOut.VpUsed, subOut.DescStatus, subOut.NotifyWord,
+                     subOut.DartError, static_cast<unsigned long long>(subOut.DartFaultAddr),
+                     subOut.ElapsedUs);
+            OutputDebugStringA(dbg);
         }
 
         m_consecHwErrors++;
@@ -1679,11 +1707,12 @@ private:
                 if (!AvdH264ParseSliceHeader(&m_h264, nal, nlen, &slices[numSlices].Hdr))
                     return false;
                 sliceOff = AvdAlignUpU64(sliceOff, 16ULL);
-                if (sliceOff + nlen > m_sliceBuf.Size)
+                if (sliceOff + nlen + 64u > m_sliceBuf.Size)
                     return false;
                 memcpy(sliceCpu + sliceOff, nal, nlen);
+                memset(sliceCpu + sliceOff + nlen, 0, 64u);
                 slices[numSlices].NalIova = m_sliceBuf.Iova + sliceOff;
-                sliceOff += nlen;
+                sliceOff += nlen + 64u;
                 numSlices++;
             }
             return true;
@@ -1801,11 +1830,12 @@ private:
                 if (!slices[numSlices].Hdr.DependentSliceSegmentFlag)
                     lastIndep = &slices[numSlices].Hdr;
                 sliceOff = AvdAlignUpU64(sliceOff, 16ULL);
-                if (sliceOff + nlen > m_sliceBuf.Size)
+                if (sliceOff + nlen + 64u > m_sliceBuf.Size)
                     return false;
                 memcpy(sliceCpu + sliceOff, nal, nlen);
+                memset(sliceCpu + sliceOff + nlen, 0, 64u);
                 slices[numSlices].NalIova = m_sliceBuf.Iova + sliceOff;
-                sliceOff += nlen;
+                sliceOff += nlen + 64u;
                 numSlices++;
             }
             return true;

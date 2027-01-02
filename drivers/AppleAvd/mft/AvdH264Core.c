@@ -877,21 +877,28 @@ bool AvdH264CalcBufferLayout(const AVD_H264_SPS *sps, uint32_t quirks, uint32_t 
     out->CompOffset = AvdAlignUpU32(out->YSize + out->UvSize, 256u);
     AvdCalcComp420(w, h, bd, &out->Comp);
 
-    /* Colocated MV buffer: 128 B/MB on M5+ (APPLE_AVD_QUIRK_H264_MV_128), 64 B/MB on M3/M4. */
+    /* Colocated MV buffer: 128 B/MB on M5+ (APPLE_AVD_QUIRK_H264_MV_128), 64 B/MB on M3/M4.
+     * Keep a >= 32 KiB floor matching macOS AVD sps_tile allocations. */
     uint32_t mbs = sps->PicWidthInMbs * sps->PicHeightInMapUnits;
     uint32_t mv_per_mb = ((quirks & APPLE_AVD_QUIRK_H264_MV_128) != 0u) ? 128u : 64u;
     out->MvOffset = AvdAlignUpU32(out->CompOffset + out->Comp.TotalSize, 256u);
-    out->MvSize = AvdAlignUpU32(mbs * mv_per_mb + 4096u, 4096u);
+    uint32_t mv_raw = AvdAlignUpU32(mbs * mv_per_mb + 4096u, 4096u);
+    out->MvSize = (mv_raw < 0x8000u) ? 0x8000u : mv_raw;
     out->FrameBufSize = AvdAlignUpU32(out->MvOffset + out->MvSize, 16384u);
 
-    /* Per-stream scratch buffer (256-byte aligned sub-regions). */
+    /* Per-stream scratch buffer (>= 32 KiB per region, matching macOS AVD pps_tile floor). */
     uint32_t mb_w = sps->PicWidthInMbs;
-    uint32_t sz_above = AvdAlignUpU32(mb_w * 256u + 0x1000u, 0x1000u);
-    uint32_t sz_pipe  = 0x2000u;
-    uint32_t sz_ip    = AvdAlignUpU32(mb_w * 64u * bpc + 0x1000u, 0x1000u);
-    uint32_t sz_lf    = AvdAlignUpU32(mb_w * 128u * bpc + 0x2000u, 0x1000u);
-    uint32_t sz_lfi   = AvdAlignUpU32(mb_w * 64u + 0x1000u, 0x1000u);
-    uint32_t sz_ref   = AvdAlignUpU32(mb_w * 64u + 0x1000u, 0x1000u);
+    uint32_t sz_above = AvdAlignUpU32(mb_w * 256u + 0x1000u, 0x4000u);
+    uint32_t sz_pipe  = 0x8000u;
+    uint32_t sz_ip    = AvdAlignUpU32(mb_w * 64u * bpc + 0x1000u, 0x4000u);
+    uint32_t sz_lf    = AvdAlignUpU32(mb_w * 128u * bpc + 0x2000u, 0x4000u);
+    uint32_t sz_lfi   = AvdAlignUpU32(mb_w * 64u + 0x1000u, 0x4000u);
+    uint32_t sz_ref   = AvdAlignUpU32(mb_w * 64u + 0x1000u, 0x4000u);
+    if (sz_above < 0x8000u) sz_above = 0x8000u;
+    if (sz_ip    < 0x8000u) sz_ip    = 0x8000u;
+    if (sz_lf    < 0x8000u) sz_lf    = 0x8000u;
+    if (sz_lfi   < 0x8000u) sz_lfi   = 0x8000u;
+    if (sz_ref   < 0x8000u) sz_ref   = 0x8000u;
 
     uint32_t off = 0u;
     out->AboveInfoOff = off;    off += sz_above;

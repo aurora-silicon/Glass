@@ -650,6 +650,22 @@ static std::vector<uint8_t> BuildProvenIdrAu()
     return au;
 }
 
+static std::string FormatAvdDiagTail()
+{
+    AVD_CAPS_OUT c{};
+    if (!ProbeAvdCaps(&c))
+        return "";
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             " [avd decoded=%llu errs=%llu resets=%llu last_err=0x%x dart=0x%x fault=0x%llx]",
+             static_cast<unsigned long long>(c.FramesDecoded),
+             static_cast<unsigned long long>(c.FrameErrors),
+             static_cast<unsigned long long>(c.Resets),
+             c.LastError, c.LastDartError,
+             static_cast<unsigned long long>(c.LastDartFaultAddr));
+    return std::string(buf);
+}
+
 static void TestH264Idr(bool useD3d11, IMFDXGIDeviceManager *mgr, ID3D11Device *dev)
 {
     CaseResult r{};
@@ -664,7 +680,7 @@ static void TestH264Idr(bool useD3d11, IMFDXGIDeviceManager *mgr, ID3D11Device *
                                 false, &out, &err);
     if (!ok || out.size() != 1u) {
         r.status = "FAIL";
-        r.detail = ok ? "expected 1 output frame" : err;
+        r.detail = (ok ? "expected 1 output frame" : err) + FormatAvdDiagTail();
         g_failures++;
     } else {
         FrameMetrics fm = CompareNv12(out[0].nv12.data(), out[0].nv12.size(),
@@ -704,10 +720,10 @@ static void TestH264Gop()
                                 nullptr, nullptr, true, &out, &err);
     if (!ok || out.size() != MFT_VEC_H264_GOP_FRAMES) {
         r.status = "FAIL";
-        char msg[160];
+        char msg[192];
         snprintf(msg, sizeof(msg), "got %zu frames (want %u): %s",
                  out.size(), MFT_VEC_H264_GOP_FRAMES, err.c_str());
-        r.detail = msg;
+        r.detail = std::string(msg) + FormatAvdDiagTail();
         g_failures++;
     } else {
         const uint8_t *refBase = reinterpret_cast<const uint8_t *>(g_MftVecH264GopRefNv12U64);
@@ -757,10 +773,10 @@ static void TestHevcGop(bool useD3d11, IMFDXGIDeviceManager *mgr, ID3D11Device *
                                 false, &out, &err);
     if (!ok || out.size() != wantFrames) {
         r.status = "FAIL";
-        char msg[160];
+        char msg[192];
         snprintf(msg, sizeof(msg), "got %zu frames (want %u): %s",
                  out.size(), wantFrames, err.c_str());
-        r.detail = msg;
+        r.detail = std::string(msg) + FormatAvdDiagTail();
         g_failures++;
     } else {
         const uint8_t *refBase = reinterpret_cast<const uint8_t *>(g_MftVecHevcGopRefNv12U64);
