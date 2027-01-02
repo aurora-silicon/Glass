@@ -1,7 +1,26 @@
 #!/bin/zsh
 # SPDX-License-Identifier: MIT
 # Cross-build and Authenticode-sign aurora-ensure-root-devnode.exe (ARM64 zero-CRT) on macOS.
+# Fails closed when signing tools or certificates are missing unless --unsigned is explicitly passed.
 set -euo pipefail
+
+allow_unsigned=0
+while (( $# > 0 )); do
+    case "$1" in
+        --unsigned)
+            allow_unsigned=1
+            shift
+            ;;
+        -h|--help)
+            print "Usage: ${0:t} [--unsigned]"
+            exit 0
+            ;;
+        *)
+            print -u2 "unknown argument: $1 (supported: --unsigned)"
+            exit 2
+            ;;
+    esac
+done
 
 tool_dir=${0:A:h}
 project_dir=${tool_dir:h:h}
@@ -42,6 +61,10 @@ WriteFile
 GetCommandLineW
 GetFullPathNameW
 GetFileAttributesW
+GetProcessHeap
+HeapAlloc
+HeapReAlloc
+HeapFree
 WideCharToMultiByte
 ExitProcess
 DEF
@@ -77,15 +100,29 @@ DEF
 "$dlltool" -m arm64 -d "$out/setupapi.def" -l "$out/setupapi.lib"
 "$dlltool" -m arm64 -d "$out/newdev.def" -l "$out/newdev.lib"
 
-"$linker" /machine:arm64 /subsystem:console /osversion:10.0 /nodefaultlib \
-    /entry:mainCRTStartup /timestamp:0 /dynamicbase /nxcompat \
+"$linker" /machine:arm64 /subsystem:console,6.2 /osversion:10.0 /nodefaultlib \
+    /entry:mainCRTStartup /timestamp:0 /dynamicbase /highentropyva /nxcompat \
     "/out:$out/aurora-ensure-root-devnode.unsigned.exe" \
     "$out/ensure-root-devnode.obj" \
     "$out/kernel32.lib" "$out/ntdll.lib" "$out/setupapi.lib" "$out/newdev.lib"
 
 rm -f "$out/aurora-ensure-root-devnode.exe"
-if [[ -f "$certs/OEM_Test_Cert_2017.pfx" ]] && command -v osslsigncode >/dev/null 2>&1; then
-    osslsigncode sign \
+if (( allow_unsigned )); then
+    print -u2 "[build-macos] --unsigned specified: skipping Authenticode signing"
+    mv "$out/aurora-ensure-root-devnode.unsigned.exe" "$out/aurora-ensure-root-devnode.exe"
+else
+    osslsigncode_bin=${OSSLSIGNCODE:-$(command -v osslsigncode || true)}
+    if [[ -z "$osslsigncode_bin" || ! -x "$osslsigncode_bin" ]]; then
+        rm -f "$out/aurora-ensure-root-devnode.unsigned.exe"
+        print -u2 "ERROR: osslsigncode not found; install osslsigncode or pass --unsigned explicitly"
+        exit 4
+    fi
+    if [[ ! -f "$certs/OEM_Test_Cert_2017.pfx" || ! -f "$certs/OEM_Intermediate_Cert_2017.cer" ]]; then
+        rm -f "$out/aurora-ensure-root-devnode.unsigned.exe"
+        print -u2 "ERROR: signing certificates missing under $certs; set CERTS_ROOT or pass --unsigned explicitly"
+        exit 4
+    fi
+    "$osslsigncode_bin" sign \
         -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" \
         -pass "" \
         -ac "$certs/OEM_Intermediate_Cert_2017.cer" \
@@ -94,17 +131,43 @@ if [[ -f "$certs/OEM_Test_Cert_2017.pfx" ]] && command -v osslsigncode >/dev/nul
         -in "$out/aurora-ensure-root-devnode.unsigned.exe" \
         -out "$out/aurora-ensure-root-devnode.exe" >/dev/null
     rm -f "$out/aurora-ensure-root-devnode.unsigned.exe"
-else
-    mv "$out/aurora-ensure-root-devnode.unsigned.exe" "$out/aurora-ensure-root-devnode.exe"
 fi
 
-headers=$("$readobj" --file-headers --coff-imports "$out/aurora-ensure-root-devnode.exe")
+headers=$("$readobj" --file-headers --sections --coff-imports "$out/aurora-ensure-root-devnode.exe")
 [[ $headers == *IMAGE_FILE_MACHINE_ARM64* &&
+   $headers == *IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE* &&
+   $headers == *IMAGE_DLL_CHARACTERISTICS_HIGH_ENTROPY_VA* &&
+   $headers == *IMAGE_DLL_CHARACTERISTICS_NX_COMPAT* &&
+   $headers == *"Name: kernel32.dll"* &&
+   $headers == *"Name: ntdll.dll"* &&
    $headers == *"Name: setupapi.dll"* &&
    $headers == *"Name: newdev.dll"* ]] || {
-    print -u2 "aurora-ensure-root-devnode.exe architecture or imports invalid"
+    print -u2 "aurora-ensure-root-devnode.exe architecture, PE mitigations, or imports invalid"
     exit 3
 }
+
+if "$readobj" --sections "$out/aurora-ensure-root-devnode.exe" | awk '
+    /Section \{/ { w = 0; x = 0 }
+    /IMAGE_SCN_MEM_WRITE/ { w = 1 }
+    /IMAGE_SCN_MEM_EXECUTE/ { x = 1 }
+    /^[[:space:]]*\}/ { if (w && x) exit 1 }
+'; then
+    :
+else
+    print -u2 "aurora-ensure-root-devnode.exe contains forbidden RWX section"
+    exit 3
+fi
+
+imports=$("$readobj" --coff-imports "$out/aurora-ensure-root-devnode.exe" | awk '/^[[:space:]]*Name:/ { print tolower($2) }')
+for dll in ${(f)imports}; do
+    case "$dll" in
+        kernel32.dll|ntdll.dll|setupapi.dll|newdev.dll) ;;
+        *)
+            print -u2 "unexpected DLL import in aurora-ensure-root-devnode.exe: $dll"
+            exit 3
+            ;;
+    esac
+done
 
 shasum -a 256 "$out/aurora-ensure-root-devnode.exe" > "$out/SHA256SUMS.txt"
 cat "$out/SHA256SUMS.txt"
