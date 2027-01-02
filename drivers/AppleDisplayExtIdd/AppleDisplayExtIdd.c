@@ -172,8 +172,17 @@ typedef struct _IDD_CONV_JOB {
     UINT32        RowCount;
 } IDD_CONV_JOB;
 
-typedef struct _IDD_MONITOR_CTX {
+typedef struct _IDD_MONITOR_CTX IDD_MONITOR_CTX, *PIDD_MONITOR_CTX;
+
+typedef struct _IDD_CONV_WORKER_ARG {
+    PIDD_MONITOR_CTX MCtx;
+    UINT32           Slot;
+} IDD_CONV_WORKER_ARG;
+
+struct _IDD_MONITOR_CTX {
     PIDD_PORT_CTX        PortCtx;
+    SRWLOCK              SwapChainLock;
+    BOOL                 MonitorClosing;
     IDDCX_SWAPCHAIN      SwapChain;
     HANDLE               AvailableEvent;
     HANDLE               StopEvent;
@@ -193,13 +202,14 @@ typedef struct _IDD_MONITOR_CTX {
     HANDLE               ConvStartEvents[IDD_CONV_WORKERS];
     HANDLE               ConvDoneEvents[IDD_CONV_WORKERS];
     IDD_CONV_JOB         ConvJobs[IDD_CONV_WORKERS];
+    IDD_CONV_WORKER_ARG  ConvWorkerArgs[IDD_CONV_WORKERS];
     volatile LONG        ConvStop;
     BOOL                 ConvPoolReady;
     LUID                 RenderLuid;
     BOOL                 UsingHardwareGpu;
     BOOL                 HasDefaultHdrMeta;
     IDDCX_HDR10_METADATA DefaultHdrMeta;
-} IDD_MONITOR_CTX, *PIDD_MONITOR_CTX;
+};
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(IDD_ADAPTER_CTX, IddGetAdapterCtx)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(IDD_MONITOR_CTX, IddGetMonitorCtx)
@@ -1302,13 +1312,6 @@ static VOID ExecuteConvStrip(_In_ const IDD_CONV_JOB *Job)
     }
 }
 
-typedef struct _IDD_CONV_WORKER_ARG {
-    PIDD_MONITOR_CTX MCtx;
-    UINT32           Slot;
-} IDD_CONV_WORKER_ARG;
-
-static IDD_CONV_WORKER_ARG g_ConvWorkerArgs[IDD_PORT_COUNT][IDD_CONV_WORKERS];
-
 static DWORD WINAPI ConvWorkerThreadProc(LPVOID Param)
 {
     const IDD_CONV_WORKER_ARG *Arg = (const IDD_CONV_WORKER_ARG *)Param;
@@ -1361,13 +1364,10 @@ static VOID StopConvPool(_Inout_ PIDD_MONITOR_CTX MCtx)
 static BOOL EnsureConvPool(_Inout_ PIDD_MONITOR_CTX MCtx)
 {
     UINT32 i;
-    UINT32 Port;
 
     if (MCtx->ConvPoolReady) {
         return TRUE;
     }
-    Port = (MCtx->PortCtx != NULL && MCtx->PortCtx->Port < IDD_PORT_COUNT)
-        ? MCtx->PortCtx->Port : 0u;
     InterlockedExchange(&MCtx->ConvStop, 0);
     for (i = 0u; i < IDD_CONV_WORKERS; i++) {
         MCtx->ConvStartEvents[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -1376,10 +1376,10 @@ static BOOL EnsureConvPool(_Inout_ PIDD_MONITOR_CTX MCtx)
             StopConvPool(MCtx);
             return FALSE;
         }
-        g_ConvWorkerArgs[Port][i].MCtx = MCtx;
-        g_ConvWorkerArgs[Port][i].Slot = i;
+        MCtx->ConvWorkerArgs[i].MCtx = MCtx;
+        MCtx->ConvWorkerArgs[i].Slot = i;
         MCtx->ConvWorkers[i] = CreateThread(
-            NULL, 0, ConvWorkerThreadProc, &g_ConvWorkerArgs[Port][i], 0, NULL);
+            NULL, 0, ConvWorkerThreadProc, &MCtx->ConvWorkerArgs[i], 0, NULL);
         if (MCtx->ConvWorkers[i] == NULL) {
             StopConvPool(MCtx);
             return FALSE;
@@ -1715,6 +1715,9 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
 
             if (SkipEmptyFrame) {
                 IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+                if (AcquiredSurface != NULL) {
+                    IDXGIResource_Release(AcquiredSurface);
+                }
                 continue;
             }
 
@@ -1729,6 +1732,9 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                             (const int32_t *)DirtyRects, DirtyRectsLoaded,
                             SysBuf.Width, SysBuf.Height, &MinY, &MaxY)) {
                         IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+                        if (AcquiredSurface != NULL) {
+                            IDXGIResource_Release(AcquiredSurface);
+                        }
                         continue;
                     }
                     StartY = MinY;
@@ -1745,6 +1751,9 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                     StartY,
                     RowCount);
                 IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+                if (AcquiredSurface != NULL) {
+                    IDXGIResource_Release(AcquiredSurface);
+                }
                 PresentedFirstFrame = TRUE;
                 PrevOutMode = CurOutMode;
                 PrevSrcW = SysBuf.Width;
@@ -1800,6 +1809,7 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                                 Desc.Width, Desc.Height, &MinY, &MaxY)) {
                             ID3D11Texture2D_Release(SrcTex);
                             IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+                            IDXGIResource_Release(AcquiredSurface);
                             continue;
                         }
                         CopyStartY = MinY;
@@ -1840,6 +1850,8 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
                         }
                         ID3D11Texture2D_Release(SrcTex);
                         IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+                        IDXGIResource_Release(AcquiredSurface);
+                        AcquiredSurface = NULL;
 
                         if (!MappedOk) {
                             ConsecMapFail++;
@@ -1877,6 +1889,9 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
             }
 
             IddCxSwapChainFinishedProcessingFrame(MCtx->SwapChain);
+            if (AcquiredSurface != NULL) {
+                IDXGIResource_Release(AcquiredSurface);
+            }
         }
     }
 
@@ -1885,12 +1900,12 @@ static DWORD WINAPI SwapChainThreadProc(LPVOID Param)
     return 0;
 }
 
-static VOID StopSwapChainLocked(_Inout_ PIDD_MONITOR_CTX MCtx);
+static VOID StopSwapChain(_Inout_ PIDD_MONITOR_CTX MCtx, _In_ BOOL Closing);
 
 /* A swap chain thread that ended on its own leaves its link open; Windows may still use the link. */
 static VOID IddEvtMonitorCleanup(_In_ WDFOBJECT Object)
 {
-    StopSwapChainLocked(IddGetMonitorCtx(Object));
+    StopSwapChain(IddGetMonitorCtx(Object), TRUE);
 }
 
 static __declspec(noinline) NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_PORT_CTX ACtx)
@@ -1940,6 +1955,7 @@ static __declspec(noinline) NTSTATUS CreateAndArriveMonitor(_Inout_ PIDD_PORT_CT
     ACtx->Monitor = MonOut.MonitorObject;
     MCtx = IddGetMonitorCtx(MonOut.MonitorObject);
     memset(MCtx, 0, sizeof(*MCtx));
+    MCtx->SwapChainLock = (SRWLOCK)SRWLOCK_INIT;
     MCtx->PortCtx = ACtx;
 
     memset(&ArrOut, 0, sizeof(ArrOut));
@@ -2789,8 +2805,33 @@ static NTSTATUS IddEvtMonitorQueryTargetModes2(
     return STATUS_SUCCESS;
 }
 
-static VOID StopSwapChainLocked(_Inout_ PIDD_MONITOR_CTX MCtx)
+static VOID ReleaseDetachedD3d(
+    _In_opt_ ID3D11Texture2D *StagingTex,
+    _In_opt_ ID3D11DeviceContext *D3dCtx,
+    _In_opt_ ID3D11Device *D3dDevice)
 {
+    if (StagingTex != NULL) {
+        ID3D11Texture2D_Release(StagingTex);
+    }
+    if (D3dCtx != NULL) {
+        ID3D11DeviceContext_Release(D3dCtx);
+    }
+    if (D3dDevice != NULL) {
+        ID3D11Device_Release(D3dDevice);
+    }
+}
+
+/* Caller must hold MCtx->SwapChainLock exclusive. */
+static VOID StopSwapChainHoldingLock(
+    _Inout_ PIDD_MONITOR_CTX MCtx,
+    _Out_ ID3D11Texture2D **OutStagingTex,
+    _Out_ ID3D11DeviceContext **OutD3dCtx,
+    _Out_ ID3D11Device **OutD3dDevice)
+{
+    *OutStagingTex = NULL;
+    *OutD3dCtx = NULL;
+    *OutD3dDevice = NULL;
+
     if (MCtx->StopEvent != NULL) {
         SetEvent(MCtx->StopEvent);
     }
@@ -2808,18 +2849,15 @@ static VOID StopSwapChainLocked(_Inout_ PIDD_MONITOR_CTX MCtx)
         CloseHandle(MCtx->StopEvent);
         MCtx->StopEvent = NULL;
     }
-    if (MCtx->StagingTex != NULL) {
-        ID3D11Texture2D_Release(MCtx->StagingTex);
-        MCtx->StagingTex = NULL;
-    }
-    if (MCtx->D3dCtx != NULL) {
-        ID3D11DeviceContext_Release(MCtx->D3dCtx);
-        MCtx->D3dCtx = NULL;
-    }
-    if (MCtx->D3dDevice != NULL) {
-        ID3D11Device_Release(MCtx->D3dDevice);
-        MCtx->D3dDevice = NULL;
-    }
+    *OutStagingTex = MCtx->StagingTex;
+    MCtx->StagingTex = NULL;
+    MCtx->StagingW = 0u;
+    MCtx->StagingH = 0u;
+    MCtx->StagingFmt = DXGI_FORMAT_UNKNOWN;
+    *OutD3dCtx = MCtx->D3dCtx;
+    MCtx->D3dCtx = NULL;
+    *OutD3dDevice = MCtx->D3dDevice;
+    MCtx->D3dDevice = NULL;
     if (MCtx->ConvBuf != NULL) {
         HeapFree(GetProcessHeap(), 0, MCtx->ConvBuf);
         MCtx->ConvBuf = NULL;
@@ -2831,6 +2869,23 @@ static VOID StopSwapChainLocked(_Inout_ PIDD_MONITOR_CTX MCtx)
         MCtx->ScaleBufBytes = 0;
     }
     MCtx->SwapChain = NULL;
+    MCtx->AvailableEvent = NULL;
+}
+
+static VOID StopSwapChain(_Inout_ PIDD_MONITOR_CTX MCtx, _In_ BOOL Closing)
+{
+    ID3D11Texture2D *StagingTex = NULL;
+    ID3D11DeviceContext *D3dCtx = NULL;
+    ID3D11Device *D3dDevice = NULL;
+
+    AcquireSRWLockExclusive(&MCtx->SwapChainLock);
+    if (Closing) {
+        MCtx->MonitorClosing = TRUE;
+    }
+    StopSwapChainHoldingLock(MCtx, &StagingTex, &D3dCtx, &D3dDevice);
+    ReleaseSRWLockExclusive(&MCtx->SwapChainLock);
+
+    ReleaseDetachedD3d(StagingTex, D3dCtx, D3dDevice);
 }
 
 static NTSTATUS IddEvtMonitorAssignSwapChain(
@@ -2838,14 +2893,21 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
     _In_ const IDARG_IN_SETSWAPCHAIN *pInArgs)
 {
     PIDD_MONITOR_CTX MCtx = IddGetMonitorCtx(MonitorObject);
+    ID3D11Device *NewDev = NULL;
+    ID3D11DeviceContext *NewCtx = NULL;
     IDXGIDevice *DxgiDev = NULL;
     IDARG_IN_SWAPCHAINSETDEVICE SetDev;
+    ID3D11Texture2D *OldStaging = NULL;
+    ID3D11DeviceContext *OldCtx = NULL;
+    ID3D11Device *OldDev = NULL;
+    HANDLE NewStopEvent = NULL;
+    HANDLE Thread = NULL;
     LUID WarpLuid;
     BOOL IsWarp = FALSE;
     HRESULT hr;
 
     IddTraceHex("AssignSwapChain: RenderLuid.Low=", pInArgs->RenderAdapterLuid.LowPart);
-    StopSwapChainLocked(MCtx);
+    StopSwapChain(MCtx, FALSE);
 
     memset(&WarpLuid, 0, sizeof(WarpLuid));
     if (FindWarpAdapterLuid(&WarpLuid) &&
@@ -2853,10 +2915,8 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
         WarpLuid.HighPart == pInArgs->RenderAdapterLuid.HighPart) {
         IsWarp = TRUE;
     }
-    MCtx->RenderLuid = pInArgs->RenderAdapterLuid;
-    MCtx->UsingHardwareGpu = !IsWarp;
 
-    hr = CreateD3dDeviceForLuid(pInArgs->RenderAdapterLuid, &MCtx->D3dDevice, &MCtx->D3dCtx);
+    hr = CreateD3dDeviceForLuid(pInArgs->RenderAdapterLuid, &NewDev, &NewCtx);
     IddTraceHex("AssignSwapChain: CreateD3d=", (UINT32)hr);
     if (FAILED(hr)) {
         if (!IsWarp && (WarpLuid.LowPart != 0 || WarpLuid.HighPart != 0)) {
@@ -2871,10 +2931,10 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
         return STATUS_SUCCESS;
     }
 
-    hr = ID3D11Device_QueryInterface(MCtx->D3dDevice, &IID_IDXGIDevice, (void **)&DxgiDev);
+    hr = ID3D11Device_QueryInterface(NewDev, &IID_IDXGIDevice, (void **)&DxgiDev);
     IddTraceHex("AssignSwapChain: QI DxgiDev=", (UINT32)hr);
     if (FAILED(hr)) {
-        StopSwapChainLocked(MCtx);
+        ReleaseDetachedD3d(NULL, NewCtx, NewDev);
         if (!IsWarp && (WarpLuid.LowPart != 0 || WarpLuid.HighPart != 0)) {
             IDARG_IN_ADAPTERSETRENDERADAPTER SetRender;
             memset(&SetRender, 0, sizeof(SetRender));
@@ -2893,7 +2953,7 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
     IddTraceHex("AssignSwapChain: SetDevice=", (UINT32)hr);
     IDXGIDevice_Release(DxgiDev);
     if (FAILED(hr)) {
-        StopSwapChainLocked(MCtx);
+        ReleaseDetachedD3d(NULL, NewCtx, NewDev);
         /* DXGI_ERROR_ACCESS_LOST (0x887A0026) is normal when DWM replaces a
          * transient swapchain during initial mode/topology setup. Do not abandon
          * the hardware GPU on transient ACCESS_LOST unless it persists. */
@@ -2917,18 +2977,56 @@ static NTSTATUS IddEvtMonitorAssignSwapChain(
     }
     InterlockedExchange(&g_ConsecAccessLost, 0);
 
+    NewStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (NewStopEvent == NULL) {
+        ReleaseDetachedD3d(NULL, NewCtx, NewDev);
+        WdfObjectDelete((WDFOBJECT)pInArgs->hSwapChain);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    AcquireSRWLockExclusive(&MCtx->SwapChainLock);
+    if (MCtx->MonitorClosing) {
+        ReleaseSRWLockExclusive(&MCtx->SwapChainLock);
+        CloseHandle(NewStopEvent);
+        ReleaseDetachedD3d(NULL, NewCtx, NewDev);
+        WdfObjectDelete((WDFOBJECT)pInArgs->hSwapChain);
+        return STATUS_SUCCESS;
+    }
+    StopSwapChainHoldingLock(MCtx, &OldStaging, &OldCtx, &OldDev);
+    MCtx->RenderLuid = pInArgs->RenderAdapterLuid;
+    MCtx->UsingHardwareGpu = !IsWarp;
+    MCtx->D3dDevice = NewDev;
+    MCtx->D3dCtx = NewCtx;
     MCtx->SwapChain = pInArgs->hSwapChain;
     MCtx->AvailableEvent = pInArgs->hNextSurfaceAvailable;
-    MCtx->StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    MCtx->StopEvent = NewStopEvent;
     MCtx->ThreadHandle = CreateThread(NULL, 0, SwapChainThreadProc, MCtx, 0, NULL);
-    IddTraceHex("AssignSwapChain: Thread=", (UINT64)MCtx->ThreadHandle);
-    return (MCtx->ThreadHandle != NULL) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+    Thread = MCtx->ThreadHandle;
+    if (Thread == NULL) {
+        ID3D11Texture2D *FailStaging = NULL;
+        ID3D11DeviceContext *FailCtx = NULL;
+        ID3D11Device *FailDev = NULL;
+        IDDCX_SWAPCHAIN Sc = MCtx->SwapChain;
+        StopSwapChainHoldingLock(MCtx, &FailStaging, &FailCtx, &FailDev);
+        ReleaseSRWLockExclusive(&MCtx->SwapChainLock);
+        ReleaseDetachedD3d(OldStaging, OldCtx, OldDev);
+        ReleaseDetachedD3d(FailStaging, FailCtx, FailDev);
+        if (Sc != NULL) {
+            WdfObjectDelete((WDFOBJECT)Sc);
+        }
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    ReleaseSRWLockExclusive(&MCtx->SwapChainLock);
+    ReleaseDetachedD3d(OldStaging, OldCtx, OldDev);
+
+    IddTraceHex("AssignSwapChain: Thread=", (UINT64)Thread);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS IddEvtMonitorUnassignSwapChain(_In_ IDDCX_MONITOR MonitorObject)
 {
     PIDD_MONITOR_CTX MCtx = IddGetMonitorCtx(MonitorObject);
-    StopSwapChainLocked(MCtx);
+    StopSwapChain(MCtx, FALSE);
     InterlockedExchange(&g_ConsecAccessLost, 0);
     /* Only blank if this exact monitor is still attached; departing monitors
      * (including a stale monitor after rapid unplug/replug) must not blank

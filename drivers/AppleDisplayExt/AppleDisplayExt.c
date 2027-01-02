@@ -5591,7 +5591,13 @@ static NTSTATUS DispExtConnectSink(
     }
 
     /* Step 13: Show the test pattern first, then power on, so that the pipe never
-     * fetches from a null surface. */
+     * fetches from a null surface. Reset any 10-bit/HDR layer format left over
+     * from a previous sink or port sharing this dcpext engine because
+     * DispExtDrawTestPattern always writes 8-bit BGRA pixels. */
+    Ctx->LayerFmt        = 0u;
+    Ctx->LayerColorspace = 0u;
+    Ctx->LayerEotf       = 0u;
+    Ctx->UseSetSurface   = 0u;
     if (Ctx->Status.ActiveWidth > 0u && Ctx->Status.ActiveHeight > 0u &&
         (uint64_t)Ctx->Status.ActiveStride * (uint64_t)Ctx->Status.ActiveHeight <= Ctx->Fb[0].Size) {
         DispExtDrawTestPattern(
@@ -5723,6 +5729,10 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx)
     Ctx->Status.ColorModeCount = 0u;
     Ctx->TimingModeCount = 0u;
     Ctx->ColorModeCount = 0u;
+    Ctx->LayerFmt = 0u;
+    Ctx->LayerColorspace = 0u;
+    Ctx->LayerEotf = 0u;
+    Ctx->UseSetSurface = 0u;
     Ctx->Status.State = APPLE_DISPEXT_STATE_DPTX_READY;
     DispExtNotifyEvent(Ctx->Parent);
 }
@@ -6465,6 +6475,10 @@ static VOID DispExtEvtIoDeviceControl(
             Status = STATUS_DEVICE_NOT_READY;
         } else {
             uint32_t Back = (Ctx->FrontFb + 1u) % DISPEXT_FB_COUNT;
+            Ctx->LayerFmt        = 0u;
+            Ctx->LayerColorspace = 0u;
+            Ctx->LayerEotf       = 0u;
+            Ctx->UseSetSurface   = 0u;
             DispExtDrawTestPattern(
                 Ctx->Fb[Back].CpuVa, Ctx->Status.ActiveWidth, Ctx->Status.ActiveHeight,
                 Ctx->Status.ActiveStride, Variant);
