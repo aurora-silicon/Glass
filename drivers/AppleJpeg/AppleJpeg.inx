@@ -5,7 +5,7 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
-DriverVer   = 01/01/2027,0.3.0.0
+DriverVer   = 01/01/2027,0.3.1.0
 CatalogFile = AppleJpeg.cat
 PnpLockdown = 1
 
@@ -17,6 +17,7 @@ DefaultDestDir = 13
 
 [SourceDisksFiles]
 AppleJpeg.sys = 1,,
+AuroraJpegWic.dll = 1,,
 
 [Manufacturer]
 %ManufacturerName% = Models,NT$ARCH$.10.0...26100
@@ -27,9 +28,45 @@ AppleJpeg.sys = 1,,
 
 [AppleJpeg_Install.NT]
 CopyFiles = DriverCopyFiles
+AddReg = AppleJpeg_Wic_AddReg
 
 [DriverCopyFiles]
 AppleJpeg.sys
+AuroraJpegWic.dll
+
+; The WIC JPEG decoder plug-in for programs, registered from the driver store.
+; The same entries as DllRegisterServer writes in wic/AuroraJpegWic.cpp;
+; tests/test_jpeg_wic_inf.py compares the two. They stay when the driver is
+; removed: programs then find no file and WIC uses Windows' inbox JPEG decoder.
+[AppleJpeg_Wic_AddReg]
+HKLM,"%WicClsidKey%",,,"%AppleJpeg.WicName%"
+HKLM,"%WicClsidKey%","FriendlyName",,"%AppleJpeg.WicName%"
+HKLM,"%WicClsidKey%","Author",,"%ProviderName%"
+HKLM,"%WicClsidKey%","Description",,"%AppleJpeg.WicDesc%"
+HKLM,"%WicClsidKey%","Version",,"1.0.0.0"
+HKLM,"%WicClsidKey%","SpecVersion",,"1.0.0.0"
+HKLM,"%WicClsidKey%","Vendor",,"{D1B6A0C4-7E25-4B8E-8A53-6F0C9E1B7D42}"
+HKLM,"%WicClsidKey%","ContainerFormat",,"{19E4A5AA-5662-4FC5-A0C0-1758028E1057}"
+HKLM,"%WicClsidKey%","MimeTypes",,"image/jpeg,image/jpe,image/jpg"
+HKLM,"%WicClsidKey%","FileExtensions",,".jpeg,.jpe,.jpg,.jfif"
+HKLM,"%WicClsidKey%","SupportAnimation",0x00010001,0
+HKLM,"%WicClsidKey%","SupportChromakey",0x00010001,0
+HKLM,"%WicClsidKey%","SupportLossless",0x00010001,0
+HKLM,"%WicClsidKey%","SupportMultiframe",0x00010001,0
+
+HKLM,"%WicClsidKey%\InprocServer32",,,"%13%\AuroraJpegWic.dll"
+HKLM,"%WicClsidKey%\InprocServer32","ThreadingModel",,"Both"
+
+HKLM,"%WicClsidKey%\Formats\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}",,0x00000010
+HKLM,"%WicClsidKey%\Formats\{6FDDC324-4E03-4BFE-B185-3D77768DC908}",,0x00000010
+
+HKLM,"%WicClsidKey%\Patterns\0","Position",0x00010001,0
+HKLM,"%WicClsidKey%\Patterns\0","Length",0x00010001,3
+HKLM,"%WicClsidKey%\Patterns\0","Pattern",0x00000001,ff,d8,ff
+HKLM,"%WicClsidKey%\Patterns\0","Mask",0x00000001,ff,ff,ff
+
+HKLM,"%WicDecodersInstanceKey%","CLSID",,"{8C1F6A52-3D0B-4E57-9F16-2A7C4B90D3E8}"
+HKLM,"%WicDecodersInstanceKey%","FriendlyName",,"%AppleJpeg.WicName%"
 
 [AppleJpeg_Install.NT.HW]
 AddReg = AppleJpeg_Security_AddReg
@@ -61,3 +98,7 @@ ManufacturerName       = "Aurora Silicon"
 DiskName               = "Aurora Silicon Apple JPEG Driver Disk"
 AppleJpeg.DeviceDesc   = "Apple Hardware JPEG Engine"
 AppleJpeg.ServiceDesc  = "Apple Hardware JPEG Engine Driver"
+AppleJpeg.WicName      = "Aurora JPEG Decoder"
+AppleJpeg.WicDesc      = "JPEG decoder that uses the JPEG engine of the Mac"
+WicClsidKey            = "SOFTWARE\Classes\CLSID\{8C1F6A52-3D0B-4E57-9F16-2A7C4B90D3E8}"
+WicDecodersInstanceKey = "SOFTWARE\Classes\CLSID\{7ED96837-96F0-4812-B211-F13C24117ED3}\Instance\{8C1F6A52-3D0B-4E57-9F16-2A7C4B90D3E8}"
