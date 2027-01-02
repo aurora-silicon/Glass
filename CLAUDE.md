@@ -1,4 +1,4 @@
-# Aurora Silicon assistant policy: AuroraSilicon
+# Aurora Silicon assistant policy: Glass
 
 **Org rulebook:** https://github.com/aurora-silicon/agent-guidelines/blob/main/AGENTS.md (binding; this file only adds repo specifics).
 
@@ -15,11 +15,12 @@ merge. To change the policy, edit .github/aurora/AGENTS.md.
 
 ### Overview
 
-`AuroraSilicon` contains the Windows-on-Arm kernel drivers, HAL extension
+`Glass` contains the Windows-on-Arm kernel drivers, HAL extension
 (`AicHal`), user-mode display/graphics components, `auroradbg` (`abg`),
 and target manifests/tooling for running Windows 11 on Apple Silicon Macs
-alongside `aura` (EL2 hypervisor), `mu` (Project Mu UEFI), and `mesa`
-(Borealis Vulkan / AuroraD3D11).
+alongside `aura` (EL2 hypervisor), `mu` (Project Mu UEFI), `mesa`
+(Borealis Vulkan / `AuroraD3D11` / `AuroraD3D12`), and `speakerguardd`
+(speaker protection & voicing engine).
 
 ### Testing and hygiene
 
