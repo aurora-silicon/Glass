@@ -1,10 +1,24 @@
 # J414s display stack — architecture
 
+> [!NOTE]
+> **Historical architecture & protocol reference (post-Wave-7 status):**
+> The standalone display-only KMDOD package (`drivers/AppleDisplay/AppleDisplay.inx`,
+> `AppleDisplay.sys`, `ACPI\NTAS0070`) was retired in Glass `#310`/`#311` and Mu
+> Wave 6D (`mu#149`). The display and DCP cores documented here now live under
+> [`common/display/`](../common/display/) and [`common/dcp/`](../common/dcp/) and
+> link directly into the unified [`drivers/AppleAgxWddm/`](../drivers/AppleAgxWddm/)
+> miniport (`ACPI\AURAAGX0` / `AURA*`, plus legacy `ACPI\NTAS0024` compatibility on
+> J414s/J416s and J316s). Sections §1–§9 below are preserved verbatim as the
+> J414s (`T6020`) hardware, DART, IRQ, and DCP v13.5 protocol reference cited by
+> `common/display/` source comments. See [`docs/driver-unification.md`](driver-unification.md)
+> for the current unified display/GPU architecture.
+
 Target: **J414s = MacBook Pro 14" (Mac14,9), M2 Pro, T6020**, internal panel
-3024×1964 at 120 Hz. This is the architecture document for
-[`drivers/AppleDisplay`](../drivers/AppleDisplay/) and the J414s parts of
-[`drivers/AppleDcp`](../drivers/AppleDcp/), and the place addresses and
-protocol facts are cited.
+3024×1964 at 120 Hz. This is the historical architecture document for the
+display cores now in [`common/display/`](../common/display/) (formerly
+`drivers/AppleDisplay/`) and the J414s parts of [`common/dcp/`](../common/dcp/)
+(formerly `drivers/AppleDcp/`), and the place addresses and protocol facts are
+cited.
 
 ## 1. Scope, and how to read the evidence labels
 
@@ -554,14 +568,14 @@ The evidence was also already in hand and was not read correctly: the 0.3.8
 run **failed with problem 43**, and a device that ACPI never publishes cannot
 reach problem 43 — the code means Windows started a driver on an existing
 devnode and the driver reported failure. Problem 43 was itself proof that
-`NTAS0070` was published and bound. What was missing was only the *provenance
-copy* in this repository, now at
-`integration/hardware/m2-pro/display/DISP.asl`; its resource inventory matches
-the driver's fixed J414s platform contract.
+`NTAS0070` was published and bound at that time. Both Mu's `NTAS0070` publisher
+(`mu#149`) and Glass's standalone `AppleDisplay.sys` (`#310`/`#311`) and
+provenance `DISP.asl` copy have since been retired in favor of unified
+`AppleAgxWddm.sys` linking `common/display/` and `common/dcp/`.
 
 | Path | Cited for | Status |
 |---|---|---|
-| `integration/hardware/m2-pro/project-mu/DISP.asl` | The canonical SSDT binding `ACPI\NTAS0070` | **Wrong path, and the file exists.** The SSDT lives in the Mu tree; the provenance copy is now `integration/hardware/m2-pro/display/DISP.asl` |
+| `integration/hardware/m2-pro/project-mu/DISP.asl` | The legacy SSDT binding `ACPI\NTAS0070` | **Retired.** Standalone `ACPI\NTAS0070` was retired in Glass `#310`/`#311` and Mu `#149`, and the unreferenced provenance copy `integration/hardware/m2-pro/display/DISP.asl` was subsequently removed. |
 | `integration/hardware/m2-pro/display/0001-mu-simplefbdxe-synthesized-edid.patch` | Provenance of the 128 EDID bytes `AppleDisplayEdidCore` reproduces | **Missing.** The EDID bytes are pinned by a host test, so the driver is not at risk, but the provenance claim currently rests on nothing in-tree |
 | `tools/prepare-j414s-display-mu.py` | Installing the SSDT into a Mu tree | Missing; follows from the SSDT |
 | `tools/build-apple-display-diagnostics-macos.sh` | Building `AppleDisplayDump.exe` | Missing. The telemetry snapshot the run plan in §8 depends on has no reader |
