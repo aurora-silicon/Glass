@@ -50,6 +50,10 @@ def _make_arm64_pe(
     subsystem: int = 1,
     dll_characteristics: int = 0x4160,
     sections: list[tuple[bytes, int]] | None = None,
+    include_load_config: bool | None = None,
+    load_config_size: int = 0x148,
+    guard_flags: int = 0x10500,
+    guard_cf_function_count: int = 4,
 ) -> bytes:
     """Build a minimal syntactically valid PE32+ image for unit-level PE tests."""
     if sections is None:
@@ -60,6 +64,9 @@ def _make_arm64_pe(
             (b".pdata", 0x48000040),
             (b".reloc", 0x42000040),
         ]
+    if include_load_config is None:
+        include_load_config = bool(dll_characteristics & 0x4000)
+
     pe_offset = 0x80
     opt_size = 240  # Standard PE32+ optional header with 16 data directories
     dos = bytearray(pe_offset)
@@ -94,8 +101,13 @@ def _make_arm64_pe(
     sec_table = bytearray()
     raw_cursor = 0x400
     rva_cursor = 0x1000
+    rdata_rva = None
+    rdata_raw = None
     for name, chars in sections:
         padded = name[:8].ljust(8, b"\x00")
+        if name == b".rdata" and rdata_rva is None:
+            rdata_rva = rva_cursor
+            rdata_raw = raw_cursor
         sec_table += struct.pack(
             "<8sIIIIIIHHI",
             padded,
@@ -112,10 +124,29 @@ def _make_arm64_pe(
         rva_cursor += max(section_alignment, 0x1000)
         raw_cursor += 0x200
 
+    if include_load_config and rdata_rva is not None:
+        # DataDirectory[10] (LOAD_CONFIG) lives at opt + 112 + 10*8 = opt + 192
+        struct.pack_into("<II", opt, 192, rdata_rva, load_config_size)
+
     image = bytearray(dos + coff + opt + sec_table)
     if len(image) < 0x400:
         image.extend(b"\x00" * (0x400 - len(image)))
     image.extend(b"\x00" * (0x200 * len(sections)))
+
+    if include_load_config and rdata_raw is not None:
+        struct.pack_into("<I", image, rdata_raw, load_config_size)
+        if load_config_size >= 0x94:
+            struct.pack_into(
+                "<QQQQI",
+                image,
+                rdata_raw + 0x70,
+                0x140002100,  # GuardCFCheckFunctionPointer
+                0x140002108,  # GuardCFDispatchFunctionPointer
+                0x140002110,  # GuardCFFunctionTable
+                guard_cf_function_count,
+                guard_flags,
+            )
+
     return bytes(image)
 
 
@@ -236,6 +267,46 @@ class PeHvciInspectionTests(unittest.TestCase):
             hal_p.write_bytes(_make_arm64_pe(dll_characteristics=0x0160))
             hal_res = self.mod.inspect_pe_file(hal_p)
             self.assertEqual(hal_res["errors"], [], hal_res)
+
+    def test_fm_hvci_pe_4_rejects_guard_cf_with_missing_or_incomplete_load_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            no_lc = Path(tmp) / "NoLoadConfig.dll"
+            no_lc.write_bytes(
+                _make_arm64_pe(
+                    subsystem=2,
+                    dll_characteristics=0x4160,
+                    include_load_config=False,
+                )
+            )
+            res_no_lc = self.mod.inspect_pe_file(no_lc)
+            self.assertTrue(
+                any("LOAD_CONFIG" in e for e in res_no_lc["errors"]),
+                res_no_lc["errors"],
+            )
+
+            short_lc = Path(tmp) / "ShortLoadConfig.sys"
+            short_lc.write_bytes(_make_arm64_pe(load_config_size=0x70))
+            res_short = self.mod.inspect_pe_file(short_lc)
+            self.assertTrue(
+                any("0x94" in e or "Size" in e for e in res_short["errors"]),
+                res_short["errors"],
+            )
+
+            bad_flags = Path(tmp) / "BadGuardFlags.sys"
+            bad_flags.write_bytes(_make_arm64_pe(guard_flags=0x0100))
+            res_flags = self.mod.inspect_pe_file(bad_flags)
+            self.assertTrue(
+                any("GuardFlags" in e for e in res_flags["errors"]),
+                res_flags["errors"],
+            )
+
+            zero_fids = Path(tmp) / "ZeroFids.sys"
+            zero_fids.write_bytes(_make_arm64_pe(guard_cf_function_count=0))
+            res_fids = self.mod.inspect_pe_file(zero_fids)
+            self.assertTrue(
+                any("GuardCFFunctionCount" in e for e in res_fids["errors"]),
+                res_fids["errors"],
+            )
 
     def test_fm_hvci_pe_5_rejects_zero_characteristic_orphan_section(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

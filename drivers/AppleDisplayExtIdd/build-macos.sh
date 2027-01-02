@@ -70,5 +70,6 @@ done
     /libpath:"$sdk_lib" /libpath:"$wdk/Lib/10.0.26100.0/um/ARM64" \
     "/out:$out/AppleDisplayExtIdd.dll" "$out/AppleDisplayExtIdd.obj" \
     "$umdf_lib/WdfDriverStubUm.lib" "$iddcx_lib/iddcxstub.lib" "$sdk_lib/Uuid.Lib" \
+    "$sdk_lib/BufferOverflowU.lib" \
     "${implibs[@]}"
 aurora_kmdf_stamp_inf "$driver/AppleDisplayExtIdd.inx" "$out/AppleDisplayExtIdd.inf"

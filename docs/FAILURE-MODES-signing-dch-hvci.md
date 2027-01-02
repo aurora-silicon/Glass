@@ -55,12 +55,22 @@ and enforced by `tests/check-whql-hvci-readiness.py`.
      compilation flags (observed in `drivers/AppleDisplayExt/build-macos.sh`)
      sets `GUARD_CF` in the PE header from `wdfdriverentry.lib` while leaving
      driver-authored indirect call targets uninstrumented.
+  3. Linking `/guard:cf` with `/nodefaultlib` without providing
+     `_load_config_used` (e.g., omitting `BufferOverflowU.lib` in UMDF
+     `drivers/AppleDisplayExtIdd/build-macos.sh`) sets `GUARD_CF` (`0x4000`)
+     in `DllCharacteristics` while leaving `DataDirectory[10]` (`LOAD_CONFIG`)
+     zeroed (`LoadConfigTableRVA == 0`, `LoadConfigTableSize == 0`), risking
+     `STATUS_INVALID_IMAGE_FORMAT` in CFG-enabled `WUDFHost.exe` and failing
+     BinSkim `BA2008` / WHQL CFG checks.
 - **Documented Exception:** Early-boot Phase-0 HAL extensions (`AicHal` /
   `HalExtAppleInterruptController.dll`) run before `ntoskrnl` initializes CFG
   dispatch tables and are zero-import images; they intentionally omit `/guard:cf`.
 - **Gate:** Build-script audit rejects kernel driver scripts that omit or clear
   `/guard:cf`, and PE audit requires `GUARD_CF` (`0x4000`) on all kernel `.sys`
-  images (and on UMDF `AppleDisplayExtIdd.dll`).
+  images (and on UMDF `AppleDisplayExtIdd.dll`). Whenever `GUARD_CF` is set (or
+  required), `inspect_pe_file()` enforces a valid section-mapped `LOAD_CONFIG`
+  directory (`DataDirectory[10]`, size `>= 0x94`), `GuardFlags & 0x500 == 0x500`
+  (`CF_INSTRUMENTED | CF_FUNCTION_TABLE_PRESENT`), and `GuardCFFunctionCount > 0`.
 
 ### `FM-HVCI-PE-5`: Orphan Zero-Characteristic (`Characteristics == 0x0`) Sections
 - **Mechanism:** When `lld-link` links against Microsoft WDK ARM64 static

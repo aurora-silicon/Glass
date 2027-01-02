@@ -55,6 +55,9 @@ IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE = 0x8000
 IMAGE_SCN_MEM_EXECUTE = 0x20000000
 IMAGE_SCN_MEM_READ = 0x40000000
 IMAGE_SCN_MEM_WRITE = 0x80000000
+IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG = 10
+IMAGE_LOAD_CONFIG_MIN_CFG_SIZE = 0x94
+IMAGE_GUARD_CF_REQUIRED_FLAGS = 0x0500  # CF_INSTRUMENTED (0x100) | CF_FUNCTION_TABLE_PRESENT (0x400)
 
 # INF validation tables
 VALID_GUID_RE = re.compile(
@@ -331,6 +334,7 @@ def inspect_pe_file(
         "subsystem": None,
         "dll_characteristics": None,
         "flags": {},
+        "load_config": None,
         "sections": [],
         "errors": [],
         "warnings": [],
@@ -433,16 +437,18 @@ def inspect_pe_file(
         result["errors"].append(f"{path.name}: invalid section table (count={num_sections})")
         return result
 
+    sec_records: list[tuple[str, int, int, int, int]] = []
     for idx in range(num_sections):
         off = sec_table + idx * 40
         raw_name = data[off : off + 8]
         sec_name = raw_name.split(b"\x00", 1)[0].decode("latin-1", "replace")
-        raw_size, raw_ptr = struct.unpack_from("<II", data, off + 16)
+        virt_size, virt_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, off + 8)
         chars = struct.unpack_from("<I", data, off + 36)[0]
         if raw_size and raw_ptr + raw_size > len(data):
             result["errors"].append(f"{path.name}: section {sec_name!r} raw data exceeds file size")
         is_rwx = bool((chars & IMAGE_SCN_MEM_WRITE) and (chars & IMAGE_SCN_MEM_EXECUTE))
         is_zero = chars == 0
+        sec_records.append((sec_name, virt_size, virt_addr, raw_size, raw_ptr))
         result["sections"].append(
             {
                 "name": sec_name,
@@ -459,6 +465,74 @@ def inspect_pe_file(
             result["errors"].append(
                 f"{path.name}: section {sec_name!r} has Characteristics == 0x0 (missing linker /merge directive)"
             )
+
+    # FM-HVCI-PE-4: Whenever GUARD_CF is set or required, DataDirectory[10]
+    # (LOAD_CONFIG) must map inside a valid section with Size >= 0x94,
+    # GuardFlags including CF_INSTRUMENTED | CF_FUNCTION_TABLE_PRESENT (0x500),
+    # and GuardCFFunctionCount > 0.
+    num_rva_and_sizes = struct.unpack_from("<I", data, opt_off + 108)[0]
+    lc_dir_off = opt_off + 112 + IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG * 8
+    lc_rva = 0
+    lc_dir_size = 0
+    if num_rva_and_sizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG and lc_dir_off + 8 <= opt_off + opt_size:
+        lc_rva, lc_dir_size = struct.unpack_from("<II", data, lc_dir_off)
+
+    if flags["guard_cf"] or want_cfg:
+        if lc_rva == 0 or lc_dir_size == 0:
+            result["errors"].append(
+                f"{path.name}: GUARD_CF enabled/required but DataDirectory[10] (LOAD_CONFIG) is empty "
+                f"(LoadConfigTableRVA=0x{lc_rva:X}, Size=0x{lc_dir_size:X})"
+            )
+        else:
+            mapped_off: int | None = None
+            mapped_end: int = 0
+            for _, virt_size, virt_addr, raw_size, raw_ptr in sec_records:
+                span = max(virt_size, raw_size)
+                if virt_addr <= lc_rva < virt_addr + span:
+                    delta = lc_rva - virt_addr
+                    if delta < raw_size:
+                        mapped_off = raw_ptr + delta
+                        mapped_end = min(raw_ptr + raw_size, len(data))
+                    break
+            if mapped_off is None:
+                result["errors"].append(
+                    f"{path.name}: LOAD_CONFIG RVA 0x{lc_rva:X} does not map inside a valid PE section"
+                )
+            elif lc_dir_size < IMAGE_LOAD_CONFIG_MIN_CFG_SIZE:
+                result["errors"].append(
+                    f"{path.name}: LOAD_CONFIG DataDirectory Size 0x{lc_dir_size:X} < 0x{IMAGE_LOAD_CONFIG_MIN_CFG_SIZE:X}"
+                )
+            elif mapped_off + IMAGE_LOAD_CONFIG_MIN_CFG_SIZE > mapped_end:
+                result["errors"].append(
+                    f"{path.name}: LOAD_CONFIG structure at 0x{mapped_off:X} truncated before GuardFlags (need 0x{IMAGE_LOAD_CONFIG_MIN_CFG_SIZE:X} bytes)"
+                )
+            else:
+                lc_struct_size = struct.unpack_from("<I", data, mapped_off)[0]
+                chk_fn, disp_fn, fids_tbl, fids_cnt, gflags = struct.unpack_from(
+                    "<QQQQI", data, mapped_off + 0x70
+                )
+                result["load_config"] = {
+                    "rva": lc_rva,
+                    "dir_size": lc_dir_size,
+                    "struct_size": lc_struct_size,
+                    "guard_cf_check_function": chk_fn,
+                    "guard_cf_dispatch_function": disp_fn,
+                    "guard_cf_function_table": fids_tbl,
+                    "guard_cf_function_count": fids_cnt,
+                    "guard_flags": gflags,
+                }
+                if lc_struct_size < IMAGE_LOAD_CONFIG_MIN_CFG_SIZE:
+                    result["errors"].append(
+                        f"{path.name}: LOAD_CONFIG.Size 0x{lc_struct_size:X} < 0x{IMAGE_LOAD_CONFIG_MIN_CFG_SIZE:X}"
+                    )
+                if (gflags & IMAGE_GUARD_CF_REQUIRED_FLAGS) != IMAGE_GUARD_CF_REQUIRED_FLAGS:
+                    result["errors"].append(
+                        f"{path.name}: LOAD_CONFIG GuardFlags 0x{gflags:X} missing CF_INSTRUMENTED|CF_FUNCTION_TABLE_PRESENT (0x500)"
+                    )
+                if fids_cnt == 0:
+                    result["errors"].append(
+                        f"{path.name}: LOAD_CONFIG GuardCFFunctionCount == 0 (empty GFIDS table)"
+                    )
 
     return result
 
