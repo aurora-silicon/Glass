@@ -1,17 +1,21 @@
 # N1 exclusive bus backend
 
-The Windows backend uses a dedicated ACPI-enumerated bus owner. Mu must grant
-it the N1 host-controller resources instead of exposing that controller through
-the generic PCI root. The driver must not rewrite bus numbers, BARs or MSI
-capabilities belonging to `pci.sys`. Radio PDOs remain normal PnP devices and
-receive the existing platform interface and a read-only PCI identity interface.
+The Windows backend uses a dedicated ACPI-enumerated bus owner
+(`AppleCentauriBus.sys`, `DriverVer = 0.2.14.1`, `ACPI\AURA8130`). Mu grants it
+the N1 host-controller resources exclusively instead of exposing that controller
+through the generic PCI root. The driver never rewrites bus numbers, BARs, or
+MSI capabilities belonging to `pci.sys`. Radio PDOs (`AURORA\N1ALPHA` and
+`AURORA\N1BETA`) remain normal PnP devices and receive
+`GUID_CENTAURI_PLATFORM_INTERFACE`, optional `GUID_CENTAURI_INTERRUPT_INTERFACE`
+(Alpha), and a read-only cached PCI identity interface.
 
 ## Failure model written before implementation
 
 - A missing, duplicate, overlapping, translated-to-another-address or wrong-size
-  ACPI resource must fail before mapping or changing hardware. The ACPI ID is
-  specific to J813 and this ownership contract. A registry switch cannot grant
-  ownership. Mu must exclude the same controller from PCI/MCFG enumeration.
+  ACPI resource must fail before mapping or changing hardware. `ACPI\AURA8130`
+  is the canonical exclusive-ownership ACPI ID across N1 Macs; a registry switch
+  cannot grant ownership. Mu must exclude the same controller from PCI/MCFG
+  enumeration.
 - Firmware must be read from the fixed system-driver path, bounded to 64 MiB,
   checked against the provisioned SHA-256, and held immutable through boot.
   Missing or mismatched provenance must fail before hardware startup.
@@ -226,88 +230,123 @@ Linux reference: `drivers/pci/pcie/aspm.c` with the `powersupersave` policy.
 
 ## Implementation and evidence
 
-`AppleCentauriBus.sys` supplies the concrete KMDF bus and host operations.
-It binds to `ACPI\AURA8130` and requires exactly six exclusive, untranslated
-memory grants: ECAM `0x1cb0000000/0x200000`, DART `0x488000000/0x20000`, port
-`0x488028000/0x4000`, PHY `0x48f010000/0x1000`, GPIO `0x39a000300/4`, and the
-BAR window `0xb80000000/0x600000`. It publishes `AURORA\N1ALPHA` and
-`AURORA\N1BETA` children after Control boot. Each child supplies the platform
-lease interface and a cached read-only PCI identity header. A child reports no
-PnP resources (no boot configuration, no requirements): its BAR lies inside
-this device's exclusive BAR-window grant, and the PnP arbiter rejected a child
-range there (N1-11/N1-12: Code 12, `0xC0000018`). The platform interface's
-`BarStart`/`BarLength` name the sub-allocated BAR, which the radio maps. Both the parent
-and child are referenced while a configuration interface is held.
+`AppleCentauriBus.sys` (`DriverVer = 0.2.14.1`) supplies the concrete KMDF bus
+and host operations. It binds to `ACPI\AURA8130` across N1-capable Apple Silicon
+SoCs (`T8142`, `T6050`/`T6051`, `T8152`, and future M6+ N1 chips) and requires
+exactly six exclusive, untranslated `CM_RESOURCE_MEMORY_READ_WRITE` grants by
+size: ECAM (`0x200000`), DART (`0x20000`), PORT (`0x4000`), PHY (`0x1000`),
+PERST GPIO PAD (`0x4`), and the BAR window (`0x600000`), plus at most one
+exclusive latched edge `CmResourceTypeInterrupt` (routed to Alpha) and optional
+opaque `CmResourceTypeDevicePrivate` metadata (total 6–24 descriptors).
 
-Raw and translated lists may include opaque device-private metadata, with a
-maximum of 24 total descriptors. The six memory grants must still be unique,
-exclusive, read/write, and identical on both sides. Unknown descriptor types and
-missing/duplicate ranges fail before firmware or MMIO access. The production
-`BusPrepare` admission boundary is replayed by
-`tests/e2e/centauri-bus-resources.py`; see the
-[failure model and evidence](../../docs/j813-n1-resource-admission.md).
+`AppleCentauriBusAdt.h` + `AppleCentauriValidateCrsWindows()` (`CentauriPlatformCore.h`)
+validate the six `_CRS` bases against the live Aura EL2 ADT first (exact match
+against `/arm-io/apcie`, `/arm-io/dart-apcie0` (`>= 0x20000`),
+`pci-bridge0/function-perst`, and PCIe ranges; Gen2 uses `apcie` `reg[8]`/`reg[10]`,
+Gen3 `apcie,t8152`/`apcie,gen3`/`dart,gen3` uses `reg[10]`/`reg[12]`). When full
+live-ADT window discovery is unavailable, exact SoC baselines cover `T8142`
+(`0x1cb0000000`, `0x488000000`, `0x488028000`, `0x48f010000`, `0x39a000300`,
+`0xb80000000`), `T8152` (`0x1cb0000000`, `0x388000000`, `0x388028000`,
+`0x38f010000`, PAD in `0x31a000000..0x31a044000`, `0xb80000000`), and
+`T6050`/`T6051` (`0x1cb0000000`, `0x410000000`, `0x410028000`, `0x417010000`,
+PAD in `0x29c000000..0x29c044000`, `0xb80000000`), followed by a chip-only
+structural fallback for N1-capable SoCs. Unknown descriptor types and
+missing/duplicate/spoofed ranges fail before firmware or MMIO access. The
+admission boundary is replayed by `tests/e2e/centauri-bus-resources.py` (see
+[the historical J813 resource admission note](../../docs/j813-n1-resource-admission.md)).
 
-The driver searches `\SystemRoot\System32\drivers\aurora-firmware\apple\centauri\j813-ftab.bin`
-(staged from `aurora-installer`'s `ESP:\vendorfw\firmware.tar` via
-`tools/stage-aurora-vendorfw.ps1`) first and falls back to
-`\SystemRoot\System32\drivers\AppleN1-25G76.ftab`.
-The device key must provide `FirmwareSha256` as a 32-byte REG_BINARY matching
-the authorized image. No firmware, hash default or identity is bundled.
+After Control boot, the bus publishes `AURORA\N1ALPHA` and `AURORA\N1BETA`
+children. Each child supplies `GUID_CENTAURI_PLATFORM_INTERFACE` (128 bytes,
+version 1) and a cached read-only `BUS_INTERFACE_STANDARD` PCI identity header;
+`AURORA\N1ALPHA` also supplies `GUID_CENTAURI_INTERRUPT_INTERFACE`. A child
+reports no PnP resources because its BAR lies inside the parent's exclusive
+BAR-window grant (PnP arbitration rejects child sub-ranges with Code 12,
+`0xC0000018`); the radio maps `Platform.BarStart`/`BarLength` instead. Both
+parent and child are referenced while a configuration interface is held.
 
-The PCIe engine validates complete 64-bit BAR sizing, capability-list bounds,
-bridge windows, and readback of BAR/MSI/BME programming. It does not use BME
-clear alone to authorize frees. A stopped radio keeps its memory until the
-global drain, which asserts PERST and records the link and port indicators in
-`cen_pcie.advisory`. These are implemented protocols, not hardware-proven
-quiescence claims. Each start writes `AppleCentauriBusStartV1` (12 ULONGs,
-magic `CBS1`: phase, status, PCIe step, last wait value, advisory mask, GPIO
-pad, lanes, core phase, core error, flags, handoff pad) to the device key.
+**Firmware loading and live-ADT board ID:** `LoadFirmware()` requires a valid
+live ADT `/chosen/board-id` (`1..0xff`, failing closed if absent) and a 32-byte
+`REG_BINARY` `FirmwareSha256` on the device key (provisioned via
+[`tools/stage-aurora-vendorfw.ps1`](../../tools/stage-aurora-vendorfw.ps1)
+`-ProvisionCentauriHash`). It tries
+`\SystemRoot\System32\drivers\aurora-firmware\apple\centauri\<target-type>-ftab.bin`
+first (from live ADT `target-type`), then SoC candidate fallbacks
+(`j815`/`j813`/`AppleN1-25G76.ftab` on `T8142`; `j804-ftab.bin` on `T8152`;
+`j714s`/`j716s`/`j714c`/`j716c`/`k114*`/`k116*-ftab.bin` on `T6050`/`T6051`),
+verifying SHA-256 via CNG `BCryptHash` inside the loop. No firmware or hash
+default is bundled.
 
-When PERST is held on T8142 and Aura acknowledges a version 1 relink as
-unavailable, the bus can ask AppleSmcGpio to reset N1. Install both drivers
-together. The bus verifies the fixed resource map, root-port clamp and
-inactive DART streams. AppleSmcGpio checks the board and the live ADT
-`function-reset` provider before issuing the fixed pulse under its SMC lock.
-The request is internal to the kernel and accepts no data. No extra pulse
-occurs at firmware stage 4. The reset interrupts both radios while the
-controller reloads. A failed reset or cold-ROM check stops the start.
+**PCIe, Gen3 DART, and SoC-specific handling:** `CentauriPcieCore.c` accepts
+Apple root-port DIDs `0x1000..0x10ff` (vendor `0x106b`) and BT function 2 IDs
+`106b:1903` and `106b:1181`. On `T6050`/`T6051` (`p->t6050`), `cen_pcie_cycle()`
+restores `port+0x3000..0x3008` RID2SID entries (`0x80000100 + i`); on `T8152`
+(`p->t8152`), it selects `port+0x130 = 0x208` and sets `CEN_CORE_PROFILE_GEN3`,
+forwarding Gen3 DART TLB invalidations (`CEN_DART_GEN3_TLBI_REG = 0x20000`) to
+Aura EL2 via `N1_TLBI_CALL` on the boot CPU. For link power saving, L1.2
+programs default 3.145 ms LTR limits (`0x10031003`) in function 0's LTR
+extended capability (`0x18 + 0x04`) after PERST.
 
-`AppleCentauriBusResetV1` records seven ULONGs alongside the start record.
-They are the magic `0x3152424e`, reset step, reset status, ROM read result,
-ROM stage, start phase and start status. Step 0 means the reset path was
-unused, 1 checks the port, 2 checks DMA, 3 calls the owner and 4 means the
-pulse and settle completed. A ROM stage of `UINT32_MAX` is unavailable.
-Use the recovery sequence and the matching start record to distinguish a
-fresh result from a prior boot.
+**Clamped reset recovery:** When PERST is held on an N1-capable SoC and Aura
+acknowledges a version 1 relink as unavailable (for example under Hyper-V/NV2),
+`ResetHeld()` verifies the clamped root port and inactive DART streams and asks
+`AppleSmcGpio` to pulse the board's N1 reset via internal
+`IOCTL_INTERNAL_APPLE_SMC_N1_RESET` (which validates the board and live ADT
+`function-reset` provider under its SMC lock). No extra pulse occurs at firmware
+stage 4.
 
-`tests/e2e/centauri-pcie.py` retains an ASan/UBSan executable, source snapshot
-and JSONL writes for its scenarios. The `power` cases check the rules of L1-L7 at every write of a link power
-register, on a root port and an endpoint with different timings. The model routes endpoint configuration
-through the root secondary bus, as on J813 hardware. A failure after PERST
-release verifies that a subsequent global drain reasserts reset without
-reading a down endpoint. The shipped `dfeede0` core must fail the observed
-J813 `0x804` case in the same model. `tests/e2e/centauri-port-trace.py`
-compares the cycle's PORT/PHY/GPIO writes with the pinned Linux
-`centauri_port.c`. The `irq` cases cover I1 and I3-I5: which writes the port
-sees, a port that does not take one of them, and routing again after a cycle.
-`tests/e2e/centauri-bus-resources.py` covers I2, and section L of
-`tests/e2e/centauri-native/FAILURE-MODES.md` the radio's side (I6-I12).
-Negative cases include an invalid 64-bit BAR mask and ignored bridge, BAR or
-MSI programming. The Control/DART model separately covers 26 scenarios.
-`tests/e2e/centauri-build.py` performs real-WDK compilation, link, receipt
-and deterministic-artifact checks for all three `.sys` images, the library,
-the Wi-Fi control utility, and their mandatory PE validation receipts.
+**Sleep, Modern Standby SoC deep sleep, and S4 / Fast Startup:**
+- **Warm S0ix (`WarmSuspended`):** On non-Hibernate/non-Shutdown D3, `BusD0Exit`
+  leaves the N1 powered and sets `WarmSuspended = TRUE` (`BusMark 0x16`). On D0,
+  `BusD0Entry` verifies liveness (`BusHardwarePowerLost`); if alive it resumes
+  in place (`BusMark 0x15`), otherwise it quiets warm radios via `StandbyQuiet`
+  and queues `ResumeWork` to reload the chip (`CEN_RECOVERY_RESUME`).
+- **Modern Standby SoC deep sleep (`StandbyClamped`):** `AppleCentauriBus`
+  subscribes to `AppleCpuFreqPep`'s `APPLE_SOC_SLEEP_GATE` callback and
+  `GUID_CONSOLE_DISPLAY_STATE`. When the display is off during an active sleep
+  epoch, `BusStandbyWork` invokes both radios' `RegisterStandby` callbacks, runs
+  `cen_core_standby_quiesce()` (clamps N1 and disables DART SID0, `BusMark 0x17`),
+  and queues `ResumeWork` when display turns on or the epoch ends (`BusMark 0x18`).
+- **S4 Hibernate / Fast Startup (`Suspended` + `BusLiveColdHandoff`):** On
+  `PowerActionHibernate` or `PowerActionShutdownOff` D3, `BusD0Exit` clamps the
+  whole N1 (`BusMark 0x12`) and marks `Suspended = TRUE`; D0 queues `ResumeWork`
+  without spending the 3/hour fault budget. During post-S4 teardown in
+  `BusRelease`, `BusLiveColdHandoff()` checks whether Aura already handed off a
+  fresh cold-ROM link (PERST# released, link up, BME clear, Control stage 0,
+  DART SID0 disabled) and preserves it (`BusMark 0x29`) so teardown does not
+  re-clamp the freshly cold-booted endpoint under Hyper-V/NV2.
 
-The bus runs on J815 (T8142, Windows 11 ARM64 26100) and brings up both radios.
-Mu must publish the exclusive ownership handoff before this driver can bind.
-When a radio asks for it, the bus restarts itself and reloads the chip, once
-per start, and after a fault at most three times per hour. A radio asks when it is started a
-second time in one firmware load (a driver restart or update, or disabling and
-enabling the device). On J815 restarting the Wi-Fi device reloaded the chip and
-Wi-Fi was back online 11.5 s later, with Bluetooth reloaded alongside it.
-Reloading after a firmware fault: on J815 a fault injected into Wi-Fi
-(`AppleCentauriWifiTestFaultV1`) once hung the machine during the reload, with no
-bugcheck; later builds reloaded the chip after both injected faults, one idle and
-one during a download. A real firmware crash has not been tested. Suspend/resume
-and recovery of quarantined allocations are not implemented. Do not install this
-build on a generic PCI N1 root.
+**Diagnostics written to `ACPI\AURA8130`'s device key:**
+- `AppleCentauriBusStartV1` (12 ULONGs, magic `CBS1`, decoded by
+  [`tools/decode-centauri-bus-start.py`](../../tools/decode-centauri-bus-start.py)):
+  phase, status, PCIe step, last wait value, advisory mask, GPIO pad, lanes,
+  core phase, core error, flags (clamped/link_up/failed/drain/recovery/relinked/cold/irq),
+  handoff pad.
+- `AppleCentauriBusResetV1` (7 ULONGs, magic `0x3152424E`): reset step (0–4),
+  reset status, ROM read result, ROM stage, start phase, start status.
+- `AppleCentauriBusSnapV1` (`CBN1`), `AppleCentauriBusRelinkV1` (`CBR1`),
+  `AppleCentauriBusBootV1` (`CBB1` on boot failure), `AppleCentauriBusStopV1`
+  (`CBT1` teardown trail), `AppleCentauriBusRecoveryV1` (`CBY1` recovery budget
+  and timestamps), `AppleCentauriBusCrashV1` (`CBC1`; firmware bytes captured
+  only with admin opt-in `AppleCentauriBusCaptureCrash = 1` and never after a
+  Wi-Fi key was installed), and `AppleCentauriBusLinkPowerV1` (`CBL1`).
+
+**Verification and hardware status:**
+- Offline & host suites: `tests/e2e/centauri-pcie.py` (**43** scenarios,
+  including L1/L1SS power, IRQ routing, relink, owner reset, and legacy
+  `dfeede0` regression), `tests/e2e/centauri-platform.py` (**70** Control/DART
+  scenarios), `tests/e2e/centauri-port-trace.py`,
+  `tests/e2e/centauri-bus-resources.py`, `tests/e2e/centauri-bus-sleep.py`,
+  `tests/e2e/centauri-bus-recovery.py`,
+  `drivers/AppleCentauriCommon/tests/run-host-tests.sh` (multi-SoC/Gen3/fail-closed
+  unit checks), and `tests/e2e/centauri-build.py` (**22** real-WDK build,
+  determinism, and PE verification checks).
+- Hardware: shipping daily-driver bus on `j813`/`j815` (`T8142`, Windows 11
+  ARM64 26100) with Wi-Fi, Bluetooth, HFP, IRQ routing, S0ix, Modern Standby
+  SoC sleep, S4/Fast Startup resume, and radio restart reloads (Wi-Fi back
+  online ~11.5 s after restart; later builds also reloaded cleanly after idle
+  and download injected faults via `AppleCentauriWifiTestFaultV1`, though an
+  earlier build hung once and real firmware crashes remain untested). Active
+  bring-up on `j714s` (`T6050`); host-verified on `j804` (`T8152`, awaiting
+  physical HW sign-off). Reclaiming quarantined per-radio allocations without a
+  whole-bus reload remains deliberately unsupported by design. Do not install
+  this driver on a generic PCI N1 root.

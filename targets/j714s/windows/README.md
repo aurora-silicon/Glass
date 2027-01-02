@@ -9,21 +9,27 @@ porting its remaining T6050 deltas (AIC3 V2m MSI bank `[1824, 1856)` in
 fix) into canonical `drivers/`.
 
 Machine metadata, CPU bin layout, NVMe/SART4 parameters, Mu firmware descriptor,
-and the target's full baseline driver manifest live in
-[`targets/j714s/target.json`](../target.json).
+and a historical bring-up driver list live in
+[`targets/j714s/target.json`](../target.json) (schema `aurora.target.j714s.v1`,
+not loaded by `abg`). The canonical buildable SKU driver set lives in
+[`tools/profiles/`](../../../tools/profiles/) — note that `target.json` has
+drifted from `tools/profiles/families.json`: `target.json` still lists
+`AppleMcaAudio` even though `t6050` uses `audio-aop` (`AppleAopAudio` without
+`AppleMcaAudio`), and omits `AppleJpeg`, `AppleProRes`, and `AppleScaler`
+(included via `media-accel` in `tools/profiles/`).
 
 ## Build
 
-All baseline J714s drivers are built from canonical `drivers/` using
+All J714s drivers are built from canonical `drivers/` using
 [`tools/driver`](../../../tools/driver) against the pinned ARM64 WDK/SDK
 (`10.0.26100.6584`, KMDF `1.33`, NetAdapterCx `2.5`). Set
 `AURORA_ASAHI_WORKSPACE` (or `WDK_ROOT` and `SDK_ROOT`), then run:
 
 ```sh
-# Full 31-driver J714s SKU profile (recommended):
+# Full 34-driver J714s SKU profile (recommended; inspect with `python3 tools/driver profile show j714s`):
 python3 tools/driver profile build j714s --jobs 8
 
-# Or minimal baseline subset:
+# Or minimal 11-target baseline subset:
 OUT_DIR=/path/to/output targets/j714s/windows/build.sh all
 ```
 

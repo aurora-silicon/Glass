@@ -1,11 +1,18 @@
-# J414s speaker safety on Windows
+# Apple MCA speaker safety on Windows
 
-Audience: whoever is deciding whether this machine may be allowed to make a
-sound, and whoever maintains the code that decides it at runtime.
+Audience: whoever is deciding whether an Apple Silicon Mac using `AppleMcaAudio`
+(`ACPI\NTAS0080`) may be allowed to make a sound, and whoever maintains the
+code that enforces speaker safety at runtime.
 
-**Nothing in this document was obtained by touching the target Mac.** It is
-source archaeology, arithmetic, and a decode of an already-captured Apple
-Device Tree.
+> **Scope & verification status:** Originally written as a J414s (`T6020`)
+> pre-hardware design record, this document has been updated to reflect the
+> shipped multi-SoC `AppleMcaAudio` (`0.4.10.0`) safety architecture across
+> `T8103` (M1) through `T6034` (M3 Max) — plus fail-closed explicit ACPI `_DSD`
+> support up through `T6040`/`T6041` (`AppleMcaSocCore`). Hardware speaker and
+> jack paths have been live-verified on **`j514s`** (`T6030`), **`j516c`**
+> (`T6031`), **`j313`** (`T8103`, TAS5770L + ATSP + `speakerguardd` v2), and
+> **`j316c`** (`T6001`, headphone jack; speakers kept off). Shipped default
+> builds retain **all compile-time fail-closed gates** below.
 
 ---
 
@@ -13,13 +20,12 @@ Device Tree.
 
 | Question | Answer |
 |---|---|
-| Is there thermal protection on Windows today? | **Yes.** In-kernel, in `drivers/AppleMcaAudio`. |
-| Is it fed real data yet? | **In code, yes.** The 12-channel I/V sense capture runs, and the amplifiers can now leave `SHUTDOWN` for `MUTE` with I/V sense powered up, which is what makes the samples measurements rather than zeros. Whether the sensors report what the channel map says is a hardware question and is still open. |
-| Can the driver make a sound today? | **No**, and no configuration change can make it. The build is compiled at bring-up phase 1 (`NTASI_MCA_RENDER_PHASE_DRY_RUN`), so the write that connects the transmit SERDES to the amplifier pins is not in the binary; and `NTASI_SPKSAFE_OUTPUT_AUTHORISED` is 0, which pins the resting attenuation at ≈ −100 dB regardless of what any caller asks for. |
-| Is there a render path at all? | **Yes**, implemented and built: ACX render circuit, TX SERDES, transmit ADMAC, stereo-to-six-amplifier mapping. Every step that could open the pin path requires a live authorisation token; every step that closes it requires none. |
-| So what does phase 1 actually do? | Mixes the client's audio onto the six amplifier slots, fills the DMA ring, and runs the transmit SERDES — into disconnected pins and muted amplifiers. What it would have sent is read back with `IOCTL_NTASI_MCA_GET_RENDER_SNAPSHOT` and checked by `tools/decode-apple-mca-render-snapshot.py`. |
-| What is the single blocker to audible output? | Phase 1 passing, then a human deciding. See §7. |
-| Has any of it run on hardware? | **No.** Everything here is host-tested only. |
+| Is there thermal protection on Windows today? | **Yes — two cooperating layers.** In-kernel fixed-point thermal models in `drivers/AppleMcaAudio` (`AppleSpeakerSafetyCore` Q31.32 I/V-sense model for 6-amp SN012776/TAS2764 Macs; `AppleAtspCore` Q31.32 audio-only thermal model for M1 J313 TAS5770L), paired with the **`speakerguardd` v2 Windows kernel lease interlock** (`AppleMcaSgv2Core`, IOCTLs `0x810..0x816`, `SpeakerguardRequired = 1` by default). |
+| Is there crossover / voicing DSP in the render path? | **Yes.** `AppleMcaSpeakerDspCore` runs a pure integer Q37.26 / Q2.28 fixed-point 6-speaker chain in `AppleMcaRender.c` (Bankstown bass enhancement, calibrated 12-stage woofer / 10-stage tweeter crossover & voicing biquad cascades fitted to MIT `asahi-audio` v4.2 for 14"/16" MBP & 15" MBA, flat 80 Hz HPF + 2000 Hz LR4 fallback on uncalibrated boards, and stereo-linked multiband dynamics). |
+| Can a default-compiled build make a sound on speakers today? | **No.** Default builds still compile with `NTASI_MCA_RENDER_PHASE = NTASI_MCA_RENDER_PHASE_DRY_RUN` (`1`), `NTASI_SPKSAFE_OUTPUT_AUTHORISED = 0` (pinning SN012776 resting attenuation at `0xC8` ≈ −100 dB), `NTASI_J313_ATSP_AUDIBLE` undefined (blocking T8103 pin connect / amp `ACTIVE`), and INF defaults `AllowSpeakerRender = 0`, `SpeakerAudible = 0`, `SpeakerguardRequired = 1`. |
+| What is required for audible speaker output? | Explicit audible build flags (`NTASI_MCA_RENDER_PHASE_AUDIBLE` + `NTASI_SPKSAFE_OUTPUT_AUTHORISED=1` on SN012776 Macs, or `NTASI_J313_ATSP_AUDIBLE` on J313), ACPI `_DSD` `ntasp,mca-allow-render = 1`, registry `AllowSpeakerRender = 1` and `SpeakerAudible = 1`, a verified speaker board, an armed/untripped in-kernel thermal model (or provisioned ATSP), and (whenever `SpeakerguardRequired = 1`) an active audible **`speakerguardd` v2 lease**. |
+| So what does phase 1 (`DRY_RUN`) do? | Runs the fixed-point crossover DSP (or ATSP on J313), fills the DMA ring, and runs the transmit SERDES into disconnected pins and muted amplifiers. Output is inspected via `IOCTL_NTASI_MCA_GET_RENDER_SNAPSHOT` and `tools/decode-apple-mca-render-snapshot.py`. |
+| Has it run on hardware? | **Yes** on `j514s` (`T6030`), `j516c` (`T6031`), `j313` (`T8103`), and `j316c` (`T6001` headphone jack; speakers kept off). `j414s`/`j416s` (`T6020`) and `j316s` (`T6000`) remain in bring-up / companion `aura`/`mu` validation. |
 
 ---
 
@@ -44,13 +50,17 @@ deforms and the coil rubs or opens. Nothing in the amplifier protects against
 this. `Thermal Threshold 1` protects the *silicon*, which is a different object
 several millimetres away from the thing that burns.
 
-Linux's answer is `speakersafetyd`, a userspace daemon that models coil
-temperature from the amplifiers' own current/voltage sense telemetry and pulls
-the digital volume down as the model heats. The kernel refuses to unlock the
-volume unless that daemon holds a lease it must renew every 250 ms.
+Linux's answer is `speakersafetyd` (and Aurora's `speakerguardd`), a userspace
+daemon that models coil temperature / protection from the amplifiers' telemetry
+and pulls the digital volume down as the model heats. The kernel refuses to
+unlock the volume unless that daemon holds a lease it must renew every 250 ms.
 
-**Windows has no such daemon and no such lease mechanism.** That is the gap
-this work closes.
+On Windows, `AppleMcaAudio` closes this gap with **both** an in-kernel
+fixed-point thermal supervisor (`AppleSpeakerSafetyCore` for 6-amp SN012776
+Macs; `AppleAtspCore` for M1 J313 TAS5770L) **and** a matching kernel lease
+interlock (`AppleMcaSgv2Core`) controlled by Aurora's Windows
+[`speakerguardd`](https://github.com/aurora-silicon/speakerguardd/tree/unified-windows)
+supervisor (`SpeakerguardRequired = 1` by default).
 
 ---
 
@@ -201,25 +211,49 @@ distinguishes "first start since boot, speakers are cold"
 
 ## 3. The Windows design
 
-### 3.1 The one deliberate divergence: the model lives in the kernel
+### 3.1 Two cooperating layers: in-kernel models plus `speakerguardd` v2 interlock
 
-Linux splits the model (userspace) from the enforcement (kernel) and bridges
-them with a lease. That split exists because ALSA's mixer controls are the
-natural interface and because a distribution can ship a daemon.
+Initially, `AppleMcaAudio` placed the entire thermal model in-kernel because
+Windows had no `speakersafetyd` service or lease mechanism. That in-kernel
+layer remains active and fail-closed on every MCA Mac so protection cannot be
+bypassed even if userspace stalls:
 
-Windows has neither. Reproducing the split would have meant inventing a
-user-mode service, an IPC channel, a watchdog, and an installation story — and
-every one of those is a new way for the protection to be **absent** on a
-machine that still has amplifiers attached.
+- **6-amp SN012776 / TAS2764 Macs (`AppleSpeakerSafetyCore`):** runs the
+  fixed-point Q31.32 two-body I/V-sense thermal model at `DISPATCH_LEVEL`,
+  monitors `TAS2764_TEMP` and `INT_LTCH0` every 50 ms, and mints short-lived
+  100 ms `ntasi_mca_render_auth` tokens.
+- **M1 J313 stereo TAS5770L (`AppleAtspCore` + `AppleTas5770Core`):** runs the
+  fixed-point Q31.32 Audio-only Thermal Speaker Protection (`ATSP`, 200 Hz /
+  5 ms tick, ported from `speakerguardd` `atsp.rs`) directly in
+  `AppleMcaRender.c`, with per-slot thermal parameters supplied at runtime
+  (zero tuning constants compiled into Glass) and hard hardware clamps
+  (`AMP_LEVEL <= 10` / `+16.0 dBV`, `DVC >= 0x28` / `−20.0 dB`, `DVC_LOCKED =
+  0xC8` ≈ `−100 dB`, hardware 200 Hz HPF).
 
-So the whole model moved into `AppleMcaAudio`, the driver that already owns the
-I2C buses the amplifiers sit on. This is strictly safer than the Linux
-arrangement:
+On top of the in-kernel models, Glass now also implements the **`speakerguardd`
+v2 Windows kernel interlock (`AppleMcaSgv2Core.{c,h}`)** mirroring Linux
+`macaudio`'s `"Speaker Protection"` contract:
 
-- there is no IPC to fail,
-- there is no user-mode scheduling dependency,
-- there is no configuration in which the protection is "not installed",
-- the lease becomes an internal watchdog with no trust boundary to cross.
+- **Exclusive single-owner handle (`IOCTL_NTASI_MCA_SGV2_ACQUIRE`, `0x812`):**
+  bound to one `WDFFILEOBJECT`; closing the handle withdraws ownership and
+  mutes amplifiers immediately.
+- **Bounded monotonic lease (`RENEW_LEASE` `0x814` / `RELEASE_LEASE` `0x815`):**
+  10–500 ms bounded lease; expiry or D3/sleep resume sets `lease_lapsed`,
+  immediately mutes amplifiers and disconnects pins, and rejects the next renew
+  with `NTASI_SGV2_ERR_LAPSED` (matching Linux `ETIMEDOUT`).
+- **Runtime provisioning & crossover declaration (`PROVISION_ATSP` `0x811`,
+  `SET_CROSSOVER` `0x813`, `PROVISION_PROFILE` `0x816`):** binds verified
+  per-machine parameters (`ParamsCrc`) and userspace crossover state; refused
+  while a lease is active.
+- **Privacy-preserving unit identity (`GET_INFO` `0x810`, read-only):**
+  hashes the live ADT `serial-number` with domain tag
+  `"aurora-speaker-unit-v1\0"` via SHA-256 so the raw serial never leaves the
+  kernel.
+- **Default-on enforcement:** `AppleMcaAudio.inx` writes
+  `SpeakerguardRequired = 1` and `SpeakerAudible = 0`. Audible hardware output
+  requires `SpeakerAudible == 1`, a verified speaker board, an active
+  `speakerguardd` v2 audible lease (when `SpeakerguardRequired == 1`), and the
+  compile-time audible gates.
 
 ### 3.2 Fixed point, not floating point
 
@@ -241,9 +275,10 @@ removes the only `pow10`.
 
 A side benefit: the host tests are bit-exact and reproducible, and they check
 the fixed-point model against a double-precision reference implementation of
-speakersafetyd's algorithm compiled into the same binary.
-`tests/test_j414s_av_memory_contract.py` fails the build if `float` or `double`
-appears outside a comment in any of the four safety files.
+speakersafetyd's algorithm compiled into the same binary
+(`drivers/AppleMcaAudio/tests/AppleSpeakerSafetyCoreTests.c`, executed by
+`drivers/AppleMcaAudio/tests/run-host-tests.sh`). All kernel safety, DSP, and
+ATSP cores compile without floating-point or NEON instructions.
 
 ### 3.3 What replaces `panic!()`
 
@@ -401,96 +436,84 @@ wrong.
 
 | File | What it is | Tested |
 |---|---|---|
-| `drivers/AppleMcaAudio/AppleSpeakerSafetyCore.h` | model + supervisor contract | — |
-| `drivers/AppleMcaAudio/AppleSpeakerSafetyCore.c` | fixed-point model, J414 constants, supervisor | 20 host test groups |
-| `drivers/AppleMcaAudio/AppleMcaSpeakerSafety.h` | driver-side contract | — |
-| `drivers/AppleMcaAudio/AppleMcaSpeakerSafety.c` | watchdog timer, I2C polling, DVC programming, panic | cross-compiles |
-| `drivers/AppleMcaAudio/AppleMcaSense.c` | the 12-channel I/V sense capture that feeds the model | cross-compiles |
-| `drivers/AppleMcaAudio/AppleMcaRenderCore.{c,h}` | the authorisation token, the TX register plans, the amplifier mapping | host tests |
-| `drivers/AppleMcaAudio/AppleMcaRender.c` | render orchestration and the per-period re-authorisation | cross-compiles |
-| `drivers/AppleMcaAudio/AppleMcaAcxRender.c` | the ACX render circuit | cross-compiles |
-| `drivers/AppleMcaAudio/tests/AppleSpeakerSafetyCoreTests.c` | incl. a double-precision reference model | passes |
-| `tests/test_j414s_av_memory_contract.py` | static fail-closed checks | 18 tests, pass |
+| `drivers/AppleMcaAudio/AppleSpeakerSafetyCore.{c,h}` | Q31.32 fixed-point I/V-sense thermal model, J414/J316 constants, supervisor | Host tests (`AppleSpeakerSafetyCoreTests.c`) |
+| `drivers/AppleMcaAudio/AppleMcaSpeakerSafety.{c,h}` | watchdog timer, I2C polling, DVC programming, panic & SGV2 enforcement | Cross-compiles; HW-verified on `j514s`/`j516c`/`j313` |
+| `drivers/AppleMcaAudio/AppleMcaSpeakerDspCore.{c,h}` | Q37.26 / Q2.28 fixed-point 6-speaker crossover, Bankstown bass, calibrated biquad voicing (`J314`/`J316`/`J415`) & dynamics | Host tests (`AppleMcaSpeakerDspCoreTests.c`) |
+| `drivers/AppleMcaAudio/AppleMcaSgv2Core.{c,h}` | `speakerguardd` v2 exclusive-owner lease interlock & SHA-256 `unit_id` hashing | Host tests (`AppleMcaSgv2CoreTests.c`) |
+| `drivers/AppleMcaAudio/AppleAtspCore.{c,h}` | M1 J313 Q31.32 fixed-point Audio-only Thermal Speaker Protection (ATSP) | Host tests (`AppleAtspCoreTests.c`) |
+| `drivers/AppleMcaAudio/AppleTas5770Core.{c,h}` | M1 J313 TAS5770L register contract & hard clamps (`+16.0 dBV`, `−20 dB` floor, `−100 dB` locked) | Host tests (`AppleTas5770CoreTests.c`) |
+| `drivers/AppleMcaAudio/AppleMcaSocCore.{c,h}` | Fail-closed multi-SoC (`T8103`..`T6041`) hardware descriptor & live-ADT shared-base/amp-count verifier | Host tests (`AppleMcaSocCoreTests.c`) |
+| `drivers/AppleMcaAudio/AppleMcaSense.c` | 12-channel I/V sense capture feeding `AppleSpeakerSafetyCore` | Cross-compiles; HW-verified on `j514s`/`j516c` |
+| `drivers/AppleMcaAudio/AppleMcaRenderCore.{c,h}` | authorisation token (`'RDGR'`), TX register plans, duplex DMA adapter helper | Host tests (`AppleMcaRenderCoreTests.c`) |
+| `drivers/AppleMcaAudio/AppleMcaRender.c` | render orchestration, fixed-point DSP / ATSP invocation, per-period re-authorisation & `AppleMcaRenderSyncAudible()` | Cross-compiles; HW-verified on `j514s`/`j516c`/`j313` |
+| `drivers/AppleMcaAudio/AppleMcaAcxRender.c` | ACX render circuit | Cross-compiles |
+| `drivers/AppleMcaAudio/AppleMcaIoctl.h` | 6 read-only diagnostic IOCTLs (`0x800..0x805`), read-only `SGV2_GET_INFO` (`0x810`), and 6 mutating `FILE_WRITE_ACCESS` `speakerguardd` v2 interlock IOCTLs (`0x811..0x816`) | Verified by host tests & `speakerguardd` |
+| `drivers/AppleMcaAudio/tests/run-host-tests.sh` | Runs all 14 portable C11 host test suites under ASan/UBSan | Passes in `tools/driver test all` |
+| `tests/check-kernel-safety.py` & `tests/check-whql-hvci-readiness.py` | Repo-wide HVCI / NX-pool / Universal DCH static gates | Automated in CI |
 
-The static checks were strengthened rather than relaxed when the render path
-landed. Where they used to assert that no source anywhere could write
-`PWR_CTRL_ACTIVE`, they now assert that exactly one function can, that the call
-which reaches it takes a token, that the two calls which silence the amplifiers
-take none, that a token cannot be constructed anywhere outside its single
-authoriser, and that the authoriser has exactly one caller.
-
-The host tests check the fixed-point model against a `double` reimplementation
-of `types.rs` over 200 blocks (17 s of modelled audio) and require agreement
-within 0.05 °C; they assert the supervisor starts closed, refuses to arm
-without sense data, trips on lease expiry one millisecond past 250 ms, trips on
-dead sense, trips on amp faults but not on "limiter active", and that no gain
-value can produce a DVC the TAS2764 clamp would reject.
-
-The driver cross-builds for ARM64 with the safety module linked in.
+The host tests verify the fixed-point thermal model against a `double`
+reimplementation of `types.rs` over 200 blocks (17 s of modelled audio) within
+0.05 °C; verify the fixed-point 6-speaker crossover/voicing DSP (`AppleMcaSpeakerDspCoreTests`),
+the J313 ATSP thermal limiter (`AppleAtspCoreTests`), the `speakerguardd` v2
+exclusive lease & lapse state machine (`AppleMcaSgv2CoreTests`), TAS2764 and
+TAS5770L clamp audits, and that no gain value can produce a DVC below the
+compiled hardware floor.
 
 ### The pre-existing clamps this sits on top of
 
-`AppleTas2764Core` already enforced, and still enforces:
+`AppleTas2764Core` (SN012776 / TAS2764) and `AppleTas5770Core` (J313 TAS5770L)
+enforce hard register clamps before any byte reaches I2C:
 
 1. resting `DVC` = `0xc8` (≈ −100 dB),
 2. `DVC` never below `40` (`0x28`, −20 dB) under any circumstances,
-3. `CHNL_0` gain field never above `15` (+18.5 dBV),
+3. analog gain never above chassis ceiling (`15` / `+18.5 dBV` on SN012776;
+   `10` / `+16.0 dBV` on J313 TAS5770L),
 4. clamps emitted **first**, before any TDM/BOP/quirk write, so a transfer that
    fails part-way through init cannot leave a part at reset gain,
-5. `Thermal Threshold 1` never disabled,
+5. `Thermal Threshold 1` never disabled (and 200 Hz hardware HPF on TAS5770L),
 6. every script audited before a byte reaches I2C.
 
-The thermal supervisor only ever makes the amplifiers *quieter* than these.
+The thermal supervisor and `speakerguardd` v2 interlock only ever make the
+amplifiers *quieter* than these compiled clamps.
 
 ---
 
-## 6. What is still missing
+## 6. Known limitations & open items
 
-**1. Nothing has run on hardware.** Every claim above is host-tested or
-derived. The model's constants, the register map and the ADT decode are as good
-as evidence gets without a boot; the *behaviour* is unproven. This is now the
-only thing between here and §7's first four items.
+**1. Per-board hardware verification coverage.** `AppleMcaAudio` has been
+live-verified on `j514s` (`T6030`), `j516c` (`T6031`), `j313` (`T8103`), and
+`j316c` (`T6001` headphone jack; speakers kept off). `j414s`/`j416s` (`T6020`)
+and `j316s` (`T6000`) remain in bring-up / companion `aura`/`mu` validation,
+and any board without a verified live-ADT amp table fails closed.
 
-**2. The channel map is inference, not a datasheet.** The 12-channel decode in
-§4 is a self-consistent pattern across four ADT instances. §3.4's
-sense-plausibility check is the runtime mitigation, and it is a floor rather
-than a proof.
+**2. Per-unit factory calibration (`speaker-thiele-small`).** The in-kernel
+SN012776 thermal model still uses per-model constants (`j314`/`j316`). Per-unit
+ADT resistance calibration and full chassis voicing profiles are handled
+externally by `speakerguardd` / `aurora-speaker-tuning` when running with
+`sgv2_apo.dll`.
 
-**3. No per-unit calibration.** The ADT's `speaker-thiele-small` per-unit
-resistances are unused. The model uses per-model constants, like Asahi.
+**3. Mechanical excursion (`x_lim`) modelling.** Unlike the early bring-up
+phase, `AppleMcaRender.c` **now runs a full fixed-point 6-speaker crossover and
+voicing DSP (`AppleMcaSpeakerDspCore`)** with calibrated high-pass protection
+on the tweeters and subsonic HPF + multiband compression on the woofers (and
+falls back to an 80 Hz HPF + 2000 Hz LR4 crossover on uncalibrated 6-amp
+boards). However, the in-kernel thermal model (`AppleSpeakerSafetyCore`) still
+models voice-coil and magnet **temperature** only — not physical diaphragm
+displacement (`x_lim`). Full excursion protection lives in the userspace
+`speakerguardd` v2 engine (`sgv2-core` / `sgv2_apo.dll`), which is why
+`SpeakerguardRequired = 1` and the hardware DVC floor (`−20.0 dB` in
+`AppleTas2764Core` / `AppleTas5770Core`) remain enforced.
 
-**4. No excursion model, and therefore a hard floor.** `speakersafetyd` models
-temperature only. Apple's own `spp3` Audio Unit also carries displacement
-parameters (`x_lim`), and neither Asahi nor this port implements excursion
-limiting.
+**4. `internal-bclk-loopback` clocking.** Both directions of MCA cluster 0 are
+programmed with `SERDES_CONF.SYNC_SEL = cluster + 1`, the cluster's own syncgen
+(`mca.c` does that unconditionally for receive and transmit alike). The receive
+side is therefore clocked by the syncgen, not by the transmit SERDES, so I/V
+sense capture arms the supervisor before any render stream starts.
 
-This matters more here than it does on Linux, because
-`ntasi_mca_render_map_stereo_to_amps()` sends the same wideband signal to the
-tweeters as to the woofers. Apple applies a crossover (800 Hz high-pass on
-tweeters, 2 Hz on woofers, §2.3); this driver does not, because the ADT does
-not describe it. Wideband content into a tweeter is an excursion risk that the
-thermal model cannot see.
-
-**Do not raise `NTASI_TAS2764_DVC_FLOOR` while the crossover is missing.** The
-mapping is only safe underneath it. The two are one decision, and the comment
-in `AppleMcaRender.c` says so at the point where somebody would be tempted.
-
-**5. `internal-bclk-loopback` does not mean what its name suggests, and the
-difference matters.** Both directions of MCA cluster 0 are programmed with
-`SERDES_CONF.SYNC_SEL = cluster + 1`, the cluster's own syncgen -- `mca.c` does
-that unconditionally for receive and transmit alike. The receive side is
-therefore clocked by the syncgen, not by the transmit SERDES, and the I/V sense
-capture runs with the transmit unit disabled.
-
-That is what makes bring-up phase 1 possible at all. Sense has to arm the
-supervisor before any render stream may start; if receive genuinely depended on
-transmit, the two would deadlock on each other.
-
-**6. The interrupt path is not wired.** All the audio AIC lines are above 1019
-and illegal as GSIVs under the GIC carrier; they need CSRT `ALI2` translation,
-which is another agent's work. Everything is designed to run by polling so this
-does not gate anything, but it means the amplifier fault line is sampled every
-50 ms rather than delivered.
+**5. Interrupt vs polled fault monitoring.** ADMAC DMA streams use the first
+interrupt resource when published by ACPI (with automatic fallback to polling),
+while amplifier `INT_LTCH0` / die-temperature watchdog checks continue to poll
+over I2C every 50 ms.
 
 ## 7. The two-phase bring-up
 

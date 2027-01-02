@@ -1,3 +1,12 @@
+# J813 native Triton candidate (`0.19.23.1`) — failure model
+
+> [!NOTE]
+> **Historical Nov 2026 bring-up record (superseded on `unified-windows`).**
+> Glass now ships native Mesa `AuroraD3D11.dll` by default inside Display-class
+> `AppleAgxWddm.inx` (`0.1.999.0`); see
+> [`integration/agx-native-d3d11/README.md`](../agx-native-d3d11/README.md) and
+> [`umd/README.md`](../../umd/README.md).
+
 This model precedes implementation. The candidate registers real Triton for a native, exact-LUID, private-resource D3D11 test. Parent/root owns every Windows request, registry mutation, activation and restoration. This source/build task performs none. The existing signed .23 SYS is copied byte-for-byte; System class, G17R/profile values, security, service and one-shot KMD behavior remain unchanged. No .24 sharing, primary, scanout or display-class widening is admitted.
 
 The native probe must reject missing/duplicate arguments, default/ambiguous/software adapters, different created LUID, lower-than-11.0 feature level, missing/wrong KMT DX11 UMD filename, unexpected preloaded graphics DLLs, wrong module bytes/path, wrong compiler/ICD, inherited graphics overrides, missing/revoked/ambiguous ABI4 runtime provider, and uncompleted resources. It calls System32 D3D11CreateDevice on the selected native DXGI adapter with UNKNOWN; no direct OpenAdapter, SOFTWARE, WARP or private factory fallback. A successful CreateDevice alone never passes. Require all64 compute words,4096 pixels, shader artifacts, correct module chain, active provider1 then revoked0 after synchronous release, unconditional actual ICD bridge-install stderr, and external actual GPU journal retirement. Never call runtime callbacks manually to manufacture evidence. Corrected ICD diagnostics level0 disables optional per-callback log counters; callback execution proof combines strict selected bridge source/table installation, the actual install event, provider identity and actual GPU work/journal. No claim of independent callback timing/count telemetry.

@@ -1,6 +1,18 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Caps probe — hardware measurement request
 
+> [!NOTE]
+> **Historical bring-up runbook (superseded).** Written for `0.1.25` when the
+> package bound 2 HWIDs (`ACPI\NTAS0024` + `Root\AppleAgxWddm`), shipped
+> `AgxwStartMode=0`, and bundled Triton + DXVK. On `unified-windows` HEAD,
+> WDDM 2.0 GpuMmu is proven and shipped in `AppleAgxWddm.sys` (`DriverVer
+> 0.1.999.0`, WDDM 2.4 `0x9006` / opt-in 2.5 `0xA00B`, Pure Dynamic UMA,
+> unified display+render), `AppleAgxWddm.inx` ships **`AgxwStartMode = 2`**
+> across 30 hardware IDs (29 ACPI IDs + `Root\AppleAgxWddm`), and the default
+> UMD stack is native Mesa `AuroraD3D11.dll` + ARM64X `AuroraD3D12.dll` +
+> `vulkan_asahi.dll`. `Root\AppleAgxWddm` and `AgxwStartMode = 1` remain
+> available for manual probe diagnostics; see [`README.md`](README.md).
+
 **What this answers:** whether dxgkrnl on Windows 11 ARM64 (10.0.26200) accepts
 a **WDDM 2.0 GpuMmu** adapter whose page-table geometry implies a **16 KiB
 page**, and whether it then engages the GpuMmu path.

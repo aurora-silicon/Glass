@@ -23,7 +23,8 @@ winget install --id Microsoft.WinDbg --exact
 ```
 
 Then copy `Tools/windows/aurora-windbg-agent.ps1` and
-`Tools/windows/install-windbg-agent.ps1` into the debugger VM and run this as
+`Tools/windows/install-windbg-agent.ps1` (paths relative to `auroradbg/`, i.e.
+`auroradbg/Tools/windows/...`) into the debugger VM and run this as
 an administrator. For the normal Windows `virt` machine, use TCP control:
 
 ```powershell
@@ -83,15 +84,42 @@ abg windbg start \
 then starts the debugger VM and connects its COM1 to that socket. When the
 Windows-side agent is ready, the command returns `state: ready`.
 
+### `abg windbg start` options
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--target {mac,qemu}` | `mac` | Debug the physical Mac vUART (`mac`) or a second QEMU VM (`qemu`). |
+| `--debugger-disk PATH` | *(required)* | QCOW2/raw disk image for the Windows debugger VM. |
+| `--debugger-firmware PATH` | *(required)* | ARM64 UEFI firmware (`edk2-aarch64-code.fd`) for the debugger VM. |
+| `--target-disk PATH` | — | Disk image for the QEMU target VM (`--target qemu`). |
+| `--target-firmware PATH` | — | ARM64 UEFI firmware for the QEMU target VM (`--target qemu`). |
+| `--qemu PATH` | *(auto)* | QEMU binary (`qemu-system-aarch64`) for the debugger VM. |
+| `--target-qemu PATH` | *(same as `--qemu`)* | Separate QEMU binary override for the QEMU target VM. |
+| `--accel {hvf,tcg}` | `hvf` | QEMU accelerator. |
+| `--kernel-irqchip {auto,on,off}` | `auto` | HVF GIC setting (`auto` selects `off` for the patched Asahi QEMU build). |
+| `--memory SIZE` | `4G` | RAM for both VMs unless overridden by `--target-memory`. |
+| `--target-memory SIZE` | *(same as `--memory`)* | RAM override for the QEMU target VM. |
+| `--smp N` | `2` | vCPUs for both VMs unless overridden by `--target-smp`. |
+| `--target-smp N` | *(same as `--smp`)* | vCPU override for the QEMU target VM. |
+| `--kd-port PORT` | `50000` | Loopback TCP port for the Mac vUART KD bridge (`--target mac`). |
+| `--control-port PORT` | `50001` | Host loopback TCP port forwarded to `--guest-control-port` (`--control-transport tcp`). |
+| `--guest-control-port PORT` | `5959` | TCP port where `aurora-windbg-agent.ps1` listens inside the debugger VM. |
+| `--control-transport {serial,tcp}` | `tcp` | Debugger-agent control channel (`tcp` is the standard ARM64 `virt` path). |
+| `--control-socket PATH` | *(auto)* | Unix socket path when using `--control-transport serial`. |
+| `--target-socket PATH` | *(auto)* | Unix socket path connecting target and debugger COM1 (`--target qemu`). |
+| `--symbols PATH` | — | Symbol search path passed to `kd.exe`. |
+| `--agent-timeout SEC` | `180` | Seconds to wait for the debugger VM agent to report ready. |
+| `--qemu-arg ARG` | `[]` | Repeatable extra argument appended to the QEMU command line. |
+
 ## Debug
 
 ```sh
 abg windbg status
-abg windbg exec 'lm'
+abg windbg exec 'lm' [--timeout 120]
 abg windbg exec '!analyze -v'
 abg windbg break
 abg windbg continue
-abg windbg events --wait 2
+abg windbg events [--limit 100] --wait 2
 ```
 
 Commands are sent to `kd.exe`. Output arrives as debugger events, so a long

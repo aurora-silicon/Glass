@@ -1,32 +1,69 @@
-# Apple SMC GPIO driver
+# Apple SMC GPIO and Production SMC Transport Driver
 
-ARM64 GpioClx client miniport for GPIOs exposed through the Apple SMC
-(`ACPI\NTAS0052`). It also publishes the read-only Apple SMC interface consumed
-by the battery driver.
+ARM64 GpioClx client miniport and shipping production SMC transport owner for
+Apple Silicon M1–M6 (`AppleSmcGpio.sys`, `ACPI\NTAS0052`, `DriverVer
+01/01/2027,0.7.17.1`). It owns the single SMC RTKit mailbox (`\_SB.SMCG`),
+exposes allow-listed SMC GPIOs through GpioClx, runs the autonomous thermal/fan
+watchdog, participates in Aura's SoC sleep gate, and serves the shared SMC
+diagnostic and bounded control interface (`GUID_DEVINTERFACE_APPLE_SMC`)
+consumed by all other drivers via
+[`common/smc/AppleSmcClient.h`](../../common/smc/AppleSmcClient.h).
 
-## Status
+## Hardware and SoC Support
 
-- Portable pin/key mapping and allow-list policy are host-tested.
-- The driver cross-builds, signs, packages, and verifies.
-- The current J414s pin policy permits only the AFE and STM reset lines used by
-  MTP. Hardware acceptance of this miniport remains pending.
+- **HWID:** `ACPI\NTAS0052` (`\_SB.SMCG`), mutually exclusive with the optional
+  read-only diagnostic driver [`AppleSmc`](../AppleSmc/README.md)
+  (`ACPI\NTAS0032`).
+- **M1–M5 (ASCWrap v4, 2-window `_CRS`):** ASC block (mailbox at `+0x8000`)
+  and SRAM window (`AppleSmcGpioHw.c`).
+- **M6 / `T8152` (J804 / J873, ASCWrap v8, 3-window `_CRS`):** ASC block, SRAM
+  window, and separate post-office mailbox page (`+0x80`), validated strictly in
+  `AppleSmcGpioHw.c`; unrecognized 3-window layouts fail closed.
+- **Board-specific key families & fan/reset variants:**
+  - Supports `"gP%02x"` (`apple,smc-gpio`, default) and `"gp%02x"`
+    (`apple,smc-low-gpio`, e.g. T603x J514s/J516c) from `_DSD` property
+    `"ntasp,smc-gpio-key-format"`.
+  - Supports live-ADT `pcIO` AFE/STM reset and `FVer=2` lowercase fan mode keys
+    (`F<n>md`) on `T6050` (M5 Pro) alongside legacy `F<n>Md` and `Ftst`
+    system-mode fan unlock/relock on M1–M4 / M3 Max.
 
-## Safety and ownership
+## Safety and Pin Ownership
 
-The SMC GPIO namespace includes unrelated power rails. A target-specific
-allow-list must authorize every requested pin before any write occurs. Pins
-25 and 26 map to `gP19` and `gP1a` (apple,smc-gpio); all other pins outside the
-allow-list are rejected. A board whose resets sit on apple,smc-low-gpio says so
-in the SMCG `_DSD` (`"ntasp,smc-gpio-key-format", "gp%02x"`, J514s), and the
-driver then writes `gp19`/`gp1a`; without that property, or with any other
-value, it keeps `gP`.
+The SMC GPIO namespace includes unrelated power rails. Every requested pin must
+be authorized before any write occurs:
 
-The miniport is mailbox-backed and operates at PASSIVE_LEVEL. It never stops
-the system SMC itself (Aura does that for a SoC sleep, see below), connects no interrupt, and uses bounded polling. Controller
-start remains non-fatal when the SMC session is unavailable so a failed reset
-path disables only the affected MTP function rather than the keyboard.
+- Default allow-list covers known reset pins (`25`/`26` on J414s, `28` on
+  T8142, `8` on J613), and boards may supply their AFE reset pin via `_DSD`
+  `"ntasp,smc-gpio-pin-afe-reset"` (or optional `Parameters\ReleaseResetPinsAtStart`).
+  All other pins are rejected.
+- The miniport is mailbox-backed, runs at `PASSIVE_LEVEL`, connects no
+  interrupt, uses bounded polling, and never stops the system SMC itself (Aura
+  manages SMC sleep/wake during SoC sleep). Controller start remains non-fatal
+  when the SMC session is unavailable so a failed reset path does not take down
+  unrelated devices.
 
-## SoC sleep
+## Thermal Watchdog, Fan Control, and Charge Limiting
+
+- **Autonomous kernel thermal watchdog:** Reads live die/fabric temperature
+  sensors (excluding boot-latched peak keys), applies asymmetric EMA filtering
+  and per-fan RPM slew-rate limiting across a quiet piecewise curve (68–98 °C
+  across the firmware's live `[F<n>Mn, F<n>Mx]` envelope, releasing back to
+  autonomous control after 20 s at ≤ 62 °C), unlocks/relocks `Ftst` when
+  required, and enforces 3-sample ≥ 110 °C overheat shutdown protection.
+- **SMC cool-down log monitoring:** When the Mac gets too hot, the SMC asks the
+  system to sleep via OSLog lines (`H1`–`H6` in
+  `../AppleSmc/AppleSmcSessionCore.h`). A request holds for 30 s from the last
+  line; `APPLE_SMCGPIO_DIAG_GET_COOLDOWN` reports remaining milliseconds and
+  total count so `AppleCpuFreqPep` (cluster cap ≤ state 2) and `AppleAgxWddm`
+  (critical 3 W cap) throttle promptly. `CooldownRequests` in the driver key
+  tracks total requests since start.
+- **Charge limiting (`SET_CHARGE_LIMIT`):** Supports both modern `CHWA` (1-byte
+  flag, fixed 80% vs 100%) and legacy `CHLS` (2-byte u16, 10–99% without
+  toggling forced discharge), width-checked live via `GET_KEY_INFO`. The last
+  applied limit is stored in `Parameters\ChargeLimitPercent` and re-applied
+  after restarts when the SMC resets its limit.
+
+## SoC Sleep
 
 The driver owns the `smc` role of the SoC sleep gate
 (`include/AppleSocSleepGate.h`). Between two holds of its SMC lock no
@@ -60,19 +97,12 @@ Windows documents the tolerance (28 s) as applying only while the
 processor is in a low-power state, so an awake system should still poll
 every 2 s; that is expected, not measured. A plain timeout at 31 s bounds
 it either way, and heat from the GPU, display or charging while the
-processors idle is covered only by that bound. Anything else, or a timer that cannot be allocated, keeps the 2 s
-cadence. The decision is `ntasi_smc_thermal_cadence` (T1 to T8 in
-`AppleSmcGpioCore.h`), host-tested; the timer wiring is not.
+processors idle is covered only by that bound. Anything else, or a timer that
+cannot be allocated, keeps the 2 s cadence. The decision is
+`ntasi_smc_thermal_cadence` (T1 to T8 in `AppleSmcGpioCore.h`), host-tested;
+the timer wiring is not.
 
-When the Mac gets too hot, the SMC asks the system to sleep, and its log is
-the only place it says so. It asks again and then cuts the power. The session
-core reads the log lines (H1 to H6 in `AppleSmcSessionCore.h`), and a request
-holds for 30 s from the last line. `GET_COOLDOWN` says how long it still
-holds: meanwhile AppleCpuFreqPep keeps every cluster at state 2 or below, and
-AppleAgxWddm runs at its critical level with a 3 W limit. The driver key's
-`CooldownRequests` counts the requests since the driver started.
-
-## Replacing the driver while Windows runs
+## Replacing the Driver While Windows Runs
 
 The SMC says HELLO once. After that it answers a new driver's start-up message
 with nothing, so a driver installed over a running one had no session until the
@@ -82,48 +112,71 @@ only `SMC_INITIALIZE` is sent, which gives a new shared-memory address. Messages
 meant for the driver before are dropped until then. A normal start of the
 machine still gets its HELLO and is unchanged. The failure modes (A1 to A11) are
 in `../AppleSmc/AppleSmcSessionCore.h`, host-tested against a simulated SMC.
-Telemetry flag 0x1000 says that a session was taken over.
+Telemetry flag `0x1000` says that a session was taken over.
 
 Every driver that keeps a handle to this one has to let go of it, or Windows
-refuses the replacement; `common/smc/AppleSmcClient.h` does that. While the
-driver is away nobody can reach the SMC. The clients try again on their next
-poll.
+refuses the replacement; [`common/smc/AppleSmcClient.h`](../../common/smc/AppleSmcClient.h)
+does that via `AppleDeviceHandle.h` PnP target-device notifications. While the
+driver is away, calls return `STATUS_DEVICE_NOT_READY`, and clients reopen on
+their next poll.
 
-## Interfaces and diagnostics
+## Interfaces and Control Surface
 
-The GpioClx surface supports the output operations required by MTP. The
-controller-specific diagnostic surface supports status and key reads only; it
-contains no write verb. `GUID_DEVINTERFACE_APPLE_SMC` lets other devnodes read
-keys without claiming the SMC resources a second time.
+- **GpioClx output surface:** Serves `GpioIo` pin writes for allow-listed reset
+  lines (such as MTP `afe-reset` / `stm-reset`).
+- **Diagnostic & bounded control surface (`APPLE_SMC_DIAG_IOCTL = 0x00480008`):**
+  Exposed on `GUID_DEVINTERFACE_APPLE_SMC` (canonical wire protocol v2/v3 in
+  [`common/smc/AppleSmcDiagProtocol.h`](../../common/smc/AppleSmcDiagProtocol.h),
+  re-exported by `AppleSmcGpioIoctl.h`). Served ahead of GpioClx by a WDM
+  `IRP_MJ_DEVICE_CONTROL` preprocess on empty-filename device-interface handles
+  (since `msgpioclx` routes `IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION` only for
+  resource-hub connection handles); all connection handles and GpioClx IOCTLs
+  pass down to GpioClx untouched. Telemetry records registration (flag `0x800`)
+  and `diag_preprocess_served`.
 
-On interface handles the diagnostic surface is served by a WDM
-`IRP_MJ_DEVICE_CONTROL` preprocess on the miniport's own FDO, not by
-GpioClx: the class extension (measured, msgpioclx 26100 ARM64) routes the
-diagnostic IOCTL to `CLIENT_ControllerSpecificFunction` only for
-resource-hub connection handles and refuses it on device-interface handles
-with `STATUS_INVALID_DEVICE_REQUEST` -- and a connection handle is exactly
-what `BAT0` (empty `_CRS` by design) can never obtain. The preprocess owns
-only that one refused shape of request; connection-handle dispatch and all
-GPIO I/O pass down to GpioClx unchanged. Telemetry records both the
-registration (flag 0x800) and every call served this way
-(`diag_preprocess_served`).
+  | Function ID | Constant | Direction / Policy |
+  | --- | --- | --- |
+  | `1` | `APPLE_SMCGPIO_DIAG_GET_STATUS` | Read session status, shmem address, notifications, connected pin mask |
+  | `2` | `APPLE_SMCGPIO_DIAG_READ_KEY` | Read 1..32 bytes from an SMC key |
+  | `3` | `APPLE_SMCGPIO_DIAG_GET_KEY_INFO` | Query firmware-declared key width, 4CC type, and flags |
+  | `4` | `APPLE_SMCGPIO_DIAG_SET_FAN_TARGET` | Write fan target RPM (v3; clamped to live `[Mn, Mx]` of firmware-enumerated fan `< FNum`) |
+  | `5` | `APPLE_SMCGPIO_DIAG_SET_FAN_AUTO` | Restore autonomous fan curve (v3) |
+  | `6` | `APPLE_SMCGPIO_DIAG_GET_KEY_BY_INDEX` | Walk SMC key directory by index (v3) |
+  | `7` | `APPLE_SMCGPIO_DIAG_SET_CHARGE_LIMIT` | Set battery charge limit 0..100% via `CHWA`/`CHLS` and persist (v3) |
+  | `8` | `APPLE_SMCGPIO_DIAG_SET_MTP_RESET` | Assert/release board `_DSD` MTP AFE reset pin (v3; caller cannot pick arbitrary pins) |
+  | `9` | `APPLE_SMCGPIO_DIAG_SET_DP2HDMI_POWER` | Enable/disable/query live-ADT `dp2hdmi-gpio0` PCON & HDMI +5 V rails (v3) |
+  | `10` | `APPLE_SMCGPIO_DIAG_SET_POWER_MODE` | Send `zETM` automatic/low-power mode notice for `AppleCpuFreqPep` (v3) |
+  | `11` | `APPLE_SMCGPIO_DIAG_GET_COOLDOWN` | Query remaining ms and count of SMC thermal cool-down requests (v3) |
 
-Versioned telemetry records the actual session result, shared-memory address,
-key-read counters, first successful key, and success marker. A started devnode
-alone does not prove the SMC handshake succeeded.
+- **Internal N1 wireless reset (`IOCTL_INTERNAL_APPLE_SMC_N1_RESET`, function
+  `0x941`):** Kernel-mode-only `IRP_MJ_INTERNAL_DEVICE_CONTROL` preprocess
+  (empty filename, zero-length buffers, `PASSIVE_LEVEL`), pulsing the board's
+  N1 wireless reset key for `AppleCentauri*` without exposing raw key writes.
+
+Versioned telemetry (`AppleSmcGpioTelemetry.h`) records session result,
+shared-memory address, key-read counters, first successful key, and milestones.
 
 ## Layout
 
-- `AppleSmcGpio.c`, `.h`, `.inx`: GpioClx/KMDF integration and SMC interface.
-- `AppleSmcGpioCore.c`, `.h`: portable pin policy and SMC key encoding.
-- `AppleSmcGpioIoctl.h`: read-only diagnostic contract.
-- `AppleSmcGpioTelemetry.h`, `.layout.json`: persisted start evidence.
-- `tests/`: policy, telemetry, and package contracts.
+- `AppleSmcGpio.c`, `.h`, `.inx`: GpioClx/KMDF integration, WDM preprocesses,
+  thermal watchdog, SoC sleep, and SMC diagnostic/control handlers.
+- `AppleSmcGpioCore.c`, `.h`: portable pin policy, SMC key encoding, preprocess
+  ownership, charge-limit planner, thermal cadence, and SoC sleep decisions.
+- `AppleSmcGpioHw.c`, `.h`: 2-window (ASCWrap v4) and 3-window (T8152/M6
+  ASCWrap v8) KMDF MMIO binding (uses `../AppleSmc/AppleSmcCore.c`,
+  `../AppleSmc/AppleSmcSessionCore.c`, `../AppleRtkit/AppleAscCore.c`,
+  `../AppleRtkit/AppleRtkitCore.c`, and `common/acpi/agx_dsd.c`).
+- `AppleSmcGpioIoctl.h`: re-exports `common/smc/AppleSmcDiagProtocol.h` and
+  defines `IOCTL_INTERNAL_APPLE_SMC_N1_RESET`.
+- `AppleSmcGpioTelemetry.h`, `.layout.json`: persisted start/runtime evidence.
+- `tools/charge-limit.c`: Win32 CLI utility to inspect/set battery charge limit.
+- `tests/`: core, telemetry, and session host tests (`run-host-tests.sh`).
 
-## Build and test
+## Build and Test
 
 ```sh
-drivers/AppleSmcGpio/tests/run-host-tests.sh
+sh drivers/AppleSmcGpio/tests/run-host-tests.sh
+sh common/smc/tests/run-host-tests.sh
 drivers/AppleSmcGpio/build-macos.sh
 tools/driver package smc-gpio
 tools/driver verify smc-gpio

@@ -47,7 +47,7 @@ Each line: the failure, then the check that must catch it.
 
 Added before writing the Mesa rebuild (after the UMD and DXVK results):
 
-- R19 The AuroraSilicon side of a reference Mesa build is not what we think. vulkan_asahi compiles AS files (kmd-uapi-core,
+- R19 The Glass side of a reference Mesa build is not what we think. vulkan_asahi compiles Glass files (kmd-uapi-core,
   agxw_contract, the port overlay) and runs the port's scripts. A reconstructed AS tree must match every AS pin the reference recorded
   before its build counts as a calibration; where no pins survive (6a039e7f), the tree is a stated hypothesis and a miss is reported as
   a miss, not tuned until something matches.
@@ -120,5 +120,5 @@ Added before the timestamp case (coordinator, 2026-11-17 23:35; case only, no dr
   and the ship Mesa (1c230cc) against a model escape, and records each consumer's return in each scenario. Ways it could mislead:
   extracting a different body than the one compiled into vulkan_asahi (checked: the extracted file blobs are the committed ones, and
   Gallium is recorded as not built into the Windows ICD); a model escape that does not follow the escape ABI (it uses the real
-  agxw_escape_header and AGXW_GET_TIME_SIZE from the matching AuroraSilicon contract); a scenario that passes because nothing was
+  agxw_escape_header and AGXW_GET_TIME_SIZE from the matching Glass contract); a scenario that passes because nothing was
   read (each scenario checks the exact value).

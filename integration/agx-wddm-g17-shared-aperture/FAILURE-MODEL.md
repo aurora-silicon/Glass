@@ -1,5 +1,15 @@
 # G17 shared aperture allocations — source audit before implementation
 
+> [!NOTE]
+> **Historical Nov 2026 bring-up record (superseded on `unified-windows`).**
+> Written for the System-class `.23/.24` J813 bring-up INF (`AgxwG17NoUmd`,
+> `AppleAgxWddmJ813.inf` — now deleted) before Display-class unified FULL mode,
+> shared primaries, and native Mesa UMDs shipped. On `unified-windows` HEAD,
+> `AppleAgxWddm.inx` (`0.1.999.0`, Display class) ships unified M1–M6
+> display+render with shared and direct-scanout primaries, Pure Dynamic UMA,
+> and native Mesa `AuroraD3D11.dll` + ARM64X `AuroraD3D12.dll`. See
+> [`drivers/AppleAgxWddm/README.md`](../../drivers/AppleAgxWddm/README.md).
+
 The full goal still needs normal DXGI/D3D/DWM use. Current J813 INF is System class with AgxwG17NoUmd placeholders. The render path explicitly refuses shareable, primary, direct-scanout, donor and adopted allocations in agxw_allocation_plan_restrict_aperture. This guard must not simply be removed. Physical metadata qualification, cold GPU behavior and shader semantics are separate prerequisites.
 
 A narrow next memory milestone is a genuine shared, non-primary aperture allocation, using ordinary WDDM allocation/export/open/map/residency operations and device-scoped op4 metadata. No escape allocation or borrowed physical address is permitted. Primary/scanout/adoption and registration remain separate gates until their backing and presentation contracts are proved. Source base for the audit is cold-compute949b637.

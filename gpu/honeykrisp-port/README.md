@@ -2,29 +2,29 @@
 
 Companion directory to the read-only Mesa reference worktree
 (`$ASAHI/worktrees/mesa-agx-failclosed-g15-g17`) and its
-scratch copies. Everything under `src/kmd-uapi-core/` and
-`src/kmd-syncobj-core/` is the KMD contract (byte-exact ABI mirror + syncobj
-semantic model); this directory holds artifacts that sit *alongside* Mesa
-source without being Mesa source themselves, and don't belong inside either
-of those two host-testable seams.
+scratch copies. The KMD UAPI and WDDM contract headers now live in
+`drivers/AppleAgxWddm/core/` (`kmd_uapi.h`, `agxw_contract.h`; replacing the
+deleted pre-Glass `src/kmd-uapi-core/` and `src/kmd-syncobj-core/` paths);
+this directory holds artifacts that sit *alongside* Mesa source without being
+Mesa source themselves.
 
-Plan: `docs/gpu/honeykrisp-h1-execution.md`.
+*(Historical plan `docs/gpu/honeykrisp-h1-execution.md` was archived outside
+Glass; see [`drivers/AppleAgxWddm/CONTRACT.md`](../../drivers/AppleAgxWddm/CONTRACT.md)
+for the current KMD↔userspace contract.)*
 
 ## `overlay/`
 
-The Windows `drm-uapi/` include overlay (plan SS5.3): a shadow include
+The Windows `drm-uapi/` include overlay: a shadow include
 directory that lets the *real, unmodified* MIT `asahi_drm.h` from the mesa
 worktree compile on a host with no `<sys/ioctl.h>`/`<sys/ioccom.h>` (i.e.
 Windows), by pre-defining `drm.h`'s own include guard and supplying its
-symbols from `src/kmd-uapi-core/kmd_uapi.h`'s already-pinned primitives. See
-`overlay/ntagx_drm_compat.h`'s header comment for the full mechanism, and
-`overlay/overlay_smoke_test.c` for the cross-syntax-check + its verified
-invocation and results (honeykrisp-h1-execution.md Step 2 VERIFY).
+symbols from `drivers/AppleAgxWddm/core/kmd_uapi.h`'s already-pinned
+primitives. See `overlay/ntagx_drm_compat.h`'s header comment for the full
+mechanism, and `overlay/overlay_smoke_test.c` for the cross-syntax-check.
 
-Future Mesa-facing meson wiring (`-I` ordering: this dir first, then
-`src/kmd-uapi-core`, then the mesa worktree's `include/`) is plan step 8,
-out of scope here — this directory is deliberately Mesa-independent so it
-can be exercised standalone on this host without a toolchain.
+Meson wiring (`-I` ordering: `overlay/` first, then
+`drivers/AppleAgxWddm/core`, then the mesa worktree's `include/`) keeps this
+directory Mesa-independent so it can be exercised standalone on this host.
 
 ## D3DKMT external memory
 
@@ -219,3 +219,34 @@ Patch 0052 makes the native UVS boundary type-correct. ST_VARY stores a
 logical store-output type before native lowering; already-32-bit output values
 retain the zero-cost path. This prevents valid system shaders from reaching
 the ST_VARY packer with an impossible 16-bit source register.
+
+## Patches `0069–0094` (shared resources, UMA budget, sync/fences, G13 & M5)
+
+Subsequent patches in `patches/` extend the Windows D3DKMT port through
+unified M1–M6 hardware bring-up:
+
+- **Shared, borrowed, and donor BOs (`0069–0073`):** `0069` logs kernel
+  refusals on borrowed local imports; `0070` opens runtime-labeled shared
+  resources; `0071` accepts larger opened allocations on Win32 import; `0072`
+  marks Aurora tight-linear scanout donor BOs; `0073` distinguishes truly
+  shared from shareable D3DKMT BOs.
+- **Memory budget and dynamic UMA (`0074–0075`, `0090`):** `0074` and `0075`
+  sized the sysmem heap to the legacy 1 GiB AGBP carveout and advertised
+  `VK_EXT_memory_budget`; `0090` restores full dynamic UMA heap sizing and
+  memory budget on Windows once Pure Dynamic UMA replaced the fixed carveout.
+- **Stability, compiler, and VA-fence fixes (`0076–0082`):** `0076` guards
+  failed `agx_bo_create` in `hk_CreateEvent`; `0077` enables
+  `vertexPipelineStoresAndAtomics` for FL 11_1; `0078` stops AGX packing
+  asserts from aborting the host process; `0079` narrows 32-bit sources on
+  f16 ALU ops; `0080` waits synchronously on GPUVA fences; `0081` propagates
+  geometry-heap allocation failures; `0082` compile-gates Windows forensics.
+- **Submit read-set caching and authoritative empty-submit sync (`0083–0089`):**
+  `0083` caches D3DKMT submit read-set membership; `0084`–`0089` make empty
+  and signal-only submits authoritative on CPU/binary/timeline syncs, trace
+  queue timeline gaps, validate external output fences, and remove the
+  disproven real-submit retire poison.
+- **G13 ordering, own-timestamps, and M5 ray-tracing gating (`0091–0094`):**
+  `0091`–`0092` order G13 prior render/compute work, drain bridge waits, and
+  track read pages; `0093` skips kernel render-timestamp stamping when
+  `hk_own_timestamps` is active; `0094` gates native M5 acceleration-structure
+  state on advertised ray-tracing features.

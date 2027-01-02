@@ -1,5 +1,17 @@
 # The kernel memory model, as the code is
 
+> [!NOTE]
+> **Historical J813 memory-model snapshot (`2026-11-21`, commit `74eea55`).**
+> Written against WDDM 2.1 (`0x6003`) during J813 bring-up. On
+> `unified-windows` HEAD (`DriverVer 0.1.999.0`), `AppleAgxWddm.sys` targets
+> WDDM 2.4 (`0x9006`, opt-in WDDM 2.5 `0xA00B`), ships unified display+render
+> (PR #310/#311) with `AgxwStartMode=2`, and uses Pure Dynamic UMA (dynamic
+> VidMm backing in Segment 1 + reporting-only Segment 2 when
+> `UmaDedicatedVramSize != 0`) as default on unified M1–M6 adapters. Renamed KM
+> files cited below: `km/AppleAgxWddmG17.c` → `km/AppleAgxWddmUnifiedGpu.c`,
+> `km/AppleAgxWddmG17Render.c` → `km/AppleAgxWddmUnifiedRender.c`,
+> `km/AppleAgxWddmJ813.c` → `km/AppleAgxWddmUnified.c`.
+
 Design decision 5 (2026-11-21). This states what `km/AppleAgxWddmPaging.c`, the paging core `core/agxw_paging.c` and the parts of `km/AppleAgxWddmMemory.c` they call do today (one tree, commit 74eea55), not what they should do. Tests: `integration/j813-paging-model/` (failure modes in its FAILURE-MODES.md); run with `python3 -I integration/j813-paging-model/run.py --out NEW_FOLDER`.
 
 ## Where GPU memory lives
@@ -138,7 +150,7 @@ UNMAP's page-table cut (213) was listed by mistake: ruling 5 fixed it. Since par
 
 ## What "the GPU confirmed off" means (boot 2, item 44)
 
-The paging path's one forced path for the GPU (class A past its bound, M3's case B past its bound, M1 past 185's bound) is `AgxwPagingGpuOffLocked` (Paging.c `static NTSTATUS AgxwPagingGpuOffLocked`, line 7404 at 469b2449) → `AgxwG17SessionGpuOffLocked` (km/AppleAgxWddmG17.c:1494-1520) → `agxw_g17_boot_gpu_off` (core/agxw_agx3_boot.c:1962-2000). It runs under DeviceLock, at PASSIVE, and returns success only when every step below is confirmed; otherwise nothing after the failed step is touched, the request fails with detail 198 (the one stop) and the step and the last values read are journalled.
+The paging path's one forced path for the GPU (class A past its bound, M3's case B past its bound, M1 past 185's bound) is `AgxwPagingGpuOffLocked` (Paging.c `static NTSTATUS AgxwPagingGpuOffLocked`, line 7404 at 469b2449) → `AgxwG17SessionGpuOffLocked` (`km/AppleAgxWddmUnifiedGpu.c`, formerly `km/AppleAgxWddmG17.c:1494-1520`) → `agxw_g17_boot_gpu_off` (core/agxw_agx3_boot.c:1962-2000). It runs under DeviceLock, at PASSIVE, and returns success only when every step below is confirmed; otherwise nothing after the failed step is touched, the request fails with detail 198 (the one stop) and the step and the last values read are journalled.
 
 The fence worker's halt at every Lost site (codex/j813-one-tree, `AgxwG17rHaltLocked` in G17Render.c, at 0e449f47 lines 1948-1969) is a second caller and does not go through `AgxwPagingGpuOffLocked`:
 - it marks the boot faulted, then calls `AgxwG17SessionGpuOffLocked` directly, so steps 2-4 below are the same;

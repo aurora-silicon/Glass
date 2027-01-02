@@ -10,6 +10,14 @@ answer *"does it compute, and does it rasterise?"*
 | `vkladder-{arm64,x64}.exe` | Compute readback ladder, one rung per run (`--step const|copybuf|copyimg|img2buf`), one dispatch per submit; PASS / WRONG / REFUSED / TIMEOUT per rung. |
 | `wtrun-{arm64,x64}.exe` | Runs one program with its stdout/stderr on write-through files and reports its exit code as one JSON line; `--kill-after-ms` for the hard-kill test. |
 
+### Helper scripts
+
+| Script | Role |
+| --- | --- |
+| `capture-fault.cmd` | Windows batch wrapper around `vkcompute-arm64.exe` that captures environment, debug flags (`AGX_MESA_DEBUG`, `ASAHI_MESA_DEBUG`), and `VKFAULT` backtraces into a single text file (`%TEMP%\vkfault-capture.txt` by default). |
+| `symbolize-fault.py` | Host-side Python script that resolves `<module>+<RVA>` frames from a `VKFAULT` trace into `file:line` using `llvm-symbolizer` and each PE's actual `ImageBase`. |
+| `validate-vulkan-75.ps1` | Bounded Windows PowerShell runner for the autonomous `.75` Vulkan validation ladder (described below). |
+
 `--offscreen` is the one to reach for first after compute: it answers "does the
 Apple GPU rasterise correctly?" over SSH, which the windowed path cannot,
 because a windowed swapchain needs an interactive session — see task #8's

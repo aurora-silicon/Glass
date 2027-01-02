@@ -1,6 +1,19 @@
 <!-- SPDX-License-Identifier: MIT -->
 # VSync and present completion — architecture decision
 
+> [!NOTE]
+> **Historical architecture decision (superseded by PR #310 / PR #311).** The
+> standalone `AppleDisplay.sys` KMDOD split defended below was later
+> overturned: `AppleDisplay.sys` (`ACPI\NTAS0070`) is retired, and its display
+> and DCP libraries (`common/display/` and `common/dcp/`) are linked directly
+> into `AppleAgxWddm.sys` (`DriverVer 0.1.999.0`, WDDM 2.4 `0x9006` / opt-in
+> 2.5 `0xA00B`, `AgxwStartMode=2`), which owns VidPN, flips, MPO3, and VSync
+> directly. **§6 (no hardware VBlank IRQ on DCP — AP has no scanline counter
+> or display VBlank IRQ line) remains accurate**; DCP mailbox reception is now
+> IRQ-driven (`AppleDisplayDirectInterruptRoutine` in
+> `common/display/AppleDisplayDirectSessionPlatform.c`). See
+> [`README.md`](README.md) and [`common/display/README.md`](../../common/display/README.md).
+
 **Owner:** task #10 (AppleAgxWddm). **Downstream:** task #12 (AppleDisplay/AppleDcp), task #9 (D3D11 UMD), task #11 (Honeykrisp winsys).
 
 **Status: DECIDED, both halves.** The WDDM half is MEASURED against the pinned
@@ -255,7 +268,8 @@ this document.
 
 ### 6.1 The interrupt inventory is exhaustive and short
 
-MEASURED, `drivers/AppleDisplay/AppleDisplayDcpResourceCore.h:9,33-37` — the
+MEASURED, `common/display/AppleDisplayDcpResourceCore.h` *(moved from retired
+`drivers/AppleDisplay/AppleDisplayDcpResourceCore.h` in PR #310)* — the
 *entire* display complex has five interrupts:
 
 ```c

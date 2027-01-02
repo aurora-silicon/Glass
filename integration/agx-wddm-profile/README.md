@@ -1,5 +1,15 @@
 # J813 profile and UAT boundary replay
 
+> [!NOTE]
+> **Historical Nov 2026 bring-up record (superseded on `unified-windows`).**
+> This document describes the initial inert `CAPS_PROBE`-only J813 profile
+> slice when J813 FULL mode was still refused. On `unified-windows` HEAD,
+> `AppleAgxWddm.sys` (`DriverVer 0.1.999.0`, `AgxwStartMode=2`) ships unified
+> FULL display+render across M1–M6 (`ACPI\AURAAGX0` + SoC `_CID`s including
+> `ACPI\AURA8171` for J813) with full G17 firmware boot, render/compute, DCP
+> scanout, and native Mesa UMDs. See
+> [`drivers/AppleAgxWddm/README.md`](../../drivers/AppleAgxWddm/README.md).
+
 This slice adds an explicit, inert J813/G17 diagnostic profile to the existing
 WDDM driver. It carries 42-bit input/output address limits through the native
 capability, VM creation and command-copy interfaces. It does not enable J813

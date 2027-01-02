@@ -10,7 +10,7 @@ offline. The pieces under test are production C:
   port `core/agxw_agx3_compute.c`.
 - `core/agxw_agx3_refusal.c` and the DDI journal ring (`agxw_agx3_boot.c`).
 
-`km/AppleAgxWddmG17Render.c` cannot build on a host; its routing
+`km/AppleAgxWddmUnifiedRender.c` *(formerly `km/AppleAgxWddmG17Render.c`)* cannot build on a host; its routing
 (`AgxwG17RenderSubmitLocked` from the header on, `AgxwG17rPublish`, the pending
 queue of `AgxwG17rServiceSlotLocked`, `AgxwG17rNoteEvidence`,
 `AgxwG17rNoteComputeRefusal`, `AgxwG17rNoteTib`) is mirrored call for call by

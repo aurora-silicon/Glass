@@ -8,10 +8,10 @@ resource_count 0, instead of NOT_ARMED.
 Cause: Windows' ACPI driver hands over ONE full list (InterfaceType 15,
 bus 0, version 1 rev 1) of 32 partial descriptors. Each of the 16 Memory
 entries (type 3, share 1) is followed by one DevicePrivate entry (type 129,
-share 1, flags 0x6000). km/AppleAgxWddmJ813.c:165 required list->Count ==
+share 1, flags 0x6000). `km/AppleAgxWddmUnified.c` *(formerly `km/AppleAgxWddmJ813.c:165`)* required list->Count ==
 16 and refused before reading a descriptor. The firmware's _CRS is right:
 16 QWordMemory entries, no interrupt. The split driver's path
-(km/AppleAgxWddmG17.c:432) skips device-private entries.
+(`km/AppleAgxWddmUnifiedGpu.c`, formerly `km/AppleAgxWddmG17.c:432`) skips device-private entries.
 
 Fixtures, copied unchanged from run-268-boot158-allocread/lists (SHA256SUMS.txt
 beside them): fixtures/boot158/aura8171-translated.bin, aura8171-raw.bin
@@ -76,7 +76,7 @@ Both must make the real-translated case fail.
 ## What runs on hardware for the first time
 
 Everything in AgxwUnifiedPreflight after the old count check
-(AppleAgxWddmJ813.c:165) has never run on hardware: the descriptor walk,
+(`AppleAgxWddmUnified.c`, formerly `AppleAgxWddmJ813.c:165`) has never run on hardware: the descriptor walk,
 agxw_unified_resources on real addresses, the RAM-overlap test against
 MmGetPhysicalMemoryRanges, AppleDisplayLibrarySetDirectResourceInventory, the
 arm reads, the admission, and the V1 and V2 records with resources. Its

@@ -1,12 +1,24 @@
 # J813 Wi-Fi control integration
 
-> **Superseded in part by control ABI 2 (driver 0.2.1.0).** The `connect` and
-> key-staging controls, the passphrase prompt, the `connect --stdin` credential
-> pipe and the BCrypt dependency described below were removed. The utility
-> now offers `status`, `scan` and `disconnect` only, takes no network
-> credentials, and connecting belongs to Windows. Current behaviour is in
-> `drivers/AppleCentauriWifi/README.md` and `KEY-INSTALL.md`; what follows is
-> kept as the record of the protocol work it was built on.
+> [!NOTE]
+> **Historical bring-up record — largely superseded on `unified-windows`:**
+> - **Control ABI 2:** The `connect` and key-staging controls, passphrase
+>   prompt, `connect --stdin` credential pipe, and `BCrypt` dependency described
+>   below were removed. `CentauriWifiControl.exe` now offers `status`, `scan`,
+>   and `disconnect` only; connecting belongs to Windows WLAN Settings.
+> - **Shipped native WiFiCx stack:** The "outstanding hardware work" in the
+>   second half of this note is superseded. `AppleCentauriBus` /
+>   `AppleCentauriWifi` / `AppleCentauriBluetooth` now ship native WiFiCx with
+>   IRQ-driven RX (`#419`), 6 GHz + local EAPOL (`#330`), live-ADT multi-SoC
+>   admission (`T8142`/`T6050`/`T6051`/`T8152`), per-board staged FTABs under
+>   `aurora-firmware\apple\centauri\<board>-ftab.bin`, zero-touch live-ADT MAC
+>   (`#421`) and dual-boot-safe LAA BD_ADDR (`#468`), S4 resume (`#380`), and
+>   automated test/Partner Center catalog workflows (`tools/driver sign`,
+>   `build-partner-center-cab.py`).
+>
+> See [`drivers/AppleCentauriWifi/README.md`](../drivers/AppleCentauriWifi/README.md)
+> and [`docs/driver-unification.md`](driver-unification.md) for current
+> status; what follows is preserved as the record of the initial protocol work.
 
 ## Public reference and scope
 

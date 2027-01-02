@@ -7,9 +7,9 @@ Written prior to implementing `core/agxw_g15_boot.{h,c}`, `core/agxw_g15_job.{h,
 ## 1. Platform Admission, Resources & Interrupts
 
 1. **Wrong Hardware ID or Legacy Fallback**: Accepting `AURA8171` as J516c (or vice versa) would map T8142 MMIO (`0x5_8000_0000`) on T6031 (`0x4_0800_0000`) and cause an immediate SError/bus fault.
-   - *Mitigation*: `AppleAgxWddmJ813.c` matches `ACPI\AURA8171` (J813, `AGXW_PROFILE_J813`) and `ACPI\AURA6031` (J516c, `AGXW_PROFILE_J516C`) separately, validates exact per-board MMIO bases/lengths and carveout sizes via `agxw_j516c_unified_resources()` and `asi_direct_resources_validate_ex(&asi_dcp_board_j516c, ...)`, and refuses any mismatch between PDO HID and `AgxwDiagnosticHardwareProfile`.
+   - *Mitigation*: `AppleAgxWddmUnified.c` *(formerly `AppleAgxWddmJ813.c`)* matches `ACPI\AURA8171` (J813, `AGXW_PROFILE_J813`) and `ACPI\AURA6031` (J516c, `AGXW_PROFILE_J516C`) separately, validates exact per-board MMIO bases/lengths and carveout sizes via `core/agxw_unified_resources.{h,c}` *(consolidated from `agxw_j516c_unified_resources()` in Wave 6A)* and `asi_direct_resources_validate_ex(&asi_dcp_board_j516c, ...)`, and refuses any mismatch between PDO HID and `AgxwDiagnosticHardwareProfile`.
 2. **Unacked Level-Triggered DCP IRQ Storm (`IRQ 993`)**: `AppleDisplay` owns `dcp_mbox` in polled mode; exposing `IRQ 993` (`dcp_mbox recv-not-empty`) in `GPUF.asl` causes Windows to unmask AIC3 1032 and storm `AgxwInterruptRoutine` at DIRQL.
-   - *Mitigation*: `GPUF.asl` (Mu commit `d99b090`) exposes ONLY `IRQ 992` (`AIC3 1246`, `agx_mbox recv-not-empty`). `AppleAgxWddmG17.c` sets `G17IrqWindows[AGXW_G17_ROLE_GFX]` to `gfx-asc` and leaves `G17IrqWindows[AGXW_G17_ROLE_GFX1] = NULL`, draining only role 0.
+   - *Mitigation*: `GPUF.asl` (Mu commit `d99b090`) exposes ONLY `IRQ 992` (`AIC3 1246`, `agx_mbox recv-not-empty`). `AppleAgxWddmUnifiedGpu.c` *(formerly `AppleAgxWddmG17.c`)* sets `G17IrqWindows[AGXW_G17_ROLE_GFX]` to `gfx-asc` and leaves `G17IrqWindows[AGXW_G17_ROLE_GFX1] = NULL`, draining only role 0.
 3. **Overlap Between iBoot GPU Carveouts and OS RAM**: Mapping any of the 7 iBoot regions (`gfx-handoff`, `gpu-region`, `gfx-shared-region`, `gfx-shared-l2-region`, `gfx-text 0x60000`, `gfx-data 0x12c000`, `gfx-data-shared-ro 0x8000`) if overlapping `MmGetPhysicalMemoryRanges()` corrupts Windows memory.
    - *Mitigation*: Both Mu (`AuraJ516cGpuDevice.c`) and KMD (`agxw_j516c_unified_resources`) independently prove 16 KiB alignment, pairwise disjointness, 42-bit DRAM bounds, exact firmware segment sizes, and zero overlap with OS RAM before mapping anything.
 4. **Spurious T8142 PMC Floor Access**: Writing T8142 PMC voter addresses (`AGXW_G17_PMC_VOTERS_PA`) on T6031 touches unmapped/unrelated SoC registers.
@@ -57,7 +57,7 @@ Written prior to implementing `core/agxw_g15_boot.{h,c}`, `core/agxw_g15_job.{h,
     - *Mitigation*: `AGXW_PROFILE_J516C` defines TWO exact 32-MiB-aligned KMD driver ranges matching Linux `g15/hw.rs::client` and Mesa `agx_va_runtime_hole.h`:
       - Range 1 (`private_start..private_end`): `[0x10_0200_0000, 0x10_8000_0000)` (compact pass slots `0x10_0608_0000` & `PB_PAGE_LIST` `0x10_7400_0000`).
       - Range 2 (`private2_start..private2_end`): `[0x70_0000_0000, 0x71_0000_0000)` (`CLIENT_APERTURE`: USC/UMA pools, TPC, tilemap, CT, PB heap, work/preempt/aux buffers).
-    - Both ranges are reserved per process via `DxgkCbReserveGpuVirtualAddressRange` in `AppleAgxWddmProcess.c`, skipped by `AppleAgxWddmPaging.c`, admitted by `AppleAgxWddmG17Render.c` object checks, and excluded by `agxw_profile_user_range()`.
+    - Both ranges are reserved per process via `DxgkCbReserveGpuVirtualAddressRange` in `AppleAgxWddmProcess.c`, skipped by `AppleAgxWddmPaging.c`, admitted by `AppleAgxWddmUnifiedRender.c` *(formerly `AppleAgxWddmG17Render.c`)* object checks, and excluded by `agxw_profile_user_range()`.
 
 ## 5. G15C 26B123 Work Execution, PB/UMA Lifetime & Fault Recovery
 

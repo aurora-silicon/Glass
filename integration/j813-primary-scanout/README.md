@@ -1,5 +1,16 @@
 # J813 external scanout backend 0.8.7.0
 
+> [!NOTE]
+> **Historical Nov 2026 bring-up record (superseded by PR #310 / PR #311).**
+> Written for the standalone `AppleDisplay` `0.8.7.0` (`ACPI\AURA8180`) +
+> separate render-only `ACPI\AURA8170` split. On `unified-windows` HEAD,
+> standalone `AppleDisplay.sys` is retired and `AppleAgxWddm.sys` (`0.1.999.0`)
+> links `common/display/` and `common/dcp/` directly as a single unified
+> display+render adapter (`ACPI\AURAAGX0` / `ACPI\AURA8171`) with IRQ-driven
+> DCP mailbox handling, shared/direct primaries, MPO3 video planes, and DWM.
+> See [`common/display/README.md`](../../common/display/README.md) and
+> [`drivers/AppleAgxWddm/README.md`](../../drivers/AppleAgxWddm/README.md).
+
 This adds Map/Present/QuerySurfaceRetired/Unmap and completion delivery for the
 existing v3 interface, using the sole J813 session. It is a backend candidate,
 not DWM enablement. No firmware, ACPI ownership, registration, kernel GPU

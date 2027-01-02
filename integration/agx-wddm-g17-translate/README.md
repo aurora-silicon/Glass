@@ -2,7 +2,7 @@
 
 The WDDM driver must turn a client's M5 `drm_asahi` render payload into the
 same `G17pRenderParameters` the public Linux M5 backend (J813, GPU G17G) builds.
-`drivers/AppleAgxWddm/core/agxw_g17_translate.{h,c}` is a WDK-free C11 port of
+`drivers/AppleAgxWddm/core/agxw_agx3_translate.{h,c}` *(formerly `agxw_g17_translate.{h,c}`)* is a WDK-free C11 port of
 aurora-silicon/linux `e50ba38b24140fc0751b811ea093c8f843bcec76`
 `drivers/gpu/drm/asahi/m5/command.rs` (render half) and the render path of
 `m5/drm.rs` `M5Queue::submit` (GPL-2.0-only OR MIT; MIT option). It includes

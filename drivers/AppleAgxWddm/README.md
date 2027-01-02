@@ -2,24 +2,31 @@
 
 Unified WDDM 2.4 display+render miniport (`AppleAgxWddm.sys`, with opt-in
 WDDM 2.5 under `ASI_J416S_PANEL == 2`) for Apple Silicon AGX GPUs (`G13`–`G18`,
-M1–M6). It binds the canonical unified ACPI HID `ACPI\AURAAGX0` (with
-SoC-specific `ACPI\AURA*` `_CID`s) as well as the legacy `ACPI\NTAS0024` (+
-`ACPI\NTAS6000`–`NTAS6022`) compatibility path on J414s/J416s and J316s,
-linking [`common/display/`](../../common/display/) and
-[`common/dcp/`](../../common/dcp/) directly so one WDDM adapter owns both AGX
-render/compute and internal-panel DCP scanout.
+M1–M6, plus A18 Pro `T8140` / `G17P`; `T6032` / M3 Ultra `G15D` is explicitly
+refused). It binds the canonical unified ACPI HID `ACPI\AURAAGX0` (with
+SoC-specific `ACPI\AURA*` `_CID`s, including `ACPI\AURA8140` for A18 Pro) as
+well as the legacy `ACPI\NTAS0024` (+ `ACPI\NTAS6000`–`NTAS6022`) compatibility
+path on J414s/J416s and J316s, linking [`common/display/`](../../common/display/)
+and [`common/dcp/`](../../common/dcp/) directly so one WDDM adapter owns both
+AGX render/compute and internal-panel DCP scanout.
 
 ## Status
 
 - Builds cleanly with `/W4 /WX` for ARM64 and ships with Mesa Borealis UMDs
-  (native `AuroraD3D11.dll` default, ARM64X `AuroraD3D12.dll`,
-  `vulkan_asahi.dll`, and OpenGL/Zink).
+  (native `AuroraD3D11.dll` default, ARM64X `AuroraD3D12.dll` via
+  `AuroraD3D12_arm64.dll` + `AuroraD3D12_ec.dll`, and `vulkan_asahi.dll` +
+  `asahi_d3dkmt_icd.json`). Mesa is built with `-Dopengl=false`
+  (`tools/one-tree/build-native-tools.py`); no OpenGL/Zink DLL is packaged in
+  `AppleAgxWddm.inx`.
 - Hardware-verified with full DWM composition, 120 Hz ProMotion HDR, hardware
   MPO3 video overlay plane, dynamic VidMm GPU memory allocation as default, and
-  zero-reboot live driver updates (`AgxwHandoverVersion`).
-- Consolidates G13–G18 resource parsing into profile-driven parsers
-  (`core/agxw_unified_resources.{c,h}`) with live-ADT dynamic multi-SoC display
-  board synthesis (`common/display/`).
+  zero-reboot live driver updates (`AgxwHandoverVersion = 4`).
+- Supports macOS 27.3 (`26C60`/`26C62`, RTKit-3514.60.8+) firmware InitData
+  alongside macOS 27.2 (`26B123`) and `25G76`, consolidates G13–G18 resource
+  parsing into profile-driven parsers (`core/agxw_unified_resources.{c,h}`), and
+  uses live-ADT dynamic multi-SoC display board synthesis (`common/display/`).
+- Scope boundary: `T6032` (M3 Ultra, `G15D`) is explicitly refused at profile
+  admission, parameter probing, and firmware boot.
 
 ## Ownership model
 
@@ -51,7 +58,8 @@ features are reported as unsupported capabilities rather than success stubs.
 - `core/`: WDK-free contracts, unified resource parsers, memory, VM/UAT, paging,
   queue, render/compute, AGX3 firmware/job/SKSM, scanout, and handover logic.
 - `legacy-cores/`: retained portable AGX cores compiled into `AppleAgxWddm.sys`
-  (host-tested via `tests/test_j414s_gpu_recovery_contract.py`).
+  (host-tested via repo-root
+  [`tests/test_j414s_gpu_recovery_contract.py`](../../tests/test_j414s_gpu_recovery_contract.py)).
 - `km/`: WDDM lifecycle and DDI bindings.
 - `tests/`: host suites and source/package contract checks.
 - `AppleAgxWddm.inx`, `.cdf`, `build-macos.sh`: package definition and build.
@@ -65,8 +73,12 @@ tools/driver package agx-wddm
 tools/driver verify agx-wddm
 ```
 
-The UMD/ICD payload must remain a catalogued package member. HVCI compatibility
-is not established.
+The UMD/ICD payload must remain a catalogued package member. `AppleAgxWddm.sys`
+is 100% HVCI clean as of PR #455 (`055d4102`: `/guard:cf`,
+`MdlMappingNoExecute`, `/align:0x1000 /nxcompat /dynamicbase /highentropyva`,
+and zero legacy executable pools); see
+[`docs/signing-and-hvci-readiness.md`](../../docs/signing-and-hvci-readiness.md)
+for the 3 remaining tracked `--strict-whcp` INF remediation items.
 
 ## Primary surface diagnostics
 

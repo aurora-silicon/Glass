@@ -4,14 +4,14 @@ The AIC HAL extension patches unexported kernel internals. Until now every one
 of those addresses was a pinned per-build RVA in `gKernelIdentities[]`, so a
 Windows Update that replaced `ntoskrnl.exe` moved all of them at once and
 `NtasiResolvePinnedKernel` returned `STATUS_NOT_SUPPORTED`. That is fail-safe
--- Windows keeps the m1n1 vGIC carrier and boots degraded -- but it costs a
+-- Windows keeps the Aura vGIC carrier and boots degraded -- but it costs a
 full RE pass plus an offline WinPE redeploy per update.
 
 This document records the dynamic resolver that recovers the same addresses
 from the image bytes and from live kernel state. It is the authority for how
 each symbol is found; `drivers/AppleAic/nt_kernel_resolve.c` is the
-implementation and `tests/test_nt_kernel_resolve.c` plus `nt_resolve_check.c`
-are the acceptance gates.
+implementation and `drivers/AppleAic/tests/test_nt_kernel_resolve.c` plus
+`drivers/AppleAic/nt_resolve_check.c` are the acceptance gates.
 
 ## Rules
 
@@ -100,13 +100,16 @@ constant that a future build could invalidate.
 
 ## Coverage limits
 
-- The corpus gate covers two real builds: 26200.8037 and 26200.9168. Every
-  anchor was *designed* against 8037 only; 9168 was then resolved blind and
-  matched all eleven hand-derived RVAs, including the three original
-  instruction words, on first run. That is the evidence that these anchors
-  survive a real Windows Update rather than merely describing one image. It is
-  still two samples. Run `nt_resolve_check` against every new `ntoskrnl.exe`
-  before trusting a deployment:
+- The corpus gate (`kKnownBuilds` in `drivers/AppleAic/nt_resolve_check.c`)
+  now covers **three** real builds: `26200.8037`, `26200.9168`, and
+  `26100.10248` (J514s). Every anchor was originally *designed* against `8037`
+  only; `9168` was then resolved blind and matched all eleven hand-derived
+  RVAs, including the three original instruction words, on first run, and
+  `26100.10248` was subsequently added to `kKnownBuilds` after hardware
+  validation. That is evidence that these anchors survive real Windows Updates
+  rather than merely describing one image, though it is still a small sample
+  set. Run `nt_resolve_check` against every new `ntoskrnl.exe` before trusting
+  a deployment:
 
   ```sh
   cc -std=c11 -O2 drivers/AppleAic/nt_kernel_resolve.c \

@@ -3,7 +3,8 @@
 Written before the code (repo AGENTS.md). Driver 0.19.18.0. Scope: the J813
 G17 render adapter's command check, `agxw_g17_job_submit` (item 75) and the
 first command of `agxw_g17_job_open` (item 81), in `core/agxw_agx3_job.c`, and
-their km wiring in `km/AppleAgxWddmG17Render.c`.
+their km wiring in `km/AppleAgxWddmUnifiedRender.c` *(formerly
+`km/AppleAgxWddmG17Render.c`)*.
 
 ## Why
 
@@ -119,7 +120,7 @@ production refusal core. Cases prefixed `paging:` are in
 
 | # | Failure | Prevention | Case |
 |---|---|---|---|
-| C1 | **Payload larger than the cap.** A command above 4096 bytes would overrun the record or the registry value. | The filler copies `min(bytes, 4096)`, sets `flags.truncated`, and keeps the full length and the SHA-256 of all bytes. The replay tool refuses to claim a reproduction of a truncated record and exits 3. In km the case cannot happen: `AgxwG17RenderSubmitLocked` refuses `header.size > AGXW_G17R_PAYLOAD_MAX` (1024) at `CMD_HEADER` before any job runs. A `_Static_assert(8 + AGXW_G17R_PAYLOAD_MAX <= AGXW_G17_REFUSAL_BYTES)` in `AppleAgxWddmG17Render.c` makes raising the payload limit past the cap a build error. | `e2e: over_cap` (core), WDK build (assert) |
+| C1 | **Payload larger than the cap.** A command above 4096 bytes would overrun the record or the registry value. | The filler copies `min(bytes, 4096)`, sets `flags.truncated`, and keeps the full length and the SHA-256 of all bytes. The replay tool refuses to claim a reproduction of a truncated record and exits 3. In km the case cannot happen: `AgxwG17RenderSubmitLocked` refuses `header.size > AGXW_G17R_PAYLOAD_MAX` (1024) at `CMD_HEADER` before any job runs. A `_Static_assert(8 + AGXW_G17R_PAYLOAD_MAX <= AGXW_G17_REFUSAL_BYTES)` in `AppleAgxWddmUnifiedRender.c` *(formerly `AppleAgxWddmG17Render.c`)* makes raising the payload limit past the cap a build error. | `e2e: over_cap` (core), WDK build (assert) |
 | C2 | **Refusal storm.** Every refusal rewrites the record, so the first cause is lost, or the journal ring fills with REFUSAL lines. | The ledger (`agxw_g17_refusal_account`, under DeviceLock) fills the record once per boot. Later refusals only count. The REFUSAL line is journaled for the first 8 refusals, then only at powers of two. The existing `JOB_SUBMIT_REFUSED` line is unchanged: one per refusal, urgent, as before 0.19.18.0. | `e2e: second_refusal`, `e2e: storm` |
 | C3 | **Evidence from another submit.** A refusal for state (ERR_STATE, ERR_BUSY) would be reported with an older check's evidence. | `agxw_g17_job_submit` clears `refusal` on entry. Only the command check sets `refusal.status`, and km records evidence only when it is set. | `e2e: state_refusal_no_evidence` |
 | C4 | **"No trace" changed.** The evidence path writes `trace.*` or job state. | The trace is saved and restored around the check exactly as before. `refusal` is a separate member that only the check writes. The cases compare the trace and every generation counter before and after. | `e2e: refused_translator`, `e2e: refused_mismatch` |

@@ -12,9 +12,10 @@ It cannot draw at the desk. Everything here is checked on the Mac (the core
 with made frames, the source text, the built image); only a run on the J813
 draws.
 
-It is not in the package until the coordinator says so. build.sh builds it
-on its own, with the toolchain the package build uses for the off-screen
-test.
+`tools/one-tree/build-package.py` unconditionally builds and packages
+`aurora-gears-test.exe` whenever `tools/one-tree/gears-test/build.sh` is
+present in the commit. `build.sh` can also be invoked on its own, with the
+toolchain the package build uses for the off-screen test.
 
 ## Three modes, one exe
 
@@ -161,8 +162,8 @@ The made frames are rasterized from that interpreter's output.
 
 ### What is known about a container without RDEF and STAT (added 2026-11-21 by the executor, from the coordinator's questions)
 
-- **The off-screen test's shaders are made another way, so boot 178 is not evidence for ours.** aurora-offscreen-test.exe compiles its HLSL at run time: it loads d3dcompiler_47.dll by full System32 path (offscreen-test/main.c:534, 601) and calls D3DCompile on its embedded HLSL for vs_5_0 and ps_5_0 (main.c:607, 610-622, 802-803). Those containers are fxc's own, with RDEF and STAT.
-- **What boot 178 does show.** Its test ended `submit-refused code=20 phase=wait` (boot178-run/out/T3.txt:6). Code 20 means the flush was issued and the device then reported a loss (README of offscreen-test, row 20). Both shaders are created in the resources phase (main.c:855-860), before the draw, the flush and the wait. So on boot 178:
+- **The off-screen test's shaders are made another way, so boot 178 is not evidence for ours.** aurora-offscreen-test.exe compiles its HLSL at run time: it loads d3dcompiler_47.dll by full System32 path (offscreen-test/main.c:534, 602) and calls D3DCompile on its embedded HLSL for vs_5_0 and ps_5_0 (main.c:608, 611-623, 803-804). Those containers are fxc's own, with RDEF and STAT.
+- **What boot 178 does show.** Its test ended `submit-refused code=20 phase=wait` (boot178-run/out/T3.txt:6). Code 20 means the flush was issued and the device then reported a loss (README of offscreen-test, row 20). Both shaders are created in the resources phase (main.c:869-874), before the draw, the flush and the wait. So on boot 178:
   - d3dcompiler_47.dll loaded from System32 on the guest;
   - D3DCompile compiled both shaders;
   - CreateVertexShader and CreatePixelShader accepted fxc's containers through our UMD.
@@ -186,7 +187,7 @@ The made frames are rasterized from that interpreter's output.
   buffer, the staging copy, and the vertex and constant buffers. All have
   MiscFlags 0, no present binding and no primary. None of them needs
   external memory under umd/compat/tritonResource.c's rule
-  (tritonResourceNeedsExternalMemory, lines 1831-1845). The pixels reach GDI
+  (tritonResourceNeedsExternalMemory, lines 2015-2028). The pixels reach GDI
   through our own CPU-side DIB, never a GDI-compatible surface. Mode 2's
   swap chain is the one place a present binding appears.
 

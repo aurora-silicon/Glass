@@ -7,8 +7,8 @@ the pure encoders of aurora-silicon/linux `e50ba38b24140fc0751b811ea093c8f843bce
 
 | C | Rust |
 |---|---|
-| `drivers/AppleAgxWddm/core/agxw_g17_render.{h,c}` | `render_desc.rs`, `render.rs`, `render_target.rs` |
-| `drivers/AppleAgxWddm/core/agxw_g17_sksm.{h,c}` | `channel.rs`, `sksm.rs`, `submission.rs`, `completion.rs` |
+| `drivers/AppleAgxWddm/core/agxw_agx3_render.{h,c}` | `render_desc.rs`, `render.rs`, `render_target.rs` |
+| `drivers/AppleAgxWddm/core/agxw_agx3_sksm.{h,c}` | `channel.rs`, `sksm.rs`, `submission.rs`, `completion.rs` |
 
 They use only `<stdint.h>`, `<stddef.h>` and `<string.h>` (`memset`/`memcpy`),
 allocate nothing, have no VLAs, and store every field byte-by-byte little-endian.

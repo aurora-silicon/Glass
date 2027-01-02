@@ -1,5 +1,16 @@
 # Unified J813 resource/embedded-owner milestone (FULL closed)
 
+> [!NOTE]
+> **Historical Nov 2026 bring-up record (superseded on `unified-windows`).**
+> Standalone `AppleDisplay` (`0.8.7V2` / `ACPI\AURA8180`) and legacy
+> `ACPI\AURA8170` are retired, and unified FULL mode is **open and shipping**
+> on `unified-windows` HEAD (`AppleAgxWddm.sys` `0.1.999.0`, `AgxwStartMode=2`,
+> `ACPI\AURAAGX0` / `ACPI\AURA8171` + M1–M6 SoCs, consolidated resource parsers
+> in `core/agxw_unified_resources.{h,c}`, linked `common/display/` and
+> `common/dcp/`, Pure Dynamic UMA, and native Mesa `AuroraD3D11.dll` +
+> `AuroraD3D12.dll`). See
+> [`drivers/AppleAgxWddm/README.md`](../../drivers/AppleAgxWddm/README.md).
+
 This integrates frozen .25 internal target lifecycle with AppleDisplay0.8.7V2
 in a separate source tree. It is **not an accelerated-desktop driver package**.
 No original .23/.24/.25/0.8.6/0.8.7 candidate or firmware was modified.

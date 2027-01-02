@@ -1,5 +1,15 @@
 # J414s app-local D3D11 bundle (DXVK)
 
+> [!NOTE]
+> **Legacy bring-up packager status.** `AppleAgxGpu.sys` referenced in the
+> historical 2026-08-08 run below was retired in PR #305 and replaced by the
+> unified WDDM miniport `AppleAgxWddm.sys`. Glass now ships native Mesa
+> `AuroraD3D11.dll` and ARM64X `AuroraD3D12.dll` by default inside the
+> `AppleAgxWddm` driver package (`drivers/AppleAgxWddm/README.md`).
+> `gpu/dxvk-port/build-d3d11-windows.sh arm64 umd` remains active for the
+> optional Triton+DXVK UMD fallback (`AGX_WDDM_D3D11_BACKEND=triton`, `umd/`),
+> while `package-runtime.sh` is a legacy app-local bundle script.
+
 This bundle contains the Windows binaries needed to run D3D11 applications on
 the Apple GPU through DXVK and the Asahi-derived Vulkan stack:
 
@@ -25,9 +35,11 @@ inside a D3D process** — e.g. from a user-mode display driver. There,
 `D3D11CreateDevice` re-enters the runtime, it re-selects the UMD, and the
 factory is called again: unbounded recursion on the first device create.
 
-`build-d3d11-windows.sh arm64 umd` builds the other shape —
+`build-d3d11-windows.sh arm64 umd` builds the UMD shape —
 `dxvk_d3d11.dll` + `dxvk_dxgi.dll`, with d3d11 bound to DXVK's own DXGI rather
-than the system one — for that case. See `patches/0001-umd-safe-module-names.patch`.
+than the system one — by applying the **29** patches in
+`gpu/dxvk-port/patches/` (`0001..0029`, with `0024-rgb10-scanout-primaries.patch`
+gated on `ASI_J416S_PANEL`). See `patches/0001-umd-safe-module-names.patch`.
 
 ## The pairing rule
 
@@ -44,15 +56,19 @@ It does **not** make DWM, or the desktop, GPU-accelerated, and it cannot be
 made to. DXVK replaces the D3D11 *runtime*; the system's driver plug-in point
 is the D3D11 *UMD DDI*, a different interface one layer down, and DXVK exports
 no `OpenAdapter10_2` for `UserModeDriverName` to name. The full argument and the
-machine measurements behind it are in `docs/dwm-and-wddm-assessment.md`, copied
-into this bundle. `dwm-evidence.cmd` re-collects those measurements read-only.
+machine measurements behind it are in the historical assessment
+[`docs/gpu/dwm-and-wddm-assessment.md`](../../docs/gpu/dwm-and-wddm-assessment.md),
+copied into this bundle. `dwm-evidence.cmd` re-collects those measurements read-only.
 
 ## Current proof level
 
 Every binary is built from a pinned clean source archive and has passed PE
 architecture, required-export and import audits on the macOS host. DXVK 3.0.2
 at `1a5919b7edd111887648d1e8bf0c32733e2e00d3` cross-builds for aarch64 with
-**zero patches**.
+**zero patches in the `applocal` variant**, while the **`umd` variant**
+(`build-d3d11-windows.sh arm64 umd`) applies the **29** patches in
+`patches/0001..0029` (28 when `ASI_J416S_PANEL=0`, which omits
+`0024-rgb10-scanout-primaries.patch`).
 
 The probe itself is validated: `d3d11probe --control-warp` passes end to end
 against Microsoft's System32 D3D11 on WARP, reproducing every expected value,

@@ -1,94 +1,142 @@
-# Apple MTP/DockChannel HID driver
+# Apple MTP HID Driver (DockChannel & T8152 SCM-over-RTKit)
 
-ARM64 KMDF/VHF driver for built-in input devices transported by Apple's MTP
-coprocessor over DockChannel (`ACPI\NTAS0050`). The current target exposes the
-keyboard, multitouch surface, and actuator through this path rather than SPI.
+ARM64 KMDF/VHF driver (`AppleMtpHid.sys`, `ACPI\NTAS0050`, `DriverVer
+01/01/2027,0.2.24.1`) for built-in Apple Silicon keyboard, Force Touch
+multitouch trackpad, and Taptic Engine actuator transported by Apple's MTP
+coprocessor across M2–M6 laptops.
 
-## Status
+## Transports and Platform Contract
 
-- MTP/DockChannel handoff, STM-first enable, keyboard creation, and actuator
-  enable are hardware-verified on J414s.
-- The trackpad path translates Apple contact frames into a synthetic Windows
-  Precision Touchpad collection. Version 0.2.4 restores J414s' Asahi-compatible
-  four-byte power-method-1 reset while retaining M5's nine-byte method 2. It
-  also preserves the board installer's firmware path across driver upgrades;
-  this is hardware-verified with `MTP-01-2` and its Precision Touchpad child
-  started on J414s.
-- Keyboard and actuator children remain independent when multitouch firmware,
-  dimensions, or translation fails.
+`AppleMtpHid.inx` binds `ACPI\NTAS0050` with `vhf` as a lower filter.
+`AppleMtpEvtPrepareHardware` selects the transport automatically from ACPI
+`_CRS`:
 
-No Apple firmware is committed. The installer or user must extract the
-machine-specific Multitouch CBOR container, place it on the Windows volume,
-and set the driver's `Parameters\\FirmwarePath` value when the generic
-`\\SystemRoot\\System32\\drivers\\tpmtfw.bin` name is not used. Package
-upgrades do not overwrite an existing machine-specific value. The driver parses
-the container as a bounded `HIDF` v1 image, stages it only in the resource
-supplied for that boot, and uses it only by the multitouch endpoint.
+- **DockChannel transport (M2–M5, 3 or 4 memory windows + 1 IRQ + up to 2
+  `GpioIo` connections):** Maps DockChannel IRQ/config/data windows and
+  optional firmware staging memory, resolving exact firmware GPIO names
+  `afe-reset` and `stm-reset` (supporting both 4-byte method-1 and 9-byte
+  method-2 power/reset sequences).
+- **T8152 / M6 SCM-over-RTKit transport (`AppleMtpScmTransport.{c,h}`, 5 memory
+  windows + ≥ 1 IRQ):** On T8152/J804, MTP exchanges DockChannel-HID frames
+  over an ASCWrap-v8 RTKit coprocessor (endpoint `0x20`, doorbells `0x01`
+  IOP→AP and `0x02` AP→IOP) through 2 MiB TX/RX shared-memory rings mapped on
+  `dart-sbr` SID 4:
+  - `_CRS` memory `[0]`: ASCWrap-v8 mailbox (registers at `+0x10080` or `+0x80`)
+  - `_CRS` memory `[1]`: 2 MiB TX shared-memory ring
+  - `_CRS` memory `[2]`: 2 MiB RX shared-memory ring
+  - `_CRS` memory `[3]`: firmware staging window
+  - `_CRS` memory `[4]`: 16 KiB wake ring (`APPLE_MTP_SCM_WAKE_RING_BYTES`)
+  `AppleMtpScmRingAttach` adopts prebooted ring producer/consumer indices
+  without resetting the rings.
 
-## Platform contract
+Before Windows starts the device, firmware/Aura must leave MTP/DART and the ASC
+running, release transport ownership, preserve pending INIT messages (or write
+the preboot handoff record), and retain the firmware-staging mapping.
 
-ACPI supplies DockChannel IRQ/config/data resources, the platform interrupt,
-optional firmware staging memory, and ordered GPIO connections for AFE/STM
-reset. The driver uses translated resources and resolves the exact firmware
-names `afe-reset` and `stm-reset` the same way Asahi does; opaque INIT token
-values are echoed to firmware but are not treated as stable board IDs. It does
-not contain target MMIO addresses or derive physical pins from names.
+Keyboard, multitouch, and actuator children remain independent: if multitouch
+firmware, dimensions, or translation fails, the keyboard and actuator stay up.
 
-Before Windows starts the device, firmware or Aura must leave MTP/DART and the
-ASC running, release DockChannel ownership, preserve pending INIT messages, and
-retain the firmware-staging mapping.
+No Apple firmware is committed. Installers stage the machine-specific
+Multitouch CBOR (`HIDF` v1) image on the Windows volume and configure
+`Parameters\FirmwarePath` (default `\SystemRoot\System32\drivers\tpmtfw.bin`,
+preserved across driver upgrades via `0x00000002` `FLG_ADDREG_NOCLOBBER`).
 
-The package depends on Windows' inbox VHF/HID components (`vhf.sys` and
-`mshidkmdf.sys`). A full Windows installation binds the VHF children through
-`hidvhf.inf`. Setup's WinPE does not perform that child install, so the driver
-detects an otherwise unconfigured child, writes the same minimal service/class
-binding, and re-reports it once; an already bound child is never changed.
+In WinPE (where `hidvhf.inf` does not run), the driver seeds the minimal
+`mshidkmdf` service/class binding on unconfigured VHF children once without
+modifying already-bound children, and falls back to relative mouse reporting
+(`../AppleSpiHid/AppleTrackpadMouse.c`).
 
-### Method 2 without an MTP GPIO connection
+## Features
 
-On J704 the trackpad can stop at `WaitReady` after a successful firmware
-upload. Mu describes the AFE reset pin in `SMCG._DSD` but omits the MTP
-`GpioIo` connection. With a working AppleSmcGpio driver, set the DWORD
-`SmcAfeReset` to `1` under
+- **Windows Precision Touchpad & Force Touch Haptics
+  (`AppleTrackpadHaptics.{c,h}`, `../AppleSpiHid/AppleTrackpadPrecision.{c,h}`):**
+  Translates Apple contact frames into a 5-contact Windows Precision Touchpad
+  collection with tap-to-click, palm rejection, and disable-while-typing.
+  Captures factory actuator press/release waveforms (`GET_FEATURE` `0x22`/`0x23`),
+  switches the actuator to host mode (`0x21 = 1`), runs Force Touch click
+  physics (Stage 1 click, Stage 2 deep click detent, motion/gesture threshold
+  elevation, Quiet Clicking / `SilentClick`), and plays shaped waveforms
+  (`OUTPUT` `0x53`). Supports Windows 11 `SimpleHapticsController` HID reports
+  (`0x41` intensity, `0x06` click level, `0x42` waveforms, `0x43` manual
+  trigger) and exposes `GUID_DEVINTERFACE_APPLE_MTP_HID`
+  (`include/AppleMtpHidIoctl.h`: `IOCTL_APPLE_MTP_GET_SETTINGS`,
+  `IOCTL_APPLE_MTP_SET_SETTINGS`, `IOCTL_APPLE_MTP_TEST_HAPTIC`) for
+  `AuroraControl`.
+- **Fn-Row, Media Keys, & Keyboard Backlight (`AppleKeyboardFn.{c,h}`):**
+  Appends Windows Consumer Control (Report ID `0x53`) and Globe/Fn (Report ID
+  `0x54`) top-level collections to the keyboard HID descriptor with per-key
+  press latching (`Parameters\FnMode`: `0` = raw F-keys, `1` = media-first
+  [default], `2` = F-keys-first). Maps F5/F6 (including key-repeat while held)
+  to [`AppleKbdBacklight`](../AppleKbdBacklight/README.md)
+  (`IOCTL_APPLE_KBL_GET/SET_BRIGHTNESS`) and emits `IOCTL_APPLE_KBL_ACTIVITY`
+  at most ~1/s on key/trackpad input via `common/pnp/AppleDeviceHandle.h`.
+- **Preboot Handoff & Live-Update Handover (`AppleMtpPrebootHandoff.h`,
+  `common/handover/AppleHandoverKey.h`):**
+  Reads UEFI `AuroraBios.efi`'s CRC32-verified `'MTPH'` preboot handoff record
+  at offset `0xF8000` inside `FirmwareStaging` to replay consumed one-shot
+  `0xF0` INIT packets and `TxSeq` counters. When the driver is reloaded or
+  live-updated during the same Windows boot (`ReleaseHardware`, unless exiting
+  to hibernation), it saves an updated `'MTPH'` record to the volatile
+  delete-on-read registry key
+  `\Registry\Machine\SYSTEM\CurrentControlSet\Services\AppleMtpHid\Handover`
+  so the replacement driver resumes keyboard and trackpad seamlessly without a
+  cold boot.
+- **SoC Sleep (`AppleMtpSleepCore.{c,h}`):** On DockChannel machines whose Aura
+  advertises SoC sleep, participates in `include/AppleSocSleepGate.h` (AP idle
+  notice, `HOST_STATE`, and wake recovery) when the display is off, all other
+  roles are down, and there has been no input for 5 seconds. A key/touch or a
+  30-second timeout wakes MTP. Driver-key DWORD `SocSleep` overrides Aura (`0`
+  off, `1` on); counters are published as `AppleMtpSleepV1`.
+
+### Method 2 Without an MTP GPIO Connection (`SmcAfeReset`)
+
+On boards such as J704 where Mu publishes the AFE reset pin in `SMCG._DSD` but
+omits an MTP `GpioIo` connection, the trackpad can stall at `WaitReady` after
+firmware upload. With a working [`AppleSmcGpio`](../AppleSmcGpio/README.md)
+driver, set DWORD `SmcAfeReset = 1` under
 `HKLM\SYSTEM\CurrentControlSet\Services\AppleMtpHid\Parameters` and cold boot
-to allow the existing method-2 reset sequence to use the SMC in this case.
-AppleSmcGpio rejects a request without a valid board-provided AFE pin.
-The setting does not override a working GPIO connection.
+to route method-2 AFE resets through `APPLE_SMCGPIO_DIAG_SET_MTP_RESET`.
+`AppleSmcGpio` rejects the request unless the board `_DSD` supplies a valid AFE
+pin, and this setting never overrides a working `GpioIo` connection. Check
+`Parameters\MtDiag` for `GpioSmcWrites`, `ReadyObserved`, and `VhfCreated`.
 
-Check `Parameters\MtDiag` for successful `GpioSmcWrites`, `ReadyObserved`
-and `VhfCreated`. If SMC is unavailable during bootstrap, the trackpad
-can still fail to start. Keep another input device available when testing
-because the keyboard shares this driver. Delete the value and cold boot
-to restore the default behavior.
+## Directory Layout
 
-## Architecture
+- `AppleMtpHidDriver.c`, `.h`, `.inx`: KMDF driver, DockChannel + T8152 SCM
+  resource/ISR/DPC plumbing, VHF children, haptics/backlight/handover/SoC sleep,
+  and Universal DCH INF (`DriverVer 01/01/2027,0.2.24.1`).
+- `AppleDockChannel.c`, `.h`: DockChannel MMIO FIFO helpers.
+- `AppleMtpScmTransport.c`, `.h`: portable T8152/M6 SCM-over-RTKit TX/RX ring
+  framing and doorbell codec.
+- `AppleMtpStream.c`, `.h`: stream packet reassembly and checksum validation.
+- `AppleMtpProtocol.c`, `.h`: MTP framing, command lanes, endpoints, and GPIO
+  request handling.
+- `AppleMtpBootstrap.c`, `.h`: CBOR `HIDF` v1 parser and multitouch firmware
+  upload/bootstrap state machine.
+- `AppleMtpHid.c`, `.h`: HID descriptor extraction and report classification.
+- `AppleKeyboardFn.c`, `.h`: shared Fn-row/Consumer/Globe translator (also
+  linked by [`AppleSpi3Diag`](../AppleSpi3Diag/README.md)).
+- `AppleTrackpadHaptics.c`, `.h`: Force Touch click physics and Taptic Engine
+  waveform shaping core.
+- `AppleMtpPrebootHandoff.h`: `'MTPH'` UEFI-to-Windows and live-update handover
+  ABI and CRC32 validator.
+- `AppleMtpSleepCore.c`, `.h`: host-tested SoC sleep state machine (`M1`–`M17`).
+- Shared trackpad translators linked from [`../AppleSpiHid`](../AppleSpiHid/README.md):
+  `AppleTrackpadPrecision.c` and `AppleTrackpadMouse.c`.
+- `build-macos.sh`, `AppleMtpHid.vcxproj`: ARM64 cross-build and WDK/MSBuild
+  project.
+- `tests/`: `AppleMtpHidTests.c` (covers DockChannel, Fn, Stream, SCM, Protocol,
+  Bootstrap, HID, Haptics), `AppleMtpSleepCoreTests.c`, and `run-host-tests.sh`.
 
-- `AppleMtpHidDriver.c`, `.h`, `.inx`: KMDF resources, VHF children, power,
-  timers, and settings.
-- `AppleMtpProtocol.c`, `.h`: MTP framing, command lanes, endpoints, and
-  bootstrap.
-- Portable cores cover stream reassembly, HID extraction, trackpad geometry,
-  contact translation, and bounded request ownership.
-- `AppleMtpSleepCore.c`, `.h`: the MTP's side of a SoC sleep (AP idle notice,
-  HOST_STATE, and the way back), in the order Linux uses on T8142.
-- `tests/`: protocol, parser, HID, PTP, and source-contract tests.
-
-On DockChannel machines whose Aura is set up to sleep the SoC in Modern Standby,
-the driver tells the MTP that the host sleeps, for the SoC sleep gate
-(`include/AppleSocSleepGate.h`). This happens only when the display is off, every
-other role is down, and there was no input for 5 seconds. A key or a touch, or
-30 seconds without a SoC sleep, brings the MTP back. The driver-key DWORD
-`SocSleep` overrides Aura: 0 turns it off, 1 on. Counters are published as
-`AppleMtpSleepV1` on the device key.
-
-## Build and test
+## Build and Test
 
 ```sh
-drivers/AppleMtpHid/tests/run-host-tests.sh
+sh drivers/AppleMtpHid/tests/run-host-tests.sh
 drivers/AppleMtpHid/build-macos.sh
 tools/driver package mtp-hid
 tools/driver verify mtp-hid
 ```
 
-Transport formats follow Aura and Asahi; the Windows-visible collection follows
-Microsoft's Precision Touchpad contract.
+Transport formats follow Aura and Asahi; the Windows Precision Touchpad and
+SimpleHapticsController collections follow Microsoft's public HID contracts.
+Dual-licensed `GPL-2.0-only OR MIT`.

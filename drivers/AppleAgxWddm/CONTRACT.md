@@ -1,14 +1,35 @@
 <!-- SPDX-License-Identifier: MIT -->
 # AppleAgxWddm — kernel↔userspace contract, **v3** (binding for task #11)
 
-> ## Changes in v3 (2026-08-20)
+> [!NOTE]
+> **Current HEAD alignment (`origin/unified-windows`, `DriverVer 0.1.999.0`).**
+> This document started as the pre-implementation ABI contract for task #11
+> (Honeykrisp winsys) and task #9 (D3D11 UMD). The normative ABI sections below
+> have been reconciled against `core/agxw_contract.h`, `AppleAgxWddm.inx`, and
+> `km/`: `AppleAgxWddm.sys` is now the shipped unified WDDM 2.4 (`0x9006`,
+> opt-in WDDM 2.5 `0xA00B`) display+render miniport (`DisplaySupported = 1`,
+> `HybridDiscrete = FALSE`; `AppleDisplay.sys` and `AppleAgxGpu` are retired),
+> announces `params_blob_size = 616` (`AGXW_PARAMS_GLOBAL_G17_SIZE`) across
+> G13, G14, and unified adapters, accepts `submit_private` up to v5/v6,
+> exposes `AGXW_ESC_OP_COUNT = 8` escapes, `AGXW_SEGMENT_COUNT = 2` segments,
+> `AGXW_NODE_COUNT = 5` nodes, registers `AgxwPatch` as a no-op/CDD-status
+> callback, and ships native `AuroraD3D11.dll` + ARM64X `AuroraD3D12.dll` (no
+> WoW64 DLL). Early bring-up rationale in §10–§11 and §13 is preserved as
+> historical design context; `core/agxw_contract.h` is always the
+> machine-checked source of truth.
+
+> ## Changes in v3 (2026-08-20) and later additive extensions
 >
-> The 48-byte adapter identity now publishes
-> `submit_private_max_version` in its former reserved tail. The KMD reports
-> version 4, allowing D3D12 UMDs to require placement-fence dependencies at
-> adapter discovery while version-3 Honeykrisp consumers remain compatible.
-> This meaning change bumps `AGXW_CONTRACT_VERSION` from 2 to 3 without
-> changing the identity width.
+> The 48-byte adapter identity publishes `submit_private_max_version` in its
+> former reserved tail. Subsequent additive extensions (preserving
+> `AGXW_CONTRACT_VERSION = 3` under the tail-growth/append-only rules of §9)
+> added `submit_private` v5 (separate `clean_ranges` + `HOST_WRITES_RELEASED`,
+> Vulkan default) and v6 (bounded `primary_write_ranges` + granular shadow
+> sync flags; reported as `submit_private_max_version = 6` on unified
+> adapters, G13, and J414s with the runtime-device bridge), standardized
+> `params_blob_size = 616` across G13/G14/unified adapters, added allocation
+> flag bits 9–11, escape ops 5 and 7 (`AGXW_ESC_OP_COUNT = 8`), and high-bit
+> capability/admission policy flags (`AGXW_IDENTITY_FEAT_*`, bits 54–63).
 > Version-3 and version-4 submissions share one per-context FIFO, so ordinary
 > Honeykrisp traffic and dependency-free D3D12 slices cannot overtake a
 > deferred version-4 wait packet.
@@ -33,12 +54,12 @@
 > have no hardware this run, so it is **untested**. Your isolating it to
 > `d3dkmt_reserve()` means it stays cheap either way.
 
-**Status:** this is a *design contract*, not a description of working code. Nothing
-in this document has been run. It is written so that the Honeykrisp winsys port
-(task #11) can be built against it before the miniport exists, and so that where
-I am guessing, you know it.
+**Status:** living ABI specification backed by shipped, hardware-verified code
+in `drivers/AppleAgxWddm/core/agxw_contract.h` and `km/` (originally drafted as
+the pre-implementation design contract for tasks #9 and #11).
 
-**Audience:** task #11 (Honeykrisp winsys → D3DKMT), task #9 (D3D11 UMD).
+**Audience:** Mesa Borealis / Honeykrisp winsys (D3DKMT), native `AuroraD3D11.dll`,
+ARM64X `AuroraD3D12.dll`, and optional Triton D3D11 UMD (`umd/`).
 
 **Provenance discipline used throughout:**
 - **MEASURED** — read out of a pinned header or source file on this host, cited `file:line`.
@@ -51,7 +72,7 @@ I am guessing, you know it.
 | --- | --- | --- |
 | WDK | 26100.6584 | `/path/to/asahi-workspace/build/deps/wdk-arm64-26100.6584/package/c/Include/10.0.26100.0` |
 | Windows SDK | 26100.6584 | `.../windows-sdk-cpp-26100.6584/package/c/Include/10.0.26100.0` |
-| De-facto existing contract | `drivers/AppleAgxGpu/cores/kmd-uapi-core/kmd_uapi.h` (1049 lines) | mirrors Mesa `asahi_drm.h` @ `47c7d2f27d3` |
+| De-facto historical contract | `drivers/AppleAgxWddm/core/kmd_uapi.h` *(migrated from retired `drivers/AppleAgxGpu/cores/kmd-uapi-core/kmd_uapi.h`)* | mirrors Mesa `asahi_drm.h` @ `47c7d2f27d3` |
 
 ---
 
@@ -59,28 +80,28 @@ I am guessing, you know it.
 
 | # | Question | Answer |
 | --- | --- | --- |
-| 1 | Adapter identity | Normal dxgkrnl-managed WDDM adapter. `D3DKMTEnumAdapters2` / `OpenAdapterFromLuid` work. `RenderSupported=1, DisplaySupported=0`. Identity blob via `KMTQAITYPE_UMDRIVERPRIVATE`. |
-| 2 | Allocation model | `pPrivateDriverData` = `AGXW_ALLOC_PRIVATE` (§3). AGX `WRITEBACK`/`VM_PRIVATE` live here. **`LOW_VA`, `EXEC` and (as of v2) `TIMESTAMP` do *not*** — all three are mapping properties, not allocation properties (§3.3, §3.5). No Standard Allocations, no primaries in v0.1. |
-| 3 | **GPU VA regime** | **(a) — WDDM 2.0 GpuMmu.** You keep `agx_va_alloc()`. `ReserveGpuVirtualAddress` honours `BaseAddress` and `Minimum/MaximumAddress`; `MapGpuVirtualAddress` is per-range (offset+size); `UpdateGpuVirtualAddress` is the batched VM_BIND analogue. Full detail §4. |
-| 4 | Context/queue | One `D3DKMTCreateDevice` per AGX VM. `CreateContextVirtual` per AGX queue. 1 node (index 0), 3D+compute. `usc_exec_base` in context `pPrivateDriverData`. §5. |
-| 5 | **Sync** | Monitored fences. `WaitForSynchronizationObjectFromCpu` takes the fence+value array you need. **`FenceValueCPUVirtualAddress` is available** — you get lock-free reads. `D3DKMTShareObjects` works. §6. |
-| 6 | Submission | `SubmitCommand` with `Commands` = a GPU VA you wrote yourself. AGX cmdbuf blob passed **verbatim** in `pPrivateDriverData`. **No allocation list, no patch locations.** Not `SubmitCommandToHwQueue` in v0.1. §7. |
-| 7 | Escapes | Read-only `GET_PARAMS`, `GET_TIME`, `GET_POOL`, and device-scoped `QUERY_ALLOCATION`. Header struct in §8. Object creation, binding and submission go through real WDDM. |
+| 1 | Adapter identity | Normal dxgkrnl-managed unified WDDM 2.4 (opt-in 2.5) display+render adapter. `D3DKMTEnumAdapters2` / `OpenAdapterFromLuid` work. `RenderSupported=1`, `DisplaySupported=1` on unified/FULL adapters with internal DCP (`HybridDiscrete=FALSE`; `AppleDisplay.sys` and `AppleAgxGpu` are retired). Identity blob via `KMTQAITYPE_UMDRIVERPRIVATE`. |
+| 2 | Allocation model | `pPrivateDriverData` = `AGXW_ALLOC_PRIVATE` (§3, flags bits 0–2, 4–9, 11; bit 3 retired; bit 10 `LINEAR_TIGHT` reserved). AGX `WRITEBACK`/`VM_PRIVATE` live here. **`LOW_VA`, `EXEC` and `TIMESTAMP` do *not*** — all three are mapping properties (§3.3, §3.5). Standard allocations, shared primaries, direct-scanout primaries, and NV12/P010 video planes are supported. |
+| 3 | **GPU VA regime** | **(a) — WDDM 2.0 GpuMmu.** Userspace keeps `agx_va_alloc()`. `ReserveGpuVirtualAddress` honours `BaseAddress` and `Minimum/MaximumAddress`; `MapGpuVirtualAddress` is per-range (offset+size); `UpdateGpuVirtualAddress` is the batched VM_BIND analogue. Full detail §4. |
+| 4 | Context/queue | One `D3DKMTCreateDevice` per AGX VM. `CreateContextVirtual` per AGX queue. `AGXW_NODE_COUNT = 5` (node 0 = 3D/Compute; nodes 1–4 = Video Decode, Video Encode, Copy, Video Processing telemetry engines). `usc_exec_base` in context `pPrivateDriverData`. §5. |
+| 5 | **Sync** | Monitored fences. `WaitForSynchronizationObjectFromCpu` takes the fence+value array. **`FenceValueCPUVirtualAddress` is available** for lock-free reads. `D3DKMTShareObjects` works. §6. |
+| 6 | Submission | `SubmitCommand` with `Commands` = a GPU VA written by userspace. AGX cmdbuf blob passed **verbatim** in `Commands` after `AGXW_DMA_HEADER`; `pPrivateDriverData` is `AGXW_SUBMIT_PRIVATE` (up to v5/v6). User contexts use final GPU VAs (no patching; `AgxwPatch` is registered solely as the required paging/CDD no-op callback). §7. |
+| 7 | Escapes | `AGXW_ESC_OP_COUNT = 8`: `GET_PARAMS` (0, 616-byte payload), `GET_TIME` (1), `GET_POOL` (2), reserved (3), `QUERY_ALLOCATION` (4), `G13_PRESENT_FB` (5), retired `G13_PERF` (6), `VIDEO_COMPLETE` (7). Header struct in §8. Object creation, binding, and GPU submission go through real WDDM. |
 
-**Answer 3 and 5 are the ones you asked for first, and they are DECIDED, not provisional.**
+**Answer 3 and 5 are DECIDED and shipped.**
 
-**Task #9 (D3D11 UMD): your ranked questions are answered in §12.** The three
-that gate the most design, up front: private-data sizes are **pinned and
-asserted** (§12.1); GPU VAs are valid at **record time, with no patch time at
-all** (§12.2); the single segment **is CPU-visible, so `pfnResourceMap` returns
-a direct pointer** (§12.3). Both consumers bottom out in one allocator and one
-handle namespace — mechanism in **§12.7**.
+**D3D UMD questions are answered in §12.** Private-data sizes are **pinned and
+asserted** (§12.1); GPU VAs are valid at **record time** (§12.2); segments
+(`AGXW_SEGMENT_COUNT = 2`: Aperture + Local/UMA) expose direct CPU visibility
+where applicable (§12.3). Both Vulkan and D3D bottom out in one allocator and
+one handle namespace — mechanism in **§12.7**.
 
 ---
 
 ## 1. Why the translation looks the way it does
 
-`drivers/AppleAgxGpu`'s ioctl surface is the de-facto contract today. It is a
+The retired `drivers/AppleAgxGpu` ioctl surface was the original de-facto
+contract (its header now lives at `core/kmd_uapi.h`). It was a
 byte-exact mirror of Asahi's `asahi_drm.h` (11 ioctls) plus a Windows extension
 (12 more: 9 syncobj, `GEM_CLOSE`/`GEM_MMAP`/`GEM_MUNMAP`), all reached through
 `DeviceIoControl` on `\\.\AGXKMD` with `CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800+id,
@@ -90,18 +111,16 @@ The whole point of this exercise is **allocator unification**: one kernel
 interface, one GPU VA regime, one handle namespace, so that D3D primaries and
 shared surfaces can cross into Vulkan. A contract that pushed the load-bearing
 operations through `D3DKMTEscape` would rebuild the split we are removing. So
-the rule I applied is:
+the rule applied is:
 
 > **Escape only where WDDM has no equivalent. Everything with a WDDM equivalent
-> uses it, even where the escape would be less work for me.**
-
-That rule costs me real work in §4 and §7 and it is the right trade.
+> uses it, even where the escape would be less work.**
 
 Mapping, ioctl by ioctl:
 
 | AGXKMD ioctl | WDDM equivalent | Notes |
 | --- | --- | --- |
-| `GET_PARAMS` (0) | **Escape** `AGXW_ESC_GET_PARAMS` | No WDDM equivalent for a 592-byte device-config blob. §8. |
+| `GET_PARAMS` (0) | **Escape** `AGXW_ESC_GET_PARAMS` | No WDDM equivalent for the 616-byte device-config blob (592-byte prefix + 24-byte tail). §8. |
 | `GET_TIME` (1) | **Escape** `AGXW_ESC_GET_TIME` | Ditto. §8. |
 | `VM_CREATE` (2) | `D3DKMTCreateDevice` | 1 device = 1 VM = 1 UAT context = 1 ASID. §5.1. |
 | `VM_DESTROY` (3) | `D3DKMTDestroyDevice` | |
@@ -118,7 +137,8 @@ Mapping, ioctl by ioctl:
 | `SYNCOBJ_*` (11-19) | Monitored fences | §6. Nine DRM ops → six D3DKMT calls; the mapping is exact except `TRANSFER`, §6.5. |
 
 **Net: zero escapes for anything that allocates, binds, submits, or synchronises.**
-Two escapes total, both pure device-property reads.
+The full escape table (`AGXW_ESC_OP_COUNT = 8`, including `GET_POOL`,
+`QUERY_ALLOCATION`, `G13_PRESENT_FB`, and `VIDEO_COMPLETE`) is documented in §8.
 
 ---
 
@@ -140,50 +160,46 @@ blob in §2.3.
 
 ### 2.2 Adapter type
 
-MEASURED, `d3dkmthk.h` `_D3DKMT_ADAPTERTYPE`:
+MEASURED, `d3dkmthk.h` `_D3DKMT_ADAPTERTYPE` and `km/AppleAgxWddmCaps.c:252,327`:
 
 ```
 RenderSupported   = 1
-DisplaySupported  = 0
+DisplaySupported  = 1     /* 1 on unified/FULL adapters with internal DCP; 0 on render-only / DisplayExt-only */
 SoftwareDevice    = 0
-PostDevice        = 0
+PostDevice        = 1     /* acquires POST display ownership when internal DCP is active */
 ComputeOnly       = 0     /* we do render too */
-HybridIntegrated  = 0     /* see note */
+HybridIntegrated  = 0
+HybridDiscrete    = 0     /* caps->HybridDiscrete = FALSE; single unified adapter */
 ```
 
-dxgkrnl derives `DisplaySupported` from the adapter reporting **zero
-video-present sources and targets**, which this miniport does — `AppleDisplay`
-keeps the panel and the POST display ownership it takes at
-`AppleDisplay.c:509`. We never call `DxgkCbAcquirePostDisplayOwnership` and we
-never implement a VidPN DDI.
-
-`HybridIntegrated` is 0 and `HybridDiscrete` is 1. Live 0.1.114 evidence
-falsified the earlier plain-cross-adapter assumption: LogonUI explicitly opened
-AGX, but DWM bound the AppleDisplay KMDOD and loaded WARP without attempting the
-AGX UMD. The zero-output AGX adapter therefore follows Windows' documented
-hybrid-discrete contract. `CrossAdapterResource` carries the composed surface,
-and the package registers the separate allocation-free `AuroraDList.dll` which
-returns the high-performance preference through `QueryDListForApplication2`.
+Standalone `AppleDisplay.sys` (`ACPI\NTAS0070`) and `AppleAgxGpu`
+(`ACPI\NTAS0023`) are retired (PR #310 / PR #311 / PR #305). `AppleAgxWddm.sys`
+links `common/display/` and `common/dcp/` directly, owns POST display
+ownership, VidPN, flips, MPO3, and VSync on laptops/internal-panel Macs, and
+sets `caps->HybridDiscrete = FALSE` (no `AuroraDList.dll` / hybrid-discrete
+split; `AppleAgxWddm.inx` deletes obsolete `RenderOnlyAdapter` and
+`UserModeDListDriverName` keys on legacy upgrades). On desktop /
+DisplayExt-only Macs without an internal panel, external outputs are driven
+separately by `AppleDisplayExt` + `AppleDisplayExtIdd`.
 
 ### 2.3 VendorId / DeviceId — read this carefully
 
 There is **no PCI function**. The adapter is ACPI-enumerated
-(`ACPI\NTAS0023`, MEASURED `AppleAgxGpu.inx` `[Standard.NT$ARCH$.10.0...26100]`).
+(`ACPI\AURAAGX0` + SoC-specific `ACPI\AURA*` `_CID`s, legacy `ACPI\NTAS0024` /
+`ACPI\NTAS6000`–`NTAS6022`, and probe `Root\AppleAgxWddm`, MEASURED
+`AppleAgxWddm.inx` `[Standard.NT$ARCH$.10.0...26100]`).
 dxgkrnl gets vendor/device from PCI config space, which does not exist here.
 
 **DECIDED:**
 
-- I will implement `DxgkDdiGetVendorAndDevice` (`DXGKARG_GETVENDORANDDEVICE`,
+- `DxgkDdiGetVendorAndDevice` (`DXGKARG_GETVENDORANDDEVICE`,
   MEASURED `dispmprt.h:3933-3938` — `_Out_ USHORT VendorId; _Out_ USHORT
-  DeviceId;`) and report:
+  DeviceId;`) reports:
   - `VendorId = 0x106B` (Apple Inc., the real PCI-SIG assignment)
-  - `DeviceId = 0x6020` (T6020 / M2 Pro; the chip id, low 16 bits)
-- **ASSUMED**: that dxgkrnl calls this DDI for a non-PCI adapter and surfaces the
-  result in `DXGI_ADAPTER_DESC`. `DXGKDDI_GETVENDORANDDEVICE` is documented for
-  SR-IOV virtual functions, so this may not fire for us. **If it does not,
-  `DXGI_ADAPTER_DESC.VendorId`/`DeviceId` will be 0.**
-
-**Therefore: do not key anything on VendorId/DeviceId.** Use the identity blob:
+  - `DeviceId = chip_id` low 16 bits (e.g. `0x6020` for T6020 / M2 Pro,
+    `0x8142` for T8142 / M5, etc.)
+- Because `DXGKDDI_GETVENDORANDDEVICE` is advisory on non-PCI adapters, **do not
+  key anything on VendorId/DeviceId.** Use the identity blob:
 
 ### 2.4 The identity blob — `KMTQAITYPE_UMDRIVERPRIVATE`
 
@@ -201,16 +217,21 @@ typedef struct _AGXW_ADAPTER_IDENTITY {
     uint32_t magic;             /* AGXW_ADAPTER_IDENTITY_MAGIC */
     uint32_t version;           /* AGXW_ADAPTER_IDENTITY_VERSION */
     uint32_t struct_size;       /* sizeof(AGXW_ADAPTER_IDENTITY) */
-    uint32_t chip_id;           /* BCD, 0x6020 for T6020 */
-    uint32_t gpu_generation;    /* 14 for G14 */
-    uint32_t gpu_variant;       /* 'S' (0x53) for G14S */
+    uint32_t chip_id;           /* BCD, e.g. 0x6020 (T6020), 0x8142 (T8142) */
+    uint32_t gpu_generation;    /* e.g. 13..18 */
+    uint32_t gpu_variant;       /* ASCII variant, e.g. 'G', 'S', 'C', 'D', 'P' */
     uint32_t gpu_revision;      /* BCD; 0x10 == "B0", 0x20 == "C0" */
-    uint32_t contract_version;  /* AGXW_CONTRACT_VERSION, see §9 */
-    uint64_t features;          /* drm_asahi_feature bits, mirrored */
-    uint32_t params_blob_size;  /* == sizeof(drm_asahi_params_global) == 592 */
-    uint32_t submit_private_max_version; /* highest accepted submit version */
+    uint32_t contract_version;  /* AGXW_CONTRACT_VERSION (3) */
+    uint64_t features;          /* drm_asahi_feature bits + AGXW_IDENTITY_FEAT_* (bits 54..63) */
+    uint32_t params_blob_size;  /* == AGXW_PARAMS_GLOBAL_G17_SIZE == 616 (G13, G14, and unified) */
+    uint32_t submit_private_max_version; /* highest accepted submit version (5 or 6) */
 } AGXW_ADAPTER_IDENTITY;         /* 48 bytes */
 ```
+
+High bits 54–63 of `features` (`AGXW_IDENTITY_FEAT_*` in `core/agxw_contract.h`)
+carry KMD capability and UMD admission policy flags (video planes, direct-WB
+coherency/clean/overflow, granular shadow sync, and AppContainer-safe UMD gate
+policy bits).
 
 **Enumeration rule for Honeykrisp**: iterate `D3DKMTEnumAdapters2`, call
 `KMTQAITYPE_UMDRIVERPRIVATE` on each, accept the ones whose `magic` matches and
@@ -218,8 +239,8 @@ whose `contract_version` you support. That is the whole probe. Anything else
 (a foreign adapter, a WARP adapter) will either fail the query or return a
 different magic.
 
-The full 592-byte `drm_asahi_params_global` is a *separate* call — see §8 —
-because it is 592 bytes and most callers only need to identify the adapter.
+The full 616-byte `drm_asahi_params_global` is a *separate* call — see §8 —
+because it is 616 bytes and most callers only need to identify the adapter.
 
 ---
 
@@ -285,6 +306,22 @@ enum agxw_alloc_flags {
                                           * only be the same bytes if the KMD
                                           * itself scans the donor's pages out
                                           * for the adopting primary. */
+    AGXW_ALLOC_DIRECT_SCANOUT = (1u << 9), /* One allocation is simultaneously
+                                          * the D3D runtime primary, render
+                                          * target, and DCP scanout surface
+                                          * (§3.7). Requires PRIMARY|SHAREABLE;
+                                          * excludes WRITEBACK, VM_PRIVATE,
+                                          * NO_CPU_MAP, PITCH_ALIGN128,
+                                          * SCANOUT_DONOR, ADOPT_EXISTING. */
+    AGXW_ALLOC_LINEAR_TIGHT   = (1u << 10), /* RESERVED (excluded from
+                                          * AGXW_ALLOC_FLAGS_ALL and refused
+                                          * by all consumers until kernel check
+                                          * lands). */
+    AGXW_ALLOC_EXPLICIT_CPU_SYNC = (1u << 11), /* VM-private, CPU-visible RO or
+                                          * executable command-memory allocation
+                                          * whose CPU writes are explicitly
+                                          * declared in submit v6 read_ranges
+                                          * (or synced via v6 overflow flags). */
 };
 
 typedef struct _AGXW_ALLOC_PRIVATE {
@@ -293,20 +330,18 @@ typedef struct _AGXW_ALLOC_PRIVATE {
     uint64_t size;         /* requested bytes; rounded up to 16 KiB by the KMD */
     uint32_t flags;        /* enum agxw_alloc_flags */
     uint32_t align_log2;   /* 0 => 14 (16 KiB). Must be >= 14. */
-    uint64_t reserved;     /* MBZ */
+    uint64_t reserved;     /* 0, or an AGXW standard-allocation descriptor */
 } AGXW_ALLOC_PRIVATE;      /* 32 bytes */
 ```
 
-**Rounding is not optional.** The KMD rounds `size` up to 16 KiB and admits the
-complete allocation with one contiguous bitmap range lease from the
-authenticated AGBP v1 resource-15 pool. The pool header fixes a 16-KiB native
-page size, 1-GiB data extent and identity/CRC; its base and every allocation
-lease are 16-KiB aligned. The lower and upper 512-MiB halves are disjoint
-cached and noncached lease zones, respectively, and StartDevice maps each
-physical half exactly once with that attribute. Allocation, firmware, RTKit
-and queue backing all select the zone matching their existing cache contract;
-no PFN has a mismatched CPU alias. No runtime allocation asks the Windows
-memory manager to synthesize native leaves, which is load-bearing for §4.6.
+**Rounding is not optional.** The KMD rounds `size` up to 16 KiB (and 64 KiB
+for WDDM large-page allocations). On unified M1–M6 adapters, Pure Dynamic UMA
+is the default (zero static firmware VRAM carveout; VidMm backs ordinary
+allocations dynamically in Segment 1, with a reporting-only Segment 2 when
+`UmaDedicatedVramSize != 0`, and dedicated primary/snapshot pools for scanout).
+Legacy `NTAS0024` G13/G14 adapters retain the authenticated AGBP v1 resource-15
+pool (16-KiB native pages, disjoint cached and noncached halves) for fallback
+and local-segment leases.
 
 ### 3.3 `LOW_VA` and `EXEC` are **not** allocation flags — please re-read
 
@@ -490,7 +525,9 @@ it is not what the contract says now.
 - **`CreateResource`: accepted.** Every resource remains exactly one allocation
   per callback, including the direct-scanout primary in §3.7. The legacy KMD
   donor/adopter code is not a production multi-allocation exception.
-- **Render-only.** Primaries arrive when the present path does (§10, Stage 4).
+- **Unified display+render primaries.** Both legacy FULL and unified G13–G18
+  adapters own desktop primaries (standard shared primaries, direct-scanout
+  primaries, and NV12/P010 MPO3 video planes via `AGXW_IDENTITY_FEAT_VIDEO_PLANE`).
 
 ### 3.7 One-allocation direct scanout — live contract
 
@@ -976,27 +1013,37 @@ Limit: **256 contexts device-wide** (`AGXKMD_MAX_QUEUES`, MEASURED
 
 ### 5.3 Nodes and engines
 
-`DXGK_DRIVERCAPS.GpuEngineTopology.NbAsymetricProcessingNodes = 1`
-(MEASURED `d3dkmddi.h:2320-2325`).
+`DXGK_DRIVERCAPS.GpuEngineTopology.NbAsymetricProcessingNodes = AGXW_NODE_COUNT`
+(`5`, MEASURED `core/agxw_contract.h:666`, `km/AppleAgxWddmCaps.c:167`).
 
-**One node, ordinal 0.** It is both 3D and compute.
+- **Node 0 (`AGXW_NODE_3D = 0`)**: 3D and Compute (AGX VDM + CDM + paging
+  companion). Ordinary Honeykrisp/D3D render and compute contexts use
+  `NodeOrdinal = 0`, `EngineAffinity = 1`.
+- **Nodes 1–4**: Video Decode (`1`, Apple AVD), Video Encode (`2`, Apple AVE),
+  Copy (`3`), and Video Processing (`4`) telemetry/Task Manager engines, using
+  `struct agxw_video_dma_private` (`'AMDV'`) and `AGXW_ESC_VIDEO_COMPLETE` (op 7).
 
-- `NodeOrdinal = 0` is the only legal value in v0.1.
-- `EngineAffinity = 1`.
-- `DxgkDdiGetNodeMetadata` reports `DXGK_ENGINE_TYPE_3D` for node 0.
-
-**Why one node and not two (3D + compute).** AGX exposes VDM and CDM as
+**Why one 3D+Compute node (node 0) and not two.** AGX exposes VDM and CDM as
 *sub-queues within one command queue*, sequenced by `vdm_barrier` /
 `cdm_barrier` indices inside a single submission (MEASURED
 `drm_asahi_cmd_header`, `kmd_uapi.h:430-435`; `BARRIER_NONE = 0xFFFF`,
 `:425`). Splitting them into two WDDM nodes would put the OS scheduler in
 charge of an ordering the AGX firmware already owns, and would make
-cross-sub-queue barriers inexpressible. One node preserves the AGX model
-exactly.
+cross-sub-queue barriers inexpressible. Keeping 3D+Compute on node 0 preserves
+the AGX model exactly.
 
-`DXGK_QUERYSEGMENTOUT` (v0.1): **one aperture segment**, id 1, backed by system
-memory behind the UAT, `Flags.CpuVisible = 1`, `Flags.Aperture = 1`, and a size
-equal to `ApertureSegmentCommitLimit`. No VRAM segment — there is no VRAM.
+`DXGK_QUERYSEGMENTOUT4` (`AGXW_SEGMENT_COUNT = 2`, `core/agxw_contract.h:656-658`,
+`km/AppleAgxWddmCaps.c:495-630`):
+- **Segment 1 (`AGXW_SEGMENT_APERTURE = 1`)**: CPU-visible system-memory
+  aperture behind the UAT (`Flags.Aperture = 1`, `Flags.CpuVisible = 1`,
+  `Flags.Use64KBPages = 1`). Under Pure Dynamic UMA (unified default), it is
+  classified `LocalBudgetGroup = 1` with `DirectFlip = 1` on unified owners.
+- **Segment 2 (`AGXW_SEGMENT_LOCAL = 2`)**: on Pure Dynamic UMA adapters with
+  `UmaDedicatedVramSize != 0`, a reporting-only local segment (`Aperture = 0`,
+  `CpuVisible = 0`, `LocalBudgetGroup = 1`) so DXGI/dxdiag report non-zero
+  `DedicatedVideoMemory` while all allocations remain in Segment 1; on legacy
+  AGBP or optional unified local-pool configurations, a CPU-visible local
+  memory segment backed by the reserved pool partition.
 
 ---
 
@@ -1175,11 +1222,13 @@ mapped, and hands the kernel a GPU VA.
    flat `drm_asahi_cmd_header` + payload stream the SUBMIT ioctl takes today
    (MEASURED `kmd_uapi.h:430-435`, `:487-530`). The miniport does not rewrite
    it. `agx-cmdstream-core` consumes it unchanged.
-3. **Allocation list / patch locations?** **Neither. Pure GPU VA, no patching.**
-   `DxgkDdiPatch` is not implemented (it is meaningless when
-   `VirtualAddressingSupported = 1`). You put final GPU VAs in the command
-   stream, as you do on Linux. Residency is expressed by
-   `D3DKMTMakeResident`, not by a per-submit list.
+3. **Allocation list / patch locations?** **Neither for user GPU contexts — pure
+   GPU VA, no patching.** You put final GPU VAs in the command stream, as on
+   Linux, and express residency via `D3DKMTMakeResident`. Note that the miniport
+   does register `init.DxgkDdiPatch = AgxwPatch` (`km/AppleAgxWddm.c:6496`,
+   `km/AppleAgxWddmCompletion.c:5555`) solely as a no-op / CDD-status pass
+   required by the observed dxgkrnl paging/CDD sequence; it never patches user
+   command streams.
 4. **`pPrivateDriverData` on SubmitCommand?** **Yes** — it is `AGXW_SUBMIT_PRIVATE`
    (§7.3) and it is where the sync arrays go.
 5. **`SubmitCommandToHwQueue` / hardware queues?** **Not in v0.1.** Hardware
@@ -1214,11 +1263,21 @@ typedef struct _AGXW_DMA_HEADER {
 #define AGXW_SUBMIT_PRIVATE_VERSION_V2 2u
 #define AGXW_SUBMIT_PRIVATE_VERSION_V3 3u
 #define AGXW_SUBMIT_PRIVATE_VERSION_V4 4u
-#define AGXW_SUBMIT_PRIVATE_VERSION AGXW_SUBMIT_PRIVATE_VERSION_V3
-#define AGXW_SUBMIT_WRITE_SET_COMPLETE 0x00000001u
-#define AGXW_SUBMIT_READ_SET_COMPLETE  0x00000002u
-#define AGXW_MAX_READ_RANGES_PER_SUBMIT 256u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V5 5u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V6 6u
+#define AGXW_SUBMIT_PRIVATE_VERSION AGXW_SUBMIT_PRIVATE_VERSION_V5
+#define AGXW_SUBMIT_WRITE_SET_COMPLETE         0x00000001u
+#define AGXW_SUBMIT_READ_SET_COMPLETE          0x00000002u
+#define AGXW_SUBMIT_CLEAN_SET_COMPLETE         0x00000004u
+#define AGXW_SUBMIT_HOST_WRITES_RELEASED       0x00000008u /* v5+ */
+#define AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE 0x00000010u /* v6 */
+#define AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS  0x00000020u /* v6 */
+#define AGXW_SUBMIT_SYNC_WC_SHADOWS            0x00000040u /* v6 granular */
+#define AGXW_SUBMIT_SYNC_WB_SHADOWS            0x00000080u /* v6 granular */
+#define AGXW_SUBMIT_SYNC_EXPLICIT_ONLY         0x00000100u /* v6 granular */
+#define AGXW_MAX_READ_RANGES_PER_SUBMIT        256u
 #define AGXW_MAX_FENCE_DEPENDENCIES_PER_SUBMIT 64u
+#define AGXW_MAX_PRIMARY_WRITE_RANGES          20u
 
 /* D3DKMT_SUBMITCOMMAND::pPrivateDriverData */
 typedef struct _AGXW_SUBMIT_PRIVATE {
@@ -1273,7 +1332,40 @@ typedef struct _AGXW_SUBMIT_PRIVATE_V4 {
      *     fence_dependencies[fence_dependency_count];
      * AGXW_SYNC syncs[base.in_sync_count + base.out_sync_count]; */
 } AGXW_SUBMIT_PRIVATE_V4;
+
+typedef struct _AGXW_SUBMIT_PRIVATE_V5 {
+    AGXW_SUBMIT_PRIVATE base;    /* byte-exact v1/v2 prefix */
+    uint32_t read_range_count;
+    uint32_t clean_range_count;
+    /* AGXW_SUBMIT_READ_RANGE read_ranges[read_range_count];
+     * AGXW_SUBMIT_READ_RANGE clean_ranges[clean_range_count];
+     * AGXW_SYNC syncs[base.in_sync_count + base.out_sync_count]; */
+} AGXW_SUBMIT_PRIVATE_V5;
+
+typedef struct _AGXW_SUBMIT_PRIVATE_V6 {
+    AGXW_SUBMIT_PRIVATE base;    /* byte-exact v1/v2 prefix */
+    uint32_t read_range_count;
+    uint32_t primary_write_range_count;
+    /* AGXW_SUBMIT_READ_RANGE read_ranges[read_range_count];
+     * AGXW_SUBMIT_READ_RANGE primary_writes[primary_write_range_count]; */
+} AGXW_SUBMIT_PRIVATE_V6;
 ```
+
+Version 5 (`AGXW_SUBMIT_PRIVATE_VERSION_V5`, 32-byte header, Vulkan default)
+separates `read_ranges` (every possibly referenced backing page retained until
+retirement) from `clean_ranges` (only CPU-dirty bytes needing host-to-device
+cache/shadow handoff before this submission), requiring
+`AGXW_SUBMIT_CLEAN_SET_COMPLETE` and optional `AGXW_SUBMIT_HOST_WRITES_RELEASED`
+after a host barrier.
+
+Version 6 (`AGXW_SUBMIT_PRIVATE_VERSION_V6`, 32-byte header, advertised via
+`submit_private_max_version = 6` on unified adapters, G13, and J414s with the
+runtime-device bridge) carries the complete `read_ranges` vector followed by a
+bounded `primary_write_ranges` vector (up to `AGXW_MAX_PRIMARY_WRITE_RANGES = 20`,
+user GPU VAs, no sync/clean/fence tail), with
+`AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE` and granular shadow-sweep overflow
+flags (`AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS`, `WC_SHADOWS`, `WB_SHADOWS`,
+`EXPLICIT_ONLY`). See `core/agxw_contract.h` and `core/agxw_agreement.h`.
 
 Version 2 keeps the 24-byte layout unchanged and turns the former MBZ tail
 word into a bounded capability declaration. `AGXW_SUBMIT_WRITE_SET_COMPLETE`
@@ -1340,21 +1432,23 @@ AGX Event channel (MEASURED `completion.c:289-415`).
 
 ## 8. Escapes
 
-Read-only queries with no corresponding WDDM metadata interface. The first
-three are adapter properties; allocation metadata additionally requires the
-caller's device and an allocation opened on it.
+Adapter/device queries and narrow sideband completions with no corresponding
+WDDM interface (`core/agxw_contract.h:974-1010`, `km/AppleAgxWddmEscape.c`).
 
 ```c
 #define AGXW_ESCAPE_MAGIC   0x45584741u  /* 'AGXE' LE */
 #define AGXW_ESCAPE_VERSION 1u
 
 enum agxw_escape_op {
-    AGXW_ESC_GET_PARAMS = 0,  /* == DRM_IOCTL_ASAHI_GET_PARAMS */
-    AGXW_ESC_GET_TIME   = 1,  /* == DRM_IOCTL_ASAHI_GET_TIME */
-    AGXW_ESC_GET_POOL   = 2,  /* advisory backing-pool budget */
+    AGXW_ESC_GET_PARAMS       = 0, /* == DRM_IOCTL_ASAHI_GET_PARAMS (616 bytes) */
+    AGXW_ESC_GET_TIME         = 1, /* == DRM_IOCTL_ASAHI_GET_TIME (16 bytes) */
+    AGXW_ESC_GET_POOL         = 2, /* advisory backing-pool budget (32 bytes) */
     /* 3 is reserved for VM_STATUS and remains unsupported. */
-    AGXW_ESC_QUERY_ALLOCATION = 4,
-    AGXW_ESC_OP_COUNT = 5
+    AGXW_ESC_QUERY_ALLOCATION = 4, /* device-scoped allocation info (32 bytes) */
+    AGXW_ESC_G13_PRESENT_FB   = 5, /* struct agxw_g13_present_fb (32 bytes) */
+    /* 6 was AGXW_ESC_G13_PERF (retired; op 7 stays 7). */
+    AGXW_ESC_VIDEO_COMPLETE   = 7, /* struct agxw_video_complete (16 bytes), nodes 1..4 */
+    AGXW_ESC_OP_COUNT         = 8
 };
 
 /* Header of D3DKMT_ESCAPE::pPrivateDriverData. The payload follows inline;
@@ -1369,18 +1463,16 @@ typedef struct _AGXW_ESCAPE_HEADER {
 } AGXW_ESCAPE_HEADER;      /* 24 bytes */
 ```
 
-**`AGXW_ESC_GET_PARAMS`** — payload is `struct
-ntasi_kmd_uapi_params_global`, **byte-identical to
-`drm_asahi_params_global`, 592 bytes**, every offset `_Static_assert`ed
-(MEASURED `kmd_uapi.h:180-215`). `payload_size` must be `592`. The KMD fills it
-from the same `agxkmd_t6020_params` core that serves the ioctl today.
-
-On a J813 G17 render adapter the payload is the 616-byte
-`drm_asahi_params_global` of Mesa cd05d39 / Linux e50ba38 (the 592-byte block
-plus `usc_generation`, `gpu_hal_generation`, `memory_limit`,
-`client_memory_limit`; `core/agxw_agx3_params.h`), the identity announces
-`params_blob_size = 616`, and `payload_size` must equal it. Values and the
-Windows-vs-Linux differences: `integration/agx-wddm-g17-params`.
+**`AGXW_ESC_GET_PARAMS`** — payload is the **616-byte**
+`drm_asahi_params_global` (`AGXW_PARAMS_GLOBAL_G17_SIZE`, the 592-byte
+`ntasi_kmd_uapi_params_global` prefix plus `usc_generation`,
+`gpu_hal_generation`, `memory_limit`, and `client_memory_limit`;
+`core/agxw_contract.h:1084-1091`, `core/agxw_agx3_params.h`). **G13, G14, and
+all unified G13–G18 adapters announce `params_blob_size = 616` in
+`AGXW_ADAPTER_IDENTITY` and require `payload_size == params_blob_size`**
+(`km/AppleAgxWddmHardware.c:971`, `core/agxw_agx3_params.c:652`,
+`km/AppleAgxWddmEscape.c:243`). Values and Windows-vs-Linux differences for
+J813: `integration/agx-wddm-g17-params`.
 
 Note there is no `drm_asahi_get_params` indirection struct — no `pointer`, no
 `size`. The escape buffer *is* the destination, so the user-pointer marshalling
@@ -1392,34 +1484,42 @@ disappears. That is a small, deliberate simplification.
 
 Call with `D3DKMT_ESCAPE{ hAdapter, hDevice = 0, Type = D3DKMT_ESCAPE_DRIVERPRIVATE,
 pPrivateDriverData, PrivateDriverDataSize }` (MEASURED `d3dkmthk.h`
-`_D3DKMT_ESCAPE`). `hDevice` and `hContext` are optional and unused.
+`_D3DKMT_ESCAPE`). `hDevice` and `hContext` are optional and unused for ops 0–2.
 
 **`AGXW_ESC_GET_POOL`** — `struct agxw_escape_pool`, 32 bytes. Reports
-advisory free/total backing-pool pages; G17's aperture-only path has no AGBP
-and refuses this query. This is not an allocation or residency guarantee.
+advisory free/total backing-pool pages on legacy AGBP adapters; Pure Dynamic UMA
+adapters with no AGBP pool refuse this query. This is not an allocation or
+residency guarantee.
 
-**`AGXW_ESC_QUERY_ALLOCATION`** — added by J813 candidate 0.19.22.0.
-`struct agxw_allocation_info`, 32 bytes: version 1, struct_size 32, a 32-bit
-process-local allocation handle, output flags, requested_size and
-allocation_size (the latter two 64-bit). Output fields must be zero on input.
-Issue on the importing/borrowing device with zero escape flags and no
-context. The KMD uses `DxgkCbAcquireHandleData` with `DeviceSpecific=1`,
-requires the returned OpenAllocation record to match the caller's device,
-adapter and exact runtime handle, and copies its immutable allocation plan
-while referenced and under the memory lock. A null/stale/foreign open,
-destroy-pending allocation, or malformed geometry fails closed. Every
+**`AGXW_ESC_QUERY_ALLOCATION`** — `struct agxw_allocation_info`, 32 bytes:
+version 1, struct_size 32, a 32-bit process-local allocation handle, output
+flags, `requested_size` and `allocation_size` (the latter two 64-bit). Output
+fields must be zero on input. Issue on the importing/borrowing device with zero
+escape flags and no context. The KMD uses `DxgkCbAcquireHandleData` with
+`DeviceSpecific=1`, requires the returned OpenAllocation record to match the
+caller's device, adapter and exact runtime handle, and copies its immutable
+allocation plan while referenced and under the memory lock. A null/stale/foreign
+open, destroy-pending allocation, or malformed geometry fails closed. Every
 acquired reference is released before return; no addresses are exposed.
 
 This fills a metadata trust gap: a shared resource's user-mode private blob
 is a claim by its creator, while the importing process needs authoritative
 KMD geometry before sizing its CPU/GPU mappings. It creates no object and
-does not change the allocation's rights, residency or G17 sharing guards.
-Current G17 still refuses creating shared/primary allocation plans. The
-runtime-device Mesa bridge must also route device escapes through
-`pfnEscapeCb`; forwarding its sentinel through raw gdi32 is invalid.
+does not change the allocation's rights or residency. Unified G13–G18 adapters
+now support shared and primary allocation plans (including direct-scanout and
+standard shared primaries). The runtime-device Mesa bridge routes device
+escapes through `pfnEscapeCb` (`gpu/honeykrisp-port/bridge/agxw_bridge_escape.c`);
+forwarding its sentinel through raw gdi32 is invalid.
 
-The additive op preserves escape header version 1 and the established op 4
-wire contract in G17 Mesa; an older KMD continues to reject the unknown op.
+**`AGXW_ESC_G13_PRESENT_FB` (op 5)** — `struct agxw_g13_present_fb` (32 bytes),
+G13 linear framebuffer present path.
+
+**`AGXW_ESC_VIDEO_COMPLETE` (op 7)** — `struct agxw_video_complete` (16 bytes:
+`node_ordinal` in `1..AGXW_NODE_COUNT-1`, `flags = 0`, `tag != 0`), signals
+completion of a telemetry bracket opened by `struct agxw_video_dma_private` on
+Video Decode/Encode/Copy/Video Processing nodes 1–4.
+
+Additive ops preserve escape header version 1; unknown ops fail closed.
 Changing an existing payload or its meaning requires an ABI-version change.
 Future escapes require a written justification and exact payload validation.
 
@@ -1543,8 +1643,9 @@ Concretely:
 
 - `D3DDDI_ALLOCATIONINFO2` has a `GpuVirtualAddress` **out** field (MEASURED
   `d3dukmdt.h`) — you get the address back from allocation creation.
-- `DxgkDdiPatch` is **not implemented** and never will be. It is meaningless
-  when `VirtualAddressingSupported = 1`.
+- `DxgkDdiPatch` is registered (`AgxwPatch`, `km/AppleAgxWddm.c:6496`) strictly
+  as a no-op / CDD-status pass required by dxgkrnl's paging/CDD sequence; user
+  contexts use final GPU VAs with zero patching.
 - There are **no allocation lists and no patch-location lists** on submit
   (§7.2.3).
 - Nothing relocates an allocation's GPU VA behind your back. VidMm may page the
@@ -1560,19 +1661,15 @@ operation before the GPU dereferences the address (§4.8).
 
 ### 12.3 Is any segment CPU-visible? — **Yes. Return a direct pointer.**
 
-`DXGK_QUERYSEGMENTOUT3` reports **one** segment (id `AGXW_SEGMENT_APERTURE`),
-and it is:
+`DXGK_QUERYSEGMENTOUT4` reports up to `AGXW_SEGMENT_COUNT` (`2`) segments
+(§5.3): Segment 1 (`AGXW_SEGMENT_APERTURE`) is always `CpuVisible = 1`,
+`Aperture = 1`, `Use64KBPages = 1`, and Segment 2 (`AGXW_SEGMENT_LOCAL`) is
+either a reporting-only Pure Dynamic UMA segment (all allocations reside in
+Segment 1) or a CPU-visible local pool partition on legacy AGBP / local-pool
+configurations.
 
-```
-Flags.CpuVisible = 1
-Flags.Aperture   = 1
-Flags.UseBanking = 0
-```
-
-There is no VRAM on this part. Every allocation is system memory behind the
-UAT, and the same physical pages are reachable from both the CPU and the GPU —
-that is what the existing `GEM_MMAP` path already does
-(MEASURED `ioctl_gem.c:522-609`).
+Every allocation is unified memory behind the UAT, and the same physical pages
+are reachable from both the CPU and the GPU.
 
 **Therefore `pfnResourceMap` returns a direct pointer.** `D3DKMTLock2` maps the
 allocation's MDL into the calling process; there is no staging copy, no
@@ -1587,15 +1684,17 @@ mapping. Do not set it on anything you intend to map.
 
 ### 12.4 Escape ABI and versioning — §8 and §9
 
-Agreed up front, not bolted on. Two ops, a 24-byte header with `magic`,
-`version`, `op`, `payload_size`, `status`, and exact payload sizes pinned as
-`AGXW_PARAMS_GLOBAL_SIZE` (592) and `AGXW_GET_TIME_SIZE` (16). Adding a third
-op requires an `AGXW_CONTRACT_VERSION` bump and a written justification.
+Agreed up front, not bolted on. Eight op slots (`AGXW_ESC_OP_COUNT = 8`, §8),
+a 24-byte header with `magic`, `version`, `op`, `payload_size`, `status`, and
+exact payload sizes pinned (`AGXW_PARAMS_GLOBAL_G17_SIZE = 616`,
+`AGXW_GET_TIME_SIZE = 16`, etc.).
 
 ### 12.5 Context/engine model — §5
 
-One node (ordinal 0, 3D+compute), `CreateContextVirtual`, one context per AGX
-queue, `usc_exec_base` in context private data. 256 contexts, 63 devices.
+`AGXW_NODE_COUNT = 5` (node 0 = 3D+compute; nodes 1–4 = Video Decode, Video
+Encode, Copy, Video Processing telemetry engines), `CreateContextVirtual`, one
+context per AGX queue, `usc_exec_base` in context private data. 256 contexts,
+63 devices.
 
 ### 12.6 Fence semantics — §6
 
@@ -1656,9 +1755,7 @@ That would still be one allocator — the unification survives — but it would 
 a significant rewrite on task #11's side. It is the reason that assumption is
 ranked first for early testing.
 
-### 12.8 UMD registration — registering at two indices
-
-Task #9's finding is right and I am adopting it.
+### 12.8 UMD registration — DX10, DX11, and DX12 slots (no WoW64)
 
 MEASURED (SDK 26100.6584 `shared/d3dkmthk.h`): `KMTUMDVERSION { KMTUMDVERSION_DX9
 = 0, DX10, DX11, DX12 }` at `:1830-1839`; `D3DKMT_UMDFILENAMEINFO` at
@@ -1666,40 +1763,28 @@ MEASURED (SDK 26100.6584 `shared/d3dkmthk.h`): `KMTUMDVERSION { KMTUMDVERSION_DX
 by **runtime** version (an index); step 2 negotiates the *DDI* in user mode
 after load via `pfnGetSupportedVersions`. The steps are independent.
 
-**DECIDED:** the INF registers the same UMD DLL at **both the DX10 and DX11
-indices**:
+**CURRENT SHIPPING REGISTRATION (`AppleAgxWddm.inx`, `AGXW_UMD_REGISTERED_INDEX_MASK`):**
 
 ```ini
-HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll
-HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, %13%\AuroraD3D11_x86.dll,%13%\AuroraD3D11_x86.dll,%13%\AuroraD3D11_x86.dll
+; Unified adapters (slot 0 = no DX9 UMD, slots 1-2 = native Mesa D3D11, slot 3 = ARM64X D3D12):
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AgxwNoUmd,AuroraD3D11,AuroraD3D11,AuroraD3D12
+HKR,, UserModeDriverName,      %REG_MULTI_SZ%, AgxwNoUmd.dll,"%13%\AuroraD3D11.dll","%13%\AuroraD3D11.dll","%13%\AuroraD3D12.dll"
 ```
 
-**`UserModeDriverName` and `UserModeDriverNameWow` name DIFFERENT binaries and
-must never be the same file.** Native is loaded by ARM64 applications; `Wow` is
-loaded by 32-bit x86 emulated ones, and an ARM64X image is PE32+ with no 32-bit
-view, so a native DLL can never satisfy an emulated app. This document and the
-INF both had them identical until task #9 caught it. The full four-binary shape
-(ARM64X forwarder, arm64, arm64ec, x86 PE32) is documented in
-`AppleAgxWddm.inx`.
+*(Legacy `NTAS0024` / `NTAS6xxx` sections also populate `AuroraD3D11.dll` in
+slots 0–2 and `AuroraD3D12.dll` in slot 3.)*
 
-**The DLL name is a contract-level agreement, not a build-flag consequence.**
-It was previously justified by Mesa's `-Dgallium-d3d10-dll-name`; task #9 has
-since moved off a Gallium frontend, so that derivation is void. The name is now
-simply agreed, and any change to it must go through the orchestrator so this
-INF, task #9's fragment, and the catalogue stay in step.
+- **Slot 3 (DX12):** ships ARM64X `AuroraD3D12.dll` backed by
+  `AuroraD3D12_arm64.dll` (native ARM64) and `AuroraD3D12_ec.dll` (ARM64EC for
+  x64 emulation).
+- **No `UserModeDriverNameWow`:** no 32-bit x86 WoW64 UMD DLL is built or
+  registered in `AppleAgxWddm.inx`. If a 32-bit x86 PE32 UMD is ever added,
+  `UserModeDriverNameWow` must name that distinct PE32 binary — never an ARM64
+  or ARM64X PE32+ image.
 
-**Nothing else in this contract assumed a Gallium consumer.** Everything below
-the D3DKMT line — allocation, GPU VA, sync, submission, escapes — is frontend-
-agnostic by construction, because D3DKMT sits below any UMD architecture. The
-remaining Mesa references in this document are all to the *AGX* side
-(`asahi_drm.h`, `AGX_BO_*`, `params_global`), which is task #11's winsys and is
-unaffected.
-
-This is pinned in the contract header as `AGXW_UMD_REGISTERED_INDEX_MASK` and
-host-tested, so the INF and the expectation cannot drift apart silently.
-
-No DX12 entry is registered: there is no D3D12 UMD, and registering a
-non-existent one risks the runtime selecting it and failing.
+This index mask (`DX10 | DX11 | DX12`) is pinned in `core/agxw_contract.h` as
+`AGXW_UMD_REGISTERED_INDEX_MASK` and host-tested, so the INF and the contract
+cannot drift apart silently.
 
 ### 12.9 Where the two consumers disagree — the findings
 
@@ -1904,16 +1989,14 @@ it explicitly so nothing later grows a dependency on the eager order.
 
 ---
 
-## 13. What I have deliberately not decided yet
+## 13. Historical open items (now resolved on HEAD)
 
-- **Cross-adapter resource format** for handing a rendered surface to
-  `AppleDisplay` for scanout. `AppleDisplayGpuInterface.h:96-129` already
-  specifies the v2 contract (linear, `stride = width*4`, 16 KiB-aligned pages,
-  physical page addresses, no VSync, no display-complete fence). Wiring that to
-  a WDDM cross-adapter allocation is Stage 4 and does not affect anything you
-  are writing now.
-- **Whether the miniport and `AppleAgxGpu` coexist during migration.** My
-  current intent is that they do (both bind different ACPI IDs, only one
-  claims the hardware at a time, selected by INF rank) so `\\.\AGXKMD` keeps
-  working while you port. That is an architecture decision, documented in
-  `README.md`, and it does not change any struct here.
+- **Internal panel scanout:** resolved by PR #310 / PR #311. Standalone
+  `AppleDisplay.sys` was retired and its display/DCP libraries moved to
+  `common/display/` and `common/dcp/`, linked directly into `AppleAgxWddm.sys`
+  so one WDDM adapter owns both AGX rendering and DCP scanout (no cross-adapter
+  split).
+- **Coexistence with `AppleAgxGpu`:** resolved by PR #305. `AppleAgxGpu`
+  (`ACPI\NTAS0023` / `\\.\AGXKMD`) has been retired; retained portable cores
+  live under `drivers/AppleAgxWddm/legacy-cores/` and `AppleAgxWddm.sys` is the
+  sole production AGX driver.

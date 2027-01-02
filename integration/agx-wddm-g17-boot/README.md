@@ -6,7 +6,7 @@ public Linux M5 backend does at `e50ba38b24140fc0751b811ea093c8f843bcec76`
 (`drivers/gpu/drm/asahi/m5/live_boot.rs` and the mailbox, RTKit, MMU, register
 and PMGR code it calls). It is original C, WDK-free, polled and bounded.
 
-`drivers/AppleAgxWddm/km/AppleAgxWddmG17.c` is its Windows platform. It runs
+`drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedGpu.c` *(formerly `AppleAgxWddmG17.c`)* is its Windows platform. It runs
 only when the driver key has `AgxwStartMode = 0x47313742` ('G17B') and
 `AgxwDiagnosticHardwareProfile = 1` (J813). It admits nine translated memory
 resources, maps them, runs the startup inside `DxgkDdiStartDevice`, writes

@@ -1,227 +1,179 @@
-# N1 Windows port — November 6, 2026
+# Apple N1 (Centauri) Windows 11 ARM64 stack
 
-The Wi-Fi and Bluetooth kernel consumers for Mac17,3 / J813 / T8142 now
-**compile and link as unsigned ARM64 drivers** against the pinned WDK/SDK
-26100.6584, KMDF 1.33 and NetAdapterCx 2.5. The first real build exposed and
-fixed the incomplete `NET_ADAPTER_LINK_STATE_INIT` call. The command-level
-build E2E passes 12 checks, including byte-identical independent builds and
-artifact/source tamper rejection. The Control/DART core and KMDF adapter build
-as an ARM64 library linked into the new `AppleCentauriBus.sys`. The offline
-models pass 26 Control/DART and 13 PCIe reset/drain scenarios under ASan/UBSan.
-No driver has been installed or executed.
-The same build now includes the ARM64 Wi-Fi console utility and verifies its
-user-mode imports, entry point and artifact hash. See
-[control integration](../../docs/j813-wifi-control-integration.md) for its
-offline command-flow evidence and outstanding hardware prerequisites.
+Complete Windows 11 ARM64 driver stack for the Apple N1 (`centauri` / `t2026`)
+combo wireless chip across M5 and M6 N1 Macs (`T8142` `j813`/`j815`,
+`T6050`/`T6051` `j714s`+, `T8152` `j804`, and future M6+ N1 SoCs).
 
-The protocol baseline remains N1 25G76 from native Linux bring-up. J813 is
-available for the authorized Aura -> Mu -> Windows continuation. Driver and
-firmware work remains isolated from the other Linux task's source checkout.
+All four kernel drivers (`AppleCentauriBus`, `AppleCentauriWifi`,
+`AppleCentauriBluetooth`, `AppleCentauriHfpAudio`) compile and link against
+WDK/SDK `10.0.26100.6584`, KMDF `1.33`, NetAdapterCx `2.5`, WiFiCx `1.0`, and
+ACX with `ExInitializeDriverRuntime(DrvRtPoolNxOptIn)` and CFG/NX enabled. On
+`j813`/`j815` (`T8142`) the stack runs as a shipping daily-driver solution with
+native Windows WLAN Settings (WiFiCx), Bluetooth (LE, Classic Secure
+Connections, A2DP, and SCO-bypass HFP voice), IRQ-driven Wi-Fi RX, Modern
+Standby (S0ix + SoC deep sleep), and S4 Hibernate / Fast Startup resume. `j714s`
+(`T6050`) is in active bring-up, and `j804` (`T8152`) is host-verified awaiting
+physical hardware sign-off.
 
-**This is not yet a loadable, complete Windows wireless solution.** The
-Control/DART core, interface adapter and exclusive Windows bus backend are
-implemented. The backend still needs a matching Mu ACPI resource handoff and
-runtime qualification. Without that handoff, the new bus cannot bind and the
-radio consumers fail preparation before publishing DMA addresses. Wi-Fi uses
-an explicit configuration utility and an Ethernet-framed
-NetAdapterCx adapter; it does not yet integrate with Windows WLAN Settings.
+## Components in this repository
 
-## Source included
-
-| Component | Implementation |
-| --- | --- |
-| `Centauri.h`, `Centauri.c` | KMDF resource and PCI identity checks; versioned platform lease; ACIPC context creation; bounded main messages with tag, length and status checks; little-endian wire access; FIFO ownership; explicit DMA quarantine on unconfirmed shutdown. |
-| `CentauriPlatformCore.c`, `CentauriPlatformWdf.c` | Control ROM/secondary/CCHI boot, shared SID-0 DART tables, per-radio allocation leases, and the KMDF interface adapter. |
-| `CentauriPcieCore.c`, `../AppleCentauriBus/AppleCentauriBus.c` | Exclusive ACPI N1 bus, checked resource claims, firmware hash verification, MSI mailboxes, kernel DMA allocation, radio PDOs and interface registration. Bounded bridge cycle, global PERST/link-down drain, and a per-radio stop without a function reset. Compiled and model-tested; not hardware-qualified. |
-| `../AppleCentauriBluetooth/AppleCentauriBluetooth.c` | Native Beta ring configuration; command/event, classic ACL and LE ACL transport; BTHX version/capability/read/write handling; cancellable read queues on the HCI child PDO; polling; startup and connection translations. |
-| `../AppleCentauriWifi/CentauriWifiRadio.c` | Alpha command, response, event, management and packet rings; scanning; WPA2/CCMP single-link association; station/link addresses; RX buffer recycling; bounded TX and coalesced completion handling. |
-| `../AppleCentauriWifi/AppleCentauriWifi.c` | NetAdapterCx packet queues, fragment copying, queue notification/cancellation, link indications and administrator-only configuration controls. |
-| `../AppleCentauriWifi/CentauriWifiControl.c` | User-mode status, scan and disconnect utility. It takes no network credentials; connecting belongs to Windows. This file is not linked into the kernel driver. |
-| Driver `.vcxproj` / `.inx` files | Separate ARM64 KMDF projects and PCI identities 106b:1902 / 106b:1903. No default firmware, identities, credentials or installation automation. |
+| Component | Version / HWIDs | Implementation |
+| --- | --- | --- |
+| `AppleCentauriCommon` (`Centauri.{c,h}`, `CentauriPlatformCore.{c,h}`, `CentauriPlatformWdf.{c,h}`, `CentauriPcieCore.{c,h}`) | Shared library (`AppleCentauriPlatform.lib`) | ACIPC `0x300` transport, versioned platform/interrupt interfaces, Control ROM/secondary/CCHI boot, Gen2 (`0x100..0x2ff`) and Gen3 (`0x300..0x3ff`) shared SID-0 DART domain, multi-SoC N1 validation, PCIe reset/drain/IRQ/L1SS engine, and explicit DMA quarantine. |
+| `../AppleCentauriBus/` (`AppleCentauriBus.c`, `AppleCentauriBusAdt.h`, `AppleCentauriBus.inx`) | `0.2.14.1` · `ACPI\AURA8130` | Exclusive ACPI N1 bus owner, live-ADT 6-window `_CRS` and `/chosen/board-id` validation, `<board>-ftab.bin` SHA-256 authentication, EL2 relink and Gen3 DART `N1_TLBI_CALL` HVCs, `AppleSmcGpio` clamped reset, S0ix/SoC-sleep/S4 power management, and `AURORA\N1ALPHA` / `AURORA\N1BETA` PDO enumeration. |
+| `../AppleCentauriWifi/` (`AppleCentauriWifi.c`, `CentauriWifiRadio.c`, `CentauriWifiCx.cpp`, `CentauriWifiWdi.cpp`, `CentauriWifiScanTlv.cpp`, `CentauriWifiCredential.c`, `CentauriWifiLocalEapol.c`, `CentauriWifiPowerSave.c`, `CentauriAwdl.c`, `AppleCentauriWifi.inx`) | `0.2.12.1` · `AURORA\N1ALPHA`, `PCI\VEN_106B&DEV_1902` | NetAdapterCx 2.5 + WiFiCx 1.0 extensible station (`nwifi.sys` 802.11 ↔ firmware 802.3 bridge), async WDI scan/connect/key-install, 2.4/5 GHz + opt-in 6 GHz (`WDI_BAND_ID_6000`), WPA2-PSK/Enterprise/Open + opt-in firmware WPA3-SAE with local EAPOL responder, interrupt-driven RX, opt-in firmware power save, and opt-in AWDL interface. |
+| `../AppleCentauriWifi/CentauriWifiControl.c` & `CentauriWifiHelper.c` | User-mode ARM64 executables | `CentauriWifiControl.exe` (admin `status`, `scan`, `disconnect`; ABI 2, no credentials). `CentauriWifiHelper.exe` (optional LocalSystem service needed only for `WifiFirmwareHandshake = 1`). See [control integration](../../docs/j813-wifi-control-integration.md). |
+| `../AppleCentauriBluetooth/` (`AppleCentauriBluetooth.c`, `CentauriBluetoothHci.c`, `CentauriBluetoothIoctl.h`, `AppleCentauriBluetooth.inx`) | `0.2.5.1` · `AURORA\N1BETA`, `PCI\VEN_106B&DEV_1903`, `DEV_1181` | Native 15-ring Beta transport, `AURORAN1\HCI` / `MS_BTHX_BTHMINI` child PDO, Classic/LE ACL routing, HRB command/event translation, Secure Connections, adaptive idle polling, warm S0ix/S4 support, and kernel-only `IOCTL_CEN_BT_SCO_*` voice bypass on rings 3/9. |
+| `../AppleCentauriHfpAudio/` (`AppleCentauriHfpAudio.c`, `AppleCentauriHfpAcx.c`, `HfpScoCore.c`, `AppleCentauriHfpAudio.inx`) | `0.1.2.0` · `Root\AppleCentauriHfpAudio` | Root-enumerated ACX audio driver for Windows' HFP HCI bypass: 16 kHz mono render/capture circuits carrying wideband mSBC (reusing `AppleBcmBtHfpCore.c`) and narrowband CVSD (31-tap half-band filter) over `AppleCentauriBluetooth`. |
+| `../AppleWifiCommon/` (`WifiMacAdt.h`, `WifiCountryWin.h`, `WifiCountry.{c,h}`) | Shared headers/source | Zero-touch live-ADT Wi-Fi MAC resolution, dual-boot-safe LAA Bluetooth BD_ADDR derivation (PR `#468`), and ISO-3166 country/regulatory channel plans. |
 
 ## Hardware lessons represented in source
 
-The shared transport uses a 0x300 context with four independent index arrays.
-Alpha has 192 TR / 234 CR entries, a 16-MiB window (32 MiB with `WifiAwdl` or `WifiRxLarge`) and a
-reserved 5-MiB scratch region at +8 MiB. Beta has 22 TR / one CR entry and a main completion footer
-of four words. Beta doorbells carry the producer value and select a ring by
-register offset; Alpha's ring doorbells carry 1. These are different contracts.
+- **ACIPC `0x300` contexts and doorbells:** Four independent 16-bit index
+  arrays. Alpha uses 192 TR / 234 CR entries, a 16-MiB DMA window (32 MiB with
+  `WifiRxLarge` or `WifiAwdl`), a reserved 5-MiB scratch region at `+8 MiB`,
+  and shared-constant doorbells (`1` to `0x1004`/`0x1030`/`0x1050`); Alpha
+  `mtr` messages after the first mirror `index[3][0]` at `index[3][8]`. Beta
+  uses 22 TR / 1 CR entry, a 16-byte `mcr` completion footer, and per-ring
+  producer-index doorbells at `0x1000 + id * 4`.
+- **Wi-Fi datapath and security:** Ten-byte clientdata extension on data-ring
+  opens; CR76/vector 192 for TX completions and CR15/vector 207 for RX. TR25
+  normal TX carries preparation `4` in bits 17:15 and treats the completion
+  cookie as the last entry in a coalesced batch. RX strips padding (or follows
+  footer-bit-24 prefix offsets when `WifiRxExtendedPrefix = 1`) and translates
+  between 802.3 and native 802.11 for `nwifi.sys`. Default joins use Windows'
+  own supplicant over an EAPOL-only gate (TX on TR24) and install 16-byte CCMP
+  keys with `AciSetMasterKey` (`0x30000`, op `5`, carrying BSSID, key type, and
+  key index) before opening TR25 and the controlled port (`../AppleCentauriWifi/KEY-INSTALL.md`).
+  Optional `WifiFirmwareHandshake = 1` + `WifiLocalEapol = 1` lets firmware run
+  WPA3-SAE (including 6 GHz) while `CentauriWifiLocalEapol.c` satisfies Windows
+  11 `WlanSvc`'s 4-way handshake locally.
+- **Multi-SoC firmware profiles:** `T8142` Rev 92+ and `T8152` use `WifiJoinV2`
+  (14-byte TLV 376, 22–26-byte RSNE, profile-27 TLV `0x104` scans); `T6050`
+  defaults to 5-byte `startInterface` (`WifiStartTlv = 0`) and `WifiJoinMode = 5`,
+  `T8152` to `WifiStartTlv = 386`, and `T8142` to `WifiStartTlv = 385`.
+- **Bluetooth startup, translation, and voice:** Configures all 15 native rings.
+  First BthMini Reset runs WriteBdAddr (`0xfc06`), InitDone (`0xff0b`),
+  SetRandomSeed (`0xfe44`, 24 CNG random bytes), HCI Reset (`0x0c03`), voice
+  routing (`0xfe10`), proprietary features (`0xffa3`, bit 9 = HRB), HostAwake
+  (`0xfda0`), and Simple Pairing + Secure Connections (`0x0c56`/`0x0c7a`);
+  subsequent Resets run in place (`BtResetController`). HRB commands (`0xff7b`,
+  `0xfdc7`, `0xfdf8`) and connection types (`0xf0`/`0xf1`/`0xf2`) are normalized
+  transparently; trailing vendor ACL/SCO records are stripped using HCI header
+  lengths; LE scan reports fix up PHY bits and scan-response flags.
 
-Wi-Fi includes the ten-byte clientdata extension on every data-ring open,
-CR76/vector192 for transmit completions and CR15/vector207 for receives. TX
-uses the normal TR25 queue, carries native preparation **4 in bits 17:15**,
-and treats the completion cookie as the last entry in a coalesced batch. The
-low byte of the inline completion word supplies TX status. RX strips the
-measured padding and refuses undecoded extended prefixes. It does not claim
-checksum offload or send CPU addresses to the device.
+## Platform contract
 
-The station identity is sent to configure-interface and to all three address
-positions in start-interface TLV385. The WPA2 connect request is keyless
-(N1-NATIVE-DRIVER-SPEC.md 3.2): key length 0, no key bytes and no TLV 313,
-with a legal single-PSK/single-CCMP RSN element carrying the observed AP
-capability bits, PMF indication, the measured 12-byte non-MLO defaults, and
-the five nonzero supplicant timer values (260/6000/2000/15000/300). A status-0
-association event (or a status-0 ConnectComplete) is the association; the
-port is then reported unauthorized and only EAPOL (ethertype 0x888e) passes,
-EAPOL transmit using TR24, while Windows' supplicant runs the handshake. Keys
-from Windows (`WDI_SET_ADD_CIPHER_KEYS`, 16-byte CCMP) are installed with
-`AciSetMasterKey`; the first one that lands opens TR25, sends
-`AciHostAuthorization` and opens the port. Those two commands are not yet
-proven on hardware (`../AppleCentauriWifi/KEY-INSTALL.md`). Command bit 30 is
-excluded from response identity matching.
+`GUID_CENTAURI_PLATFORM_INTERFACE` (128 bytes, version 1, `Centauri.h`) is
+registered by `AppleCentauriBus` on `AURORA\N1ALPHA` and `AURORA\N1BETA`, along
+with `GUID_CENTAURI_INTERRUPT_INTERFACE` on Alpha. See [`BUS.md`](BUS.md) and
+[`PLATFORM.md`](PLATFORM.md) for the exact contracts:
 
-Bluetooth configures all 15 native ring resources. BTHX carries only HCI
-commands/events and ACL. LE ACL is routed by connection handle onto rings
-4/10, while classic ACL uses 2/8. Known trailing Airship ACL attributes are
-excluded from the HCI payload. Other receive rings are drained without
-advertising an unsupported Windows consumer.
+1. Validate live-ADT 6-window `_CRS` grants, N1-capable chip ID, live-ADT
+   `/chosen/board-id`, and SHA-256-authenticated `<board>-ftab.bin`.
+2. Own Control ROM/preboot/boot, secondary `2ftb` expansion, `mswc`/`mswb`/`msww`
+   memory-swap handoffs, CCHI init, and shared SID-0 DART tables (Gen2 or Gen3).
+3. `Acquire` grants an exclusive radio lease (`exec = 2`, `IPC = 0`).
+   `Allocate` returns 16-KiB-aligned PA/IOVA memory (`MmNonCached` for DART
+   tables, `MmCached` for dma-coherent endpoint buffers) owned independently of
+   the radio's WDF tree.
+4. `Quiesce` / `Free` / `Release` enforce fail-closed DMA containment: stopping
+   a single radio retains its pages until global PERST drain.
+5. `RequestRecovery` requests a rate-limited bus restart (max 3 faults/hour;
+   `REUSE` and `RESUME` do not consume the fault budget); `RegisterStandby`
+   coordinates Modern Standby SoC deep sleep clamping; `FirmwareRevision`
+   reports parsed `"Rev a.b.c"`.
 
-The first Reset issued by BthMini triggers the native startup sequence:
-WriteBdAddr `fc06`, InitDone `ff0b` (16 bytes of ff), SetRandomSeed `fe44`
-(24 CNG random bytes), actual HCI Reset, proprietary features `ffa3`, and
-HostAwake `fda0` (`00 00`). Internal command responses stay inside the driver;
-the actual Reset completion is returned to BthMini after startup. The native
-Create Connection `ff7b` translation requires feature bit 9. Only the matching
-pending Command Status is translated back to `0405`; status and credit bytes
-are preserved. Connection types f0/f1 are normalized to ACL.
+`AppleBcmCommon/AppleDartClientAbi.h` uses a Broadcom-specific two-function
+RID/SID contract and is deliberately not reused by the N1 stack.
 
-## Platform core and remaining Windows integration
+## Configuration and capabilities
 
-`GUID_CENTAURI_PLATFORM_INTERFACE` is a new kernel-only query interface. It
-must be supplied below each radio function (for example by the N1 PCI bus
-integration or a lower filter coordinated with the Control driver). A sibling
-Control FDO alone does not automatically answer a radio's query-interface IRP.
-`CenPlatformProviderDescribe` supplies this interface's callbacks and
-`AppleCentauriBus` registers it on each radio child PDO. This backend
-runs on J815. See [bus ownership](BUS.md) and
-[Control/DART design and integration](PLATFORM.md) for the exact callback,
-resource-lifetime and failure contracts. The core is single-epoch: reset
-recovery, power transitions and ongoing Control events remain unimplemented.
+- **Firmware:** Stage per-machine `<board>-ftab.bin` and `FirmwareSha256` on
+  `ACPI\AURA8130` via
+  [`tools/stage-aurora-vendorfw.ps1`](../../tools/stage-aurora-vendorfw.ps1)
+  `-ProvisionCentauriHash`.
+- **Zero-touch MAC, BD_ADDR, and country:** No manual registry setup is needed
+  under normal operation:
+  - `WifiAddress` (`REG_BINARY`, 6 bytes): optional override; otherwise resolved
+    from live Aura EL2 ADT (`/arm-io*/wlan`, `centauri-alpha`, or
+    `/chosen/mac-address-wifi0`).
+  - `WifiCountry` (`REG_BINARY` 2/3 bytes or `REG_SZ` 2 ASCII letters):
+    optional pin; otherwise resolved from Windows Geo/Locale, firmware cmd 10
+    (`getCountryCode`), and 802.11d beacon Country IE consensus.
+  - `BluetoothAddress` (`REG_BINARY`, 6 bytes display/network order): optional
+    verbatim override (for users syncing macOS link keys); otherwise derived as
+    a deterministic dual-boot-safe LAA BD_ADDR from live ADT
+    (`/arm-io*/bluetooth*` or `/chosen/mac-address-bluetooth0`, PR `#468`).
+- **Wi-Fi capabilities & limits:** Native Windows WLAN Settings (WiFiCx) with
+  2.4/5 GHz WPA2-PSK/CCMP, WPA2-Enterprise (802.1X/CCMP), Open networks, HE/EHT
+  up to 160 MHz, interrupt-driven RX, dynamic link-rate reporting (ceiling
+  5.76 Gbit/s), S0ix/S4/Fast Startup, opt-in firmware power save
+  (`WifiPowerSave`), opt-in 2047 RX buffers (`WifiRxLarge`), opt-in AWDL
+  (`WifiAwdl`), and opt-in WPA3-SAE + 6 GHz (`WifiFirmwareHandshake` +
+  `WifiLocalEapol` + `CentauriWifiHelper.exe`). Not implemented: 6 GHz in
+  default keyless mode, GCMP/Suite-B, MLO, fast roaming (802.11r), TKIP group
+  keys, and WoWLAN. See [`../AppleCentauriWifi/README.md`](../AppleCentauriWifi/README.md).
+- **Bluetooth & HFP capabilities & limits:** BTHX HCI/Classic ACL/LE ACL,
+  Secure Connections, A2DP audio, adaptive idle polling, in-place HCI Reset,
+  warm S0ix and S4/Modern Standby reload, and SCO/eSCO voice bypass paired with
+  `AppleCentauriHfpAudio` (wideband 16 kHz mSBC and narrowband CVSD). Not
+  implemented: ISO / LE Audio, wake-on-Bluetooth. See
+  [`../AppleCentauriBluetooth/README.md`](../AppleCentauriBluetooth/README.md)
+  and [`../AppleCentauriHfpAudio/README.md`](../AppleCentauriHfpAudio/README.md).
 
-The complete provider must satisfy this contract:
+## Build, verify, and test
 
-1. Match J813, chip 0x8142 and the 25G76 firmware profile. Identify the actual
-   PCI requester IDs and DART mapping from platform enumeration. The pinned
-   working Linux DTS maps all three RIDs (0x100–0x102) to shared SID 0.
-2. Own Control's ROM/preboot/boot transition, signed FTAB delivery, secondary
-   images, `mswc`/`mswb`/`msww` memory-swap handoffs and CCHI initialization.
-   Keep Control and its allocations alive while either radio holds a lease.
-3. `Acquire` returns exclusive ownership of a radio in exec=2, IPC=0, with no
-   earlier DMA context still active. It must reject an incompatible or already
-   owned function; it cannot adopt Linux's live DMA context.
-4. `Allocate` returns 16-KiB-aligned coherent/noncached CPU storage and a 16-KiB-aligned
-   **device-visible DART address**, plus an opaque allocation token. CPU
-   physical addresses are not substitutes. The provider owns all allocations
-   independently of the consumer device object's lifetime.
-5. `Quiesce` must prove that this function cannot issue or complete DMA. If it
-   cannot, retain the lease, provider reference and every allocation until a
-   platform reset makes reclamation safe. Do not reset the other radio merely
-   to satisfy one client's release.
-6. Only after confirmed quiescence may `Free` unmap/free and `Release` drop
-   shared Control ownership. All callbacks here run at PASSIVE_LEVEL.
-
-The existing `AppleBcmCommon/AppleDartClientAbi.h` has a T6020-specific
-two-function RID/SID contract. Reusing those constants for N1's three PCI
-functions would silently select the wrong mapping. This port deliberately
-does not reuse that ABI. The new bus supplies resource ownership, authenticated
-firmware provisioning, MSI and the bridge transition. The next required work is
-the matching Mu handoff and physical validation of the drain operations and
-Windows PnP lifecycle. Passing the offline model does not qualify the WDF
-adapter or hardware backend at runtime.
-
-## Configuration surface and current limits
-
-The device hardware registry keys must contain separately provisioned
-`WifiAddress` (six bytes, unicast), `WifiCountry` (two uppercase ASCII country
-bytes), and `BluetoothAddress` (six bytes in display/network byte order).
-They are REG_BINARY values on the corresponding devices. No shared address
-or assumed country is installed. A stable Bluetooth identity is required for
-bond reuse; the Linux session's temporary address and private link keys are
-not imported. Selecting an actual country does not bypass firmware limits.
-
-The Wi-Fi utility opens the single present private control interface
-`{a81a0d71-dbe7-44c1-a91a-f31abaf7c05b}` on the unnamed NetAdapterCx FDO
-(NDIS owns miniport naming; the INF device ACL limits access to
-administrators). It offers `status`, `scan` and `disconnect` (control ABI 2).
-The connect and key-staging controls of ABI 1 were removed; their codes now
-complete as invalid device requests. Connecting is done from Windows, whose
-supplicant owns the credentials by default. The utility does not install the
-driver, change boot settings or handle secrets. The build also produces
-`CentauriWifiHelper.exe`, a service that is needed only for WPA3
-([Wi-Fi README](../AppleCentauriWifi/README.md#wpa3-the-firmware-runs-the-handshake)).
-
-It supports 2.4/5-GHz WPA2-PSK/CCMP and WPA2-Enterprise (RSNA 802.1X/CCMP,
-Windows-run EAP; firmware AKM code unmeasured, see the Wi-Fi README), and
-WPA3 in a mode that is off by default and untested on hardware. Roaming,
-6 GHz/MLO, power save, wake and suspend/resume remain outside this
-implementation. The NetAdapterCx capability ceiling is 5.76 Gbit/s; the link
-speed is the firmware's measured station rate (commands 20 and 0xb0001) once
-read, the previous static estimate before. Packet-copy acceptance and actual
-firmware TX completions are separate counters.
-
-Bluetooth supports only the first controller Reset and one D0 session. SCO,
-ISO, audio streaming, wake, idle and resume are not advertised. BthMini's
-acceptance of those capability declarations remains untested. Auxiliary
-audio ring allocation is not audio support. Paired-device/profile behavior
-under the Windows Bluetooth stack has not been established.
-
-## Build and later qualification
-
-The projects target WDK/SDK 10.0.26100.0, KMDF 1.33 and ARM64. Wi-Fi uses
-NetAdapterCx 2.5; Bluetooth links kernel CNG. The host recipe uses the staged
-26100.6584 packages and clang-cl/lld-link. It builds the bus and both kernel consumers,
-stamps their INFs, checks PE headers and imports, and records SHA-256 hashes
-for source, consumed headers, libraries, tools and artifacts. These are unsigned
-build outputs; INF validation with Microsoft's InfVerif and catalog signing
-remain pending.
+The host cross-build targets WDK/SDK `10.0.26100.6584` and KMDF `1.33` using
+`clang-cl` and `lld-link`:
 
 ```sh
 export AURORA_ASAHI_WORKSPACE=/absolute/path/to/asahi-workspace
+
+# Build and verify AppleCentauriBus, AppleCentauriWifi (+ Control/Helper EXEs),
+# AppleCentauriBluetooth, and AppleCentauriPlatform.lib
 tools/driver build centauri-wireless --out build/centauri-candidate
 tools/driver verify centauri-wireless --out build/centauri-candidate
+
+# Build AppleCentauriHfpAudio (or build the full SKU set via tools/driver profile build)
+drivers/AppleCentauriHfpAudio/build-macos.sh
+tools/driver profile build j813 --jobs 8
+
+# Real-WDK build E2E (22 checks) and offline Control/DART model (70 scenarios)
 tools/driver test centauri-wireless --out build/centauri-e2e
+tools/driver test centauri-platform --out build/centauri-platform-e2e
+
+# Portable C11 ASan/UBSan host suites (no WDK required)
+drivers/AppleCentauriCommon/tests/run-host-tests.sh
+drivers/AppleCentauriWifi/tests/run-host-tests.sh
+drivers/AppleCentauriHfpAudio/tests/run-host-tests.sh
+drivers/AppleWifiCommon/tests/run-host-tests.sh
 ```
 
-Output directories must be new. `build-receipt.json` records the build;
-`e2e-result.json` records the command-level E2E. The E2E retains a source
-snapshot and both builds so its results can be independently inspected.
-Neither command opens a device, invokes ABG, boots a VM or signs an image.
-
-Native MSBuild remains unverified. Build `CentauriWifiControl.c` separately
-as a Windows console application.
-
-Before any device run, complete the Mu ownership handoff and review the
-DMA/reset ownership boundary. Then perform INF validation,
-KMDF/NetAdapterCx lifecycle and cancellation checks, and scoped hardware
-qualification. The first hardware gates should
-include startup failure cleanup, RX/TX wraps and batch completions, DHCP,
-Bluetooth startup/ACL/LE routing, and Wi-Fi/Bluetooth coexistence. Boot and
-deployment procedures must be selected from the then-current target state.
+Output directories passed to `--out` must not already exist. `build-receipt.json`
+records fingerprinted sources, headers, tools, libraries, and PE validation
+receipts; outputs are unsigned until signed and cataloged for target deployment
+(see [`docs/mac-sku-profiles.md`](../../docs/mac-sku-profiles.md)). Native
+MSBuild remains unverified.
 
 ## Provenance
 
-New Windows implementation files carry MIT SPDX headers. The Linux code was
-consulted to identify wire fields and observed behavior; its implementation
-was not copied into these drivers. This was not a formal clean-room process.
-Independent Windows code uses KMDF, NetAdapterCx and BTHX ownership models.
-No Apple firmware, decompiled binary, capture, key, password, Windows library
-or Microsoft sample source is redistributed by this change.
+All Glass Windows driver files carry MIT SPDX headers (`SPDX-License-Identifier:
+MIT`). The Aurora Linux Centauri drivers were consulted to identify wire fields
+and hardware sequences; implementations were written independently for Windows
+KMDF, NetAdapterCx, WiFiCx, BTHX, and ACX. No Apple firmware, decompiled
+binary, capture, key, credential, Windows library, or Microsoft sample source is
+redistributed.
 
-Reference snapshot:
+Initial bring-up reference snapshot:
 
 | Repository / file | Revision or SHA-256 |
 | --- | --- |
-| `https://github.com/aurora-silicon/AuroraSilicon.git` | `2abcfda2c53baa825236c3733208f28e623775df`, j813, pre-existing dirty research documents retained |
-| `https://github.com/aurora-silicon/linux.git` | `5166f70674ecfde15685090f0672c5eea23b7ace`, j813, with local Bluetooth changes |
+| `https://github.com/aurora-silicon/Glass.git` | `2abcfda2c53baa825236c3733208f28e623775df`, initial J813 research baseline |
+| `https://github.com/aurora-silicon/linux.git` | `5166f70674ecfde15685090f0672c5eea23b7ace` (and `78828af3d92757f15a2fae3eeac3ed1e31d17970`), j813 / t6050 Centauri references |
 | Linux `drivers/bluetooth/btcentauri.c` (GPL-2.0-only) | `a4ef409d9418a6451f98c600d17e4c8b7e807b8f2804789123d75e9fb7ed98fe` |
 | Linux `drivers/net/wireless/apple/centauri/centauri_wifi.c` (GPL-2.0-only) | `83dcbd3ff09d39d1a8eff61c33dc7a8de09a3d7407d2ee77e2638e7a3171e259` |
 | Linux `drivers/net/wireless/apple/centauri/centauri_ipc.c` (GPL-2.0-only) | `a74d36556bf7e891927344e15bbc8cec7d4156453acc554540d07b84358c8842` |
-
-Behavioral evidence comes from hardware traces and the Linux Centauri wireless
-and Bluetooth driver references (`aurora-silicon/linux.git` above). The Broadcom
-MIT sources at the AuroraSilicon revision above supplied Windows API usage
-patterns, not their transport, boot or DART implementation. Those existing files
-and notices remain unchanged.
 
 Microsoft API references used for the Windows boundary:
 
@@ -230,7 +182,4 @@ Microsoft API references used for the Windows boundary:
 - [NetAdapterCx queue lifecycle](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/transmit-and-receive-queues)
 - [Receiving packets and returning ownership](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/receiving-network-data-with-net-rings)
 - [Queue cancellation](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/canceling-network-data-with-net-rings)
-- [WifiCx adapter creation, for the later WLAN integration](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wificx/nc-wificx-evt_wifi_device_create_adapter)
-
-Source/header checks above are a human-readable engineering provenance record,
-not a license-compatibility certification or binary-distribution approval.
+- [WifiCx adapter creation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wificx/nc-wificx-evt_wifi_device_create_adapter)

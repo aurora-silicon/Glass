@@ -1,18 +1,18 @@
 # drm-uapi Windows overlay
 
-honeykrisp-h1-execution.md SS5.3. Three files:
+*(Originally from the archived pre-Glass plan `honeykrisp-h1-execution.md` §5.3.)* Three files:
 
 - `drm-uapi/asahi_drm.h` — 3-line shadow: defines `_DRM_H_` via
   `ntagx_drm_compat.h` first, then `#include_next`s the real, unmodified MIT
   `asahi_drm.h` from the mesa worktree.
 - `drm-uapi/drm.h` — 1-line shadow, for any other file that
   `#include "drm-uapi/drm.h"` with the prefix (`vk_drm_syncobj.c:29`,
-  `hk_queue.c` post-plan-SS2.2-D4).
+  `hk_queue.c`).
 - `ntagx_drm_compat.h` — the shim proper: `drm.h`'s non-Linux-branch
   typedefs, the `_IOC`/`DRM_IO*` macro family (re-expressed in terms of
-  `src/kmd-uapi-core/kmd_uapi.h`'s already-pinned `NTASI_KMD_UAPI_IOC*`, so
-  there is exactly one bit-math implementation), and the `drm_syncobj_*`
-  struct/flag/ioctl-number mirrors.
+  `drivers/AppleAgxWddm/core/kmd_uapi.h`'s already-pinned `NTASI_KMD_UAPI_IOC*`,
+  formerly `src/kmd-uapi-core/kmd_uapi.h`, so there is exactly one bit-math
+  implementation), and the `drm_syncobj_*` struct/flag/ioctl-number mirrors.
 
 ## Verified cross-syntax-check
 
@@ -34,7 +34,7 @@ Run from this directory or with `-I` pointing here:
 ```sh
 clang --target=aarch64-w64-mingw32 -std=c11 -fsyntax-only \
   -I . \
-  -I ../../../src/kmd-uapi-core \
+  -I ../../../drivers/AppleAgxWddm/core \
   -I $ASAHI/worktrees/mesa-agx-failclosed-g15-g17/include \
   overlay_smoke_test.c
 ```
@@ -54,7 +54,7 @@ shim defects:
    `#include_next` — this overlay never edits it) has six values whose
    `DRM_IOWR` (dir=READWRITE) encoding exceeds `INT_MAX`, which strict C11
    `-Wpedantic` flags as a C23 extension. This is the *exact* reason
-   `src/kmd-uapi-core/kmd_uapi.h`'s own header comment gives for using
+   `drivers/AppleAgxWddm/core/kmd_uapi.h`'s own header comment gives for using
    `#define` macros instead of an enum for its 11-ioctl mirror — the real
    upstream header made the other choice, and this overlay compiles it
    verbatim, by design.

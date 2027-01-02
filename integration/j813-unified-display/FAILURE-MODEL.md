@@ -25,7 +25,7 @@ No duplicate MMIO ownership, new IRQ, fabricated framebuffer address, or implied
 firmware quiescence. Failure leaves BasicDisplay's POST path intact. New HID
 prevents existing render-only INF from binding accidentally.
 
-Current G17 admission in AppleAgxWddmG17.c requires exactly9 ranges. Old FULL
+Current G17 admission in `AppleAgxWddmUnifiedGpu.c` *(formerly `AppleAgxWddmG17.c`)* required exactly 9 ranges *(historical — now consolidated into `core/agxw_unified_resources.{h,c}`)*. Old FULL
 agxw_resources.c instead validates T6020 windows and a six-window DCP backend.
 Neither may accept the new resource shape. A separate exact J813 unified parser
 must normalize16 memory ranges, refuse all IRQ/port/unknown grants and check

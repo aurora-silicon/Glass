@@ -1,5 +1,21 @@
 # J813 asynchronous scan and management data
 
+> [!NOTE]
+> **Historical design slice — superseded by the shipped WiFiCx N1 driver:**
+> This note records the initial asynchronous scan engine and WDI TLV boundary
+> built *before* native WiFiCx enablement. On current `unified-windows`:
+> - `AppleCentauriWifi.inx` (`0.2.12.1`) ships a native **WiFiCx** adapter
+>   binding `AURORA\N1ALPHA` and `PCI\VEN_106B&DEV_1902`, with Windows WLAN
+>   Settings integration, local EAPOL WPA2/WPA3, and hardware-verified N1
+>   connectivity on `j813` and `j714s`.
+> - `CentauriWifiScanTlv.cpp` now accepts `WDI_SCAN_TYPE_AUTO`,
+>   `WDI_SCAN_TYPE_ACTIVE_ONLY` (including directed SSID lists up to
+>   `CEN_SCAN_SSID_MAX`), and `WDI_SCAN_TYPE_PASSIVE_ONLY`, while still
+>   refusing custom vendor IEs.
+> - Band IDs are explicitly translated from ACI band numbers `0`/`1`/`2` to
+>   `WDI_BAND_ID_2400` (2.4 GHz), `WDI_BAND_ID_5000` (5 GHz), and
+>   `WDI_BAND_ID_6000` (6 GHz) in `WifiScanEncodeWindowsBss()`.
+
 ## Failure model, recorded before implementation
 
 This slice implements a real asynchronous scan engine and the Windows scan

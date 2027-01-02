@@ -1,112 +1,87 @@
-# Apple SMC driver and transport library
+# Apple SMC Shared Transport Library and Standalone Read-Only Diagnostic Driver
 
-ARM64 KMDF driver plus the shared, host-tested SMC-over-RTKit transport
-for Apple silicon's System Management Controller. This directory serves
-two consumers:
+ARM64 KMDF read-only diagnostic driver (`AppleSmc.sys`, `DriverVer
+07/29/2026,0.2.0.0`) plus the shared, host-tested SMC-over-RTKit protocol and
+session cores for Apple Silicon's System Management Controller. This directory
+serves two consumers:
 
-- **`AppleSmc.sys`** (`ACPI\NTAS0032`): a standalone diagnostic driver
-  exposing a strictly **read-only** IOCTL surface (`AppleSmcIoctl.h`) so
-  key reads can be proven stable on hardware before any write path is
-  exercised (`drivers/AppleSmcGpio/README.md`, Stage 1).
-- **`../AppleSmcGpio`** (`ACPI\NTAS0052`): the GpioClx miniport serving
-  the J414s MTP reset lines builds the same transport modules by relative
-  path, the way `AppleDisplay` links DCP runtimes from `../AppleDcp` together
-  with the shared modules in `../AppleRtkit`.
+- **`AppleSmc.sys`** (`ACPI\NTAS0032`): a standalone **read-only** diagnostic
+  driver exposing `AppleSmcIoctl.h` (`GET_STATUS`, `READ_KEY`, `GET_KEY_INFO`,
+  `GET_KEY_BY_INDEX`) on `GUID_DEVINTERFACE_APPLE_SMC`, staged on demand for
+  isolated read-only bring-up checks.
+- **[`../AppleSmcGpio`](../AppleSmcGpio/README.md)** (`ACPI\NTAS0052`): the
+  shipping production M1–M6 SMC and GpioClx driver. It compiles
+  `AppleSmcCore.c` and `AppleSmcSessionCore.c` from this directory (together
+  with [`../AppleRtkit`](../AppleRtkit/README.md) `AppleAscCore.c` and
+  `AppleRtkitCore.c`), while using its own `AppleSmcGpioHw.c` for MMIO binding
+  (which adds 3-window ASCWrap-v8 post-office support on T8152/M6 alongside
+  legacy 2-window ASCWrap-v4).
 
-The two ACPI devices describe the same mailbox hardware and are **mutually
-exclusive**: exactly one may be published per firmware build. The current
-Mu build publishes only `\_SB.SMCG` (`NTAS0052`).
+The two ACPI devices describe the same SMC mailbox hardware and are **mutually
+exclusive**: exactly one may be published per firmware build. Shipping Mu
+builds publish only `\_SB.SMCG` (`ACPI\NTAS0052`), and all production SMC
+consumers (`AppleSmcBattery`, `AppleSmcButtons`, `AppleSmcSensors`,
+`AppleCpuFreqPep`, `AppleTypeC`, `AppleMtpHid`, `AppleAgxWddm`) talk to
+`AppleSmcGpio` through [`common/smc/AppleSmcClient.h`](../../common/smc/AppleSmcClient.h).
 
-Status: host-tested cores, cross-compiled, signed and packaged; **not
-hardware-proven**. The former `NEEDS-HARDWARE` stubs are replaced by a
-real client whose every protocol behavior is pinned to a working
-reference; what still genuinely needs hardware is listed at the end.
+## Status
 
-## Layered modules
+- **`AppleSmcCore.{c,h}` and `AppleSmcSessionCore.{c,h}`**: host-tested and
+  **production-proven across M1–M6** as the shared transport engine compiled
+  into `AppleSmcGpio.sys`.
+- **`AppleSmc.sys` (`ACPI\NTAS0032`)**: cross-compiled, signed, and staged on
+  demand by `tools/driver package smc-gpio` as an optional read-only diagnostic
+  image; not used on shipping firmware profiles.
 
-- **`AppleSmcCore.c/.h`** — message/key codec, ported from Aura (inherited Asahi m1n1)
-  `src/smc.c` (MIT). Field masks, the seven message types, id sequencing,
-  INITIALIZE/WRITE_KEY builders, result parsing, 4CC key codec, plus the
-  read-side builders (READ_KEY / GET_KEY_BY_INDEX / GET_KEY_INFO) pinned
-  against Aura's own Python reference (`proxyclient/aura/fw/smc.py`) and
-  cross-checked against Linux `drivers/mfd/macsmc.c` (linux-asahi
-  `030248d39b401c94695c9f7df2fed630d35120cd`, `:146-148`, `:202`, `:214`).
-  **Host-tested** (`tests/AppleSmcCoreTests.c`).
+## Layered Modules
 
+- **`AppleSmcCore.c/.h`** — message/key codec, ported from Aura (inherited
+  Asahi m1n1) `src/smc.c` (MIT). Covers field masks, message types, ID
+  sequencing, `INITIALIZE` / `WRITE_KEY` / `READ_KEY` / `GET_KEY_BY_INDEX` /
+  `GET_KEY_INFO` builders, result parsing, and 4CC key encoding, cross-checked
+  against Linux `drivers/mfd/macsmc.c`. Host-tested (`tests/AppleSmcCoreTests.c`).
 - **`AppleSmcSessionCore.c/.h`** — the SMC-flavoured RTKit session:
-  Aura's boot shape (IOP INIT, HELLO [11,12], multi-message EPMAP with
-  acknowledgements, system-endpoint starts, IOP/AP power-on), the **SRAM
-  buffer policy** (every coprocessor buffer must be IOP-provided and lie
-  inside the SRAM aperture — Aura `rtkit.c:371-379`, Linux
-  `macsmc.c:307-332`; a zero or out-of-window address fails closed, and
-  no reply is sent for accepted grants), endpoint 0x20 start,
-  SMC_INITIALIZE with shared-memory capture *validated against the SRAM
-  window* (`macsmc.c:346-348`, assumed usable size 0x1000 = `macsmc.c:27`),
-  and the bounded command engine (`smc_cmd`, `smc.c:93-113`, with Linux's
-  result-id match and timeout, `macsmc.c:86-95`). Composes
-  `../AppleRtkit/AppleAscCore` + `AppleRtkitCore` read-only; neither
-  shared library is modified. **Host-tested**
-  (`tests/AppleSmcSessionCoreTests.c`: full boot against a scripted
-  mailbox + SRAM model, exact outgoing-message literals, and the
-  fail-closed paths: out-of-window shmem, zero-address grants, missing
-  endpoint 0x20, version mismatch, crash-on-crashlog-regrant, command
-  timeout, stray completion ids).
+  IOP INIT, HELLO `[11, 12]`, multi-message EPMAP with acknowledgements,
+  system-endpoint starts, IOP/AP power-on, strict SRAM buffer validation
+  (coprocessor buffers must lie inside the SRAM aperture), endpoint `0x20`
+  start, `SMC_INITIALIZE` shared-memory capture, bounded command engine,
+  live-update session takeover when the SMC was already booted (failure modes
+  `A1`–`A11`), and SMC OSLog cool-down request parsing (`H1`–`H6`). Composes
+  `../AppleRtkit/AppleAscCore` and `AppleRtkitCore`. Host-tested
+  (`tests/AppleSmcSessionCoreTests.c`).
+- **`AppleSmcHw.c/.h`** — 2-window ASCWrap-v4 KMDF MMIO binding used **only** by
+  standalone `AppleSmc.sys` (`AppleSmcGpio.sys` compiles its own
+  `AppleSmcGpioHw.c/.h`). Never stops or sleeps the coprocessor: the SMC is the
+  system PMU.
+- **`AppleSmc.c/.h` + `AppleSmcIoctl.h`** — the `ACPI\NTAS0032` KMDF driver:
+  fail-closed `_CRS` check in `PrepareHardware`, session boot in `D0Entry`, and
+  a power-managed sequential queue serving `IOCTL_APPLE_SMC_GET_STATUS`
+  (`0x800`), `IOCTL_APPLE_SMC_READ_KEY` (`0x801`),
+  `IOCTL_APPLE_SMC_GET_KEY_INFO` (`0x802`), and
+  `IOCTL_APPLE_SMC_GET_KEY_BY_INDEX` (`0x803`) on `GUID_DEVINTERFACE_APPLE_SMC`.
+  **There is no write IOCTL in `AppleSmc.sys`.**
 
-- **`AppleSmcHw.c/.h`** — the KMDF binding shared by both drivers:
-  `_CRS` parsing (window 0 = ASC block with the mailbox at +0x8000,
-  `t602x-die0.dtsi:317/:330`; window 1 = SRAM, `:332-334`; either no
-  translated private companions or one exact type/address companion per
-  memory window; at most one interrupt, tolerated but never connected — the transport is strictly
-  polled with bounded budgets in the same order as Linux's 500 ms SMC
-  timeout), `READ/WRITE_REGISTER_*` MMIO ops in `AppleNvme.c`'s proven
-  shape, defensively re-bounded SRAM byte access, and session-result to
-  NTSTATUS mapping. Never stops or sleeps the coprocessor: **the SMC is
-  the system PMU** and must keep running after the driver detaches.
-  Compiles under the ARM64 KMDF toolchain; not unit-tested on the host
-  (it is MMIO glue over the host-tested session core).
+## Build and Tests
 
-- **`AppleSmc.c/.h` + `AppleSmcIoctl.h`** — the NTAS0032 KMDF driver:
-  PrepareHardware = fail-closed resource contract; D0Entry boots the
-  session (and fails D0 visibly if the SMC does not answer — this driver
-  *is* the diagnostic surface); a power-managed sequential queue serves
-  `GET_STATUS` / `READ_KEY` / `GET_KEY_INFO` / `GET_KEY_BY_INDEX` on
-  `GUID_DEVINTERFACE_APPLE_SMC`. **There is no write IOCTL.**
-
-## Run the host tests
+Run the codec and session host test suites (strict C11 warnings + Clang
+ASan/UBSan):
 
 ```sh
-sh tests/run-host-tests.sh
+sh drivers/AppleSmc/tests/run-host-tests.sh
 ```
 
-Builds and runs both suites (codec + session) with
-`-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror`, repeating under
-Clang ASan/UBSan. This is the acceptance gate for this directory.
-
-## Build and packaging
+Cross-build or package on macOS:
 
 ```sh
-drivers/AppleSmc/build-macos.sh        # ARM64 cross-build (this driver)
-tools/driver package smc-gpio          # builds/signs BOTH drivers' packages
+drivers/AppleSmc/build-macos.sh        # ARM64 cross-build (AppleSmc.sys)
+tools/driver package smc-gpio          # builds/signs AppleSmcGpio + AppleSmc packages
 ```
 
-`AppleSmc.vcxproj` / `Build-Arm64.ps1` are the WDK/MSBuild equivalents.
+`AppleSmc.vcxproj` and `Build-Arm64.ps1` are the Windows WDK/MSBuild
+equivalents.
 
-## What still needs hardware (nothing here is provable offline)
+## Provenance and License
 
-- Whether the RTKit management handshake proceeds exactly as pinned when
-  Windows attaches to the SMC in whatever state Aura + Mu leave it
-  (Aura's own comment: the INIT wakeup "can be sent unconditionally").
-- The shared-memory address the real SMC returns, and its containment in
-  the published SRAM window.
-- Stability of reads: 100 iterations of `#KEY`/battery keys (Stage 1 exit
-  criterion) before any write is attempted.
-- The live-ADT `function-*` key values for the reset pins (Stage 0
-  capture) feeding `../AppleSmcGpio`'s cross-check.
-
-## Provenance and license
-
-`AppleSmcCore` and the session protocol are ported from the MIT-licensed
-Aura (`src/smc.c`, `src/rtkit.c`, `proxyclient/aura/fw/smc.py`), with
-Linux `drivers/mfd/macsmc.c` (linux-asahi
-`030248d39b401c94695c9f7df2fed630d35120cd`) as the cross-check for the
-read-side shapes and the SRAM policy. All code in this directory is MIT.
+`AppleSmcCore` and the session protocol are ported from the MIT-licensed Aura
+(`src/smc.c`, `src/rtkit.c`, `proxyclient/aura/fw/smc.py`), cross-checked
+against Linux `drivers/mfd/macsmc.c`. All code in this directory is MIT.

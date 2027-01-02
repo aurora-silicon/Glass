@@ -1,168 +1,172 @@
 # Apple MCA audio driver
 
-ARM64 KMDF/ACX driver for the Apple MCA audio complex (`ACPI\NTAS0080`).
-The J316s profile supports the CS42L84 on I2C2 and the J414s profile retains
-the existing speaker bring-up path.
+Multi-SoC ARM64 KMDF/ACX driver (`0.4.10.0`) for the Apple MCA audio complex
+(`ACPI\NTAS0080`), supporting M1–M3/M4 Macs via fail-closed SoC resolution
+(`AppleMcaSocCore`), fixed-point 6-speaker crossover/voicing DSP
+(`AppleMcaSpeakerDspCore`), in-kernel thermal protection
+(`AppleSpeakerSafetyCore` / `AppleAtspCore`), and the **`speakerguardd` v2**
+Windows kernel lease interlock (`AppleMcaSgv2Core`).
 
-## J316s (T6000)
+## Supported SoCs & hardware verification status
 
-- ACX publishes stereo headphones at 48 kHz and a mono headset microphone after
-  the codec and both SIO DART banks initialize. Both circuits report plug
-  presence. Only one direction can use the shared codec and clock at a time.
-- Headphone playback uses MCA2 TXA and ADMAC channel 8. The CS42L84 DAC starts
-  muted and uses fixed -24 dB hardware attenuation. Unmute requires a detected
-  plug, a live stream, and readback of the speaker shutdown GPIO.
-- The driver holds the six internal amplifiers in hardware shutdown on AP
-  GPIO 178. This profile exposes no speaker endpoint and does not use J414s
-  amplifier and I/V calibration. Headphone authorization is bound to the fixed
-  MCA2 route and cannot authorize a speaker plan.
-- The SID-2 DMA domain needs two available T6000 SIO DART banks. The driver
-  refuses any bank with a locked or preconfigured SID and withholds playback and
-  capture if it cannot establish translation.
-- The host tests and ARM64 cross-build verify the software contract. Windows
-  device start, jack events, and audio on the hardware require a runtime test.
+`AppleMcaSocCore` resolves hardware descriptors from live ADT + ACPI `_DSD` and
+fails closed (`STATUS_NOT_SUPPORTED`) on any unrecognized or conflicting SoC
+before writing MMIO:
 
-## J414s (T6020)
+- **Verified static SoC descriptors:** `T8103` (M1), `T6000` / `T6001` (M1 Pro /
+  Max via `j316s` contract + live-ADT shared GPIO/PMGR bases & amp count
+  verification), `T6020` / `T6021` / `T6022` (M2 Pro / Max / Ultra), `T6030`
+  (M3 Pro), `T6031` / `T6034` (M3 Max).
+- **Explicit ACPI `_DSD` descriptors:** Supported fail-closed for additional
+  MCA SoCs defined in `AppleMcaSocCore.h` (`T8112`, `T8122`, `T8132`, `T6002`,
+  `T6032`, `T6040`, `T6041`) when firmware supplies a complete validated `_DSD`
+  descriptor.
+- **Hardware verification status:**
+  - **`j514s` (`T6030`, M3 Pro):** Live hardware-verified — 6× SN012776
+    speakers with board-calibrated LR4/voicing DSP + CS42L84 3.5mm jack.
+  - **`j516c` (`T6031`, M3 Max):** Live hardware-verified — 6× SN012776
+    speakers (16" speaker thermal/DSP profile) + CS42L84 3.5mm jack.
+  - **`j313` (`T8103`, M1 MacBook Air):** Live hardware-verified — 2× TAS5770L
+    stereo speakers with shared GPIO/PMGR resources, in-kernel fixed-point ATSP
+    thermal limiter, and `speakerguardd` v2 lease interlock.
+  - **`j316c` (`T6001`, M1 Max):** Headphone jack verified on hardware with
+    development builds; internal speakers kept off.
+  - **`j316s` (`T6000`) & `j414s`/`j416s` (`T6020`):** Driver support and
+    live-ADT shared-base/amp-count verification merged; companion bring-up
+    ongoing.
 
-The speaker path is compiled at bring-up phase 1. The hardware transmit path
-to the speaker amplifiers stays disconnected and the thermal clamps stay active.
+### J316s / J316c (`T6000` / `T6001`)
 
-## Status
+- Publishes stereo 48 kHz headphones and mono headset microphone on CS42L84
+  (`i2c2`) once both T6000 SIO DART banks validate (refuses locked or
+  preconfigured SIDs).
+- Headphone playback uses MCA2 TXA and ADMAC channel 8; CS42L84 DAC starts
+  muted at −24 dB and requires plug detection, an active stream, and speaker
+  shutdown GPIO readback before unmuting.
+- Internal speaker amplifiers remain held in hardware shutdown on the `j316s`
+  profile (`GPIO 178`). Shared AP GPIO / NUB GPIO / PMGR bases and amp counts
+  are resolved and cross-checked from the live ADT (`AppleMcaSocCore`).
 
-- Headset microphone: ACX capture endpoint, mono, 24 valid bits in 32-bit
-  containers, with the target-supported sample rates.
-- Speaker I/V sense: capture-only path feeding the thermal supervisor.
-- Speaker render: ACX render endpoint, stereo, 48 kHz, 24 valid bits in 32-bit
-  containers, mapped onto six amplifier slots. Published only when both opt-ins
-  are present; inaudible in every shipped build.
-- Amplifier power: the six parts can now leave `SHUTDOWN` for `MUTE` with I/V
-  sense powered up. That step makes no sound and it is what gives the thermal
-  model measurements instead of zeros.
-- DMA uses the first interrupt resource when firmware publishes the ADMAC
-  line. Capture and render start with fast polling on each power-up. Once
-  interrupts arrive, the timer backs off to a 10 ms watchdog. It returns to
-  fast polling if DMA periods advance without interrupts. Jack detection
-  remains polled.
-- Portable register, clock, DMA, codec, render and safety logic is host-tested.
+### J313 (`T8103` M1 MacBook Air — TAS5770L + ATSP)
 
-## The two phases
+- Drives stereo `TAS5770L` amplifiers (`AppleTas5770Core`: Left `i2c1 @ 0x31`
+  slot 0, Right `i2c3 @ 0x34` slot 1) with hard clamps (`AMP_LEVEL <= 10` /
+  `+16.0 dBV`, `DVC >= 0x28` / `−20.0 dB`, `DVC_LOCKED = 0xC8` ≈ `−100 dB`,
+  hardware 200 Hz HPF).
+- Runs in-kernel fixed-point **ATSP** (`AppleAtspCore`, Q31.32 200 Hz / 5 ms
+  audio-only thermal limiter ported from `speakerguardd` v2 `atsp.rs`); thermal
+  parameters are provisioned at runtime via `IOCTL_NTASI_MCA_SGV2_PROVISION_ATSP`
+  (zero tuning constants compiled into Glass).
+- Audible pin connect / amp `ACTIVE` is compiled out unless
+  `NTASI_J313_ATSP_AUDIBLE` is explicitly defined at build time, and still
+  requires `SpeakerAudible = 1`, initialized ATSP, and an active
+  `speakerguardd` v2 audible lease.
 
-Speaker bring-up happens in two phases and the phase is compiled in
-(`NTASI_MCA_RENDER_PHASE`), not configured.
+### 6-amp SN012776 / TAS2764 Macs (`T6020` / `T6030` / `T6031`)
 
-**Phase 1 — power up and render, play nothing.** Everything runs: the client's
-audio is mixed onto the six amplifier slots, written into the DMA ring, and
-consumed by the transmit SERDES. Periods complete, and the thermal supervisor
-models real power from real I/V sense. `PORT_ENABLES_TX_DATA` is never set and
-the amplifiers stay in `MUTE`, so no current reaches a voice coil. What the
-driver would have sent is read back with `IOCTL_NTASI_MCA_GET_RENDER_SNAPSHOT`
-and checked with `tools/decode-apple-mca-render-snapshot.py`:
+- Runs 12-channel I/V sense capture (`AppleMcaSense.c`) into the Q31.32
+  in-kernel thermal supervisor (`AppleSpeakerSafetyCore`, with board-matched
+  14" `J314`/`J414`/`J514` and 16" `J316`/`J416`/`J516` thermal models).
+- Runs the pure integer fixed-point **6-speaker crossover & voicing DSP**
+  (`AppleMcaSpeakerDspCore`) in `AppleMcaRender.c` (Bankstown bass enhancement,
+  calibrated 12-stage woofer / 10-stage tweeter Q2.28 biquad cascades fitted to
+  MIT `asahi-audio` v4.2, stereo-linked multiband woofer compressor & limiters;
+  falls back to flat 80 Hz HPF + 2000 Hz LR4 crossover on uncalibrated boards).
+- DMA uses the first ADMAC interrupt resource when published by ACPI (backing
+  off to a 10 ms watchdog once interrupts arrive, returning to fast polling if
+  periods advance without interrupts); jack detection and amp fault/temp checks
+  poll on timers.
 
-```sh
-decode-apple-mca-render-snapshot.py snapshot.bin --expect left
-```
+## Compile-time & runtime safety gates
 
-A left-only stimulus must drive slots 0, 2 and 4 and leave 1, 3 and 5 at
-exactly zero. That one reading settles the channel order, the stereo mapping
-and the container packing together.
+Default shipped builds remain **strictly fail-closed for internal speakers**:
 
-**Phase 2 — play on the speakers.** Only after phase 1 has passed. Moving to it
-adds the port connect and the amplifier `ACTIVE` transition to the binary, and
-is a deliberate, separately reviewable edit. See `SPEAKER_SAFETY.md` section 7.
+1. **Compile-time phase (`NTASI_MCA_RENDER_PHASE`):** Defaults to
+   `NTASI_MCA_RENDER_PHASE_DRY_RUN` (`1`) in `AppleMcaRenderCore.h`. In dry-run
+   builds, `PORT_ENABLES_TX_DATA` and amplifier `ACTIVE` writes are not compiled
+   in. What the render pipeline produced can be inspected with
+   `IOCTL_NTASI_MCA_GET_RENDER_SNAPSHOT` and
+   `tools/decode-apple-mca-render-snapshot.py`.
+2. **Compile-time volume authorisation (`NTASI_SPKSAFE_OUTPUT_AUTHORISED`):**
+   Defaults to `0` in `AppleSpeakerSafetyCore.h`, pinning SN012776 resting DVC
+   at `0xC8` (≈ −100 dB) regardless of runtime configuration. On `T8103`,
+   `NTASI_J313_ATSP_AUDIBLE` is likewise undefined by default.
+3. **ACPI & registry opt-ins:** Requires ACPI `_DSD`
+   `ntasp,mca-allow-render = 1` plus registry `AllowSpeakerRender = 1` and
+   `SpeakerAudible = 1`. `AppleMcaAudio.inx` writes `AllowSpeakerRender = 0`,
+   `SpeakerAudible = 0`, and `SpeakerguardRequired = 1`.
+4. **In-kernel thermal authorisation token (`ntasi_mca_render_auth`):**
+   Minted per period from `AppleSpeakerSafetyCore` with a 100 ms TTL (shorter
+   than the 250 ms I/V sense lease); every pin-opening builder requires a live
+   token while muting/disconnecting paths require none.
+5. **`speakerguardd` v2 kernel lease interlock (`AppleMcaSgv2Core`):**
+   When `SpeakerguardRequired = 1` (default), audible hardware output also
+   requires an exclusive single-owner `WDFFILEOBJECT` lease (10–500 ms bounded
+   monotonic window) from `speakerguardd` with verified parameters/profile
+   (`ParamsCrc != 0`). Handle close, lease expiry, D3/sleep resume, or hard amp
+   fault immediately mutes amplifiers and disconnects pins.
 
-### Running phase 1
-
-The dry run still needs both opt-ins, because it is the same code path and the
-same endpoint. In phase 1 they mean "exercise the render path", not "let me
-hear it": with `NTASI_MCA_RENDER_PHASE` at `DRY_RUN` there is no code in the
-binary that could make either of them audible.
-
-Expect the speakers to become the default playback device the moment the
-endpoint appears, and expect everything on the machine to play into it
-silently. That is the point — audio has to be flowing for there to be anything
-to verify — but it does mean a machine left in phase 1 with the opt-ins set
-looks exactly like a machine whose audio is broken. `IOCTL_NTASI_MCA_GET_
-RENDER_SNAPSHOT` is how you tell the difference: a non-zero `FramesWritten`
-says the driver is receiving and mapping audio it is deliberately not
-playing.
-
-## The four gates
-
-The phase decides what the binary can do. These four decide whether it does,
-and they are independent by construction:
-
-1. **The ACPI opt-in.** `ntasp,mca-allow-render` in this device's `_DSD`, read
-   through the tree's one ACPI package walker. Absent, malformed, unanswered,
-   or any value other than 1 all mean no.
-2. **The registry opt-in.** `AllowSpeakerRender = 1` under the service key. The
-   INF writes 0.
-3. **The authorisation token.** Minted per period from the thermal supervisor's
-   own verdict and expiring after 100 ms, which is shorter than the supervisor's
-   250 ms lease, so a token cannot outlive the lease that justified it. Every
-   plan builder that could open the pin path refuses without a live one; the
-   builders that close it take none.
-4. **`NTASI_SPKSAFE_OUTPUT_AUTHORISED`**, compiled in as 0. While it is 0 the
-   supervisor pins every amplifier's DVC at the locked value, about -100 dB,
-   regardless of what any caller asks for. Nothing in the driver reads it,
-   tests it or can work around it: it takes effect inside the supervisor,
-   below every path that could ask for output.
-
-Gates 1-3 are runtime decisions. Gate 4 is a deliberate, separately reviewable
-edit, and it is a *different* edit from moving to phase 2: phase 2 connects the
-pins, gate 4 unpins the volume. Reviewing either should not silently approve
-the other.
+See [`SPEAKER_SAFETY.md`](SPEAKER_SAFETY.md) for the full safety proof, thermal
+equations, and two-phase bring-up procedure.
 
 ## Safety invariants
 
-The driver fails closed and preserves these invariants:
+- Amplifiers stay shut down / muted and clamped (`DVC_LOCKED = 0xC8`,
+  `DVC >= 0x28` / −20 dB, analog gain within chassis ceiling) unless every
+  compile-time and runtime safety gate is open.
+- Clamps are emitted first after amplifier reset; every I2C script is audited
+  before any byte reaches the bus; readback mismatch drops the shared SDZ/reset
+  supply.
+- `PORT_ENABLES_TX_DATA` is emitted from a single audited path gated by the
+  live authorisation token (or `NTASI_J313_ATSP_AUDIBLE` + SGV2 lease on J313).
+- SIO DART translates only the driver's own DMA arena (bypass is not a
+  fallback).
+- Live ADT serial numbers are SHA-256 hashed (`"aurora-speaker-unit-v1\0"`) in
+  kernel mode; raw serials never cross the IOCTL boundary.
 
-- Amplifiers remain shut down and clamped unless every safety gate is open.
-- DVC never goes below the compiled attenuation floor and amplifier gain never
-  exceeds the compiled ceiling.
-- Safety clamps are the first writes after amplifier reset.
-- Every amplifier/codec script is audited before it reaches I2C.
-- The speaker ADMAC channel and transmit SERDES require the thermal
-  authorization token. J316s headphone transmission requires its dedicated
-  hardware shutdown check and route authorization.
-- `PORT_ENABLES_TX_DATA`, the bit that connects the SERDES to the pins, is
-  emitted from exactly one function in the tree.
-- The SIO DART translates only the driver's own arena; bypass is not a
-  fallback.
-- Read-back mismatch drops the amplifier enable supply.
-- The public IOCTL surface is read-only.
+## IOCTL surface (`AppleMcaIoctl.h`)
 
-The thermal supervisor requires complete I/V blocks and a continuously renewed
-lease. A missed lease re-clamps the amplifiers. Arming proves the capture and
-model path ran; it does not by itself authorize render or prove that powered
-sense signals are valid.
+The IOCTL surface is split cleanly into read-only diagnostics and the
+`speakerguardd` v2 kernel interlock:
+
+- **Read-only diagnostic IOCTLs (`FILE_READ_ACCESS`, `0x800..0x805`):**
+  `IOCTL_NTASI_MCA_GET_TELEMETRY`, `REFRESH_AMP_STATE`, `GET_SAFETY_POSTURE`,
+  `GET_CAPTURE_STATE`, `ARM_RENDER_SNAPSHOT`, `GET_RENDER_SNAPSHOT`.
+- **Read-only SGV2 status (`FILE_READ_ACCESS`, `0x810`):**
+  `IOCTL_NTASI_MCA_SGV2_GET_INFO` (board/unit-id hash, amp readbacks, stream
+  demand, lease state).
+- **Mutating `speakerguardd` v2 interlock IOCTLs (`FILE_WRITE_ACCESS`,
+  `0x811..0x816`):** `IOCTL_NTASI_MCA_SGV2_PROVISION_ATSP` (`0x811`),
+  `ACQUIRE` (`0x812`), `SET_CROSSOVER` (`0x813`), `RENEW_LEASE` (`0x814`),
+  `RELEASE_LEASE` (`0x815`), and `PROVISION_PROFILE` (`0x816`). None of these
+  IOCTLs can bypass compile-time safety defaults (`NTASI_MCA_RENDER_PHASE`,
+  `NTASI_SPKSAFE_OUTPUT_AUTHORISED`, `NTASI_J313_ATSP_AUDIBLE`) or
+  `SpeakerAudible = 0`.
 
 ## Architecture
 
-- `AppleMcaAudio.c`, `.h`, `.inx`: KMDF/ACX resources, endpoint, and telemetry.
-- `AppleMcaHw.c`, `AppleMcaMca.c`: power, pinctrl, clocks, I2C, and MCA setup.
-- `AppleMcaDma.c`, `AppleMcaDmaCore.c`: DART domain and capture rings.
-- `AppleMcaSense.c`, `AppleMcaSpeakerSafety.c`: I/V capture and watchdog.
-- `AppleMcaAmp.c`, `AppleTas2764Core.c`: amplifier sequencing and clamps.
-- `AppleMcaJack.c`, `AppleCs42l84Core.c`: headset codec and capture path.
-- `AppleSpeakerSafetyCore.c`: portable voice-coil thermal model.
-- `AppleMcaRenderCore.c`: the authorisation token, the TX register plans, and
-  the stereo-to-six-amplifier mapping.
-- `AppleMcaRender.c`, `AppleMcaAcxRender.c`: the render orchestration and the
-  ACX render circuit.
-- `AppleMcaCaptureCore.c`, `AppleAdmacCore.c`, `AppleNcoCore.c`: portable
-  stream, DMA, and clock planning.
-- `tests/`: host tests plus optional target-ADT contract checks.
-
-ACPI resource ordering is a strict ABI. The driver accepts only the complete
-supported resource layouts and refuses partial optional groups so a shifted
-window cannot be programmed as another device.
-
-## Diagnostics
-
-The driver exposes read-only telemetry for power/clock state, amplifier faults
-and temperatures, compiled safety limits, DART adoption, capture progress,
-render progress and refusals, codec identity, jack state, and ACX publication. These interfaces diagnose
-bring-up without enabling output.
+- `AppleMcaAudio.{c,h,inx}`, `AppleMcaIoctl.h`: KMDF/ACX device lifecycle,
+  ACPI/ADT resource validation, diagnostic & SGV2 IOCTL dispatch.
+- `AppleMcaSocCore.{c,h}`: fail-closed multi-SoC (`T8103`..`T6041`) descriptor
+  resolver and live-ADT shared GPIO/PMGR & amp-count verifier.
+- `AppleMcaHw.c`, `AppleMcaMca.c`, `AppleMcaCore.{c,h}`: power, pinctrl,
+  clocks, I2C, and MCA register setup.
+- `AppleMcaDma.c`, `AppleMcaDmaCore.{c,h}`, `AppleAdmacCore.{c,h}`,
+  `AppleNcoCore.{c,h}`: SIO DART domain, ADMAC DMA rings, and NCO clocking.
+- `AppleMcaAmp.c`, `AppleTas2764Core.{c,h}`, `AppleTas5770Core.{c,h}`:
+  SN012776/TAS2764 and J313 TAS5770L sequencing and register clamps.
+- `AppleMcaSense.c`, `AppleMcaSpeakerSafety.{c,h}`,
+  `AppleSpeakerSafetyCore.{c,h}`, `AppleAtspCore.{c,h}`: I/V sense capture,
+  Q31.32 thermal supervisors (SN012776 & J313 ATSP), and I2C watchdog.
+- `AppleMcaSgv2Core.{c,h}`: `speakerguardd` v2 exclusive-owner lease state
+  machine and ADT `unit_id` hashing.
+- `AppleMcaSpeakerDspCore.{c,h}`: Q37.26 / Q2.28 fixed-point 6-speaker
+  crossover, voicing, Bankstown bass, and multiband dynamics DSP.
+- `AppleMcaRender.c`, `AppleMcaRenderCore.{c,h}`, `AppleMcaAcxRender.c`:
+  render orchestration, authorisation tokens, and ACX render circuit.
+- `AppleMcaJack.c`, `AppleCs42l84Core.{c,h}`, `AppleMcaAcx.c`,
+  `AppleMcaCaptureCore.{c,h}`: CS42L84 3.5mm jack & headset capture path.
+- `tests/`: 14 portable C11 host test suites (`run-host-tests.sh`).
 
 ## Build and test
 
@@ -172,4 +176,4 @@ drivers/AppleMcaAudio/build-macos.sh
 tools/driver package mca-audio
 ```
 
-Packaging runs the safety tests before signing or staging the driver.
+Packaging runs the host safety tests before signing or staging the driver.

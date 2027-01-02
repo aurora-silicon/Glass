@@ -254,7 +254,7 @@ Journal reason names below are in `SMALL_CAPS`.
 
 ## E. Offline coverage
 
-`run.py` covers the WDK-free pieces: S3, M2, M4, P1-P6 on the boot primitive, the client's validators, and D1/D2 with the decoder. The km glue (AppleAgxWddmG17Render.c and the DDI hooks) has passed the WDK build and its stack gates, and nothing else. No item above has been observed on hardware.
+`run.py` covers the WDK-free pieces: S3, M2, M4, P1-P6 on the boot primitive, the client's validators, and D1/D2 with the decoder. The km glue (`km/AppleAgxWddmUnifiedRender.c`, formerly `AppleAgxWddmG17Render.c`, and the DDI hooks) has passed the WDK build and its stack gates, and nothing else. No item above has been observed on hardware.
 
 ## F. Security review of 7d9d212 (fixes in the following pass)
 
@@ -444,7 +444,7 @@ returning success. dxgkrnl then abandoned the adapter.
   - The required G17 completion path (the hypervisor drops the GPU IRQs, so
     the poll is the only source), traced in 0.19.10.0 (km/):
     1. SubmitCommandVirtual pushes the fence and sets `*ArmPoll`
-       (AppleAgxWddmG17Render.c:1407/1424, after AgxwG17rSyncOutstanding
+       (`AppleAgxWddmUnifiedRender.c`, formerly `AppleAgxWddmG17Render.c:1407/1424`, after AgxwG17rSyncOutstanding
        raised `Outstanding`). The DDI arms the poll under DeviceLock
        (AppleAgxWddmSubmit.c:8303). The arm's only G17 condition is
        `AgxwG17RenderWorkOutstanding` (AppleAgxWddmCompletion.c:101, 829).
@@ -457,7 +457,7 @@ returning success. dxgkrnl then abandoned the adapter.
     3. The worker (1139) runs at PASSIVE: agxw_scheduler_worker_dispatch
        (1167) drains the legacy FIFO, then AgxwSchedulerWorkerService calls
        AgxwG17RenderService (1068) unconditionally in G17 mode.
-    4. AgxwG17RenderService (AppleAgxWddmG17Render.c:1821) takes DeviceLock
+    4. AgxwG17RenderService (`AppleAgxWddmUnifiedRender.c`, formerly `AppleAgxWddmG17Render.c:1821`) takes DeviceLock
        blocking (not a try-acquire). AgxwG17rServiceLocked (1657) stops only
        on TimeoutPending (set by ResetFromTimeout) or Lost. Otherwise
        agxw_g17_job_service (1557) runs on every slot in flight.
@@ -469,7 +469,7 @@ returning success. dxgkrnl then abandoned the adapter.
        DxgkCbSynchronizeExecution (481), the callback calls
        DxgkCbNotifyInterrupt (327) with DMA_COMPLETED for the
        SubmissionFenceId, node 0 and engine 0. DxgkCbQueueDpc follows
-       (AppleAgxWddmG17Render.c:1765, AppleAgxWddmCompletion.c:669).
+       (`AppleAgxWddmUnifiedRender.c`, formerly `AppleAgxWddmG17Render.c:1765`, `AppleAgxWddmCompletion.c:669`).
 
     No step tests an interrupt object or `connect_interrupt`, no G14-only
     counter, and nothing holds the report except the A8 rules. Each A8 rule

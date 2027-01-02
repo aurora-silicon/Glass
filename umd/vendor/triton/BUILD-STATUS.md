@@ -1,25 +1,31 @@
 # Vendored Triton — build status
 
+> [!NOTE]
+> Glass now defaults to the native Mesa D3D11 UMD (`AuroraD3D11.dll`, see
+> [`umd/README.md`](../../README.md)). This vendored Triton bridge builds the
+> optional `AGX_WDDM_D3D11_BACKEND=triton` fallback (`AuroraD3D11Triton.dll`).
+
 MEASURED on this host. Reproduce with `umd/tools/build-vendor-check.sh`.
 
-## All six portable translation units compile for Windows ARM64
+## All seven portable translation units compile for Windows ARM64
 
 Toolchain `aarch64-w64-mingw32-clang` (llvm-mingw 20260616), against the pinned
 WDK 26100.6584 / SDK 26100.6584 headers staged by `umd/build-macos.sh`, with
 Aurora's substitutions for the transport seam in `umd/compat/`.
 
-| translation unit | result |
-| --- | --- |
-| `tritonDDI.c` | compiles |
-| `tritonState.c` | compiles |
-| `tritonView.c` | compiles |
-| `tritonQuery.c` | compiles |
-| `tritonShader.c` | compiles |
-| `tritonDxbc.c` | compiles |
+| translation unit | lines | result |
+| --- | ---: | --- |
+| `tritonDDI.c` | 1,443 | compiles |
+| `tritonState.c` | 850 | compiles |
+| `tritonView.c` | 1,575 | compiles |
+| `tritonQuery.c` | 735 | compiles |
+| `tritonShader.c` | 848 | compiles |
+| `tritonDxbc.c` | 1,585 | compiles |
+| `tritonVideo.c` | 450 | compiles |
 
-**This is the empirical form of the portability claim in `umd/README.md` §10.2.**
+**This is the empirical form of the portability claim in [`umd/README.md`](../../README.md).**
 It was previously an argument from reading `#include` lines; it is now a build
-result. 6,752 vendored lines, unmodified, compile in this tree.
+result. 7,486 vendored lines across 7 translation units compile in this tree.
 
 ## The seam turned out to be one symbol
 
@@ -70,7 +76,11 @@ six D3D11 COM IIDs resolve from the final link libraries.
 - `TRITON-BUILD-MANIFEST.txt` and SHA-256 sums for all three.
 
 Ordinary resources are real DXVK objects; Honeykrisp's Windows winsys backs
-them through D3DKMT/dxgkrnl. Shared/open/present resources fail closed until
-Honeykrisp exposes `OPAQUE_WIN32_KMT` import/export. Aurora deliberately does
-not allocate a second unaliased WDDM surface, because that would present
-stale/zero storage while appearing to work.
+them through D3DKMT/dxgkrnl. `VK_KHR_external_memory_win32` (`OPAQUE_WIN32`
+and `OPAQUE_WIN32_KMT`), the runtime-device bridge (`umd/compat/tritonBridge.c`),
+and the one-allocation direct-scanout primary path (`AGXW_ALLOC_DIRECT_SCANOUT`
+/ standard shared primaries) are all implemented and hardware-verified (see
+[`umd/README.md`](../../README.md) and
+[`gpu/honeykrisp-port/README.md`](../../../gpu/honeykrisp-port/README.md)).
+Unsupported resource shapes continue to fail closed rather than allocating a
+second unaliased WDDM surface.

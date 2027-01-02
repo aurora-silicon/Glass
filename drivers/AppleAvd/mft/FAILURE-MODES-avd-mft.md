@@ -28,11 +28,13 @@ Enumerated prior to codec core and MFT implementation per workspace engineering 
    - IDR frames must flush prior reference slots; non-reference pictures (`nal_ref_idc == 0`) must not evict reference slots; B-frames must be output in strictly non-decreasing POC order and flushed cleanly on drain/IDR.
 10. **AVD-MFT-F10 — Unsupported stream geometry or profile silently sent to hardware:**
     - Interlaced (`frame_mbs_only_flag == 0`), non-4:2:0 chroma (`chroma_format_idc != 1`), unequal luma/chroma bit depth, unsupported bit depth, or coded dimensions outside hardware bounds (`[16..4096]`, overflow-checked) must fail cleanly so MF falls back to software decode.
+    - *Updated by Section 6 ([F32](#6-real-app-hardening-hevc-v4v5-parity-decoupled-dma--tracked-d3d11-pool)):* coded bounds were raised to `AVD_MIN_CODED_DIM = 16u`, `AVD_MAX_CODED_WIDTH = 8192u`, `AVD_MAX_CODED_HEIGHT = 4320u` (`AvdInst.h`), and `SetInputType` accepts `(0, 0)` unknown input size pending in-band SPS/headers.
 
 ## 3. HEVC Codec Core, RPS/DPB & v4/v5 Instruction Builder (`AvdHevcCore`)
 
 11. **AVD-MFT-F11 — Wrong HEVC v4 vs v5 header layout (`APPLE_AVD_QUIRK_HEVC_V5_HEADER`):**
     - Sending the pre-v5 (M3 / T8122 / T603x) HEVC header to a v5 decoder (M4 Pro/Max T6040/T6041, M5 T8142/T6050, M6 T8152) — or vice versa — misaligns the 2 extra DMA config words after `FEAT` and the 2-word reserved scratch slot between `lf_left_info` (scratch 4) and `lf_above_info` (scratch 8), hanging the VP with zero completion. Quirk switching must emit the exact v4 vs v5 word layouts.
+    - *Refined by Section 6 ([F25, F26](#6-real-app-hardening-hevc-v4v5-parity-decoupled-dma--tracked-d3d11-pool)):* both v4 and v5 emit **4** DMA config words after `FEAT` (`(0,0,0,0)` on v4 vs `(1<<26,0,1<<26,1<<26)` on v5, plus `set_refs()` word 0 = `1<<26` on v5), and the exact scratch pointer order is `[PipeState, IpAbove, LfAbove, LfAboveInfo, LfLeft, LfLeftInfo, (v5: 0), AzAbove, SwLeft]` (placing the v5 reserved slot between `LfLeftInfo` and `AzAbove`, while keeping v4 left-scratch pointers non-zero when untiled).
 12. **AVD-MFT-F12 — HEVC deblocking wrongly gated on SAO/strong-intra-smoothing or negative beta bleed:**
     - Per H.265 7.4.3.3.1 & 7.4.7.1, `AVD_OP_DBLK_FLAG_EN` (bit 16) must be set whenever `slice_deblocking_filter_disabled_flag == 0` regardless of SAO or strong-intra-smoothing flags, with 4-bit masked `tc` and `beta` offsets.
 13. **AVD-MFT-F13 — HEVC `mvd_l1_zero` bit set on P-slices or weight denominator > 7 UB shift:**
@@ -48,6 +50,7 @@ Enumerated prior to codec core and MFT implementation per workspace engineering 
 
 17. **AVD-MFT-F17 — Fail-closed multi-SoC gating bypassed when AVD is absent, not ready, or lacks codec cap:**
     - `Init()` must probe `\\.\AppleAvd` via `IOCTL_AVD_GET_CAPS` and immediately close the probe handle. If the device cannot be opened, `Ready == 0`, `QfwActive == 0`, or the required `APPLE_AVD_CAP_H264` / `APPLE_AVD_CAP_HEVC` bit is clear, instantiation must fail cleanly so MF selects software decode.
+    - *Updated by Section 6 ([F32](#6-real-app-hardening-hevc-v4v5-parity-decoupled-dma--tracked-d3d11-pool)), plus [F38](#7-vp9-hardware-decoder-core--mft-avdvp9core-mfvideoformat_vp90) and [F48](#8-av1-hardware-decoder-core-obu-parser-film-grain--mft-avdav1parse-avdav1core-avdav1grain-mfvideoformat_av1):* ready checks accept `Ready && (QfwActive || (Quirks & APPLE_AVD_QUIRK_DIRECT_HOST))` (supporting direct-host silicon such as M6/Kopsia), and gate VP9/AV1 on `APPLE_AVD_CAP_VP9` / `APPLE_AVD_CAP_AV1`.
 18. **AVD-MFT-F18 — Persistent handle leak blocking driver live-update or session teardown:**
     - Never hold a global or constructor-lifetime `\\.\AppleAvd` handle. Open only while actively streaming, free every `IOCTL_AVD_ALLOC_BUF` handle before `CloseHandle()`, and tear down unconditionally on `MFT_MESSAGE_NOTIFY_END_STREAMING`, `IMFShutdown::Shutdown()`, and `~AuroraAvdMft()`.
 19. **AVD-MFT-F19 — Illegal `IOCTL_AVD_RESET` on `APPLE_AVD_QUIRK_NO_RECOVERY_RESET` silicon (T6041 / T8152):**

@@ -97,7 +97,7 @@ SF17. The refill copies the primary (stride x height bytes; 17,039,360 at
      aperture PFNs it maps are DeviceLock state. If the present rate
      disappoints on hardware, this is the first suspect. Where to read it:
      the escape diagnostics present_stage_map_{ticks,count,max_ticks}
-     (AppleAgxWddmCaps.c:1292-1297, printed by tools/agxw-memory-probe.c:863),
+     (AppleAgxWddmCaps.c:1292-1297, printed by `drivers/AppleAgxWddm/tools/agxw-memory-probe.c`:863),
      measured from dequeue to the DCP call (Display.c:2886-2890). On this
      path that span is the DeviceLock wait, the copy and two
      QuerySurfaceRetired calls; it is an upper bound on the copy, not a

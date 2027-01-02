@@ -1,5 +1,17 @@
 # AGBP native-page local segment
 
+> [!NOTE]
+> **Historical WDDM 2.1 / legacy AGBP design record.** Written when the driver
+> targeted WDDM 2.1 (`0x6003`) on legacy `NTAS0024` AGBP adapters. On
+> `unified-windows` HEAD (`DriverVer 0.1.999.0`), `AppleAgxWddm.sys` targets
+> WDDM 2.4 (`0x9006`, opt-in WDDM 2.5 `0xA00B`), links unified display+render
+> (PR #310/#311), ships `AgxwStartMode=2`, and uses **Pure Dynamic UMA** (zero
+> static firmware VRAM carveout; Segment 1 aperture as `LocalBudgetGroup`, plus
+> an optional reporting-only Segment 2 for `DedicatedVideoMemory`) as the
+> default on unified M1–M6 adapters. The AGBP local Segment 2 design below
+> still applies to legacy AGBP and optional local-pool configurations; see
+> [`README.md`](README.md) and [`CONTRACT.md`](CONTRACT.md).
+
 ## Decision
 
 Use a fixed VidMm memory segment over a disjoint part of the existing AGBP

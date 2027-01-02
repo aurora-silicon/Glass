@@ -1,5 +1,19 @@
 # J813: adopting the live DCP session from Windows
 
+> [!NOTE]
+> **Historical J813 design note (superseded in part by PR #310 / PR #311).**
+> Standalone `AppleDisplay.sys` (`ACPI\AURA8180`) has been retired into unified
+> `AppleAgxWddm.sys`, and the DCP/display libraries moved from
+> `drivers/AppleDcp/` and `drivers/AppleDisplay/` to `common/dcp/` and
+> `common/display/`. On `unified-windows` HEAD, DCP mailbox reception is
+> **IRQ-driven** (`AppleDisplayDirectInterruptRoutine` in
+> `common/display/AppleDisplayDirectSessionPlatform.c`), brightness keys are
+> shipped in `drivers/AppleMtpHid/AppleKeyboardFn.c`, and live-ADT dynamic
+> board synthesis generalizes DCP adoption across M1–M6. The low-level H17G
+> RTKit/AFK/IOMFB/DART protocol details below remain valid engineering
+> reference; see [`common/display/README.md`](README.md) and
+> [`common/dcp/README.md`](../dcp/README.md).
+
 Design for stages 1 and 2 of DIRECT-DISPLAY-PLAN.md: AppleDisplay (standalone first,
 later embedded in AppleAgxWddm) takes over the display coprocessor iBoot left
 running, without stopping or restarting it, then drives it with the H17G IOMFB
@@ -19,22 +33,23 @@ and from Linux e50ba38 (spec: side-session notes linux-j813-dcp-startup-spec.md)
    (adopt_live_session; apple_rtkit_wake at dcp.c ~5421). J414s used the m1n1
    shape (writes RUN); J813 must not. Reused, new mode selection only.
 3. RTKit system buffers (syslog, crashlog, ioreport, oslog as requested) and
-   the dcpep 1-MiB shared memory: AppleDcp/AppleDcpRtkitTransportCore over an
-   AppleDart/AppleDartHandoffCore runtime on DCP stream 23. Reused; J813 needs
+   the dcpep 1-MiB shared memory: `common/dcp/AppleDcpRtkitTransportCore` over an
+   `drivers/AppleDart/AppleDartHandoffCore` runtime on DCP stream 23. Reused; J813 needs
    its own arena (below).
-4. dcpep endpoint 0x37 framing: AppleDcp/AppleDcpDcpepCore + RuntimeCore
+4. dcpep endpoint 0x37 framing: `common/dcp/AppleDcpDcpepCore` + `AppleDcpDcpepRuntimeCore`
    (SetShmem, InitComplete, six 0x8000-byte channels, 12-byte call header).
    Expected reusable; to confirm against the Linux spec for H17.
-5. IOMFB client: NEW for H17G (AppleDcpIomfbV26ClientCore): method table
+5. IOMFB client: NEW for H17G (`common/dcp/AppleDcpIomfbV26ClientCore`): method table
    with H17G wire tags, callback handlers with Linux's replies, the start-up
    and client-open sequence, the default-framebuffer block, inherited boot
    mode. It uses the same synchronous ops interface as the J414s client
    (asi_dcp_iomfb_ops: a callback handler issues its nested calls and returns,
    and the runtime then acks, which is Linux's deferred ack). Swap, blank and
-   brightness records already exist (AppleDcpIomfbV26Core).
-6. AppleDisplay J813 platform: resources (AppleDisplayDirectCore), mappings,
-   polled service worker, KMDOD DDIs. Reuses the J414s AppleDisplay structure
-   with J813 constants.
+   brightness records already exist (`common/dcp/AppleDcpIomfbV26Core`).
+6. Display J813 platform: resources (`common/display/AppleDisplayDirectCore`), mappings,
+   IRQ-driven / polled service (`AppleDisplayDirectInterruptRoutine` in
+   `common/display/AppleDisplayDirectSessionPlatform.c`), and WDDM display DDIs
+   linked into `AppleAgxWddm.sys`.
 
 ## DART plan (from the boot-56 probe)
 
