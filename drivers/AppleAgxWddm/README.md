@@ -1,43 +1,45 @@
 # Apple AGX WDDM miniport
 
-WDDM 2.1 display+render miniport for Apple AGX GPUs (`ACPI\NTAS0024`). It compiles the
-portable AGX cores from `AppleAgxGpu` directly and adds dxgkrnl/VidMm/scheduler
-policy, Windows resource bindings, and D3DKMT integration.
+Unified WDDM 2.4 display+render miniport (`AppleAgxWddm.sys`, with opt-in
+WDDM 2.5 under `ASI_J416S_PANEL == 2`) for Apple Silicon AGX GPUs (`G13`–`G18`,
+M1–M6). It binds the canonical unified ACPI HID `ACPI\AURAAGX0` (with
+SoC-specific `ACPI\AURA*` `_CID`s) as well as the legacy `ACPI\NTAS0024` (+
+`ACPI\NTAS6000`–`NTAS6022`) compatibility path on J414s/J416s and J316s,
+linking [`common/display/`](../../common/display/) and
+[`common/dcp/`](../../common/dcp/) directly so one WDDM adapter owns both AGX
+render/compute and internal-panel DCP scanout.
 
 ## Status
 
-- The ARM64 `/W4 /WX` package builds, signs, installs, and has been admitted by
-  dxgkrnl on J414s/G14S hardware.
-- The nine-stage hardware transaction completes and dxgkrnl creates the system
-  paging process.
-- The latest live blocker was `VIDEO_MEMORY_MANAGEMENT_INTERNAL 0x10e/0xb`
-  after a repeated-invalid initial leaf update. The partial 4 KiB-to-16 KiB
-  coalescing case now has a focused source fix and host regression test; the
-  fix still needs the next signed hardware run.
-- Nothing here yet demonstrates rendered desktop output.
+- Builds cleanly with `/W4 /WX` for ARM64 and ships with Mesa Borealis UMDs
+  (native `AuroraD3D11.dll` default, ARM64X `AuroraD3D12.dll`,
+  `vulkan_asahi.dll`, and OpenGL/Zink).
+- Hardware-verified with full DWM composition, 120 Hz ProMotion HDR, hardware
+  MPO3 video overlay plane, dynamic VidMm GPU memory allocation as default, and
+  zero-reboot live driver updates (`AgxwHandoverVersion`).
+- Consolidates G13–G18 resource parsing into profile-driven parsers
+  (`core/agxw_unified_resources.{c,h}`) with live-ADT dynamic multi-SoC display
+  board synthesis (`common/display/`).
 
 ## Ownership model
 
 `AppleAgxWddm` is the sole production owner of AGX power, firmware, UAT/ASIDs,
-allocations, queues, and render/compute submission. `AppleDisplay` owns the
-separate DCP/scanout engine. They meet through dxgkrnl allocation/scanout
-contracts rather than sharing AGX internals.
-
-The legacy `AppleAgxGpu` render node is a portable-core producer and diagnostic
-reference. Production firmware must not publish both AGX hardware IDs or start
-two allocators against the same GPU.
+allocations, queues, render/compute submission, and internal-panel DCP scanout
+(via linked `common/display/` and `common/dcp/` libraries). The standalone
+`AppleDisplay.sys` (`ACPI\NTAS0070`) and `AppleAgxGpu` (`ACPI\NTAS0023`)
+drivers have been retired; remaining shared legacy cores compiled by this
+miniport live under `legacy-cores/`. External USB-C DP Alt-Mode and built-in
+HDMI displays are handled separately by `AppleDisplayExt` +
+`AppleDisplayExtIdd` + `AppleDpAudio`.
 
 ## DDI contract
 
-The miniport pins the WDDM 2.1 interface layout (`AGXW_DDI_INTERFACE_VERSION`
-0x6003) and implements device/context, allocation, paging, GPUVA submission,
-bounded render translation, queue, completion, and capability paths. 2.1 rather
-than 2.0 because MPO3 -- the multi-plane-overlay revision modern dxgkrnl calls,
-and the one DWM needs before it will build a flip-model composition target --
-has no member in `DRIVER_INITIALIZATION_DATA` below 2.1. The memory model is
-still WDDM 2.0 GpuMmu; that is a separate axis from the DDI revision. Present fails closed until a rendered shared
-allocation can be handed to `AppleDisplay`; returning success with stale pixels
-would be incorrect.
+The miniport pins the WDDM 2.4 interface layout (`AGXW_DDI_INTERFACE_VERSION`
+`0x9006`, with opt-in WDDM 2.5 `0xA00B` under `ASI_J416S_PANEL == 2` for
+`HdrARGB10ScanoutSupport`) and implements device/context, allocation, paging,
+GPUVA submission, MPO3 composition/video overlays (which require WDDM >= 2.1),
+render/compute translation, queue, completion, live-update handover, and
+capability paths. The memory model remains WDDM 2.0 GpuMmu.
 
 User contexts use final GPU virtual addresses. Paging retains the legacy no-op
 patch callback required by the observed dxgkrnl sequence. Unsupported recovery
@@ -46,8 +48,10 @@ features are reported as unsupported capabilities rather than success stubs.
 ## Layout
 
 - `CONTRACT.md`: kernel/userspace ABI.
-- `core/`: WDK-free contracts, memory, VM/UAT, paging, queue, render, scanout,
-  firmware, and submission logic.
+- `core/`: WDK-free contracts, unified resource parsers, memory, VM/UAT, paging,
+  queue, render/compute, AGX3 firmware/job/SKSM, scanout, and handover logic.
+- `legacy-cores/`: retained portable AGX cores compiled into `AppleAgxWddm.sys`
+  (host-tested via `tests/test_j414s_gpu_recovery_contract.py`).
 - `km/`: WDDM lifecycle and DDI bindings.
 - `tests/`: host suites and source/package contract checks.
 - `AppleAgxWddm.inx`, `.cdf`, `build-macos.sh`: package definition and build.
