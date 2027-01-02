@@ -4692,6 +4692,7 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG G17HandoverHold;
     struct _AGXW_HANDOVER_RECORD *Handover;
     LONG HandoverStatus; /* not a success: Handover must not be started from */
+    ULONG LegacyRuntimeDeviceBridge;
     volatile LONG DisplayJ416sColorFailures;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
@@ -5737,6 +5738,12 @@ static __forceinline BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter)
     return Adapter != NULL && Adapter->G17Session != NULL &&
            (Adapter->StartMode == AGXW_START_MODE_G17_RENDER ||
             AgxwIsUnifiedOwner(Adapter));
+}
+static __forceinline BOOLEAN AgxwLegacyV6Enabled(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter->Identity.submit_private_max_version ==
+               AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+           !AgxwUsesAgx3Backend(Adapter);
 }
 /* Option A: TRUE only on G17 after AgxwG17InitializeLocalPool validated,
  * cache-hygiene-cleaned, and published the 17th AURA8171 reserved pool. */
@@ -7555,6 +7562,9 @@ NTSTATUS AgxwQueueSubmitBackingAttachTokenLocked(
 NTSTATUS AgxwQueueSubmitBackingOperationAcquireLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing);
+NTSTATUS AgxwQueueSubmitBackingSyncWritebackLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_SUBMIT_BACKING *Backing);
 NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,

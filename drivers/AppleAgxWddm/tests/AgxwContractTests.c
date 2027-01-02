@@ -2286,8 +2286,53 @@ static void test_unprobed_adapter_identity(void)
     agxw_adapter_identity_init_unprobed(NULL);
 }
 
+static void test_legacy_bridge(void)
+{
+    struct agxw_adapter_identity id = {
+        .chip_id = AGXW_J414S_CHIP_ID,
+        .gpu_generation = AGXW_J414S_GPU_GENERATION,
+        .gpu_variant = AGXW_J414S_GPU_VARIANT,
+    };
+    struct {
+        struct agxw_submit_private_v6 header;
+        struct agxw_submit_read_range ranges[3];
+    } job = {0};
+
+    check(agxw_legacy_submit_version(&id, 0) == 5 &&
+          agxw_legacy_submit_version(&id, 1) == 5,
+          "T6020 keeps v5 without the exact bridge switch");
+    job.header.base.version = agxw_legacy_submit_version(&id, AGXW_AGREE_SWITCH_ON);
+    job.header.base.struct_size = sizeof(job.header);
+    job.header.base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED;
+    job.header.read_range_count = 1;
+    job.header.primary_write_range_count = 2;
+    job.ranges[0].gpu_va = AGXW_VM_USER_START;
+    job.ranges[0].length = 2 * AGXW_PAGE_SIZE;
+    job.ranges[1].gpu_va = AGXW_VM_USER_START;
+    job.ranges[1].length = AGXW_PAGE_SIZE;
+    job.ranges[2].gpu_va = AGXW_VM_USER_START + AGXW_PAGE_SIZE;
+    job.ranges[2].length = AGXW_PAGE_SIZE;
+    check(job.header.base.version == 6 &&
+          agxw_submit_private_validate(&job.header.base, sizeof(job)) == 0,
+          "T6020 bridge permits touching primary writes overlapping reads");
+    job.ranges[2].gpu_va--;
+    check(agxw_submit_private_validate(&job.header.base, sizeof(job)) != 0,
+          "T6020 refuses overlapping primary writes");
+    job.ranges[2].gpu_va = AGXW_VM_KERNEL_CARVEOUT_BASE;
+    check(agxw_submit_private_validate(&job.header.base, sizeof(job)) != 0,
+          "T6020 refuses v6 writes to reserved firmware VA");
+    id.chip_id++;
+    check(agxw_legacy_submit_version(&id, AGXW_AGREE_SWITCH_ON) == 5,
+          "bridge switch does not enable another G14 chip");
+    id.gpu_generation = AGXW_T6000_GPU_GENERATION;
+    id.chip_id = AGXW_T6000_CHIP_ID;
+    check(agxw_legacy_submit_version(&id, 0) == 6,
+          "legacy G13 needs no bridge switch");
+}
+
 int main(void)
 {
+    test_legacy_bridge();
     test_layout();
     test_unprobed_adapter_identity();
     test_diagnostics_persistence_policy();

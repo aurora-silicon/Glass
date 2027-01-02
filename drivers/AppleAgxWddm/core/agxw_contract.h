@@ -146,9 +146,7 @@ struct agxw_adapter_identity {
     uint32_t gpu_revision;     /* BCD; 0x10 == "B0", 0x20 == "C0" */
     uint32_t contract_version; /* AGXW_CONTRACT_VERSION */
     uint64_t features;         /* enum ntasi_kmd_uapi_feature bits, mirrored */
-    uint32_t params_blob_size; /* AGXW_PARAMS_GLOBAL_SIZE (G14), or
-                                * AGXW_PARAMS_GLOBAL_G17_SIZE for G13 and
-                                * the G17 render adapter */
+    uint32_t params_blob_size; /* GET_PARAMS wire size, including the tail */
     uint32_t submit_private_max_version; /* Highest accepted submit version */
 };
 
@@ -1088,8 +1086,8 @@ _Static_assert(sizeof(struct agxw_escape_header) == 24, "sizeof escape_header");
  * asahi_drm.h: the 592-byte block plus usc_generation, gpu_hal_generation,
  * memory_limit and client_memory_limit (core/agxw_agx3_params.h). A tail
  * extension of the 592-byte layout, so the contract version is unchanged.
- * G13 and the G17 render adapter announce it in params_blob_size and answer
- * only that size; G14 keeps the 592-byte reply. */
+ * G13, G14 and the unified adapters announce it in params_blob_size and
+ * answer only that size. The measured G13/G14 prefix remains 592 bytes. */
 #define AGXW_PARAMS_GLOBAL_G17_SIZE 616u
 
 /* -------------------------------------------------------------------------

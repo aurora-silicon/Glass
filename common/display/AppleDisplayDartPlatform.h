@@ -34,6 +34,7 @@ typedef struct _APPLE_DISPLAY_DART_PLATFORM {
     ULONG Sid;
     BOOLEAN Attached;
     BOOLEAN IsT6000;
+    UCHAR AdoptedWindows; /* tables mapped from an earlier driver, a bit each */
 } APPLE_DISPLAY_DART_PLATFORM, *PAPPLE_DISPLAY_DART_PLATFORM;
 
 /* Read-only adoption: no stream or page-table register is rewritten. */
@@ -57,6 +58,21 @@ int AppleDisplayDartPlatformInvalidate(
 /* Fails if live mappings remain or a required TLB invalidation fails. */
 NTSTATUS AppleDisplayDartPlatformRelease(
     _Inout_ PAPPLE_DISPLAY_DART_PLATFORM Platform);
+
+/*
+ * Driver update with the coprocessor running. Forget is the leaving side: it
+ * unmaps what this driver mapped and writes nothing, so the stream, its
+ * tables and every buffer behind them stay as the coprocessor knows them.
+ * That memory is not freed: the next driver takes it over.
+ *
+ * AdoptTable is the arriving side, for one window of an attached platform:
+ * it maps the table an earlier driver published there and hands it to the
+ * runtime. After a failure the caller forgets the platform.
+ */
+VOID AppleDisplayDartPlatformForget(
+    _Inout_ PAPPLE_DISPLAY_DART_PLATFORM Platform);
+NTSTATUS AppleDisplayDartPlatformAdoptTable(
+    _Inout_ PAPPLE_DISPLAY_DART_PLATFORM Platform, _In_ SIZE_T Window);
 
 /* Read-only lookup; maps retained L2 pages temporarily and writes nothing. */
 NTSTATUS AppleDisplayDartPlatformFindInheritedMapping(
