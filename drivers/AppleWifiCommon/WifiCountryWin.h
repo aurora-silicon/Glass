@@ -93,6 +93,30 @@ AppleWifiBtAddrIsValid(const uint8_t Addr[6])
 }
 
 /*
+ * Derive a deterministic, dual-boot-safe Windows BD_ADDR (display/network byte
+ * order) from the factory live-ADT Bluetooth MAC so Windows and macOS do not
+ * share the same controller address and invalidate each other's multi-host
+ * peripheral link keys (for example AirPods / iCloud pairing).
+ *
+ * For factory IEEE-assigned OUIs (LAA bit 0x02 clear), set the IEEE 802
+ * locally administered bit (Mac[0] |= 0x02). If an ADT entry already carries
+ * the LAA bit, flip bit 0 of the last octet so the derived address stays
+ * locally administered, unicast, and distinct from macOS.
+ */
+static __inline void
+AppleWifiBtDeriveWindowsAddr(uint8_t Mac[6])
+{
+    if (Mac == NULL) {
+        return;
+    }
+    if ((Mac[0] & 0x02u) == 0u) {
+        Mac[0] |= 0x02u;
+    } else {
+        Mac[5] ^= 0x01u;
+    }
+}
+
+/*
  * Reverse a 6-byte address between display/network (big-endian) order and
  * Bluetooth HCI wire (little-endian bdaddr_t) order. Safe when In == Out.
  */
@@ -326,9 +350,13 @@ AppleWifiAdtQueryBtMac(const uint8_t *AdtBuf, uint32_t AdtSize,
 
 /*
  * Unified address resolution policy:
- *   1. Explicit registry override present -> validate and return it, or fail
- *      closed (APPLE_WIFI_MAC_ERR_INVALID_REGISTRY) if malformed/invalid.
- *   2. Registry override absent -> resolve from live ADT buffer (Wi-Fi or BT).
+ *   1. Explicit registry override present -> validate and return it verbatim,
+ *      or fail closed (APPLE_WIFI_MAC_ERR_INVALID_REGISTRY) if invalid.
+ *      (Allows opting back into the exact factory MAC when syncing macOS keys.)
+ *   2. Registry override absent -> resolve from live ADT buffer (Wi-Fi keeps
+ *      the factory MAC; Bluetooth derives a deterministic dual-boot-safe LAA
+ *      BD_ADDR via AppleWifiBtDeriveWindowsAddr so Windows and macOS do not
+ *      overwrite each other's peripheral link keys).
  *   3. Neither valid -> fail closed (APPLE_WIFI_MAC_ERR_MISSING), OutMac zeroed.
  */
 static __inline APPLE_WIFI_MAC_RESULT
@@ -372,6 +400,9 @@ AppleWifiResolveMac(
 
     if (IsBluetooth ? AppleWifiAdtQueryBtMac(AdtBuf, AdtSize, OutMac)
                     : AppleWifiAdtQueryWifiMac(AdtBuf, AdtSize, OutMac)) {
+        if (IsBluetooth) {
+            AppleWifiBtDeriveWindowsAddr(OutMac);
+        }
         if (SourceOut != NULL) {
             *SourceOut = APPLE_WIFI_MAC_SRC_LIVE_ADT;
         }
@@ -455,10 +486,12 @@ AppleWifiWinReadLiveAdtBtMac(UCHAR OutMac[6])
 /*
  * Resolve a device Wi-Fi MAC or Bluetooth BD_ADDR (display/network byte order)
  * at PASSIVE_LEVEL with strict precedence:
- *   1. Explicit REG_BINARY (6 bytes) under Key\ValueName -> validate or fail
- *      closed with STATUS_INVALID_PARAMETER.
+ *   1. Explicit REG_BINARY (6 bytes) under Key\ValueName -> validate and return
+ *      verbatim, or fail closed with STATUS_INVALID_PARAMETER.
  *   2. Absent (Key == NULL or STATUS_OBJECT_NAME_NOT_FOUND) -> read live Aura
  *      EL2 ADT (/arm-io/wlan or /arm-io/bluetooth, falling back to /chosen).
+ *      Wi-Fi keeps the factory MAC; Bluetooth derives a deterministic
+ *      dual-boot-safe LAA BD_ADDR via AppleWifiBtDeriveWindowsAddr().
  *   3. Neither valid -> fail closed with STATUS_OBJECT_NAME_NOT_FOUND.
  */
 static __inline NTSTATUS
@@ -502,6 +535,9 @@ AppleWifiWinResolveDeviceMac(WDFKEY Key, PCUNICODE_STRING ValueName,
 
     if (IsBluetooth ? AppleWifiWinReadLiveAdtBtMac(OutMac)
                     : AppleWifiWinReadLiveAdtWifiMac(OutMac)) {
+        if (IsBluetooth) {
+            AppleWifiBtDeriveWindowsAddr(OutMac);
+        }
         if (SourceOut != NULL) {
             *SourceOut = APPLE_WIFI_MAC_SRC_LIVE_ADT;
         }

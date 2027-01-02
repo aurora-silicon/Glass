@@ -5416,8 +5416,7 @@ AppleBcmBtRunHciInit(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                 AppleWifiReverseMac6(displayAddr, hciAddr);
                 needProgram = (BOOLEAN)(
                     Context->BdAddrIsPlaceholder ||
-                    (addrSource == APPLE_WIFI_MAC_SRC_REGISTRY &&
-                     !RtlEqualMemory(Context->BdAddr, hciAddr, 6)));
+                    !RtlEqualMemory(Context->BdAddr, hciAddr, 6));
                 if (needProgram) {
                     UCHAR setBdAddr[9];
                     UCHAR setEvent[APPLE_BCM_BT_MAX_EVENT_SIZE];
@@ -5451,7 +5450,7 @@ AppleBcmBtRunHciInit(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                                    "%02x:%02x:%02x:%02x:%02x:%02x via 0xFC01\n",
                                    addrSource == APPLE_WIFI_MAC_SRC_REGISTRY
                                        ? "registry"
-                                       : "live-ADT",
+                                       : "live-ADT (dual-boot LAA)",
                                    Context->BdAddr[5], Context->BdAddr[4],
                                    Context->BdAddr[3], Context->BdAddr[2],
                                    Context->BdAddr[1], Context->BdAddr[0]);
