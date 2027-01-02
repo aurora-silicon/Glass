@@ -93,3 +93,38 @@ jobs:
           CC: ${{ matrix.compiler }}
         run: |
           tools/driver test all
+
+  tpm-cross-repo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # On pull_request the first checkout is the PR merge commit (also for
+      # pull requests from forks). m1n1 and Mu are public, so the read-only
+      # token of a fork PR can clone them read-only without extra secrets.
+      - name: Check out Glass
+        uses: actions/checkout@v4
+        with:
+          path: Glass
+          fetch-depth: 1
+
+      - name: Check out m1n1 (j873)
+        uses: actions/checkout@v4
+        with:
+          repository: aurora-silicon/m1n1
+          ref: j873
+          path: m1n1
+          fetch-depth: 1
+
+      - name: Check out Mu (unified-windows)
+        uses: actions/checkout@v4
+        with:
+          repository: aurora-silicon/mu
+          ref: unified-windows
+          path: mu
+          fetch-depth: 1
+
+      - name: Run cross-repo TPM checks
+        env:
+          M1N1_TPM_SOURCE: ${{ github.workspace }}/m1n1/src/hv_tpm.c
+          MU_ROOT: ${{ github.workspace }}/mu
+        run: Glass/drivers/AppleTpmCrb/tests/run-cross-repo-check.sh
