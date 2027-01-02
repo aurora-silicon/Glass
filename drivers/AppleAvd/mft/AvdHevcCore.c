@@ -334,6 +334,7 @@ void AvdHevcInit(AVD_HEVC_CTX *ctx, uint32_t quirks)
     ctx->ActiveSpsId = -1;
     ctx->ActivePpsId = -1;
     ctx->Quirks = quirks;
+    ctx->FirstPicAfterSeek = true;
 }
 
 void AvdHevcResetDpb(AVD_HEVC_CTX *ctx)
@@ -355,6 +356,8 @@ void AvdHevcResetDpb(AVD_HEVC_CTX *ctx)
     }
     ctx->PrevTid0PicPoc = 0;
     ctx->LastPicWasIntra = false;
+    ctx->FirstPicAfterSeek = true;
+    ctx->NoRaslOutputFlag = false;
 }
 
 static bool AvdHevcExtradataNalCb(void *vctx, const uint8_t *nal, size_t size)
@@ -405,10 +408,15 @@ bool AvdHevcParseExtradata(AVD_HEVC_CTX *ctx, const uint8_t *data, size_t size)
     }
 
     uint8_t len_size = 0u;
-    if (!AvdParseHvccExtradata(data, size, &len_size, AvdHevcExtradataNalCb, ctx))
-        return false;
-    ctx->NalLengthSize = len_size;
-    return true;
+    if (AvdParseHvccExtradata(data, size, &len_size, AvdHevcExtradataNalCb, ctx)) {
+        ctx->NalLengthSize = len_size;
+        return true;
+    }
+
+    /* Windows MF MPEG2VIDEOINFO HVC1 sequence header: 2-byte BE length-prefixed NALs. */
+    if (AvdParseLen2Extradata(data, size, AvdHevcExtradataNalCb, ctx))
+        return true;
+    return false;
 }
 
 static bool AvdHevcParseNalHeader(const uint8_t *nal, size_t size,
@@ -492,8 +500,8 @@ bool AvdHevcParseSps(AVD_HEVC_CTX *ctx, const uint8_t *nal, size_t size, uint8_t
 
     uint32_t w = AvdBrReadUe(&br);
     uint32_t h = AvdBrReadUe(&br);
-    if (br.Error || w < AVD_MIN_CODED_DIM || w > AVD_MAX_CODED_DIM ||
-        h < AVD_MIN_CODED_DIM || h > AVD_MAX_CODED_DIM)
+    if (br.Error || w < AVD_MIN_CODED_DIM || w > AVD_MAX_CODED_WIDTH ||
+        h < AVD_MIN_CODED_DIM || h > AVD_MAX_CODED_HEIGHT)
         return false;
     sps.PicWidthInLumaSamples = w;
     sps.PicHeightInLumaSamples = h;
@@ -611,6 +619,70 @@ bool AvdHevcParseSps(AVD_HEVC_CTX *ctx, const uint8_t *nal, size_t size, uint8_t
     sps.StrongIntraSmoothingEnabledFlag = AvdBrReadBit(&br) != 0u;
     if (br.Error)
         return false;
+
+    /* Optional ITU-T H.265 E.2.1 vui_parameters() (SAR, colorimetry, timing). */
+    if (AvdBrMoreRbspData(&br) && AvdBrReadBit(&br) != 0u) {
+        if (AvdBrReadBit(&br)) { /* aspect_ratio_info_present_flag */
+            uint32_t ar_idc = AvdBrReadBits(&br, 8u);
+            if (ar_idc == 255u) {
+                uint32_t sw = AvdBrReadBits(&br, 16u);
+                uint32_t sh = AvdBrReadBits(&br, 16u);
+                if (!br.Error && sw > 0u && sh > 0u) {
+                    sps.Vui.HasSar = true;
+                    sps.Vui.SarNum = sw;
+                    sps.Vui.SarDen = sh;
+                }
+            } else if (!br.Error) {
+                uint32_t sn = 0u, sd = 0u;
+                if (AvdLookupSarIdc(ar_idc, &sn, &sd)) {
+                    sps.Vui.HasSar = true;
+                    sps.Vui.SarNum = sn;
+                    sps.Vui.SarDen = sd;
+                }
+            }
+        }
+        if (AvdBrReadBit(&br)) /* overscan_info_present_flag */
+            (void)AvdBrReadBit(&br);
+        if (AvdBrReadBit(&br)) { /* video_signal_type_present_flag */
+            AvdBrSkipBits(&br, 3u); /* video_format */
+            bool full_range = AvdBrReadBit(&br) != 0u;
+            bool col_desc = AvdBrReadBit(&br) != 0u;
+            uint8_t prim = 2u, xfer = 2u, mat = 2u;
+            if (col_desc) {
+                prim = (uint8_t)AvdBrReadBits(&br, 8u);
+                xfer = (uint8_t)AvdBrReadBits(&br, 8u);
+                mat = (uint8_t)AvdBrReadBits(&br, 8u);
+            }
+            if (!br.Error) {
+                sps.Vui.HasColor = true;
+                sps.Vui.VideoFullRange = full_range;
+                sps.Vui.ColourPrimaries = prim;
+                sps.Vui.TransferCharacteristics = xfer;
+                sps.Vui.MatrixCoeffs = mat;
+            }
+        }
+        if (AvdBrReadBit(&br)) { /* chroma_loc_info_present_flag */
+            (void)AvdBrReadUe(&br);
+            (void)AvdBrReadUe(&br);
+        }
+        AvdBrSkipBits(&br, 3u); /* neutral_chroma, field_seq, frame_field_info */
+        if (AvdBrReadBit(&br)) { /* default_display_window_flag */
+            (void)AvdBrReadUe(&br);
+            (void)AvdBrReadUe(&br);
+            (void)AvdBrReadUe(&br);
+            (void)AvdBrReadUe(&br);
+        }
+        if (AvdBrReadBit(&br)) { /* vui_timing_info_present_flag */
+            uint32_t num_units = AvdBrReadBits(&br, 32u);
+            uint32_t time_scale = AvdBrReadBits(&br, 32u);
+            /* H.265 E.3.1: frame rate = vui_time_scale / vui_num_units_in_tick. */
+            if (!br.Error && num_units > 0u && time_scale > 0u) {
+                sps.Vui.HasTiming = true;
+                sps.Vui.FpsNum = time_scale;
+                sps.Vui.FpsDen = num_units;
+            }
+        }
+    }
 
     /* Validate hardware-supported format: 4:2:0, equal 8-bit or 10-bit depth. */
     if (sps.ChromaFormatIdc != 1u || sps.SeparateColourPlaneFlag)
@@ -1185,10 +1257,12 @@ bool AvdHevcCalcBufferLayout(const AVD_HEVC_SPS *sps, const AVD_HEVC_PPS *pps,
 
     uint32_t w = sps->PicWidthInLumaSamples;
     uint32_t h = sps->PicHeightInLumaSamples;
+    if (w == 0u || h == 0u || w > AVD_MAX_CODED_WIDTH || h > AVD_MAX_CODED_HEIGHT)
+        return false;
     uint32_t bd = 8u + sps->BitDepthLumaMinus8; /* 8 or 10 */
     uint32_t bpc = (bd > 8u) ? 2u : 1u;
 
-    uint32_t stride = stride_override ? stride_override : AvdAlignUpU32(w * bpc, 64u);
+    uint32_t stride = stride_override ? stride_override : AvdAlignUpU32(w * bpc, 128u);
     if (stride < w * bpc)
         return false;
 
@@ -1207,6 +1281,12 @@ bool AvdHevcCalcBufferLayout(const AVD_HEVC_SPS *sps, const AVD_HEVC_PPS *pps,
     uint32_t mv_raw = AvdAlignUpU32(mv_units * 64u + 16384u, 16384u);
     out->MvSize = (mv_raw < 0x8000u) ? 0x8000u : mv_raw;
     out->FrameBufSize = AvdAlignUpU32(out->MvOffset + out->MvSize, 16384u);
+
+    /* Decoupled layout: ONE shared linear Y/UV buffer + Comp/MV-only DPB ref slots */
+    out->LinearBufSize = AvdAlignUpU32(out->YSize + out->UvSize, 16384u);
+    out->RefCompOffset = 0u;
+    out->RefMvOffset = AvdAlignUpU32(out->Comp.TotalSize, 256u);
+    out->RefSlotBufSize = AvdAlignUpU32(out->RefMvOffset + out->MvSize, 16384u);
 
     /* Tile-aware, bit-depth-scaled scratch buffer sizes (AVD-MFT-F14) with >= 32 KiB floor. */
     uint32_t ctb_sz = 1u << sps->Log2CtbSize;
@@ -1277,6 +1357,23 @@ void AvdHevcBindSlot(AVD_HEVC_CTX *ctx, uint32_t slot, uint64_t frame_iova,
     s->UvIova = frame_iova + layout->YSize;
     s->CompIova = frame_iova + layout->CompOffset;
     s->MvIova = frame_iova + layout->MvOffset;
+    s->UserCookie = user_cookie;
+    if (slot + 1u > ctx->DpbSlotCount)
+        ctx->DpbSlotCount = slot + 1u;
+}
+
+void AvdHevcBindRefSlot(AVD_HEVC_CTX *ctx, uint32_t slot, uint64_t ref_iova,
+                        uint64_t linear_y_iova, uint64_t linear_uv_iova,
+                        const AVD_HEVC_BUF_LAYOUT *layout, void *user_cookie)
+{
+    if (!ctx || !layout || slot >= AVD_HEVC_MAX_DPB_SLOTS)
+        return;
+    AVD_HEVC_DPB_SLOT *s = &ctx->Dpb[slot];
+    s->FrameIova = ref_iova;
+    s->YIova = linear_y_iova;
+    s->UvIova = linear_uv_iova;
+    s->CompIova = ref_iova + layout->RefCompOffset;
+    s->MvIova = ref_iova + layout->RefMvOffset;
     s->UserCookie = user_cookie;
     if (slot + 1u > ctx->DpbSlotCount)
         ctx->DpbSlotCount = slot + 1u;
@@ -1402,10 +1499,28 @@ bool AvdHevcBeginFrame(AVD_HEVC_CTX *ctx, const AVD_HEVC_SLICE_INPUT *slices, ui
     }
 
     bool is_idr = AvdHevcIsIdrNal(s0->NalUnitType);
+    bool is_bla = AvdHevcIsBlaNal(s0->NalUnitType);
+    bool is_cra = (s0->NalUnitType == AVD_HEVC_NAL_CRA_NUT);
     bool is_irap = AvdHevcIsIrapNal(s0->NalUnitType);
     if (is_irap && !all_intra)
         return false;
 
+    /* H.265 8.1.3: CRA/BLA NoRaslOutputFlag — skip unreferenceable leading RASL pictures. */
+    if (AvdHevcIsRaslNal(s0->NalUnitType) && ctx->NoRaslOutputFlag)
+        return false;
+
+    bool next_no_rasl = ctx->NoRaslOutputFlag;
+    if (is_idr || is_bla) {
+        next_no_rasl = true;
+    } else if (is_cra) {
+        next_no_rasl = ctx->FirstPicAfterSeek;
+    } else if (s0->NalUnitType != AVD_HEVC_NAL_RADL_N &&
+               s0->NalUnitType != AVD_HEVC_NAL_RADL_R &&
+               !AvdHevcIsRaslNal(s0->NalUnitType)) {
+        next_no_rasl = false;
+    }
+
+    bool flush_refs = is_idr || is_bla || (is_cra && next_no_rasl);
     int32_t curr_poc = AvdHevcComputePoc(ctx, sps, s0);
 
     /* Apply RPS marking before allocating current slot so retired refs can be reused. */
@@ -1414,7 +1529,7 @@ bool AvdHevcBeginFrame(AVD_HEVC_CTX *ctx, const AVD_HEVC_SLICE_INPUT *slices, ui
     uint32_t n_bef = 0u, n_aft = 0u, n_lt = 0u;
     bool keep_ref[AVD_HEVC_MAX_DPB_SLOTS] = {false};
 
-    if (!is_idr) {
+    if (!flush_refs) {
         const AVD_HEVC_ST_RPS *rps = &s0->ActiveStRps;
         for (uint32_t i = 0; i < rps->NumNegativePics; ++i) {
             int64_t ref_poc = (int64_t)curr_poc + (int64_t)rps->DeltaPocS0[i];
@@ -1464,15 +1579,17 @@ bool AvdHevcBeginFrame(AVD_HEVC_CTX *ctx, const AVD_HEVC_SLICE_INPUT *slices, ui
         }
     }
 
-    int32_t curr_slot = AvdHevcAllocFreeSlot(ctx, is_idr);
+    int32_t curr_slot = AvdHevcAllocFreeSlot(ctx, flush_refs);
     if (curr_slot < 0)
         return false;
 
     prep->CurrSlot = curr_slot;
     prep->CurrPoc = curr_poc;
     prep->IsIdr = is_idr;
+    prep->IsBla = is_bla;
     prep->IsIrap = is_irap;
     prep->IsAllIntra = all_intra;
+    prep->NextNoRaslOutputFlag = next_no_rasl;
 
     /* Build L0 / L1 reference lists and AVD hardware DPB ref table (max 8 entries). */
     for (uint32_t si = 0; si < num_slices; ++si) {
@@ -1559,6 +1676,8 @@ void AvdHevcEndFrame(AVD_HEVC_CTX *ctx, const AVD_HEVC_SLICE_HDR *first_slice,
         ctx->PrevTid0PicPoc = prep->CurrPoc;
 
     ctx->LastPicWasIntra = prep->IsAllIntra;
+    ctx->NoRaslOutputFlag = prep->NextNoRaslOutputFlag;
+    ctx->FirstPicAfterSeek = false;
 }
 
 int32_t AvdHevcPopOutput(AVD_HEVC_CTX *ctx, bool drain)
@@ -1586,7 +1705,7 @@ int32_t AvdHevcPopOutput(AVD_HEVC_CTX *ctx, bool drain)
 
     if (!drain) {
         uint32_t reorder = 0u;
-        if (ctx->ActiveSpsId >= 0 && ctx->Sps[ctx->ActiveSpsId].Valid)
+        if (!ctx->LowLatency && ctx->ActiveSpsId >= 0 && ctx->Sps[ctx->ActiveSpsId].Valid)
             reorder = ctx->Sps[ctx->ActiveSpsId].MaxNumReorderPics;
         if (pending <= reorder)
             return -1;
@@ -1765,9 +1884,10 @@ bool AvdHevcBuildProgram(const AVD_HEVC_CTX *ctx, const AVD_HEVC_BUF_LAYOUT *lay
     uint32_t bpl = layout->YStride;
     bool intra_hdr = prep->IsAllIntra;
     bool v5_hdr = (ctx->Quirks & APPLE_AVD_QUIRK_HEVC_V5_HEADER) != 0u;
+    uint32_t dma_cfg = v5_hdr ? AVD_HEVC_DMA_CONFIG : 0u;
 
-    /* Word 0: Leading AVD_OP_EXEC (START_REV4 | FIFO_IDX(0)) */
-    AvdProgPush(pb, AVD_OP_EXEC | AVD_OP_EXEC_FLAG_START_REV4(1u) | AVD_OP_EXEC_FIFO_IDX(0u));
+    /* Word 0: Leading AVD_OP_EXEC (REV3 vs REV4 from HwVersion; 0 defaults to REV4) */
+    AvdProgPush(pb, AVD_OP_EXEC | AvdExecStartFlag(ctx->HwVersion) | AVD_OP_EXEC_FIFO_IDX(0u));
 
     /* Word 1..17: Picture Header (unpacked NV12/P010 linear output, PACKED=0) */
     AvdProgPush(pb, AVD_OP_HDR | AVD_OP_HDR_FLAG_DECOMP(1u) |
@@ -1778,26 +1898,31 @@ bool AvdHevcBuildProgram(const AVD_HEVC_CTX *ctx, const AVD_HEVC_BUF_LAYOUT *lay
     AvdProgPush(pb, 0u);
     AvdProgPush(pb, AVD_HDR_HEIGHT((h - 1u) >> 3) | AVD_HDR_WIDTH((w - 1u) >> 3));
 
-    /* Word 6: SPS transform / block sizes / bit depth / chroma format */
+    /* Word 6: SPS transform / block sizes / bit depth / chroma format (Linux avd-hevc.c:340-360) */
+    uint32_t max_cb_m3 = (uint32_t)sps->Log2MinCbSizeMinus3 + (uint32_t)sps->Log2DiffMaxMinCbSize;
+    uint32_t max_tb_m2 = (uint32_t)sps->Log2MinTbSizeMinus2 + (uint32_t)sps->Log2DiffMaxMinTbSize;
     uint32_t sps_txfm = AVD_HDR_COMMON_CHROMA_FORMAT(sps->ChromaFormatIdc) |
                         AVD_HDR_COMMON_BIT_DEPTH_C(sps->BitDepthChromaMinus8) |
                         AVD_HDR_COMMON_BIT_DEPTH_L(sps->BitDepthLumaMinus8) |
                         AVD_HDR_COMMON_MIN_LUMA_CBS(sps->Log2MinCbSizeMinus3) |
-                        AVD_HDR_COMMON_LUMA_CBS(sps->Log2DiffMaxMinCbSize) |
+                        AVD_HDR_COMMON_LUMA_CBS(max_cb_m3) |
                         AVD_HDR_COMMON_MIN_LUMA_TBS(sps->Log2MinTbSizeMinus2) |
-                        AVD_HDR_COMMON_LUMA_TBS(sps->Log2DiffMaxMinTbSize) |
+                        AVD_HDR_COMMON_LUMA_TBS(max_tb_m2) |
                         AVD_HDR_COMMON_TR_INTER(sps->MaxTransformHierarchyDepthInter) |
                         AVD_HDR_COMMON_TR_INTRA(sps->MaxTransformHierarchyDepthIntra) |
                         AVD_HDR_COMMON_FLAG0(sps->AmpEnabledFlag);
     AvdProgPush(pb, sps_txfm);
 
-    /* Word 7: SPS PCM */
+    /* Word 7: SPS PCM (Linux avd-hevc.c:21-25, 243-253) */
     uint32_t sps_pcm = 0u;
     if (sps->PcmEnabledFlag) {
+        uint32_t max_pcm = (uint32_t)sps->Log2MinPcmCbSizeMinus3 +
+                           (uint32_t)sps->Log2DiffMaxMinPcmCbSize;
         sps_pcm = (1u << 12) |
-                  ((uint32_t)(sps->PcmBitDepthChromaMinus1 & 0x0fu) << 8) |
-                  ((uint32_t)(sps->PcmBitDepthLumaMinus1 & 0x0fu) << 4) |
-                  ((uint32_t)(sps->Log2DiffMaxMinPcmCbSize & 0x0fu));
+                  (((uint32_t)sps->PcmBitDepthLumaMinus1 & 0x0fu) << 8) |
+                  (((uint32_t)sps->PcmBitDepthChromaMinus1 & 0x0fu) << 4) |
+                  (((uint32_t)sps->Log2MinPcmCbSizeMinus3 & 0x03u) << 2) |
+                  (max_pcm & 0x03u);
     }
     AvdProgPush(pb, sps_pcm);
 
@@ -1820,7 +1945,7 @@ bool AvdHevcBuildProgram(const AVD_HEVC_CTX *ctx, const AVD_HEVC_BUF_LAYOUT *lay
                          (pps->TransformSkipEnabledFlag ? (1u << 18) : 0u) |
                          (pps->ConstrainedIntraPredFlag ? (1u << 19) : 0u) |
                          (pps->SignDataHidingEnabledFlag ? (1u << 20) : 0u) |
-                         ((!prep->IsIdr && s0->TemporalMvpEnabledFlag) ? (1u << 21) : 0u);
+                         ((!prep->IsIdr && sps->TemporalMvpEnabledFlag) ? (1u << 21) : 0u);
     AvdProgPush(pb, pps_flags);
 
     /* Word 10: PPS chroma QP offsets */
@@ -1834,35 +1959,42 @@ bool AvdHevcBuildProgram(const AVD_HEVC_CTX *ctx, const AVD_HEVC_BUF_LAYOUT *lay
     /* Word 17: FEAT (H26X | COMMON | PIPE_STATE_EN) */
     AvdProgPush(pb, AVD_HDR_FEAT_H26X | AVD_HDR_FEAT_COMMON | AVD_HDR_FEAT_PIPE_STATE_EN(1u));
 
-    /* DMA config words: v5 (M4/M5/M6) emits 4 words (0,0,0,0); v4 (M3) emits 2 words (0,0). */
+    /* Words 18..21: 4 DMA config words on BOTH v4 (0,0,0,0) and v5 (1<<26, 0, 1<<26, 1<<26)
+     * matching Linux avd-hevc.c:366-376. */
+    AvdProgPush(pb, dma_cfg);
     AvdProgPush(pb, 0u);
-    AvdProgPush(pb, 0u);
-    if (v5_hdr) {
-        AvdProgPush(pb, 0u);
-        AvdProgPush(pb, 0u);
-    }
+    AvdProgPush(pb, dma_cfg);
+    AvdProgPush(pb, dma_cfg);
 
-    /* Scratch table pointers (64-bit lo/hi):
-     *   [0] pipe_state
-     *   [1] az_above
-     *   [2] ip_above
-     *   [3] lf_above
-     *   [4] lf_left      (0 if !tiles)
-     *   [5] lf_left_info (0 if !tiles)
-     *   [v5 only] reserved scratch slot between scratch 4 and 8 (0, 0)
-     *   [8] lf_above_info
-     *   [9] sw_left      (0 if !tiles)
+    /* Scratch table pointers in exact hardware order (Linux avd-hevc.c:380-407):
+     *   [0] PipeState
+     *   [1] IpAbove
+     *   [2] LfAbove
+     *   [3] LfAboveInfo
+     *   [4] LfLeft      (non-zero when TilesEnabledFlag || !v5_hdr)
+     *   [5] LfLeftInfo  (non-zero when TilesEnabledFlag || !v5_hdr)
+     *   [v5 only] reserved scratch slot (0, 0)
+     *   [8] AzAbove
+     *   [9] SwLeft      (non-zero when TilesEnabledFlag || !v5_hdr)
      */
     AvdProgPushAddr(pb, scratch->PipeState);
-    AvdProgPushAddr(pb, scratch->AzAbove);
     AvdProgPushAddr(pb, scratch->IpAbove);
     AvdProgPushAddr(pb, scratch->LfAbove);
-    AvdProgPushAddr(pb, pps->TilesEnabledFlag ? scratch->LfLeft : 0ULL);
-    AvdProgPushAddr(pb, pps->TilesEnabledFlag ? scratch->LfLeftInfo : 0ULL);
-    if (v5_hdr)
-        AvdProgPushAddr(pb, 0ULL); /* AVD-MFT-F11: v5 reserved slot between scratch 4 and 8 */
     AvdProgPushAddr(pb, scratch->LfAboveInfo);
-    AvdProgPushAddr(pb, pps->TilesEnabledFlag ? scratch->SwLeft : 0ULL);
+    if (pps->TilesEnabledFlag || !v5_hdr) {
+        AvdProgPushAddr(pb, scratch->LfLeft);
+        AvdProgPushAddr(pb, scratch->LfLeftInfo);
+        if (v5_hdr)
+            AvdProgPushAddr(pb, 0ULL);
+        AvdProgPushAddr(pb, scratch->AzAbove);
+        AvdProgPushAddr(pb, scratch->SwLeft);
+    } else {
+        AvdProgPushAddr(pb, 0ULL);
+        AvdProgPushAddr(pb, 0ULL);
+        AvdProgPushAddr(pb, 0ULL); /* v5 reserved scratch slot */
+        AvdProgPushAddr(pb, scratch->AzAbove);
+        AvdProgPushAddr(pb, 0ULL);
+    }
 
     /* DMA config 5 */
     AvdProgPush(pb, 0u);
@@ -1879,7 +2011,7 @@ bool AvdHevcBuildProgram(const AVD_HEVC_CTX *ctx, const AVD_HEVC_BUF_LAYOUT *lay
 
     /* Reference picture header table (emitted whenever any slice in picture is inter) */
     if (!intra_hdr) {
-        AvdProgPush(pb, 0u);
+        AvdProgPush(pb, dma_cfg); /* 1<<26 on v5, 0 on v4 (Linux avd-hevc.c:127) */
         AvdProgPushAddr(pb, scratch->RefAboveInfo);
         AvdProgPushAddr(pb, cur->MvIova);
         AvdProgPush(pb, 0u);
@@ -1892,6 +2024,7 @@ bool AvdHevcBuildProgram(const AVD_HEVC_CTX *ctx, const AVD_HEVC_BUF_LAYOUT *lay
             int32_t delta_poc = prep->CurrPoc - ref->Poc;
             uint32_t ref_hdr = AVD_REF_NUM(prep->RefCount - 1u) |
                                AVD_REF_FLAG_CONST |
+                               AVD_REF_FLAG_LONG(ref->IsLongTerm) |
                                AVD_REF_DELTA_POC((uint32_t)delta_poc);
             AvdProgPush(pb, ref_hdr);
             AvdProgPushComp(pb, ref->CompIova, layout->Comp.Offsets);
@@ -1922,7 +2055,7 @@ bool AvdHevcBuildProgram(const AVD_HEVC_CTX *ctx, const AVD_HEVC_BUF_LAYOUT *lay
     /* Slice + tile segment loop */
     uint32_t pos = 0u;
     uint32_t c0x = 0u;
-    int32_t last_ctx_row = -1, last_ctx_col = -1;
+    int32_t last_ctx_row = 0, last_ctx_col = 0;
     int32_t last_q1_row = -1, last_q1_col = -1;
     int32_t last_dep = 0;
     bool has_tiles = pps->TilesEnabledFlag;
@@ -2035,15 +2168,15 @@ bool AvdHevcBuildProgram(const AVD_HEVC_CTX *ctx, const AVD_HEVC_BUF_LAYOUT *lay
                 if (n > 0u || has_tiles) {
                     end_y = row_bd[sx + 1u] - 1u;
                     end_x = col_bd[sy + 1u] - 1u;
-                    if (((sy > 0u && (int32_t)sy >= last_ctx_col) && (int32_t)sx > last_ctx_row) ||
-                        ((sy > 0u && last_q1_col >= 0 && (int32_t)sy <= last_q1_col) &&
+                    if (((int32_t)sy >= last_ctx_col && (int32_t)sx > last_ctx_row) ||
+                        (last_q1_col >= 0 && (int32_t)sy <= last_q1_col &&
                          (int32_t)sx > last_q1_row)) {
                         qx |= 8u;
                     }
                     if (n > 0u) {
                         if (sx > 0u && (int32_t)sx == last_ctx_row + 1) {
                             qx |= 4u;
-                            if (qx == 4u) {
+                            if ((qx & 8u) == 0u) {
                                 last_q1_row = (int32_t)sx;
                                 last_q1_col = (int32_t)sy;
                             }

@@ -88,8 +88,27 @@ bool AvdNalIterNext(AVD_NAL_ITER *it, AVD_NAL_SLICE *out);
 /* Detect whether a sample buffer looks like Annex-B (starts with 00 00 01 or 00 00 00 01). */
 bool AvdIsAnnexB(const uint8_t *data, size_t size);
 
+typedef enum _AVD_NAL_FRAMING_MODE {
+    AVD_NAL_FRAMING_ANNEX_B = 0,
+    AVD_NAL_FRAMING_LENGTH_PREFIXED = 1,
+    AVD_NAL_FRAMING_RAW_SINGLE = 2,
+} AVD_NAL_FRAMING_MODE;
+
+/* Select NAL framing mode honoring input subtype (AVC1/HVC1) and MF_MT_MPEG2_FLAGS
+ * BEFORE consulting AvdIsAnnexB() so 4-byte length-prefixed NALs of 256..511 bytes
+ * (00 00 01 XX) or 1 byte (00 00 00 01) are never misparsed as Annex-B. */
+AVD_NAL_FRAMING_MODE AvdSelectNalFraming(bool subtype_is_length_prefixed,
+                                         uint8_t mpeg2_nal_len_size,
+                                         uint8_t extradata_nal_len_size,
+                                         const uint8_t *data, size_t size,
+                                         uint8_t *out_len_size);
+
 /* Callback used when iterating parameter-set NALs inside avcC / hvcC extradata. */
 typedef bool (*AVD_EXTRADATA_NAL_CB)(void *ctx, const uint8_t *nal, size_t size);
+
+/* Parse 2-byte big-endian length-prefixed sequence header blobs (MF MPEG2VIDEOINFO). */
+bool AvdParseLen2Extradata(const uint8_t *data, size_t size,
+                           AVD_EXTRADATA_NAL_CB cb, void *ctx);
 
 /* Parse ISO/IEC 14496-15 AVCDecoderConfigurationRecord (avcC), invoking cb for each SPS/PPS
  * and writing the lengthSizeMinusOne + 1 (1, 2, or 4) to *out_nal_length_size. */

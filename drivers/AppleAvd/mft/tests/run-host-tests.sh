@@ -22,6 +22,7 @@ echo "Building plain host test binary..."
     "${MFT_DIR}/AvdBitReader.c" \
     "${MFT_DIR}/AvdH264Core.c" \
     "${MFT_DIR}/AvdHevcCore.c" \
+    "${MFT_DIR}/AvdVp9Core.c" \
     "${SCRIPT_DIR}/AvdMftHostTests.c" \
     -o "${OUT_DIR}/avd-mft-host-tests"
 "${OUT_DIR}/avd-mft-host-tests"
@@ -33,6 +34,7 @@ echo "Building ASan + UBSan host test binary..."
     "${MFT_DIR}/AvdBitReader.c" \
     "${MFT_DIR}/AvdH264Core.c" \
     "${MFT_DIR}/AvdHevcCore.c" \
+    "${MFT_DIR}/AvdVp9Core.c" \
     "${SCRIPT_DIR}/AvdMftHostTests.c" \
     -o "${OUT_DIR}/avd-mft-host-tests-san"
 ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \

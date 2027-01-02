@@ -126,22 +126,69 @@ static void AvdH264ParseVui(AVD_BIT_READER *br, AVD_H264_SPS *sps)
 {
     if (AvdBrReadBit(br)) { /* aspect_ratio_info_present_flag */
         uint32_t ar_idc = AvdBrReadBits(br, 8u);
-        if (ar_idc == 255u)
-            AvdBrSkipBits(br, 32u);
+        if (ar_idc == 255u) {
+            uint32_t sw = AvdBrReadBits(br, 16u);
+            uint32_t sh = AvdBrReadBits(br, 16u);
+            if (!br->Error && sw > 0u && sh > 0u) {
+                sps->Vui.HasSar = true;
+                sps->Vui.SarNum = sw;
+                sps->Vui.SarDen = sh;
+            }
+        } else if (!br->Error) {
+            uint32_t sn = 0u, sd = 0u;
+            if (AvdLookupSarIdc(ar_idc, &sn, &sd)) {
+                sps->Vui.HasSar = true;
+                sps->Vui.SarNum = sn;
+                sps->Vui.SarDen = sd;
+            }
+        }
     }
     if (AvdBrReadBit(br)) /* overscan_info_present_flag */
         (void)AvdBrReadBit(br);
     if (AvdBrReadBit(br)) { /* video_signal_type_present_flag */
-        AvdBrSkipBits(br, 4u);
-        if (AvdBrReadBit(br)) /* colour_description_present_flag */
-            AvdBrSkipBits(br, 24u);
+        AvdBrSkipBits(br, 3u); /* video_format */
+        bool full_range = AvdBrReadBit(br) != 0u;
+        bool col_desc = AvdBrReadBit(br) != 0u;
+        uint8_t prim = 2u, xfer = 2u, mat = 2u;
+        if (col_desc) {
+            prim = (uint8_t)AvdBrReadBits(br, 8u);
+            xfer = (uint8_t)AvdBrReadBits(br, 8u);
+            mat = (uint8_t)AvdBrReadBits(br, 8u);
+        }
+        if (!br->Error) {
+            sps->Vui.HasColor = true;
+            sps->Vui.VideoFullRange = full_range;
+            sps->Vui.ColourPrimaries = prim;
+            sps->Vui.TransferCharacteristics = xfer;
+            sps->Vui.MatrixCoeffs = mat;
+        }
     }
     if (AvdBrReadBit(br)) { /* chroma_loc_info_present_flag */
         (void)AvdBrReadUe(br);
         (void)AvdBrReadUe(br);
     }
-    if (AvdBrReadBit(br)) /* timing_info_present_flag */
-        AvdBrSkipBits(br, 65u); /* num_units(32) + time_scale(32) + fixed_fps(1) */
+    if (AvdBrReadBit(br)) { /* timing_info_present_flag */
+        uint32_t num_units = AvdBrReadBits(br, 32u);
+        uint32_t time_scale = AvdBrReadBits(br, 32u);
+        (void)AvdBrReadBit(br); /* fixed_frame_rate_flag */
+        /* H.264 Table E-6: frame rate = time_scale / (2 * num_units_in_tick). */
+        if (!br->Error && num_units > 0u && time_scale > 0u) {
+            uint32_t fn = time_scale;
+            uint32_t fd = num_units;
+            if ((fn & 1u) == 0u) {
+                fn >>= 1;
+            } else if (fd <= UINT32_MAX / 2u) {
+                fd <<= 1;
+            } else {
+                fn >>= 1;
+            }
+            if (fn > 0u && fd > 0u) {
+                sps->Vui.HasTiming = true;
+                sps->Vui.FpsNum = fn;
+                sps->Vui.FpsDen = fd;
+            }
+        }
+    }
     bool nal_hrd = AvdBrReadBit(br) != 0u;
     if (nal_hrd)
         AvdH264SkipHrdParams(br);
@@ -243,10 +290,15 @@ bool AvdH264ParseExtradata(AVD_H264_CTX *ctx, const uint8_t *data, size_t size)
     }
 
     uint8_t len_size = 0u;
-    if (!AvdParseAvccExtradata(data, size, &len_size, AvdH264ExtradataNalCb, ctx))
-        return false;
-    ctx->NalLengthSize = len_size;
-    return true;
+    if (AvdParseAvccExtradata(data, size, &len_size, AvdH264ExtradataNalCb, ctx)) {
+        ctx->NalLengthSize = len_size;
+        return true;
+    }
+
+    /* Windows MF MPEG2VIDEOINFO AVC1 sequence header: 2-byte BE length-prefixed NALs. */
+    if (AvdParseLen2Extradata(data, size, AvdH264ExtradataNalCb, ctx))
+        return true;
+    return false;
 }
 
 bool AvdH264ParseSps(AVD_H264_CTX *ctx, const uint8_t *nal, size_t size, uint8_t *out_sps_id)
@@ -369,7 +421,8 @@ bool AvdH264ParseSps(AVD_H264_CTX *ctx, const uint8_t *nal, size_t size, uint8_t
 
     uint32_t w_mbs_m1 = AvdBrReadUe(&br);
     uint32_t h_map_m1 = AvdBrReadUe(&br);
-    if (br.Error || w_mbs_m1 >= (AVD_MAX_CODED_DIM / 16u) || h_map_m1 >= (AVD_MAX_CODED_DIM / 16u))
+    if (br.Error || w_mbs_m1 >= (AVD_MAX_CODED_WIDTH / 16u) ||
+        h_map_m1 >= (AVD_MAX_CODED_HEIGHT / 16u))
         return false;
     sps.PicWidthInMbs = w_mbs_m1 + 1u;
     sps.PicHeightInMapUnits = h_map_m1 + 1u;
@@ -408,8 +461,8 @@ bool AvdH264ParseSps(AVD_H264_CTX *ctx, const uint8_t *nal, size_t size, uint8_t
 
     sps.CodedWidth = sps.PicWidthInMbs * 16u;
     sps.CodedHeight = sps.PicHeightInMapUnits * 16u;
-    if (sps.CodedWidth < AVD_MIN_CODED_DIM || sps.CodedWidth > AVD_MAX_CODED_DIM ||
-        sps.CodedHeight < AVD_MIN_CODED_DIM || sps.CodedHeight > AVD_MAX_CODED_DIM)
+    if (sps.CodedWidth < AVD_MIN_CODED_DIM || sps.CodedWidth > AVD_MAX_CODED_WIDTH ||
+        sps.CodedHeight < AVD_MIN_CODED_DIM || sps.CodedHeight > AVD_MAX_CODED_HEIGHT)
         return false;
 
     /* 4:2:0 progressive crop unit is (2, 2). Guard against overflow/invalid crop. */
@@ -861,10 +914,12 @@ bool AvdH264CalcBufferLayout(const AVD_H264_SPS *sps, uint32_t quirks, uint32_t 
 
     uint32_t w = sps->CodedWidth;
     uint32_t h = sps->CodedHeight;
+    if (w == 0u || h == 0u || w > AVD_MAX_CODED_WIDTH || h > AVD_MAX_CODED_HEIGHT)
+        return false;
     uint32_t bd = 8u + sps->BitDepthLumaMinus8;
     uint32_t bpc = (bd > 8u) ? 2u : 1u;
 
-    uint32_t stride = stride_override ? stride_override : AvdAlignUpU32(w * bpc, 64u);
+    uint32_t stride = stride_override ? stride_override : AvdAlignUpU32(w * bpc, 128u);
     if (stride < w * bpc)
         return false;
 
@@ -885,6 +940,12 @@ bool AvdH264CalcBufferLayout(const AVD_H264_SPS *sps, uint32_t quirks, uint32_t 
     uint32_t mv_raw = AvdAlignUpU32(mbs * mv_per_mb + 4096u, 4096u);
     out->MvSize = (mv_raw < 0x8000u) ? 0x8000u : mv_raw;
     out->FrameBufSize = AvdAlignUpU32(out->MvOffset + out->MvSize, 16384u);
+
+    /* Decoupled layout: ONE shared linear Y/UV buffer + Comp/MV-only DPB ref slots */
+    out->LinearBufSize = AvdAlignUpU32(out->YSize + out->UvSize, 16384u);
+    out->RefCompOffset = 0u;
+    out->RefMvOffset = AvdAlignUpU32(out->Comp.TotalSize, 256u);
+    out->RefSlotBufSize = AvdAlignUpU32(out->RefMvOffset + out->MvSize, 16384u);
 
     /* Per-stream scratch buffer (>= 32 KiB per region, matching macOS AVD pps_tile floor). */
     uint32_t mb_w = sps->PicWidthInMbs;
@@ -933,6 +994,23 @@ void AvdH264BindSlot(AVD_H264_CTX *ctx, uint32_t slot, uint64_t frame_iova,
     s->UvIova = frame_iova + layout->YSize;
     s->CompIova = frame_iova + layout->CompOffset;
     s->MvIova = frame_iova + layout->MvOffset;
+    s->UserCookie = user_cookie;
+    if (slot + 1u > ctx->DpbSlotCount)
+        ctx->DpbSlotCount = slot + 1u;
+}
+
+void AvdH264BindRefSlot(AVD_H264_CTX *ctx, uint32_t slot, uint64_t ref_iova,
+                        uint64_t linear_y_iova, uint64_t linear_uv_iova,
+                        const AVD_H264_BUF_LAYOUT *layout, void *user_cookie)
+{
+    if (!ctx || !layout || slot >= AVD_H264_MAX_DPB_SLOTS)
+        return;
+    AVD_H264_DPB_SLOT *s = &ctx->Dpb[slot];
+    s->FrameIova = ref_iova;
+    s->YIova = linear_y_iova;
+    s->UvIova = linear_uv_iova;
+    s->CompIova = ref_iova + layout->RefCompOffset;
+    s->MvIova = ref_iova + layout->RefMvOffset;
     s->UserCookie = user_cookie;
     if (slot + 1u > ctx->DpbSlotCount)
         ctx->DpbSlotCount = slot + 1u;
@@ -1498,14 +1576,21 @@ int32_t AvdH264PopOutput(AVD_H264_CTX *ctx, bool drain)
 
     if (!drain) {
         uint32_t reorder = 0u;
-        if (ctx->ActiveSpsId >= 0 && ctx->Sps[ctx->ActiveSpsId].Valid) {
+        if (ctx->LowLatency) {
+            reorder = 0u;
+        } else if (ctx->ActiveSpsId >= 0 && ctx->Sps[ctx->ActiveSpsId].Valid) {
             const AVD_H264_SPS *sps = &ctx->Sps[ctx->ActiveSpsId];
-            if (sps->HasReorderLimit)
+            if (sps->HasReorderLimit) {
                 reorder = sps->MaxNumReorderFrames;
-            else if (sps->PicOrderCntType == 2u)
-                reorder = 0u; /* POC type 2 forbids B-frame reordering */
-            else
+            } else if (sps->PicOrderCntType == 2u ||
+                       sps->ProfileIdc == 66u ||
+                       (sps->ConstraintFlags & 0x80u) != 0u ||
+                       (sps->ProfileIdc == 100u && (sps->ConstraintFlags & 0x04u) != 0u)) {
+                /* Baseline / Constrained Baseline / Constrained High / POC type 2: no B-frames */
+                reorder = 0u;
+            } else {
                 reorder = (sps->MaxNumRefFrames > 0u) ? sps->MaxNumRefFrames : 0u;
+            }
         }
         if (pending <= reorder)
             return -1;
@@ -1672,8 +1757,8 @@ bool AvdH264BuildProgram(const AVD_H264_CTX *ctx, const AVD_H264_BUF_LAYOUT *lay
     uint32_t bpl = layout->YStride;
     bool intra_hdr = prep->IsIdr || (prep->IsAllIntra && prep->RefCount == 0u);
 
-    /* Leading AVD_OP_EXEC (START_REV4 | FIFO_IDX(0)) — matches avd-test.c */
-    AvdProgPush(pb, AVD_OP_EXEC | AVD_OP_EXEC_FLAG_START_REV4(1u) | AVD_OP_EXEC_FIFO_IDX(0u));
+    /* Leading AVD_OP_EXEC (REV3 vs REV4 from HwVersion; 0 defaults to REV4 matching avd-test.c) */
+    AvdProgPush(pb, AVD_OP_EXEC | AvdExecStartFlag(ctx->HwVersion) | AVD_OP_EXEC_FIFO_IDX(0u));
 
     /* Picture Header (AVD rev4/v5 non-LSR layout) */
     AvdProgPush(pb, AVD_OP_HDR | AVD_OP_HDR_FLAG_DECOMP(1u) |

@@ -80,6 +80,7 @@ typedef struct _AVD_H264_SPS {
     uint32_t CodedHeight;
     uint32_t DisplayWidth;
     uint32_t DisplayHeight;
+    AVD_VUI_INFO Vui;
 } AVD_H264_SPS;
 
 typedef struct _AVD_H264_PPS {
@@ -180,7 +181,13 @@ typedef struct _AVD_H264_BUF_LAYOUT {
     AVD_COMP_LAYOUT Comp;
     uint32_t MvOffset;
     uint32_t MvSize;       /* 64 B/MB (M3/M4) or 128 B/MB (APPLE_AVD_QUIRK_H264_MV_128) */
-    uint32_t FrameBufSize; /* total per-DPB-slot DMA buffer size (16 KiB aligned) */
+    uint32_t FrameBufSize; /* combined per-DPB-slot DMA buffer size (legacy/parity tests) */
+
+    /* Decoupled linear target + Comp/MV-only reference slot layout */
+    uint32_t LinearBufSize;  /* ONE shared linear Y/UV DMA buffer (16 KiB aligned) */
+    uint32_t RefCompOffset;  /* 0 */
+    uint32_t RefMvOffset;    /* align256(Comp.TotalSize) */
+    uint32_t RefSlotBufSize; /* per-DPB-slot Comp+MV DMA buffer (16 KiB aligned) */
 
     /* Shared per-stream scratch buffer offsets */
     uint32_t AboveInfoOff;
@@ -225,6 +232,8 @@ typedef struct _AVD_H264_CTX {
     int32_t           ActivePpsId;
     uint8_t           NalLengthSize; /* 0 = Annex-B, else 1/2/4 = AVCC */
     uint32_t          Quirks;        /* APPLE_AVD_QUIRK_* */
+    uint32_t          HwVersion;     /* AVD_CAPS_OUT.HwVersion (0 = rev4 default) */
+    bool              LowLatency;    /* MF_LOW_LATENCY: force reorder = 0 */
 
     /* POC tracking */
     int32_t           PrevPicOrderCntMsb;
@@ -286,9 +295,14 @@ bool AvdH264CalcBufferLayout(const AVD_H264_SPS *sps, uint32_t quirks, uint32_t 
 void AvdH264FillScratchIovas(uint64_t scratch_base, const AVD_H264_BUF_LAYOUT *layout,
                              AVD_H264_SCRATCH_IOVAS *out);
 
-/* Bind DPB slot DMA addresses (slot 0..count-1) */
+/* Bind DPB slot DMA addresses (slot 0..count-1) — combined frame buffer */
 void AvdH264BindSlot(AVD_H264_CTX *ctx, uint32_t slot, uint64_t frame_iova,
                      const AVD_H264_BUF_LAYOUT *layout, void *user_cookie);
+
+/* Bind decoupled DPB ref slot (Comp+MV only) + shared linear Y/UV output target */
+void AvdH264BindRefSlot(AVD_H264_CTX *ctx, uint32_t slot, uint64_t ref_iova,
+                        uint64_t linear_y_iova, uint64_t linear_uv_iova,
+                        const AVD_H264_BUF_LAYOUT *layout, void *user_cookie);
 
 /* Prepare a picture (allocate free DPB slot, compute POC, build L0/L1 ref lists). */
 bool AvdH264BeginFrame(AVD_H264_CTX *ctx, const AVD_H264_SLICE_INPUT *slices, uint32_t num_slices,
