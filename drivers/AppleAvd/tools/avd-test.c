@@ -4,18 +4,24 @@
  *
  * Tests:
  *   1. IOCTL_AVD_GET_CAPS (HW version, AVQ1 v2 + AVM2 multi-VP pools, DART)
- *   2. IOCTL_AVD_ALLOC_BUF / FREE_BUF (small + 16 MiB buffer CPU read/write)
- *   3. Real H.264 128x128 High CABAC IDR hardware decode via IOCTL_AVD_SUBMIT
+ *   2. Sandbox DACL verification (SY/BA=ALL, AU/AC S-1-15-2-1/LPAC S-1-15-2-2=RW)
+ *   3. PnP device interface discovery (GUID_DEVINTERFACE_APPLE_AVD) for live updates
+ *   4. IOCTL_AVD_ALLOC_BUF / FREE_BUF (small + 16 MiB buffer CPU read/write)
+ *   5. Real H.264 128x128 High CABAC IDR hardware decode via IOCTL_AVD_SUBMIT
  *      compared byte-for-byte against FFmpeg software NV12 reference pixels!
- *   4. Optional best-effort WDDM Node 1 (Video Decode) utilization brackets
+ *   6. Concurrent multi-client decode (--multi-client [FRAMES], default 16):
+ *      2 independent handles + threads decoding concurrently, busy-reset guard,
+ *      and per-handle 256 MiB DMA cap isolation.
+ *   7. Optional best-effort WDDM Node 1 (Video Decode) utilization brackets
  *      and D3DKMTQueryStatistics counter verification.
- *   5. IOCTL_AVD_RESET, then a bit-exact decode.
- *   6. Idle power-off (--idle ROUNDS, default 3, 0 = skip): see idle_rounds().
+ *   8. IOCTL_AVD_RESET (admin-only, sole-handle), then a bit-exact decode.
+ *   9. Idle power-off (--idle ROUNDS, default 3, 0 = skip): see idle_rounds().
  */
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <aclapi.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +31,11 @@
 #include "../AppleAvdIoctl.h"
 #include "avd-test-vec.h"
 #include "AvdWddmUtil.h"
+
+/* Must match GUID_DEVINTERFACE_APPLE_AVD in AppleAvd.c. */
+static const GUID kAvdDeviceInterfaceGuid = {
+    0xa8b4f310, 0x6e2d, 0x4c89, { 0x9f, 0x41, 0x72, 0xb3, 0xe5, 0xd0, 0xc1, 0x94 }
+};
 
 static uint32_t roundup_pow2(uint32_t v)
 {
@@ -280,11 +291,373 @@ static int idle_rounds(HANDLE h, int rounds, AVD_SUBMIT_IN *sub_in, size_t in_by
     return 0;
 }
 
+static int is_process_elevated(void)
+{
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+        return 0;
+    TOKEN_ELEVATION elev;
+    DWORD len = 0;
+    int elevated = 0;
+    if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &len) &&
+        elev.TokenIsElevated) {
+        elevated = 1;
+    }
+    CloseHandle(tok);
+    return elevated;
+}
+
+static int sid_matches(PSID sid, uint8_t auth5, uint8_t sub_cnt, uint32_t sub0, uint32_t sub1)
+{
+    if (!sid || !IsValidSid(sid))
+        return 0;
+    PSID_IDENTIFIER_AUTHORITY ia = GetSidIdentifierAuthority(sid);
+    PUCHAR cnt = GetSidSubAuthorityCount(sid);
+    if (!ia || !cnt || *cnt != sub_cnt)
+        return 0;
+    if (ia->Value[0] != 0 || ia->Value[1] != 0 || ia->Value[2] != 0 ||
+        ia->Value[3] != 0 || ia->Value[4] != 0 || ia->Value[5] != auth5)
+        return 0;
+    if (sub_cnt >= 1u && *GetSidSubAuthority(sid, 0) != sub0)
+        return 0;
+    if (sub_cnt >= 2u && *GetSidSubAuthority(sid, 1) != sub1)
+        return 0;
+    return 1;
+}
+
+static int verify_device_dacl(HANDLE h)
+{
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD err = GetSecurityInfo(h, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+                                NULL, NULL, &dacl, NULL, &sd);
+    if (err != ERROR_SUCCESS || !dacl) {
+        printf("FAIL: DACL_CHECK GetSecurityInfo err=%lu\n", (unsigned long)err);
+        if (sd) LocalFree(sd);
+        return -1;
+    }
+
+    ACL_SIZE_INFORMATION info;
+    memset(&info, 0, sizeof(info));
+    if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) {
+        printf("FAIL: DACL_CHECK GetAclInformation gle=%lu\n", (unsigned long)GetLastError());
+        LocalFree(sd);
+        return -1;
+    }
+
+    const DWORD rw = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+    int has_sy = 0, has_ba = 0, has_au = 0, has_ac = 0, has_lpac = 0;
+    for (DWORD i = 0; i < info.AceCount; ++i) {
+        LPVOID ace = NULL;
+        if (!GetAce(dacl, i, &ace) || !ace)
+            continue;
+        const ACE_HEADER *hdr = (const ACE_HEADER *)ace;
+        if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE)
+            continue;
+        const ACCESS_ALLOWED_ACE *aa = (const ACCESS_ALLOWED_ACE *)ace;
+        PSID sid = (PSID)&aa->SidStart;
+        DWORD mask = aa->Mask;
+        if (sid_matches(sid, 5u, 1u, 18u, 0u) && (mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS)
+            has_sy = 1;
+        else if (sid_matches(sid, 5u, 2u, 32u, 544u) && (mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS)
+            has_ba = 1;
+        else if (sid_matches(sid, 5u, 1u, 11u, 0u) && (mask & rw) == rw)
+            has_au = 1;
+        else if (sid_matches(sid, 15u, 2u, 2u, 1u) && (mask & rw) == rw)
+            has_ac = 1;
+        else if (sid_matches(sid, 15u, 2u, 2u, 2u) && (mask & rw) == rw)
+            has_lpac = 1;
+    }
+    LocalFree(sd);
+
+    printf("DACL_CHECK: aces=%lu sy=%d ba=%d au=%d ac=%d lpac=%d\n",
+           (unsigned long)info.AceCount, has_sy, has_ba, has_au, has_ac, has_lpac);
+    if (!has_sy || !has_ba || !has_au || !has_ac || !has_lpac) {
+        printf("FAIL: DACL_CHECK missing required sandbox ACE(s)\n");
+        return -1;
+    }
+    return 0;
+}
+
+typedef DWORD (WINAPI *PFN_CM_GET_IFACE_LIST_SIZE_W)(PULONG, LPGUID, LPCWSTR, ULONG);
+typedef DWORD (WINAPI *PFN_CM_GET_IFACE_LIST_W)(LPGUID, LPCWSTR, PWSTR, ULONG, ULONG);
+
+static int verify_device_interface(void)
+{
+    HMODULE cfg = LoadLibraryW(L"cfgmgr32.dll");
+    if (!cfg) {
+        printf("FAIL: DEV_INTERFACE LoadLibrary(cfgmgr32.dll) gle=%lu\n",
+               (unsigned long)GetLastError());
+        return -1;
+    }
+    PFN_CM_GET_IFACE_LIST_SIZE_W pSize =
+        (PFN_CM_GET_IFACE_LIST_SIZE_W)(void *)GetProcAddress(cfg, "CM_Get_Device_Interface_List_SizeW");
+    PFN_CM_GET_IFACE_LIST_W pList =
+        (PFN_CM_GET_IFACE_LIST_W)(void *)GetProcAddress(cfg, "CM_Get_Device_Interface_ListW");
+    if (!pSize || !pList) {
+        printf("FAIL: DEV_INTERFACE missing CM_Get_Device_Interface_ListW exports\n");
+        FreeLibrary(cfg);
+        return -1;
+    }
+
+    GUID guid = kAvdDeviceInterfaceGuid;
+    ULONG len = 0u;
+    DWORD cr = pSize(&len, &guid, NULL, 0u /* CM_GET_DEVICE_INTERFACE_LIST_PRESENT */);
+    if (cr != 0u || len <= 1u) {
+        printf("FAIL: DEV_INTERFACE GUID_DEVINTERFACE_APPLE_AVD not published (cr=%lu len=%lu)\n",
+               (unsigned long)cr, (unsigned long)len);
+        FreeLibrary(cfg);
+        return -1;
+    }
+    WCHAR *buf = (WCHAR *)calloc(len, sizeof(WCHAR));
+    if (!buf) {
+        FreeLibrary(cfg);
+        return -1;
+    }
+    cr = pList(&guid, NULL, buf, len, 0u);
+    if (cr != 0u || buf[0] == L'\0') {
+        printf("FAIL: DEV_INTERFACE CM_Get_Device_Interface_ListW cr=%lu\n", (unsigned long)cr);
+        free(buf);
+        FreeLibrary(cfg);
+        return -1;
+    }
+
+    HANDLE hi = CreateFileW(buf, GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hi == INVALID_HANDLE_VALUE) {
+        printf("FAIL: DEV_INTERFACE open '%ls' gle=%lu\n", buf, (unsigned long)GetLastError());
+        free(buf);
+        FreeLibrary(cfg);
+        return -1;
+    }
+
+    AVD_CAPS_OUT icaps;
+    memset(&icaps, 0, sizeof(icaps));
+    DWORD br = 0;
+    BOOL ok = DeviceIoControl(hi, IOCTL_AVD_GET_CAPS, NULL, 0, &icaps, sizeof(icaps), &br, NULL);
+    DWORD gle = ok ? 0u : GetLastError();
+    CloseHandle(hi);
+
+    printf("DEV_INTERFACE: OK path='%ls' ready=%u qfw=%u\n", buf, icaps.Ready, icaps.QfwActive);
+    free(buf);
+    FreeLibrary(cfg);
+    if (!ok || !icaps.Ready || !icaps.QfwActive) {
+        printf("FAIL: DEV_INTERFACE GET_CAPS ok=%d gle=%lu ready=%u qfw=%u\n",
+               (int)ok, (unsigned long)gle, icaps.Ready, icaps.QfwActive);
+        return -1;
+    }
+    return 0;
+}
+
+typedef struct _MC_WORKER_ARGS {
+    int id;
+    int frames;
+    HANDLE start_ev;
+    int rc;
+    uint32_t decoded;
+    uint64_t total_us;
+} MC_WORKER_ARGS;
+
+static DWORD WINAPI multi_client_worker(LPVOID param)
+{
+    MC_WORKER_ARGS *a = (MC_WORKER_ARGS *)param;
+    a->rc = 0;
+    a->decoded = 0u;
+    a->total_us = 0ULL;
+
+    HANDLE h = CreateFileA(APPLE_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("FAIL: MC[%d] CreateFile gle=%lu\n", a->id, (unsigned long)GetLastError());
+        a->rc = 21;
+        return 1;
+    }
+
+    AVD_ALLOC_BUF_OUT slice_buf = {0}, dst_buf = {0}, scratch_buf = {0};
+    if (alloc_buf(h, 65536u, &slice_buf) != 0 ||
+        alloc_buf(h, 256u * 1024u, &dst_buf) != 0 ||
+        alloc_buf(h, 256u * 1024u, &scratch_buf) != 0) {
+        free_buf(h, slice_buf.Handle);
+        free_buf(h, dst_buf.Handle);
+        free_buf(h, scratch_buf.Handle);
+        CloseHandle(h);
+        a->rc = 22;
+        return 1;
+    }
+
+    uint8_t *slice_cpu = (uint8_t *)(uintptr_t)slice_buf.UserVa;
+    uint8_t *dst_cpu = (uint8_t *)(uintptr_t)dst_buf.UserVa;
+    memset(slice_cpu, 0, (size_t)slice_buf.Size);
+    memset((void *)(uintptr_t)scratch_buf.UserVa, 0, (size_t)scratch_buf.Size);
+    memcpy(slice_cpu, g_AvdVecH264Idr, sizeof(g_AvdVecH264Idr));
+
+    struct prog_builder pb;
+    build_idr_prog(&pb, slice_buf.Iova, dst_buf.Iova, scratch_buf.Iova);
+    size_t in_bytes = offsetof(AVD_SUBMIT_IN, Words) + (size_t)pb.n * sizeof(uint32_t);
+    AVD_SUBMIT_IN *sub_in = (AVD_SUBMIT_IN *)calloc(1, in_bytes);
+    if (!sub_in) {
+        a->rc = 23;
+        goto cleanup;
+    }
+    sub_in->Codec = APPLE_AVD_CODEC_H264;
+    sub_in->ProgWords = pb.n;
+    sub_in->PpKicks = 1u;
+    sub_in->TimeoutMs = 2000u;
+    memcpy(sub_in->Words, pb.words, (size_t)pb.n * sizeof(uint32_t));
+
+    WaitForSingleObject(a->start_ev, 5000u);
+
+    for (int f = 0; f < a->frames; ++f) {
+        memset(dst_cpu, (uint8_t)(0x55u + (uint8_t)a->id + (uint8_t)f),
+               AVD_VEC_WIDTH * AVD_VEC_HEIGHT * 3u / 2u);
+        AVD_SUBMIT_OUT out;
+        memset(&out, 0, sizeof(out));
+        DWORD br = 0;
+        if (!DeviceIoControl(h, IOCTL_AVD_SUBMIT, sub_in, (DWORD)in_bytes,
+                             &out, sizeof(out), &br, NULL)) {
+            printf("FAIL: MC[%d] frame=%d IOCTL_AVD_SUBMIT gle=%lu\n",
+                   a->id, f, (unsigned long)GetLastError());
+            a->rc = 24;
+            break;
+        }
+        uint32_t diff = frame_diff(dst_cpu);
+        if (out.Status != 0u || out.DartError != 0u || diff != 0u) {
+            printf("FAIL: MC[%d] frame=%d status=%u dart_err=0x%x diff=%u\n",
+                   a->id, f, out.Status, out.DartError, diff);
+            a->rc = 25;
+            break;
+        }
+        a->decoded++;
+        a->total_us += out.ElapsedUs;
+    }
+
+cleanup:
+    free(sub_in);
+    free_buf(h, slice_buf.Handle);
+    free_buf(h, dst_buf.Handle);
+    free_buf(h, scratch_buf.Handle);
+    CloseHandle(h);
+    return (DWORD)a->rc;
+}
+
+static int run_multi_client_test(HANDLE primary_h, int frames_per_client, int elevated)
+{
+    /* 1. Verify 2 concurrent handles + threads decode bit-exact simultaneously. */
+    HANDLE start_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!start_ev)
+        return 20;
+
+    MC_WORKER_ARGS args[2];
+    HANDLE threads[2] = { NULL, NULL };
+    for (int i = 0; i < 2; ++i) {
+        memset(&args[i], 0, sizeof(args[i]));
+        args[i].id = i;
+        args[i].frames = frames_per_client;
+        args[i].start_ev = start_ev;
+        threads[i] = CreateThread(NULL, 0, multi_client_worker, &args[i], 0, NULL);
+        if (!threads[i]) {
+            SetEvent(start_ev);
+            if (i > 0) {
+                WaitForSingleObject(threads[0], INFINITE);
+                CloseHandle(threads[0]);
+            }
+            CloseHandle(start_ev);
+            return 20;
+        }
+    }
+
+    /* Let both threads open handles & allocate buffers, then release simultaneously. */
+    Sleep(50);
+    SetEvent(start_ev);
+    WaitForMultipleObjects(2, threads, TRUE, INFINITE);
+    CloseHandle(threads[0]);
+    CloseHandle(threads[1]);
+    CloseHandle(start_ev);
+
+    if (args[0].rc != 0 || args[1].rc != 0)
+        return args[0].rc ? args[0].rc : args[1].rc;
+
+    /* 2. Verify active-peer reset protection (ERROR_BUSY / ERROR_ACCESS_DENIED)
+     *    and per-handle 256 MiB DMA cap isolation without starving the primary handle. */
+    HANDLE peer = CreateFileA(APPLE_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (peer == INVALID_HANDLE_VALUE) {
+        printf("FAIL: MULTI_CLIENT open peer handle gle=%lu\n", (unsigned long)GetLastError());
+        return 26;
+    }
+
+    /* Fill peer handle to 256 MiB cap (4 x 64 MiB), verify reset is blocked while peer
+     * holds active DMA buffers, verify 5th alloc fails, and verify primary_h still allocates. */
+    AVD_ALLOC_BUF_OUT cap_bufs[4];
+    memset(cap_bufs, 0, sizeof(cap_bufs));
+    int cap_rc = 0;
+    DWORD br = 0;
+    DWORD reset_gle = 0u;
+    for (int i = 0; i < 4; ++i) {
+        if (alloc_buf(peer, 64ULL * 1024ULL * 1024ULL, &cap_bufs[i]) != 0) {
+            cap_rc = 28;
+            break;
+        }
+    }
+    if (cap_rc == 0) {
+        BOOL reset_ok = DeviceIoControl(primary_h, IOCTL_AVD_RESET, NULL, 0, NULL, 0, &br, NULL);
+        reset_gle = reset_ok ? 0u : GetLastError();
+        DWORD expect_gle = elevated ? ERROR_BUSY : ERROR_ACCESS_DENIED;
+        if (reset_ok || reset_gle != expect_gle) {
+            printf("FAIL: MULTI_CLIENT reset guard expected gle=%lu, got ok=%d gle=%lu\n",
+                   (unsigned long)expect_gle, (int)reset_ok, (unsigned long)reset_gle);
+            cap_rc = 27;
+        }
+    }
+    if (cap_rc == 0) {
+        AVD_ALLOC_BUF_IN over_in = { .Size = 16384u, .Flags = 0u, .Reserved = 0u };
+        AVD_ALLOC_BUF_OUT over_out;
+        memset(&over_out, 0, sizeof(over_out));
+        br = 0;
+        BOOL over_ok = DeviceIoControl(peer, IOCTL_AVD_ALLOC_BUF, &over_in, sizeof(over_in),
+                                       &over_out, sizeof(over_out), &br, NULL);
+        if (over_ok) {
+            printf("FAIL: MULTI_CLIENT peer exceeded 256 MiB per-handle DMA cap!\n");
+            free_buf(peer, over_out.Handle);
+            cap_rc = 29;
+        } else {
+            /* Primary handle must still allocate cleanly while peer is capped. */
+            AVD_ALLOC_BUF_OUT primary_probe = {0};
+            if (alloc_buf(primary_h, 65536u, &primary_probe) != 0) {
+                printf("FAIL: MULTI_CLIENT peer cap starved primary handle!\n");
+                cap_rc = 30;
+            } else {
+                free_buf(primary_h, primary_probe.Handle);
+            }
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (cap_bufs[i].Handle != 0u)
+            free_buf(peer, cap_bufs[i].Handle);
+    }
+    CloseHandle(peer);
+    if (cap_rc != 0)
+        return cap_rc;
+
+    printf("MULTI_CLIENT: OK threads=2 frames=%u+%u avg_us=%llu/%llu reset_guard_gle=%lu cap_256m=enforced\n",
+           args[0].decoded, args[1].decoded,
+           (unsigned long long)(args[0].decoded ? args[0].total_us / args[0].decoded : 0ULL),
+           (unsigned long long)(args[1].decoded ? args[1].total_us / args[1].decoded : 0ULL),
+           (unsigned long)reset_gle);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int use_wddm = 1;
     int iters = 4;
     int idle = 3;
+    int multi_client = 16;
+    int check_dacl = 1;
+    int check_iface = 1;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--wddm") == 0) use_wddm = 1;
@@ -295,7 +668,18 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--idle") == 0 && i + 1 < argc)
             idle = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--multi-client") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
+                multi_client = atoi(argv[++i]);
+            else if (multi_client <= 0)
+                multi_client = 16;
+        }
+        else if (strcmp(argv[i], "--no-multi-client") == 0) multi_client = 0;
+        else if (strcmp(argv[i], "--no-dacl") == 0) check_dacl = 0;
+        else if (strcmp(argv[i], "--no-interface") == 0) check_iface = 0;
     }
+
+    int elevated = is_process_elevated();
 
     HANDLE h = CreateFileA(APPLE_AVD_USER_PATH, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -316,19 +700,31 @@ int main(int argc, char **argv)
 
     printf("AVD_CAPS: ready=%u hw=0x%x caps=0x%x quirks=0x%x qfw=%u fifos=%u multi_vp=%u "
            "vp_pool=[0x%x,0x%x,0x%x,0x%x] dart=v0x%x(va=%u,pa=%u,pg=%u) "
-           "decoded=%llu errs=%llu resets=%llu last_err=0x%x\n",
+           "decoded=%llu errs=%llu resets=%llu last_err=0x%x last_dart_err=0x%x "
+           "last_dart_addr=0x%llx elevated=%d\n",
            caps.Ready, caps.HwVersion, caps.Capabilities, caps.Quirks,
            caps.QfwActive, caps.FifoSlots, caps.MultiVp,
            caps.VpPool[0], caps.VpPool[1], caps.VpPool[2], caps.VpPool[3],
            caps.DartVersion, caps.DartVaWidth, caps.DartPaWidth, caps.DartPageSize,
            (unsigned long long)caps.FramesDecoded, (unsigned long long)caps.FrameErrors,
-           (unsigned long long)caps.Resets, caps.LastError);
+           (unsigned long long)caps.Resets, caps.LastError,
+           caps.LastDartError, (unsigned long long)caps.LastDartFaultAddr, elevated);
 
     if (!caps.Ready || !caps.QfwActive) {
         printf("FAIL: AVD not ready (ready=%u qfw=%u last_err=0x%x)\n",
                caps.Ready, caps.QfwActive, caps.LastError);
         CloseHandle(h);
         return 2;
+    }
+
+    if (check_dacl && verify_device_dacl(h) != 0) {
+        CloseHandle(h);
+        return 16;
+    }
+
+    if (check_iface && verify_device_interface() != 0) {
+        CloseHandle(h);
+        return 17;
     }
 
     /* Test 16 MiB DMA buffer alloc/write/read/free */
@@ -462,11 +858,26 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Also verify clean PMGR/DART reset recovery + post-reset bit-exact decode. */
+    /* Concurrent multi-client decode + busy-reset guard + 256 MiB per-handle cap isolation. */
+    if (rc == 0 && multi_client > 0) {
+        rc = run_multi_client_test(h, multi_client, elevated);
+    }
+
+    /* Also verify clean PMGR/DART reset recovery (admin sole-handle) + post-reset bit-exact decode. */
     if (rc == 0) {
         br = 0;
-        if (!DeviceIoControl(h, IOCTL_AVD_RESET, NULL, 0, NULL, 0, &br, NULL)) {
-            printf("FAIL: IOCTL_AVD_RESET gle=%lu\n", (unsigned long)GetLastError());
+        BOOL reset_ok = DeviceIoControl(h, IOCTL_AVD_RESET, NULL, 0, NULL, 0, &br, NULL);
+        DWORD reset_gle = reset_ok ? 0u : GetLastError();
+        if (!elevated) {
+            if (reset_ok || reset_gle != ERROR_ACCESS_DENIED) {
+                printf("FAIL: non-elevated IOCTL_AVD_RESET expected ERROR_ACCESS_DENIED, got ok=%d gle=%lu\n",
+                       (int)reset_ok, (unsigned long)reset_gle);
+                rc = 8;
+            } else {
+                printf("POST_RESET_DECODE: SKIP (non-elevated caller correctly denied IOCTL_AVD_RESET gle=5)\n");
+            }
+        } else if (!reset_ok) {
+            printf("FAIL: IOCTL_AVD_RESET gle=%lu\n", (unsigned long)reset_gle);
             rc = 8;
         } else {
             memset(dst_cpu, 0xaa, w * h_px * 3u / 2u);

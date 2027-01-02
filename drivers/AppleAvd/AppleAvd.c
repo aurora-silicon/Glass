@@ -165,6 +165,7 @@ AvdPopulateProfileFromDesc(
 #define AVD_DART_TLB_CMD_BUSY         (1u << 31)
 #define AVD_DART_TLB_CMD_V2           (1u << 15)
 #define AVD_DART_TLB_CMD_FLUSH_SID    (1u << 8)
+#define AVD_DART_TLB_CMD_FLUSH_UNLOCK (4u << 8)
 #define AVD_DART_CTC_FLUSH            0x0600u
 #define AVD_DART_CTC_FLUSH_BUSY       1u
 #define AVD_DART_ERROR                0x0100u
@@ -172,6 +173,8 @@ AvdPopulateProfileFromDesc(
 #define AVD_DART_ERROR_ADDR_LO        0x0170u
 #define AVD_DART_ERROR_ADDR_HI        0x0174u
 #define AVD_DART_PROTECT              0x0200u
+#define AVD_DART_DIAG_LOCK            0x0210u
+#define AVD_DART_DIAG_LOCK_ON_ERR     (1u << 1)
 #define AVD_DART_STREAM_ENABLE        0x0c00u
 #define AVD_DART_STREAM_DISABLE       0x0c20u
 #define AVD_DART_TCR_BASE             0x1000u
@@ -190,8 +193,22 @@ AvdPopulateProfileFromDesc(
 #define AVD_DART2_PADDR_MASK          0x0000003ffffffc00ULL
 #define AVD_DART2_PADDR_SHIFT         4u
 
-/* Maximum tracked IOVA free spans */
-#define AVD_MAX_IOVA_SPANS            512u
+/* Multi-client & sandbox resource caps (anti-OOM / anti-IOVA-exhaustion). */
+#define AVD_MAX_OPEN_HANDLES          256u
+#define AVD_MAX_BUFS_GLOBAL           1024u
+#define AVD_MAX_DMA_BYTES_PER_HANDLE  (256ULL * 1024ULL * 1024ULL)
+#define AVD_MAX_DMA_BYTES_GLOBAL      (768ULL * 1024ULL * 1024ULL)
+#define AVD_MAX_SUBMIT_TIMEOUT_MS     5000u
+
+/* Strictly > AVD_MAX_BUFS_GLOBAL + 2 so free-span overflow is impossible. */
+#define AVD_MAX_IOVA_SPANS            2048u
+
+/* GUID_DEVINTERFACE_APPLE_AVD: {a8b4f310-6e2d-4c89-9f41-72b3e5d0c194}
+ * Registered on the PnP FDO so user-mode Media Foundation clients can use
+ * CM_Register_Notification for live driver updates without requiring a reboot. */
+static const GUID GUID_DEVINTERFACE_APPLE_AVD = {
+    0xa8b4f310, 0x6e2d, 0x4c89, { 0x9f, 0x41, 0x72, 0xb3, 0xe5, 0xd0, 0xc1, 0x94 }
+};
 
 /* Internal hardware instruction FIFO size (12 MiB, matching Linux fifo_size()) */
 #define AVD_INST_FIFO_BYTES           (12u * 1024u * 1024u)
@@ -302,8 +319,10 @@ typedef struct _AVD_USER_BUF {
     uint64_t Handle;
     uint64_t Iova;
     uint64_t Size;
+    uint64_t HwGen;
     PVOID UserVa;
     PMDL Mdl;
+    PEPROCESS MappedProcess;
     /* Primary contiguous path */
     PVOID ContigAlloc;
     SIZE_T ContigAllocSize;
@@ -314,7 +333,15 @@ typedef struct _AVD_USER_BUF {
 
 typedef struct _AVD_HANDLE_CTX {
     FAST_MUTEX Lock;
-    AVD_USER_BUF Bufs[APPLE_AVD_MAX_BUFS_PER_HANDLE];
+    PEPROCESS OwnerProcess;
+    uint64_t AllocatedBytes;
+    uint64_t DartBufGen;      /* Guarded by g_Avd.DartLock */
+    uint32_t DartBufCount;    /* Guarded by g_Avd.DartLock */
+    BOOLEAN Closing;
+    BOOLEAN CountedOpen;
+    /* Lazily allocated on first IOCTL_AVD_ALLOC_BUF so idle pre-opened D3D11/D3D12
+     * handles (e.g. DWM/Explorer) do not consume 22 KiB of NonPagedPool each. */
+    AVD_USER_BUF *Bufs;
 } AVD_HANDLE_CTX;
 
 typedef struct _AVD_FILE_CTX {
@@ -367,10 +394,14 @@ typedef struct _AVD_DEVICE_STATE {
     BOOLEAN DartParked;
     AVD_PT_NODE *PtNodes;
 
-    /* IOVA allocator */
+    /* IOVA allocator & global user DMA accounting (guarded by DartLock) */
     AVD_IOVA_SPAN FreeSpans[AVD_MAX_IOVA_SPANS];
     uint32_t FreeSpanCount;
     uint64_t NextBufHandle;
+    uint64_t TotalUserDmaBytes;
+    uint32_t TotalUserDmaBufs;
+    uint64_t HwGen;
+    volatile LONG OpenHandleCount;
 
     /* Internal 12 MiB instruction FIFO */
     uint64_t InstFifoIova;
@@ -403,6 +434,7 @@ typedef struct _AVD_DEVICE_STATE {
     BOOLEAN Powered;
     BOOLEAN Suspended;
     BOOLEAN ColdSuspended;
+    BOOLEAN PermanentPark;
 
     /* Idle power-off, see the top of this file. HwLock guards all but the thread and its events. */
     BOOLEAN DomainOn;       /* AVD_SYS was turned on and not yet seen off */
@@ -453,6 +485,8 @@ AvdResetHwFields(_Inout_ AVD_DEVICE_STATE *Dev)
     Dev->PtNodes = NULL;
     RtlZeroMemory(Dev->FreeSpans, sizeof(Dev->FreeSpans));
     Dev->FreeSpanCount = 0u;
+    Dev->TotalUserDmaBytes = 0ULL;
+    Dev->TotalUserDmaBufs = 0u;
     Dev->InstFifoIova = 0ULL;
     RtlZeroMemory(Dev->InstFifoChunks, sizeof(Dev->InstFifoChunks));
     Dev->InstFifoChunkCount = 0u;
@@ -477,6 +511,7 @@ AvdResetHwFields(_Inout_ AVD_DEVICE_STATE *Dev)
     Dev->Powered = FALSE;
     Dev->Suspended = FALSE;
     Dev->ColdSuspended = FALSE;
+    Dev->PermanentPark = FALSE;
     Dev->DomainOn = FALSE;
     Dev->DomainStuck = FALSE;
     Dev->LastUse = 0ULL;
@@ -787,6 +822,29 @@ AvdIovaFreeLocked(_Inout_ AVD_DEVICE_STATE *Dev, _In_ uint64_t Iova, _In_ uint64
         Dev->FreeSpans[pos].Base = Iova;
         Dev->FreeSpans[pos].Size = Size;
         Dev->FreeSpanCount++;
+    } else {
+        /* Defensive fallback if spans ever saturate: keep the larger span. */
+        uint32_t smallest = 0u;
+        for (uint32_t j = 1u; j < Dev->FreeSpanCount; ++j) {
+            if (Dev->FreeSpans[j].Size < Dev->FreeSpans[smallest].Size)
+                smallest = j;
+        }
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAvd: IOVA free-span table saturated (%u spans)\n",
+                   AVD_MAX_IOVA_SPANS);
+        if (Size > Dev->FreeSpans[smallest].Size) {
+            for (uint32_t j = smallest; j + 1u < Dev->FreeSpanCount; ++j)
+                Dev->FreeSpans[j] = Dev->FreeSpans[j + 1u];
+            Dev->FreeSpanCount--;
+            pos = 0u;
+            while (pos < Dev->FreeSpanCount && Dev->FreeSpans[pos].Base < Iova)
+                pos++;
+            for (uint32_t j = Dev->FreeSpanCount; j > pos; --j)
+                Dev->FreeSpans[j] = Dev->FreeSpans[j - 1u];
+            Dev->FreeSpans[pos].Base = Iova;
+            Dev->FreeSpans[pos].Size = Size;
+            Dev->FreeSpanCount++;
+        }
     }
 }
 
@@ -838,81 +896,134 @@ AvdDartFlushTlbLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     }
 }
 
+/* Caller holds DartLock. On T8110 v2.2+, a faulted stream can remain locked
+ * until FLUSH_UNLOCK (0x400, intentionally omitting v2 bit 15) is issued. */
+static void
+AvdDartUnlockLocked(_Inout_ AVD_DEVICE_STATE *Dev)
+{
+    if (!Dev->Powered || !Dev->Dart || !Dev->Profile ||
+        Dev->DartVersion < 0x0202u || Dev->DartVersion >= 0x0300u ||
+        AVD_DART_DIAG_LOCK + 4u > Dev->Profile->DartSize) {
+        return;
+    }
+
+    uint32_t diag = AvdRead32(Dev->Dart, AVD_DART_DIAG_LOCK);
+    if ((diag & AVD_DART_DIAG_LOCK_ON_ERR) == 0u)
+        return;
+
+    KeMemoryBarrier();
+    __dsb(_ARM64_BARRIER_SY);
+    for (uint32_t t = 0; t < 2000u; ++t) {
+        if ((AvdRead32(Dev->Dart, AVD_DART_TLB_CMD) & AVD_DART_TLB_CMD_BUSY) == 0u)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+    AvdWrite32(Dev->Dart, AVD_DART_TLB_CMD, AVD_DART_TLB_CMD_FLUSH_UNLOCK);
+    for (uint32_t t = 0; t < 2000u; ++t) {
+        if ((AvdRead32(Dev->Dart, AVD_DART_TLB_CMD) & AVD_DART_TLB_CMD_BUSY) == 0u)
+            break;
+        KeStallExecutionProcessor(1);
+    }
+}
+
 static void
 AvdDartCaptureFault(_Inout_ AVD_DEVICE_STATE *Dev, _Out_ uint32_t *OutErr, _Out_ uint64_t *OutAddr)
 {
     *OutErr = 0;
     *OutAddr = 0;
-    if (!Dev->Dart || !Dev->Powered)
+    if (!Dev->Dart || !Dev->Powered || !Dev->Profile)
         return;
 
-    uint32_t err = AvdRead32(Dev->Dart, AVD_DART_ERROR);
-    if ((err & AVD_DART_ERROR_FLAG) != 0u) {
-        uint64_t lo = AvdRead32(Dev->Dart, AVD_DART_ERROR_ADDR_LO);
-        uint64_t hi = AvdRead32(Dev->Dart, AVD_DART_ERROR_ADDR_HI);
-        *OutErr = err;
-        *OutAddr = lo | (hi << 32);
-        AvdWrite32(Dev->Dart, AVD_DART_ERROR, err);
-        Dev->LastDartError = *OutErr;
-        Dev->LastDartFaultAddr = *OutAddr;
-        return;
+    BOOLEAN captured = FALSE;
+    uint32_t dartSize = Dev->Profile->DartSize;
+
+    if (AVD_DART_ERROR_ADDR_HI + 4u <= dartSize) {
+        uint32_t err = AvdRead32(Dev->Dart, AVD_DART_ERROR);
+        if ((err & AVD_DART_ERROR_FLAG) != 0u) {
+            uint64_t lo = AvdRead32(Dev->Dart, AVD_DART_ERROR_ADDR_LO);
+            uint64_t hi = AvdRead32(Dev->Dart, AVD_DART_ERROR_ADDR_HI);
+            *OutErr = err;
+            *OutAddr = lo | (hi << 32);
+            AvdWrite32(Dev->Dart, AVD_DART_ERROR, err);
+            Dev->LastDartError = *OutErr;
+            Dev->LastDartFaultAddr = *OutAddr;
+            captured = TRUE;
+        }
     }
 
     if (Dev->DartVersion >= 0x0202u) {
-        uint32_t pending = AvdRead32(Dev->Dart, AVD_DART_V2_EXCEPTION0);
-        if (pending != 0u) {
-            uint32_t maxSid = (Dev->DartVersion >= 0x0300u) ? 16u : 32u;
-            for (uint32_t sid = 0; sid < maxSid; ++sid) {
-                if ((pending & (1u << sid)) == 0u)
-                    continue;
-                uint32_t st = 0u;
-                uint32_t stOff = 0u;
-                uint64_t lo = 0ULL;
-                uint64_t hi = 0ULL;
-                if (Dev->DartVersion >= 0x0300u) {
-                    static const uint32_t kStrides[3] = { 0x40u, 0x100u, 0x400u };
-                    uint32_t v2Off = AVD_DART_V2_ERR_SID_STATUS(sid);
-                    uint32_t v2St = AvdRead32(Dev->Dart, v2Off);
-                    if (v2St != 0u) {
-                        st = v2St;
-                        stOff = v2Off;
-                        lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
-                        hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
-                    } else {
-                        for (uint32_t k = 0; k < 3u; ++k) {
-                            uint32_t base = 0x8000u + kStrides[k] * sid;
-                            if (base + 0x10u > Dev->Profile->DartSize)
-                                continue;
-                            uint32_t g3St = AvdRead32(Dev->Dart, base);
-                            if (g3St != 0u) {
-                                st = g3St;
-                                stOff = base;
-                                lo = AvdRead32(Dev->Dart, base + 0x08u);
-                                hi = AvdRead32(Dev->Dart, base + 0x0cu);
-                                break;
+        if (AVD_DART_V2_EXCEPTION0 + 4u <= dartSize) {
+            uint32_t pending = AvdRead32(Dev->Dart, AVD_DART_V2_EXCEPTION0);
+            if (pending != 0u) {
+                uint32_t maxSid = (Dev->DartVersion >= 0x0300u) ? 16u : 32u;
+                for (uint32_t sid = 0; sid < maxSid; ++sid) {
+                    if ((pending & (1u << sid)) == 0u)
+                        continue;
+                    uint32_t st = 0u;
+                    uint32_t stOff = 0u;
+                    uint64_t lo = 0ULL;
+                    uint64_t hi = 0ULL;
+                    if (Dev->DartVersion >= 0x0300u) {
+                        static const uint32_t kStrides[3] = { 0x40u, 0x100u, 0x400u };
+                        uint32_t v2Off = AVD_DART_V2_ERR_SID_STATUS(sid);
+                        uint32_t v2St = (v2Off + 4u <= dartSize) ? AvdRead32(Dev->Dart, v2Off) : 0u;
+                        if (v2St != 0u) {
+                            st = v2St;
+                            stOff = v2Off;
+                            if (AVD_DART_V2_ERR_ADDR_HI(sid) + 4u <= dartSize) {
+                                lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
+                                hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
+                            }
+                        } else {
+                            for (uint32_t k = 0; k < 3u; ++k) {
+                                uint32_t base = 0x8000u + kStrides[k] * sid;
+                                if (base + 0x10u > dartSize)
+                                    continue;
+                                uint32_t g3St = AvdRead32(Dev->Dart, base);
+                                if (g3St != 0u) {
+                                    st = g3St;
+                                    stOff = base;
+                                    lo = AvdRead32(Dev->Dart, base + 0x08u);
+                                    hi = AvdRead32(Dev->Dart, base + 0x0cu);
+                                    break;
+                                }
                             }
                         }
+                        if (st == 0u)
+                            continue;
+                    } else {
+                        stOff = AVD_DART_V2_ERR_SID_STATUS(sid);
+                        if (stOff + 4u > dartSize)
+                            continue;
+                        st = AvdRead32(Dev->Dart, stOff);
+                        if (AVD_DART_V2_ERR_ADDR_HI(sid) + 4u <= dartSize) {
+                            lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
+                            hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
+                        }
                     }
-                    if (st == 0u)
-                        continue;
-                } else {
-                    stOff = AVD_DART_V2_ERR_SID_STATUS(sid);
-                    st = AvdRead32(Dev->Dart, stOff);
-                    lo = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_LO(sid));
-                    hi = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_ADDR_HI(sid));
+                    AvdWrite32(Dev->Dart, stOff, st);
+                    if (!captured) {
+                        *OutErr = (st & 0x00ffffffu) | (sid << 24) | 0x80000000u;
+                        *OutAddr = lo | (hi << 32);
+                        Dev->LastDartError = *OutErr;
+                        Dev->LastDartFaultAddr = *OutAddr;
+                        captured = TRUE;
+                    }
                 }
-                *OutErr = (st & 0x00ffffffu) | (sid << 24) | 0x80000000u;
-                *OutAddr = lo | (hi << 32);
-                AvdWrite32(Dev->Dart, stOff, st);
-                Dev->LastDartError = *OutErr;
-                Dev->LastDartFaultAddr = *OutAddr;
-                return;
+                if (!captured) {
+                    *OutErr = (pending & 0x00ffffffu) | 0x80000000u;
+                    *OutAddr = (0x4060u + 4u <= dartSize) ? AvdRead32(Dev->Dart, 0x4060u) : 0ULL;
+                    Dev->LastDartError = *OutErr;
+                    Dev->LastDartFaultAddr = *OutAddr;
+                }
+                AvdWrite32(Dev->Dart, AVD_DART_V2_EXCEPTION0, pending);
             }
-            *OutErr = (pending & 0x00ffffffu) | 0x80000000u;
-            *OutAddr = AvdRead32(Dev->Dart, 0x4060u);
-            AvdWrite32(Dev->Dart, AVD_DART_V2_EXCEPTION0, pending);
-            Dev->LastDartError = *OutErr;
-            Dev->LastDartFaultAddr = *OutAddr;
+        }
+        /* Always check DIAG_LOCK -> FLUSH_UNLOCK on T8110 v2.2+, even if pending == 0. */
+        if (Dev->DartVersion < 0x0300u) {
+            ExAcquireFastMutex(&Dev->DartLock);
+            AvdDartUnlockLocked(Dev);
+            ExReleaseFastMutex(&Dev->DartLock);
         }
     }
 }
@@ -929,8 +1040,9 @@ AvdDartAllocTableLocked(_Inout_ AVD_DEVICE_STATE *Dev,
     high.QuadPart = (LONGLONG)(Dev->DartPaLimit - 1ULL);
     boundary.QuadPart = AVD_DART_PAGE_SIZE;
 
-    PVOID mem = MmAllocateContiguousMemorySpecifyCache(
-        AVD_DART_PAGE_SIZE, low, high, boundary, MmNonCached);
+    PVOID mem = MmAllocateContiguousNodeMemory(
+        AVD_DART_PAGE_SIZE, low, high, boundary,
+        PAGE_READWRITE | PAGE_NOCACHE, MM_ANY_NODE_OK);
     if (!mem)
         return STATUS_INSUFFICIENT_RESOURCES;
 
@@ -940,7 +1052,7 @@ AvdDartAllocTableLocked(_Inout_ AVD_DEVICE_STATE *Dev,
     AVD_PT_NODE *node = (AVD_PT_NODE *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(AVD_PT_NODE), AVD_POOL_TAG);
     if (!node) {
-        MmFreeContiguousMemorySpecifyCache(mem, AVD_DART_PAGE_SIZE, MmNonCached);
+        MmFreeContiguousMemory(mem);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -1181,8 +1293,9 @@ AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
     high.QuadPart = (LONGLONG)(Dev->DartPaLimit - 1ULL);
     boundary.QuadPart = AVD_DART_PAGE_SIZE;
 
-    PVOID rootMem = MmAllocateContiguousMemorySpecifyCache(
-        AVD_DART_PAGE_SIZE, low, high, boundary, MmNonCached);
+    PVOID rootMem = MmAllocateContiguousNodeMemory(
+        AVD_DART_PAGE_SIZE, low, high, boundary,
+        PAGE_READWRITE | PAGE_NOCACHE, MM_ANY_NODE_OK);
     if (!rootMem)
         return STATUS_INSUFFICIENT_RESOURCES;
 
@@ -1192,10 +1305,11 @@ AvdDartInit(_Inout_ AVD_DEVICE_STATE *Dev)
     Dev->DartRootPhys = (uint64_t)rootPhys.QuadPart;
 
     /* Allocate a zeroed fault-only root table for safe DMA parking on timeout. */
-    PVOID emptyMem = MmAllocateContiguousMemorySpecifyCache(
-        AVD_DART_PAGE_SIZE, low, high, boundary, MmNonCached);
+    PVOID emptyMem = MmAllocateContiguousNodeMemory(
+        AVD_DART_PAGE_SIZE, low, high, boundary,
+        PAGE_READWRITE | PAGE_NOCACHE, MM_ANY_NODE_OK);
     if (!emptyMem) {
-        MmFreeContiguousMemorySpecifyCache(rootMem, AVD_DART_PAGE_SIZE, MmNonCached);
+        MmFreeContiguousMemory(rootMem);
         Dev->DartRoot = NULL;
         Dev->DartRootPhys = 0;
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1227,8 +1341,7 @@ AvdDartTeardown(_Inout_ AVD_DEVICE_STATE *Dev)
     while (n) {
         AVD_PT_NODE *next = n->Next;
         if (n->Table) {
-            MmFreeContiguousMemorySpecifyCache((PVOID)(ULONG_PTR)n->Table,
-                                                AVD_DART_PAGE_SIZE, MmNonCached);
+            MmFreeContiguousMemory((PVOID)(ULONG_PTR)n->Table);
         }
         ExFreePoolWithTag(n, AVD_POOL_TAG);
         n = next;
@@ -1236,15 +1349,13 @@ AvdDartTeardown(_Inout_ AVD_DEVICE_STATE *Dev)
     Dev->PtNodes = NULL;
 
     if (Dev->DartEmptyRoot) {
-        MmFreeContiguousMemorySpecifyCache((PVOID)(ULONG_PTR)Dev->DartEmptyRoot,
-                                            AVD_DART_PAGE_SIZE, MmNonCached);
+        MmFreeContiguousMemory((PVOID)(ULONG_PTR)Dev->DartEmptyRoot);
         Dev->DartEmptyRoot = NULL;
         Dev->DartEmptyRootPhys = 0;
     }
 
     if (Dev->DartRoot) {
-        MmFreeContiguousMemorySpecifyCache((PVOID)(ULONG_PTR)Dev->DartRoot,
-                                            AVD_DART_PAGE_SIZE, MmNonCached);
+        MmFreeContiguousMemory((PVOID)(ULONG_PTR)Dev->DartRoot);
         Dev->DartRoot = NULL;
         Dev->DartRootPhys = 0;
     }
@@ -1266,12 +1377,12 @@ AvdAllocInstFifo(_Inout_ AVD_DEVICE_STATE *Dev)
         return st;
 
     for (uint32_t c = 0; c < AVD_INST_FIFO_NUM_CHUNKS; ++c) {
-        PVOID chunk = MmAllocateContiguousMemorySpecifyCache(
-            AVD_INST_FIFO_CHUNK_BYTES, low, high, boundary, MmCached);
+        PVOID chunk = MmAllocateContiguousNodeMemory(
+            AVD_INST_FIFO_CHUNK_BYTES, low, high, boundary,
+            PAGE_READWRITE, MM_ANY_NODE_OK);
         if (!chunk) {
             for (uint32_t k = 0; k < c; ++k) {
-                MmFreeContiguousMemorySpecifyCache(
-                    Dev->InstFifoChunks[k], AVD_INST_FIFO_CHUNK_BYTES, MmCached);
+                MmFreeContiguousMemory(Dev->InstFifoChunks[k]);
                 Dev->InstFifoChunks[k] = NULL;
             }
             if (c > 0)
@@ -1286,10 +1397,9 @@ AvdAllocInstFifo(_Inout_ AVD_DEVICE_STATE *Dev)
             Dev, iova + (uint64_t)c * AVD_INST_FIFO_CHUNK_BYTES,
             (uint64_t)phys.QuadPart, AVD_INST_FIFO_CHUNK_BYTES);
         if (!NT_SUCCESS(st)) {
-            MmFreeContiguousMemorySpecifyCache(chunk, AVD_INST_FIFO_CHUNK_BYTES, MmCached);
+            MmFreeContiguousMemory(chunk);
             for (uint32_t k = 0; k < c; ++k) {
-                MmFreeContiguousMemorySpecifyCache(
-                    Dev->InstFifoChunks[k], AVD_INST_FIFO_CHUNK_BYTES, MmCached);
+                MmFreeContiguousMemory(Dev->InstFifoChunks[k]);
                 Dev->InstFifoChunks[k] = NULL;
             }
             if (c > 0)
@@ -1316,8 +1426,7 @@ AvdFreeInstFifo(_Inout_ AVD_DEVICE_STATE *Dev)
     }
     for (uint32_t c = 0; c < Dev->InstFifoChunkCount; ++c) {
         if (Dev->InstFifoChunks[c]) {
-            MmFreeContiguousMemorySpecifyCache(
-                Dev->InstFifoChunks[c], AVD_INST_FIFO_CHUNK_BYTES, MmCached);
+            MmFreeContiguousMemory(Dev->InstFifoChunks[c]);
             Dev->InstFifoChunks[c] = NULL;
         }
     }
@@ -1743,6 +1852,8 @@ AvdPmgrResetSafe(_Inout_ AVD_DEVICE_STATE *Dev)
     return STATUS_SUCCESS;
 }
 
+static void AvdPowerDownLocked(_Inout_ AVD_DEVICE_STATE *Dev);
+
 static NTSTATUS
 AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
@@ -1788,15 +1899,26 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 
     AvdDelayMs(5u);
 
-    uint32_t err = AvdRead32(Dev->Dart, AVD_DART_ERROR);
-    if (err != 0u)
-        AvdWrite32(Dev->Dart, AVD_DART_ERROR, err);
-    if (Dev->DartVersion >= 0x0202u) {
-        uint32_t pending = AvdRead32(Dev->Dart, AVD_DART_V2_EXCEPTION0);
-        for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
-            if ((pending & (1u << sid)) != 0u) {
-                uint32_t st = AvdRead32(Dev->Dart, AVD_DART_V2_ERR_SID_STATUS(sid));
-                AvdWrite32(Dev->Dart, AVD_DART_V2_ERR_SID_STATUS(sid), st);
+    if (Dev->Powered && Dev->Dart && Dev->Profile) {
+        uint32_t dartSize = Dev->Profile->DartSize;
+        if (AVD_DART_ERROR + 4u <= dartSize) {
+            uint32_t err = AvdRead32(Dev->Dart, AVD_DART_ERROR);
+            if (err != 0u)
+                AvdWrite32(Dev->Dart, AVD_DART_ERROR, err);
+        }
+        if (Dev->DartVersion >= 0x0202u && AVD_DART_V2_EXCEPTION0 + 4u <= dartSize) {
+            uint32_t pending = AvdRead32(Dev->Dart, AVD_DART_V2_EXCEPTION0);
+            if (pending != 0u) {
+                for (uint32_t sid = 0; sid < AVD_DART_SID_COUNT_USED; ++sid) {
+                    if ((pending & (1u << sid)) != 0u) {
+                        uint32_t stOff = AVD_DART_V2_ERR_SID_STATUS(sid);
+                        if (stOff + 4u <= dartSize) {
+                            uint32_t st = AvdRead32(Dev->Dart, stOff);
+                            AvdWrite32(Dev->Dart, stOff, st);
+                        }
+                    }
+                }
+                AvdWrite32(Dev->Dart, AVD_DART_V2_EXCEPTION0, pending);
             }
         }
     }
@@ -1807,15 +1929,28 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                    "AppleAvd: staying parked without PMGR recovery reset (SocId=0x%04x)\n",
                    Dev->Profile->SocId);
+        Dev->PermanentPark = TRUE;
         Dev->Ready = FALSE;
         Dev->LastError = (uint32_t)STATUS_IO_DEVICE_ERROR;
         return STATUS_IO_DEVICE_ERROR;
     }
 
+    /*
+     * Mark hardware unpowered under DartLock BEFORE quiescing/resetting AVD_SYS so:
+     *   - concurrent IOCTL_AVD_ALLOC_BUF (holding Ctx->Lock -> DartLock) skips
+     *     DART TLB/CTC MMIO while AVD_SYS is disabled or in reset, and
+     *   - if AvdPmgrResetSafe or AvdPmgrPowerOn fails, AvdPowerDownLocked skips
+     *     Mbox/DART MMIO against a disabled/unpowered domain (preventing SError).
+     */
+    ExAcquireFastMutex(&Dev->DartLock);
+    Dev->Powered = FALSE;
+    ExReleaseFastMutex(&Dev->DartLock);
+
     NTSTATUS st = AvdPmgrResetSafe(Dev);
     if (!NT_SUCCESS(st)) {
         Dev->Ready = FALSE;
         Dev->LastError = (uint32_t)st;
+        AvdPowerDownLocked(Dev);
         return st;
     }
 
@@ -1823,21 +1958,21 @@ AvdResetAndRebootLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     if (!NT_SUCCESS(st)) {
         Dev->Ready = FALSE;
         Dev->LastError = (uint32_t)st;
+        AvdPowerDownLocked(Dev);
         return st;
     }
 
     ExAcquireFastMutex(&Dev->DartLock);
+    Dev->Powered = TRUE;
     Dev->DartParked = FALSE;
     AvdDartProgramTableLocked(Dev, Dev->DartRootPhys);
     ExReleaseFastMutex(&Dev->DartLock);
 
     st = AvdFirmwareBootLocked(Dev);
     if (!NT_SUCCESS(st)) {
-        ExAcquireFastMutex(&Dev->DartLock);
-        AvdDartParkLocked(Dev);
-        ExReleaseFastMutex(&Dev->DartLock);
         Dev->Ready = FALSE;
         Dev->LastError = (uint32_t)st;
+        AvdPowerDownLocked(Dev);
     }
     return st;
 }
@@ -1982,8 +2117,14 @@ AvdEnsureResumedLocked(_Inout_ AVD_DEVICE_STATE *Dev)
 {
     if (!Dev->HardwarePrepared || Dev->Suspended)
         return STATUS_DEVICE_NOT_READY;
-    if (!Dev->ColdSuspended)
+    if (Dev->PermanentPark)
+        return STATUS_IO_DEVICE_ERROR;
+    if (!Dev->ColdSuspended && Dev->Ready)
         return STATUS_SUCCESS;
+
+    /* If a previous boot/reset failed while still powered, force a clean cold cycle. */
+    if (!Dev->ColdSuspended)
+        AvdPowerDownLocked(Dev);
 
     Dev->DomainOn = TRUE;
     AvdTouchLocked(Dev);
@@ -1991,6 +2132,7 @@ AvdEnsureResumedLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     if (!NT_SUCCESS(st)) {
         Dev->Ready = FALSE;
         Dev->LastError = (uint32_t)st;
+        AvdPowerDownLocked(Dev);
         return st;
     }
 
@@ -2022,6 +2164,8 @@ AvdEnsureResumedLocked(_Inout_ AVD_DEVICE_STATE *Dev)
     if (!NT_SUCCESS(st)) {
         Dev->Ready = FALSE;
         Dev->LastError = (uint32_t)st;
+        if (!Dev->PermanentPark)
+            AvdPowerDownLocked(Dev);
         return st;
     }
 
@@ -2074,7 +2218,13 @@ AvdQfwStreamWordsLocked(_Inout_ AVD_DEVICE_STATE *Dev,
                         _In_ uint32_t Count)
 {
     uint32_t done = 0u;
-    uint32_t waitedUs = 0u;
+    uint32_t spinUs = 0u;
+    uint32_t fallbackWaitedUs = 0u;
+    LARGE_INTEGER freq, t0;
+    t0 = KeQueryPerformanceCounter(&freq);
+    LONGLONG deadlineTicks = (freq.QuadPart > 0)
+        ? (t0.QuadPart + freq.QuadPart) /* 1000 ms wall-clock deadline */
+        : 0LL;
 
     while (done < Count) {
         uint32_t rp = AvdRead32(Dev->Sram, AVDQ_INFO_RP);
@@ -2089,10 +2239,21 @@ AvdQfwStreamWordsLocked(_Inout_ AVD_DEVICE_STATE *Dev,
             space = (space > skip) ? (space - skip) : 0u;
         }
         if (space == 0u) {
-            if (waitedUs >= 1000000u)
-                return STATUS_IO_TIMEOUT;
-            KeStallExecutionProcessor(20);
-            waitedUs += 20u;
+            if (spinUs < 3000u) {
+                KeStallExecutionProcessor(20);
+                spinUs += 20u;
+                fallbackWaitedUs += 20u;
+            } else {
+                if (deadlineTicks > 0) {
+                    LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+                    if (now.QuadPart >= deadlineTicks)
+                        return STATUS_IO_TIMEOUT;
+                } else if (fallbackWaitedUs >= 1000000u) {
+                    return STATUS_IO_TIMEOUT;
+                }
+                AvdDelayUs(200u);
+                fallbackWaitedUs += 200u;
+            }
             continue;
         }
 
@@ -2146,8 +2307,8 @@ AvdKopsiaSubmitLocked(_Inout_ AVD_DEVICE_STATE *Dev,
         return STATUS_INVALID_PARAMETER;
 
     uint32_t timeoutMs = (In->TimeoutMs == 0u) ? 2000u : In->TimeoutMs;
-    if (timeoutMs > 10000u)
-        timeoutMs = 10000u;
+    if (timeoutMs > AVD_MAX_SUBMIT_TIMEOUT_MS)
+        timeoutMs = AVD_MAX_SUBMIT_TIMEOUT_MS;
 
     const uint32_t slot = 0u;
     uint32_t vp = AvdPickVpLocked(Dev, In->Codec);
@@ -2301,8 +2462,8 @@ AvdSubmitLocked(_Inout_ AVD_DEVICE_STATE *Dev,
         return STATUS_INVALID_PARAMETER;
 
     uint32_t timeoutMs = (In->TimeoutMs == 0u) ? 2000u : In->TimeoutMs;
-    if (timeoutMs > 10000u)
-        timeoutMs = 10000u;
+    if (timeoutMs > AVD_MAX_SUBMIT_TIMEOUT_MS)
+        timeoutMs = AVD_MAX_SUBMIT_TIMEOUT_MS;
 
     /* Ensure AP -> CM3 mailbox 0 has room. */
     for (uint32_t i = 0; i < 500u; ++i) {
@@ -2311,9 +2472,14 @@ AvdSubmitLocked(_Inout_ AVD_DEVICE_STATE *Dev,
         KeStallExecutionProcessor(10);
     }
     if ((AvdRead32(Dev->Mbox, AVD_REG_MBOX0_STATUS) & AVD_MBOX_STATUS_EMPTY) == 0u) {
+        uint32_t vp = AvdPickVpLocked(Dev, In->Codec);
         Dev->FrameErrors++;
         Out->Status = 2u;
-        return STATUS_DEVICE_BUSY;
+        Out->VpUsed = vp;
+        AvdReadVpStatus(Dev, vp, Out->VpStatus);
+        AvdDartCaptureFault(Dev, &Out->DartError, &Out->DartFaultAddr);
+        (void)AvdResetAndRebootLocked(Dev);
+        return STATUS_SUCCESS;
     }
 
     /* Use slot 0 / FIFO 0 (serialized under HwLock). */
@@ -2470,48 +2636,119 @@ AvdSubmitLocked(_Inout_ AVD_DEVICE_STATE *Dev,
 
 /* --------------------------------------------------------- User DMA Buffers */
 
+static BOOLEAN
+AvdCallerIsAdmin(VOID)
+{
+    SECURITY_SUBJECT_CONTEXT subject;
+    PACCESS_TOKEN token;
+    BOOLEAN isAdmin = FALSE;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+
+    SeCaptureSubjectContext(&subject);
+    SeLockSubjectContext(&subject);
+    token = (subject.ClientToken != NULL) ? subject.ClientToken : subject.PrimaryToken;
+    if (token != NULL &&
+        (subject.ClientToken == NULL || subject.ImpersonationLevel >= SecurityImpersonation)) {
+        isAdmin = SeTokenIsAdmin(token);
+    }
+    SeUnlockSubjectContext(&subject);
+    SeReleaseSubjectContext(&subject);
+    return isAdmin;
+}
+
+/* Caller holds Ctx->Lock in the caller's process context (<= APC_LEVEL). */
 static void
-AvdFreeUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
-               _Inout_ AVD_USER_BUF *Buf,
-               _In_ BOOLEAN InProcessCtx,
-               _In_ BOOLEAN HardwareActive)
+AvdUnmapUserBufInCallerCtx(_Inout_ AVD_USER_BUF *Buf)
+{
+    if (Buf->UserVa && Buf->Mdl &&
+        Buf->MappedProcess != NULL &&
+        Buf->MappedProcess == PsGetCurrentProcess()) {
+        MmUnmapLockedPages(Buf->UserVa, Buf->Mdl);
+        Buf->UserVa = NULL;
+    }
+}
+
+/*
+ * Releases a detached AVD_USER_BUF. When QuiesceHw is TRUE, the caller must NOT
+ * hold Ctx->Lock; this acquires HwLock -> DartLock to guarantee any in-flight
+ * decode finishes before unmapping DART PTEs, recycling the IOVA, or freeing
+ * physical backing pages, without waking an idle-powered-off decoder.
+ */
+static void
+AvdFreeUserBufHardware(_Inout_ AVD_DEVICE_STATE *Dev,
+                       _Inout_opt_ AVD_HANDLE_CTX *OwnerCtx,
+                       _Inout_ AVD_USER_BUF *Buf,
+                       _In_ BOOLEAN HardwareActive,
+                       _In_ BOOLEAN QuiesceHw)
 {
     if (Buf->Handle == 0u)
         return;
 
-    if (Buf->UserVa && Buf->Mdl && InProcessCtx) {
-        MmUnmapLockedPages(Buf->UserVa, Buf->Mdl);
-        Buf->UserVa = NULL;
+    if (Buf->UserVa && Buf->Mdl) {
+        if (Buf->MappedProcess != NULL && Buf->MappedProcess == PsGetCurrentProcess()) {
+            MmUnmapLockedPages(Buf->UserVa, Buf->Mdl);
+            Buf->UserVa = NULL;
+        } else if (Buf->MappedProcess != NULL &&
+                   KeGetCurrentIrql() == PASSIVE_LEVEL &&
+                   PsGetProcessExitStatus(Buf->MappedProcess) == STATUS_PENDING) {
+            KAPC_STATE apcState;
+            KeStackAttachProcess(Buf->MappedProcess, &apcState);
+            MmUnmapLockedPages(Buf->UserVa, Buf->Mdl);
+            KeUnstackDetachProcess(&apcState);
+            Buf->UserVa = NULL;
+        }
     }
+
+    if (Buf->Iova != 0u) {
+        if (HardwareActive) {
+            if (QuiesceHw)
+                ExAcquireFastMutex(&Dev->HwLock);
+            ExAcquireFastMutex(&Dev->DartLock);
+            if (Buf->HwGen == Dev->HwGen) {
+                if (Dev->Dart && Dev->DartRoot) {
+                    AvdDartUnmapLocked(Dev, Buf->Iova, Buf->Size);
+                    AvdIovaFreeLocked(Dev, Buf->Iova, Buf->Size);
+                }
+                if (Dev->TotalUserDmaBytes >= Buf->Size)
+                    Dev->TotalUserDmaBytes -= Buf->Size;
+                else
+                    Dev->TotalUserDmaBytes = 0ULL;
+                if (Dev->TotalUserDmaBufs > 0u)
+                    Dev->TotalUserDmaBufs--;
+                if (OwnerCtx && OwnerCtx->DartBufGen == Dev->HwGen && OwnerCtx->DartBufCount > 0u)
+                    OwnerCtx->DartBufCount--;
+            }
+            ExReleaseFastMutex(&Dev->DartLock);
+            if (QuiesceHw)
+                ExReleaseFastMutex(&Dev->HwLock);
+        }
+        Buf->Iova = 0u;
+    }
+
     if (Buf->Mdl) {
         IoFreeMdl(Buf->Mdl);
         Buf->Mdl = NULL;
     }
-    if (Buf->Iova != 0u) {
-        if (HardwareActive) {
-            ExAcquireFastMutex(&Dev->DartLock);
-            if (Dev->Dart && Dev->DartRoot) {
-                AvdDartUnmapLocked(Dev, Buf->Iova, Buf->Size);
-                AvdIovaFreeLocked(Dev, Buf->Iova, Buf->Size);
-            }
-            ExReleaseFastMutex(&Dev->DartLock);
-        }
-        Buf->Iova = 0u;
-    }
     if (Buf->ContigAlloc) {
-        MmFreeContiguousMemorySpecifyCache(Buf->ContigAlloc, Buf->ContigAllocSize, MmCached);
+        MmFreeContiguousMemory(Buf->ContigAlloc);
         Buf->ContigAlloc = NULL;
         Buf->ContigAllocSize = 0;
     }
     if (Buf->Chunks) {
         for (ULONG i = 0; i < Buf->ChunkCount; ++i) {
             if (Buf->Chunks[i]) {
-                MmFreeContiguousMemorySpecifyCache(Buf->Chunks[i], AVD_DART_PAGE_SIZE, MmCached);
+                MmFreeContiguousMemory(Buf->Chunks[i]);
             }
         }
         ExFreePoolWithTag(Buf->Chunks, AVD_POOL_TAG);
         Buf->Chunks = NULL;
         Buf->ChunkCount = 0;
+    }
+    if (Buf->MappedProcess) {
+        ObDereferenceObject(Buf->MappedProcess);
+        Buf->MappedProcess = NULL;
     }
 
     RtlZeroMemory(Buf, sizeof(*Buf));
@@ -2533,6 +2770,31 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
     uint32_t pages16k = (uint32_t)(rounded >> AVD_DART_PAGE_SHIFT);
 
     ExAcquireFastMutex(&Ctx->Lock);
+    if (Ctx->Closing) {
+        ExReleaseFastMutex(&Ctx->Lock);
+        return STATUS_FILE_CLOSED;
+    }
+    if (Ctx->OwnerProcess != NULL && Ctx->OwnerProcess != PsGetCurrentProcess()) {
+        ExReleaseFastMutex(&Ctx->Lock);
+        return STATUS_ACCESS_DENIED;
+    }
+    if (rounded > AVD_MAX_DMA_BYTES_PER_HANDLE ||
+        Ctx->AllocatedBytes > AVD_MAX_DMA_BYTES_PER_HANDLE - rounded) {
+        ExReleaseFastMutex(&Ctx->Lock);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    if (!Ctx->Bufs) {
+        Ctx->Bufs = (AVD_USER_BUF *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            sizeof(AVD_USER_BUF) * APPLE_AVD_MAX_BUFS_PER_HANDLE,
+            AVD_POOL_TAG);
+        if (!Ctx->Bufs) {
+            ExReleaseFastMutex(&Ctx->Lock);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+
     AVD_USER_BUF *slot = NULL;
     for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
         if (Ctx->Bufs[i].Handle == 0u) {
@@ -2553,16 +2815,30 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
     uint64_t iova = 0;
     uint64_t paLimit = 0ULL;
     uint64_t handle = 0ULL;
+    uint64_t hwGen = 0ULL;
 
     ExAcquireFastMutex(&Dev->DartLock);
     if (!Dev->HardwarePrepared || !Dev->Dart || !Dev->DartRoot || !Dev->Profile ||
         Dev->DartPaLimit == 0ULL) {
         st = STATUS_DEVICE_NOT_READY;
+    } else if (Dev->TotalUserDmaBufs >= AVD_MAX_BUFS_GLOBAL ||
+               rounded > AVD_MAX_DMA_BYTES_GLOBAL ||
+               Dev->TotalUserDmaBytes > AVD_MAX_DMA_BYTES_GLOBAL - rounded) {
+        st = STATUS_INSUFFICIENT_RESOURCES;
     } else {
         paLimit = Dev->DartPaLimit;
         st = AvdIovaAllocLocked(Dev, rounded, &iova);
-        if (NT_SUCCESS(st))
+        if (NT_SUCCESS(st)) {
             handle = ++Dev->NextBufHandle;
+            hwGen = Dev->HwGen;
+            Dev->TotalUserDmaBytes += rounded;
+            Dev->TotalUserDmaBufs++;
+            if (Ctx->DartBufGen != hwGen) {
+                Ctx->DartBufGen = hwGen;
+                Ctx->DartBufCount = 0u;
+            }
+            Ctx->DartBufCount++;
+        }
     }
     ExReleaseFastMutex(&Dev->DartLock);
     if (!NT_SUCCESS(st)) {
@@ -2571,15 +2847,17 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
     }
     tmp.Iova = iova;
     tmp.Handle = handle;
+    tmp.HwGen = hwGen;
 
     PHYSICAL_ADDRESS low, high, boundary;
     low.QuadPart = 0;
     high.QuadPart = (LONGLONG)(paLimit - 1ULL);
     boundary.QuadPart = 0;
 
-    /* Primary path: single contiguous allocation aligned up to 16 KiB. */
+    /* Primary path: single contiguous NX cached allocation aligned up to 16 KiB. */
     SIZE_T allocBytes = (SIZE_T)(rounded + AVD_DART_PAGE_SIZE);
-    PVOID contig = MmAllocateContiguousMemorySpecifyCache(allocBytes, low, high, boundary, MmCached);
+    PVOID contig = MmAllocateContiguousNodeMemory(
+        allocBytes, low, high, boundary, PAGE_READWRITE, MM_ANY_NODE_OK);
     if (contig) {
         RtlZeroMemory(contig, allocBytes);
         PHYSICAL_ADDRESS p = MmGetPhysicalAddress(contig);
@@ -2595,20 +2873,20 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
         st = AvdDartMapContigLocked(Dev, iova, alignedPhys, rounded);
         ExReleaseFastMutex(&Dev->DartLock);
         if (!NT_SUCCESS(st)) {
-            AvdFreeUserBuf(Dev, &tmp, TRUE, TRUE);
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
             ExReleaseFastMutex(&Ctx->Lock);
             return st;
         }
 
         tmp.Mdl = IoAllocateMdl(alignedVa, (ULONG)rounded, FALSE, FALSE, NULL);
         if (!tmp.Mdl) {
-            AvdFreeUserBuf(Dev, &tmp, TRUE, TRUE);
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
             ExReleaseFastMutex(&Ctx->Lock);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         MmBuildMdlForNonPagedPool(tmp.Mdl);
     } else {
-        /* Fragmentation-proof fallback: individual 16 KiB aligned chunks + single PFN MDL. */
+        /* Fragmentation-proof fallback: individual 16 KiB aligned NX chunks + single PFN MDL. */
         boundary.QuadPart = AVD_DART_PAGE_SIZE;
         tmp.Chunks = (PVOID *)ExAllocatePool2(
             POOL_FLAG_NON_PAGED, sizeof(PVOID) * pages16k, AVD_POOL_TAG);
@@ -2616,17 +2894,17 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
             POOL_FLAG_NON_PAGED, sizeof(uint64_t) * pages16k, AVD_POOL_TAG);
         if (!tmp.Chunks || !physArr) {
             if (physArr) ExFreePoolWithTag(physArr, AVD_POOL_TAG);
-            AvdFreeUserBuf(Dev, &tmp, TRUE, TRUE);
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
             ExReleaseFastMutex(&Ctx->Lock);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
         for (uint32_t i = 0; i < pages16k; ++i) {
-            PVOID ch = MmAllocateContiguousMemorySpecifyCache(
-                AVD_DART_PAGE_SIZE, low, high, boundary, MmCached);
+            PVOID ch = MmAllocateContiguousNodeMemory(
+                AVD_DART_PAGE_SIZE, low, high, boundary, PAGE_READWRITE, MM_ANY_NODE_OK);
             if (!ch) {
                 ExFreePoolWithTag(physArr, AVD_POOL_TAG);
-                AvdFreeUserBuf(Dev, &tmp, TRUE, TRUE);
+                AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
                 ExReleaseFastMutex(&Ctx->Lock);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
@@ -2641,7 +2919,7 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
         ExReleaseFastMutex(&Dev->DartLock);
         if (!NT_SUCCESS(st)) {
             ExFreePoolWithTag(physArr, AVD_POOL_TAG);
-            AvdFreeUserBuf(Dev, &tmp, TRUE, TRUE);
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
             ExReleaseFastMutex(&Ctx->Lock);
             return st;
         }
@@ -2649,7 +2927,7 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
         tmp.Mdl = IoAllocateMdl(NULL, (ULONG)rounded, FALSE, FALSE, NULL);
         if (!tmp.Mdl) {
             ExFreePoolWithTag(physArr, AVD_POOL_TAG);
-            AvdFreeUserBuf(Dev, &tmp, TRUE, TRUE);
+            AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
             ExReleaseFastMutex(&Ctx->Lock);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -2666,7 +2944,8 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
 
     __try {
         tmp.UserVa = MmMapLockedPagesSpecifyCache(
-            tmp.Mdl, UserMode, MmCached, NULL, FALSE, NormalPagePriority);
+            tmp.Mdl, UserMode, MmCached, NULL, FALSE,
+            NormalPagePriority | MdlMappingNoExecute);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         tmp.UserVa = NULL;
         st = GetExceptionCode();
@@ -2674,12 +2953,17 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
 
     if (!tmp.UserVa) {
         if (NT_SUCCESS(st)) st = STATUS_INSUFFICIENT_RESOURCES;
-        AvdFreeUserBuf(Dev, &tmp, TRUE, TRUE);
+        AvdFreeUserBufHardware(Dev, Ctx, &tmp, TRUE, FALSE);
         ExReleaseFastMutex(&Ctx->Lock);
         return st;
     }
 
+    tmp.MappedProcess = PsGetCurrentProcess();
+    if (tmp.MappedProcess)
+        ObReferenceObject(tmp.MappedProcess);
+
     *slot = tmp;
+    Ctx->AllocatedBytes += tmp.Size;
     Out->Handle = tmp.Handle;
     Out->Iova = tmp.Iova;
     Out->UserVa = (uint64_t)(uintptr_t)tmp.UserVa;
@@ -2692,20 +2976,80 @@ AvdAllocUserBuf(_Inout_ AVD_DEVICE_STATE *Dev,
 /* --------------------------------------------------------- KMDF File & I/O Dispatch */
 
 static VOID
+AvdDrainHandleBufs(_Inout_ AVD_HANDLE_CTX *Ctx,
+                   _In_ BOOLEAN InProcessCtx,
+                   _In_ BOOLEAN HardwareActive)
+{
+    BOOLEAN syncedHw = FALSE;
+
+    ExAcquireFastMutex(&Ctx->Lock);
+    Ctx->Closing = TRUE;
+    if (Ctx->CountedOpen) {
+        Ctx->CountedOpen = FALSE;
+        InterlockedDecrement(&g_Avd.OpenHandleCount);
+    }
+    for (;;) {
+        AVD_USER_BUF local;
+        BOOLEAN found = FALSE;
+        if (Ctx->Bufs != NULL) {
+            for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
+                if (Ctx->Bufs[i].Handle != 0u) {
+                    if (InProcessCtx)
+                        AvdUnmapUserBufInCallerCtx(&Ctx->Bufs[i]);
+                    local = Ctx->Bufs[i];
+                    RtlZeroMemory(&Ctx->Bufs[i], sizeof(Ctx->Bufs[i]));
+                    if (Ctx->AllocatedBytes >= local.Size)
+                        Ctx->AllocatedBytes -= local.Size;
+                    else
+                        Ctx->AllocatedBytes = 0ULL;
+                    found = TRUE;
+                    break;
+                }
+            }
+        }
+        ExReleaseFastMutex(&Ctx->Lock);
+        if (!found)
+            break;
+        AvdFreeUserBufHardware(&g_Avd, Ctx, &local, HardwareActive, TRUE);
+        syncedHw = TRUE;
+        ExAcquireFastMutex(&Ctx->Lock);
+    }
+
+    /* Guarantee visibility of Ctx->Closing and drain any in-flight SUBMIT on
+     * this handle even when it held zero buffers at cleanup time. */
+    if (!syncedHw && HardwareActive) {
+        ExAcquireFastMutex(&g_Avd.HwLock);
+        ExReleaseFastMutex(&g_Avd.HwLock);
+    }
+}
+
+static VOID
 AvdEvtDeviceFileCreate(_In_ WDFDEVICE Device,
                        _In_ WDFREQUEST Request,
                        _In_ WDFFILEOBJECT FileObject)
 {
     UNREFERENCED_PARAMETER(Device);
 
+    LONG openCount = InterlockedIncrement(&g_Avd.OpenHandleCount);
+    if (openCount > (LONG)AVD_MAX_OPEN_HANDLES) {
+        InterlockedDecrement(&g_Avd.OpenHandleCount);
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+
     AVD_HANDLE_CTX *ctx = (AVD_HANDLE_CTX *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(AVD_HANDLE_CTX), AVD_POOL_TAG);
     if (!ctx) {
+        InterlockedDecrement(&g_Avd.OpenHandleCount);
         WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
 
     ExInitializeFastMutex(&ctx->Lock);
+    ctx->OwnerProcess = PsGetCurrentProcess();
+    if (ctx->OwnerProcess)
+        ObReferenceObject(ctx->OwnerProcess);
+    ctx->CountedOpen = TRUE;
     AvdGetFileCtx(FileObject)->Handle = ctx;
     WdfRequestComplete(Request, STATUS_SUCCESS);
 }
@@ -2719,14 +3063,8 @@ AvdEvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
         return;
 
     BOOLEAN hasHw = ExAcquireRundownProtection(&g_Avd.HwRundown);
-    ExAcquireFastMutex(&ctx->Lock);
-    /* Runs in the closing process context: safely unmap all user views now. */
-    for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
-        if (ctx->Bufs[i].Handle != 0u) {
-            AvdFreeUserBuf(&g_Avd, &ctx->Bufs[i], TRUE, hasHw);
-        }
-    }
-    ExReleaseFastMutex(&ctx->Lock);
+    /* Runs in the closing process context: unmap all user views synchronously. */
+    AvdDrainHandleBufs(ctx, TRUE, hasHw);
     if (hasHw)
         ExReleaseRundownProtection(&g_Avd.HwRundown);
 }
@@ -2741,16 +3079,18 @@ AvdEvtFileClose(_In_ WDFFILEOBJECT FileObject)
 
     fctx->Handle = NULL;
     BOOLEAN hasHw = ExAcquireRundownProtection(&g_Avd.HwRundown);
-    ExAcquireFastMutex(&ctx->Lock);
-    for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
-        if (ctx->Bufs[i].Handle != 0u) {
-            AvdFreeUserBuf(&g_Avd, &ctx->Bufs[i], FALSE, hasHw);
-        }
-    }
-    ExReleaseFastMutex(&ctx->Lock);
+    AvdDrainHandleBufs(ctx, FALSE, hasHw);
     if (hasHw)
         ExReleaseRundownProtection(&g_Avd.HwRundown);
 
+    if (ctx->OwnerProcess) {
+        ObDereferenceObject(ctx->OwnerProcess);
+        ctx->OwnerProcess = NULL;
+    }
+    if (ctx->Bufs) {
+        ExFreePoolWithTag(ctx->Bufs, AVD_POOL_TAG);
+        ctx->Bufs = NULL;
+    }
     ExFreePoolWithTag(ctx, AVD_POOL_TAG);
 }
 
@@ -2769,6 +3109,18 @@ AvdEvtIoInCallerContext(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request)
     }
 
     ULONG code = params.Parameters.DeviceIoControl.IoControlCode;
+    if (code == IOCTL_AVD_RESET) {
+        /* Enforce caller privilege in caller thread context (never on a SYSTEM queue worker). */
+        if (WdfRequestGetRequestorMode(Request) != KernelMode && !AvdCallerIsAdmin()) {
+            WdfRequestCompleteWithInformation(Request, STATUS_ACCESS_DENIED, 0);
+            return;
+        }
+        NTSTATUS enqSt = WdfDeviceEnqueueRequest(Device, Request);
+        if (!NT_SUCCESS(enqSt))
+            WdfRequestComplete(Request, enqSt);
+        return;
+    }
+
     if (code != IOCTL_AVD_ALLOC_BUF && code != IOCTL_AVD_FREE_BUF) {
         NTSTATUS enqSt = WdfDeviceEnqueueRequest(Device, Request);
         if (!NT_SUCCESS(enqSt))
@@ -2776,16 +3128,29 @@ AvdEvtIoInCallerContext(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request)
         return;
     }
 
+    if (WdfRequestGetRequestorMode(Request) != UserMode) {
+        WdfRequestCompleteWithInformation(Request, STATUS_ACCESS_DENIED, 0);
+        return;
+    }
+
     WDFFILEOBJECT fo = WdfRequestGetFileObject(Request);
     AVD_HANDLE_CTX *ctx = fo ? AvdGetFileCtx(fo)->Handle : NULL;
+    if (!ctx) {
+        WdfRequestCompleteWithInformation(Request, STATUS_INVALID_HANDLE, 0);
+        return;
+    }
+    if (ctx->OwnerProcess != NULL && ctx->OwnerProcess != PsGetCurrentProcess()) {
+        WdfRequestCompleteWithInformation(Request, STATUS_ACCESS_DENIED, 0);
+        return;
+    }
+
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     ULONG_PTR info = 0;
 
     if (code == IOCTL_AVD_ALLOC_BUF) {
         PVOID inBuf = NULL;
         PVOID outBuf = NULL;
-        if (!ctx ||
-            !NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(AVD_ALLOC_BUF_IN), &inBuf, NULL)) ||
+        if (!NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(AVD_ALLOC_BUF_IN), &inBuf, NULL)) ||
             !NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request, sizeof(AVD_ALLOC_BUF_OUT), &outBuf, NULL))) {
             WdfRequestCompleteWithInformation(Request, STATUS_INVALID_PARAMETER, 0);
             return;
@@ -2801,7 +3166,7 @@ AvdEvtIoInCallerContext(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request)
 
         /* A buffer needs only the page tables, so an idle decoder stays off. */
         ExAcquireFastMutex(&g_Avd.HwLock);
-        if (!g_Avd.HardwarePrepared) {
+        if (!g_Avd.HardwarePrepared || g_Avd.Suspended) {
             status = STATUS_DEVICE_NOT_READY;
         } else {
             status = STATUS_SUCCESS;
@@ -2823,26 +3188,44 @@ AvdEvtIoInCallerContext(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request)
         return;
     }
 
-    /* IOCTL_AVD_FREE_BUF: always runs in caller process context to unmap UserVa safely. */
+    /* IOCTL_AVD_FREE_BUF: unmaps UserVa in caller context, then quiesces HW before DART unmap. */
     PVOID inBuf = NULL;
-    if (!ctx ||
-        !NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(AVD_FREE_BUF_IN), &inBuf, NULL))) {
+    if (!NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(AVD_FREE_BUF_IN), &inBuf, NULL))) {
         WdfRequestCompleteWithInformation(Request, STATUS_INVALID_PARAMETER, 0);
         return;
     }
 
     uint64_t handle = ((const AVD_FREE_BUF_IN *)inBuf)->Handle;
     BOOLEAN hasHw = ExAcquireRundownProtection(&g_Avd.HwRundown);
-    status = STATUS_NOT_FOUND;
+    AVD_USER_BUF local;
+    BOOLEAN found = FALSE;
+    RtlZeroMemory(&local, sizeof(local));
+
     ExAcquireFastMutex(&ctx->Lock);
-    for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
-        if (ctx->Bufs[i].Handle == handle && handle != 0u) {
-            AvdFreeUserBuf(&g_Avd, &ctx->Bufs[i], TRUE, hasHw);
-            status = STATUS_SUCCESS;
-            break;
+    if (ctx->Bufs != NULL) {
+        for (uint32_t i = 0; i < APPLE_AVD_MAX_BUFS_PER_HANDLE; ++i) {
+            if (ctx->Bufs[i].Handle == handle && handle != 0u) {
+                AvdUnmapUserBufInCallerCtx(&ctx->Bufs[i]);
+                local = ctx->Bufs[i];
+                RtlZeroMemory(&ctx->Bufs[i], sizeof(ctx->Bufs[i]));
+                if (ctx->AllocatedBytes >= local.Size)
+                    ctx->AllocatedBytes -= local.Size;
+                else
+                    ctx->AllocatedBytes = 0ULL;
+                found = TRUE;
+                break;
+            }
         }
     }
     ExReleaseFastMutex(&ctx->Lock);
+
+    if (found) {
+        AvdFreeUserBufHardware(&g_Avd, ctx, &local, hasHw, TRUE);
+        status = STATUS_SUCCESS;
+    } else {
+        status = STATUS_NOT_FOUND;
+    }
+
     if (hasHw)
         ExReleaseRundownProtection(&g_Avd.HwRundown);
 
@@ -2909,6 +3292,17 @@ AvdEvtIoDeviceControl(_In_ WDFQUEUE Queue,
     }
 
     case IOCTL_AVD_SUBMIT: {
+        WDFFILEOBJECT fo = WdfRequestGetFileObject(Request);
+        AVD_HANDLE_CTX *ctx = fo ? AvdGetFileCtx(fo)->Handle : NULL;
+        if (!ctx) {
+            status = STATUS_INVALID_HANDLE;
+            break;
+        }
+        if (*(const volatile BOOLEAN *)&ctx->Closing) {
+            status = STATUS_FILE_CLOSED;
+            break;
+        }
+
         PVOID inBuf = NULL;
         PVOID outBuf = NULL;
         size_t inLen = 0;
@@ -2941,14 +3335,18 @@ AvdEvtIoDeviceControl(_In_ WDFQUEUE Queue,
 
         AVD_SUBMIT_OUT res;
         ExAcquireFastMutex(&g_Avd.HwLock);
-        if (!g_Avd.HardwarePrepared) {
+        /* Re-check Closing under HwLock to close parallel-dispatch TOCTOU with EvtFileCleanup. */
+        if (*(const volatile BOOLEAN *)&ctx->Closing) {
+            status = STATUS_FILE_CLOSED;
+        } else if (!g_Avd.HardwarePrepared || g_Avd.Suspended) {
             status = STATUS_DEVICE_NOT_READY;
         } else {
             status = AvdEnsureResumedLocked(&g_Avd);
             if (NT_SUCCESS(status)) {
                 status = AvdSubmitLocked(&g_Avd, inCopy, &res);
             }
-            AvdTouchLocked(&g_Avd);
+            if (g_Avd.DomainOn)
+                AvdTouchLocked(&g_Avd);
         }
         ExReleaseFastMutex(&g_Avd.HwLock);
 
@@ -2962,15 +3360,37 @@ AvdEvtIoDeviceControl(_In_ WDFQUEUE Queue,
     }
 
     case IOCTL_AVD_RESET: {
+        WDFFILEOBJECT fo = WdfRequestGetFileObject(Request);
+        AVD_HANDLE_CTX *ctx = fo ? AvdGetFileCtx(fo)->Handle : NULL;
+
         ExAcquireFastMutex(&g_Avd.HwLock);
         if (!g_Avd.HardwarePrepared || g_Avd.Suspended) {
             status = STATUS_DEVICE_NOT_READY;
-        } else if (g_Avd.ColdSuspended) {
-            status = AvdEnsureResumedLocked(&g_Avd);
-            AvdTouchLocked(&g_Avd);
         } else {
-            status = AvdResetAndRebootLocked(&g_Avd);
-            AvdTouchLocked(&g_Avd);
+            /*
+             * Block reset if any OTHER handle owns active DMA buffers (active decode
+             * client), while allowing reset when desktop processes (e.g. DWM/Explorer
+             * D3D11/D3D12 pre-open handles) merely hold idle 0-buffer handles.
+             * Both TotalUserDmaBufs and ctx->DartBufCount are mutated under DartLock.
+             */
+            ExAcquireFastMutex(&g_Avd.DartLock);
+            uint32_t callerBufs = (ctx && ctx->DartBufGen == g_Avd.HwGen) ? ctx->DartBufCount : 0u;
+            BOOLEAN otherClientsBusy = (g_Avd.TotalUserDmaBufs > callerBufs) ? TRUE : FALSE;
+            ExReleaseFastMutex(&g_Avd.DartLock);
+
+            if (otherClientsBusy) {
+                status = STATUS_DEVICE_BUSY;
+            } else if (g_Avd.PermanentPark) {
+                status = STATUS_IO_DEVICE_ERROR;
+            } else if (g_Avd.ColdSuspended) {
+                status = AvdEnsureResumedLocked(&g_Avd);
+                if (g_Avd.DomainOn)
+                    AvdTouchLocked(&g_Avd);
+            } else {
+                status = AvdResetAndRebootLocked(&g_Avd);
+                if (g_Avd.DomainOn)
+                    AvdTouchLocked(&g_Avd);
+            }
         }
         ExReleaseFastMutex(&g_Avd.HwLock);
         break;
@@ -3013,6 +3433,9 @@ AvdUnmapAllMmio(_Inout_ AVD_DEVICE_STATE *Dev)
 
 static VOID AvdApplyLpacDeviceDacl(PDEVICE_OBJECT DevObj)
 {
+    if (!DevObj)
+        return;
+
     /* Apply a protected DACL granting SY/BA full access and AU/AC/LPAC
      * (S-1-15-2-2, ALL RESTRICTED APPLICATION PACKAGES) RW access so Chromium
      * and Edge LPAC GPU sandboxes can open \\.\AppleAvd directly without
@@ -3196,6 +3619,9 @@ AvdEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
     }
 
     ExAcquireFastMutex(&g_Avd.HwLock);
+    ExAcquireFastMutex(&g_Avd.DartLock);
+    g_Avd.HwGen++;
+    ExReleaseFastMutex(&g_Avd.DartLock);
     g_Avd.HardwarePrepared = TRUE;
     g_Avd.Suspended = FALSE;
     ExReleaseFastMutex(&g_Avd.HwLock);
@@ -3345,6 +3771,10 @@ AvdEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     }
 
     status = WdfDeviceCreateSymbolicLink(device, &symLink);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_APPLE_AVD, NULL);
     if (!NT_SUCCESS(status))
         return status;
 
