@@ -109,6 +109,22 @@ TestValidatorsAndReverse(void)
           "reverse display -> HCI wire order");
     AppleWifiReverseMac6(rev, rev);
     Check(memcmp(rev, validBt, 6u) == 0, "in-place reverse round-trip");
+
+    /* Dual-boot LAA BD_ADDR derivation */
+    {
+        uint8_t uaa[6] = { 0x60, 0x3e, 0x5f, 0x7a, 0xdd, 0xaf };
+        const uint8_t uaaExpected[6] = { 0x62, 0x3e, 0x5f, 0x7a, 0xdd, 0xaf };
+        uint8_t laa[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+        const uint8_t laaExpected[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x54 };
+
+        AppleWifiBtDeriveWindowsAddr(uaa);
+        Check(memcmp(uaa, uaaExpected, 6u) == 0 && AppleWifiBtAddrIsValid(uaa),
+              "factory UAA BT MAC sets LAA bit 0x02 for dual-boot isolation");
+
+        AppleWifiBtDeriveWindowsAddr(laa);
+        Check(memcmp(laa, laaExpected, 6u) == 0 && AppleWifiBtAddrIsValid(laa),
+              "already-LAA BT MAC flips LSB of last octet to stay distinct");
+    }
 }
 
 static void
@@ -119,6 +135,7 @@ TestAdtAndPrecedence(void)
     const uint8_t wlanMac[6] = { 0x60, 0x3e, 0x5f, 0x11, 0x22, 0x33 };
     const uint8_t chosenWifi[6] = { 0x60, 0x3e, 0x5f, 0x44, 0x55, 0x66 };
     const uint8_t btMac[6] = { 0x60, 0x3e, 0x5f, 0x77, 0x88, 0x99 };
+    const uint8_t btMacWin[6] = { 0x62, 0x3e, 0x5f, 0x77, 0x88, 0x99 };
     const uint8_t chosenBt[6] = { 0x60, 0x3e, 0x5f, 0xaa, 0xbb, 0xcc };
     const uint8_t fillmoreMac[8] = { 0x84, 0xac, 0x16, 0x00, 0x07, 0x1d, 0x2f, 0x46 };
     const uint8_t dummyMac[6] = { 0x93, 0x76, 0x00, 0x12, 0x88, 0x43 };
@@ -180,17 +197,24 @@ TestAdtAndPrecedence(void)
                   src == APPLE_WIFI_MAC_SRC_NONE,
               "truncated Wi-Fi registry override fails closed");
 
-        /* Registry absent falls back to live ADT */
+        /* Explicit BT registry override with a factory UAA MAC stays verbatim */
+        Check(AppleWifiResolveMac(1, btMac, 6u, t.bytes, t.length, 1, out, &src) ==
+                      APPLE_WIFI_MAC_OK &&
+                  src == APPLE_WIFI_MAC_SRC_REGISTRY &&
+                  memcmp(out, btMac, 6u) == 0,
+              "BT registry override preserves factory UAA MAC verbatim");
+
+        /* Registry absent falls back to live ADT (Wi-Fi keeps factory MAC; BT sets LAA bit) */
         Check(AppleWifiResolveMac(0, NULL, 0u, t.bytes, t.length, 0, out, &src) ==
                       APPLE_WIFI_MAC_OK &&
                   src == APPLE_WIFI_MAC_SRC_LIVE_ADT &&
                   memcmp(out, wlanMac, 6u) == 0,
-              "Wi-Fi absent registry falls back to live ADT");
+              "Wi-Fi absent registry falls back to live ADT factory MAC");
         Check(AppleWifiResolveMac(0, NULL, 0u, t.bytes, t.length, 1, out, &src) ==
                       APPLE_WIFI_MAC_OK &&
                   src == APPLE_WIFI_MAC_SRC_LIVE_ADT &&
-                  memcmp(out, btMac, 6u) == 0,
-              "BT absent registry falls back to live ADT");
+                  memcmp(out, btMacWin, 6u) == 0,
+              "BT absent registry derives dual-boot LAA BD_ADDR from live ADT");
     }
 
     /* 2. Invalid /arm-io/bluetooth (dummy or template bit 31) falls back to /chosen */
@@ -293,6 +317,19 @@ TestAdtAndPrecedence(void)
         Check(AppleWifiAdtQueryBtMac(t.bytes, t.length, out) == 1 &&
                   memcmp(out, n1BtExpected, 6u) == 0,
               "BT local-bd-address on centauri-beta reversed to display/network order");
+        {
+            const uint8_t n1BtWinExpected[6] = { 0xbe, 0xd0, 0x74, 0xaa, 0xbb, 0xcc };
+            Check(AppleWifiResolveMac(0, NULL, 0u, t.bytes, t.length, 1, out, &src) ==
+                          APPLE_WIFI_MAC_OK &&
+                      src == APPLE_WIFI_MAC_SRC_LIVE_ADT &&
+                      memcmp(out, n1BtWinExpected, 6u) == 0,
+                  "Centauri N1 BT resolve derives dual-boot LAA BD_ADDR");
+            Check(AppleWifiResolveMac(0, NULL, 0u, t.bytes, t.length, 0, out, &src) ==
+                          APPLE_WIFI_MAC_OK &&
+                      src == APPLE_WIFI_MAC_SRC_LIVE_ADT &&
+                      memcmp(out, n1WifiMac, 6u) == 0,
+                  "Centauri N1 Wi-Fi resolve keeps factory MAC unchanged");
+        }
     }
 
     /* 5. Dual-die Ultra /arm-io0/{wlan,bluetooth} + Broadcom dummy/template
