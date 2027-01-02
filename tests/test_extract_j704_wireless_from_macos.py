@@ -21,18 +21,34 @@ Documented failure modes covered here before implementation:
    (ignoring invalid placeholder codes like '00' or 'XZ').
 6. Emitted schema-2 manifest.json must pass tools/validate-apple-bcm-wireless-firmware.py
    and carry zero macOS AppleDouble (._*) sidecar files.
+7. Absent, truncated (< 10 byte), or malformed wifi-antenna-sku-info must fail
+   closed instead of silently defaulting to X0; explicit --antenna-sku override
+   must be validated against safe ASCII tokens.
+8. compatible matching must use exact NUL-split tokens rather than substrings
+   so spoofed tokens such as b"XJ704AP2\x00" are rejected.
+9. Invalid --device-root NT paths (non-NT, system directories, traversal, ADS,
+   control characters, empty segments) must fail closed before writing output;
+   single trailing backslash must normalize cleanly.
+10. Pre-existing symlinks at --output or any output file path must be refused
+    without modifying symlink targets or leaving temporary files behind.
+11. Missing/invalid country code from both radio and locale must fail closed
+    requiring --country instead of silently defaulting to US, and CLI output
+    must remind the user not to share or commit private MAC/calibration data.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -301,11 +317,270 @@ class ExtractJ704WirelessTests(unittest.TestCase):
                     mac_override="02:00:00:00:00:00",
                 )
 
+    def test_rejects_missing_or_short_antenna_sku_and_supports_explicit_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = tmp_path / "firmware"
+            build_synthetic_j704_store(store)
+
+            # Absent wifi-antenna-sku-info must fail closed instead of defaulting to X0.
+            probe_missing = make_probe()
+            del probe_missing["wlan_dt"]["wifi-antenna-sku-info"]
+            with self.assertRaisesRegex(ValueError, "wifi-antenna-sku-info|--antenna-sku"):
+                self.extractor.extract_wireless_bundle(
+                    output_dir=tmp_path / "out-missing",
+                    store_root=store,
+                    probe=probe_missing,
+                )
+
+            # Truncated (< 10 byte) wifi-antenna-sku-info must fail closed.
+            probe_short = make_probe()
+            probe_short["wlan_dt"]["wifi-antenna-sku-info"] = b"\x01\x00\x00\x00\x00\x00\x00\x00X"
+            with self.assertRaisesRegex(ValueError, "wifi-antenna-sku-info|--antenna-sku"):
+                self.extractor.extract_wireless_bundle(
+                    output_dir=tmp_path / "out-short",
+                    store_root=store,
+                    probe=probe_short,
+                )
+
+            # Empty/all-NUL token in 16-byte wifi-antenna-sku-info must fail closed.
+            probe_empty_sku = make_probe()
+            probe_empty_sku["wlan_dt"]["wifi-antenna-sku-info"] = b"\x01" + (b"\x00" * 15)
+            with self.assertRaisesRegex(ValueError, "wifi-antenna-sku-info|--antenna-sku"):
+                self.extractor.extract_wireless_bundle(
+                    output_dir=tmp_path / "out-empty",
+                    store_root=store,
+                    probe=probe_empty_sku,
+                )
+
+            # Explicit valid --antenna-sku override selects matching SKU NVRAM.
+            out_override = tmp_path / "out-override"
+            self.extractor.extract_wireless_bundle(
+                output_dir=out_override,
+                store_root=store,
+                probe=probe_missing,
+                antenna_sku_override="X2",
+            )
+            manifest = json.loads((out_override / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["otp"]["antenna_sku"], "X2")
+            nvram = next(f for f in manifest["files"] if f["role"] == "wifi_nvram")
+            self.assertEqual(nvram["source_name"], "P-linosa-X2_M-WLMT_V-a__m-4.9.txt")
+
+            # Unsafe --antenna-sku override tokens must fail closed.
+            for bad_sku in ("", "../X0", "X0:ads", "X0\n", "X0/bad"):
+                with self.subTest(bad_sku=bad_sku):
+                    with self.assertRaisesRegex(ValueError, "antenna|sku|token"):
+                        self.extractor.extract_wireless_bundle(
+                            output_dir=tmp_path / "out-bad-sku",
+                            store_root=store,
+                            probe=probe_missing,
+                            antenna_sku_override=bad_sku,
+                        )
+
+    def test_rejects_substring_compatible_token_spoofing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = tmp_path / "firmware"
+            build_synthetic_j704_store(store)
+
+            # Substring matches "J704AP" and "Mac17,2" must be rejected on exact NUL-split.
+            for spoof in (
+                b"XJ704AP2\x00AppleARM\x00",
+                b"Mac17,20\x00AppleARM\x00",
+                b"XJ704AP2\x00Mac17,20\x00AppleARM\x00",
+            ):
+                with self.subTest(compatible=spoof):
+                    with self.assertRaisesRegex(ValueError, "J704|linosa"):
+                        self.extractor.extract_wireless_bundle(
+                            output_dir=tmp_path / "out",
+                            store_root=store,
+                            probe=make_probe(compatible=spoof),
+                        )
+
+            # Exact Mac17,2 token without J704AP is still accepted when module is linosa.
+            out_ok = tmp_path / "out-mac172"
+            self.extractor.extract_wireless_bundle(
+                output_dir=out_ok,
+                store_root=store,
+                probe=make_probe(compatible=b"Mac17,2\x00AppleARM\x00"),
+            )
+            self.assertTrue((out_ok / "manifest.json").is_file())
+
+    def test_validates_device_root_strictly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = tmp_path / "firmware"
+            build_synthetic_j704_store(store)
+
+            for bad_root in (
+                "",
+                r"C:\NTASI\wireless",
+                r"\??\C:\Windows\System32",
+                r"\??\C:\NTASI\..\Windows",
+                r"\??\C:\NTASI\.\wireless",
+                r"\??\C:\NTASI\wireless:ads",
+                "\\??\\C:\\NTASI\\wireless\x00",
+                "\\??\\C:\\NTASI\\wireless\n",
+                r"\??\C:\NTASI/wireless",
+                r"\??\C:\NTASI\wireless\\",
+                r"\??\C:",
+                r"\??\C:\\",
+                r"\Device\HarddiskVolume3",
+                r"\??\UNC\server\share\wireless",
+            ):
+                with self.subTest(device_root=bad_root):
+                    out = tmp_path / "bad-root-out"
+                    with self.assertRaises(ValueError):
+                        self.extractor.extract_wireless_bundle(
+                            output_dir=out,
+                            store_root=store,
+                            device_root=bad_root,
+                            probe=make_probe(),
+                        )
+                    self.assertFalse(out.exists())
+
+            # Single trailing backslash normalizes cleanly without double backslashes.
+            out_norm = tmp_path / "out-norm"
+            result = self.extractor.extract_wireless_bundle(
+                output_dir=out_norm,
+                store_root=store,
+                device_root=r"\??\C:\AuroraSilicon\wireless" + "\\",
+                probe=make_probe(),
+            )
+            self.assertEqual(
+                result["config"]["DeviceManifestPath"],
+                r"\??\C:\AuroraSilicon\wireless\manifest.json",
+            )
+            for entry in result["manifest"]["files"]:
+                self.assertTrue(
+                    entry["path"].startswith(r"\??\C:\AuroraSilicon\wireless" + "\\")
+                )
+                self.assertNotIn("\\\\", entry["path"])
+
+            # \Device\ root is also accepted and validated cleanly.
+            out_dev = tmp_path / "out-dev"
+            dev_res = self.extractor.extract_wireless_bundle(
+                output_dir=out_dev,
+                store_root=store,
+                device_root=r"\Device\HarddiskVolume3\NTASI\wireless",
+                probe=make_probe(),
+            )
+            self.assertEqual(len(dev_res["verified"]), 10)
+
+    def test_refuses_preexisting_symlinks_in_output_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = tmp_path / "firmware"
+            build_synthetic_j704_store(store)
+
+            # Symlink as --output directory itself must be refused.
+            real_target_dir = tmp_path / "real-dir"
+            real_target_dir.mkdir()
+            symlink_out = tmp_path / "symlink-out"
+            symlink_out.symlink_to(real_target_dir)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                self.extractor.extract_wireless_bundle(
+                    output_dir=symlink_out,
+                    store_root=store,
+                    probe=make_probe(),
+                )
+            self.assertEqual(list(real_target_dir.iterdir()), [])
+
+            # Pre-existing symlink at each output file path must be refused without touching target.
+            for victim_name in (
+                "wifi-calibration-msf.bin",
+                "manifest.json",
+                "wireless-machine-config.json",
+                "apply-wireless-config.ps1",
+            ):
+                with self.subTest(victim=victim_name):
+                    out = tmp_path / f"out-{victim_name}"
+                    out.mkdir()
+                    sentinel = tmp_path / f"sentinel-{victim_name}"
+                    sentinel.write_bytes(b"DO-NOT-OVERWRITE")
+                    (out / victim_name).symlink_to(sentinel)
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        self.extractor.extract_wireless_bundle(
+                            output_dir=out,
+                            store_root=store,
+                            probe=make_probe(),
+                        )
+                    self.assertEqual(sentinel.read_bytes(), b"DO-NOT-OVERWRITE")
+                    self.assertEqual(list(out.glob(".j704tmp-*")), [])
+
+            # Dangling symlink at output file path must also be refused.
+            out_dangling = tmp_path / "out-dangling"
+            out_dangling.mkdir()
+            missing_target = tmp_path / "never-create-me"
+            (out_dangling / "manifest.json").symlink_to(missing_target)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                self.extractor.extract_wireless_bundle(
+                    output_dir=out_dangling,
+                    store_root=store,
+                    probe=make_probe(),
+                )
+            self.assertFalse(missing_target.exists())
+
+    def test_country_fails_closed_without_radio_or_locale_unless_overridden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = tmp_path / "firmware"
+            build_synthetic_j704_store(store)
+
+            probe_no_cc = make_probe(io80211_country="XZ", apple_locale="C")
+            with self.assertRaisesRegex(ValueError, "--country|country"):
+                self.extractor.extract_wireless_bundle(
+                    output_dir=tmp_path / "out-no-cc",
+                    store_root=store,
+                    probe=probe_no_cc,
+                )
+
+            out_override = tmp_path / "out-cc-gb"
+            res = self.extractor.extract_wireless_bundle(
+                output_dir=out_override,
+                store_root=store,
+                probe=probe_no_cc,
+                country_override="gb",
+            )
+            self.assertEqual(res["config"]["ActiveCountry"], "GB")
+
+            # Empty or invalid --country override must fail closed.
+            for bad_cc in ("", "XX", "00", "USA"):
+                with self.subTest(country=bad_cc):
+                    with self.assertRaisesRegex(ValueError, "country"):
+                        self.extractor.extract_wireless_bundle(
+                            output_dir=tmp_path / "out-bad-cc",
+                            store_root=store,
+                            probe=make_probe(),
+                            country_override=bad_cc,
+                        )
+
+    def test_cli_prints_private_data_warning_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = tmp_path / "firmware"
+            out = tmp_path / "cli-out"
+            build_synthetic_j704_store(store)
+            stdout_buf = io.StringIO()
+            with mock.patch.object(
+                self.extractor, "probe_live_macos", return_value=make_probe()
+            ):
+                with contextlib.redirect_stdout(stdout_buf):
+                    rc = self.extractor.main(
+                        ["--output", str(out), "--store-root", str(store)]
+                    )
+            self.assertEqual(rc, 0)
+            output_text = stdout_buf.getvalue().lower()
+            self.assertIn("mac", output_text)
+            self.assertIn("calibration", output_text)
+            self.assertIn("do not share", output_text)
+            self.assertIn("commit", output_text)
+
     def test_live_j704_host_matches_working_linosa_set_if_on_j704(self):
         if sys.platform != "darwin":
             self.skipTest("macOS only")
         probe = self.extractor.probe_live_macos()
-        if b"J704AP" not in probe.get("compatible", b""):
+        if b"J704AP" not in bytes(probe.get("compatible", b"")).split(b"\x00"):
             self.skipTest("host is not a J704 MacBook Pro M5")
 
         with tempfile.TemporaryDirectory() as tmp:

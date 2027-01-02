@@ -74,6 +74,32 @@ TOKEN = re.compile(r"[A-Za-z0-9]+\Z")
 REVISION = re.compile(r"[A-Za-z][0-9]\Z")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\Z")
 
+# Mirrors APPLE_BCM_WIFI_MANIFEST_MAX_PATH in AppleBcmWifiCore.h.
+MAX_NT_PATH = 260
+NT_DRIVE_RE = re.compile(r"[A-Za-z]:\Z")
+NT_DEVICE_NAME_RE = re.compile(r"[A-Za-z0-9._-]+\Z")
+NT_FORBIDDEN_SEGMENT_CHARS = set('<>:"/\\|?*')
+NT_FORBIDDEN_SYSTEM_ROOTS = {
+    "windows",
+    "winnt",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "system volume information",
+    "$recycle.bin",
+    "recovery",
+    "boot",
+    "efi",
+}
+WINDOWS_RESERVED_DEVICE_NAMES = {
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
+
 # Mirrors ValidateBluetoothSourceName() in AppleBcmWifiCore.c.
 BLUETOOTH_VENDOR_NAMES = {
     "u": "USI",
@@ -253,25 +279,183 @@ def validate_source_selection(
             fail(f"{role} vendor does not match otp.bluetooth_vendor")
 
 
-def _resolve_blob_candidate(root: pathlib.Path, role: str, raw_path: str) -> pathlib.Path:
-    if raw_path.startswith("\\??\\") or raw_path.startswith("\\Device\\"):
-        if "/" in raw_path:
-            fail(f"{role}.path uses '/' inside an NT object-manager path")
-        parts = [p for p in raw_path.split("\\") if p]
-        if len(parts) < 3 or any(p in (".", "..") for p in parts):
-            fail(f"{role}.path is not a valid NT object-manager file path: {raw_path!r}")
-        leaf = parts[-1]
-        candidate = (root / leaf).resolve()
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _validate_nt_segment(segment: str, context: str) -> None:
+    if not segment:
+        fail(f"{context} contains an empty path segment")
+    if _has_control_chars(segment):
+        fail(f"{context} contains control characters: {segment!r}")
+    if segment in (".", ".."):
+        fail(f"{context} contains disallowed path traversal segment: {segment!r}")
+    if ":" in segment:
+        fail(f"{context} contains disallowed ':' (NTFS ADS): {segment!r}")
+    if any(ch in NT_FORBIDDEN_SEGMENT_CHARS for ch in segment):
+        fail(f"{context} contains illegal Windows path characters: {segment!r}")
+    if segment[-1] in (" ", "."):
+        fail(f"{context} must not end with a trailing space or dot: {segment!r}")
+    stem = segment.split(".", 1)[0].lower()
+    if stem in WINDOWS_RESERVED_DEVICE_NAMES:
+        fail(f"{context} uses reserved Windows device name: {segment!r}")
+
+
+def validate_nt_device_root(
+    device_root: str, *, context: str = "device_root"
+) -> str:
+    if not isinstance(device_root, str) or not device_root:
+        fail(f"{context} must be a non-empty NT object-manager directory path")
+    if len(device_root) >= MAX_NT_PATH:
+        fail(f"{context} exceeds maximum NT path length ({MAX_NT_PATH - 1} chars)")
+    if _has_control_chars(device_root):
+        fail(f"{context} contains control characters: {device_root!r}")
+    if "/" in device_root:
+        fail(f"{context} uses '/' inside an NT object-manager path")
+    if "\\\\" in device_root:
+        fail(f"{context} contains an empty path segment: {device_root!r}")
+
+    # Normalize at most a single trailing backslash cleanly (double trailing
+    # backslashes were already rejected above).
+    normalized = device_root[:-1] if device_root.endswith("\\") else device_root
+
+    if normalized.startswith("\\??\\"):
+        remainder = normalized[len("\\??\\") :]
+        segments = remainder.split("\\")
+        if len(segments) < 2:
+            fail(
+                f"{context} must include a drive and subdirectory under \\??\\ "
+                f"(got {device_root!r})"
+            )
+        drive = segments[0]
+        if not NT_DRIVE_RE.fullmatch(drive):
+            fail(
+                f"{context} must start with a valid \\??\\<Drive>:\\ prefix "
+                f"(got {device_root!r})"
+            )
+        dir_segments = segments[1:]
+    elif normalized.startswith("\\Device\\"):
+        remainder = normalized[len("\\Device\\") :]
+        segments = remainder.split("\\")
+        if len(segments) < 2:
+            fail(
+                f"{context} must include a device object and subdirectory under "
+                f"\\Device\\ (got {device_root!r})"
+            )
+        device_name = segments[0]
+        if (
+            device_name in (".", "..")
+            or not NT_DEVICE_NAME_RE.fullmatch(device_name)
+            or device_name[-1] in (" ", ".")
+        ):
+            fail(f"{context} has an invalid NT device name: {device_name!r}")
+        dir_segments = segments[1:]
     else:
-        candidate = (root / raw_path).resolve()
+        fail(
+            f"{context} must start with '\\??\\' or '\\Device\\' "
+            f"(got {device_root!r})"
+        )
+
+    for seg in dir_segments:
+        _validate_nt_segment(seg, context)
+
+    if dir_segments[0].lower() in NT_FORBIDDEN_SYSTEM_ROOTS:
+        fail(
+            f"{context} targets a forbidden Windows system directory: "
+            f"{normalized!r}"
+        )
+
+    return normalized
+
+
+def _parse_nt_blob_path(role: str, raw_path: str) -> tuple[str, str]:
+    context = f"{role}.path"
+    if len(raw_path) >= MAX_NT_PATH:
+        fail(f"{context} exceeds maximum NT path length ({MAX_NT_PATH - 1} chars)")
+    if _has_control_chars(raw_path):
+        fail(f"{context} contains control characters: {raw_path!r}")
+    if "/" in raw_path:
+        fail(f"{context} uses '/' inside an NT object-manager path")
+    if raw_path.endswith("\\"):
+        fail(f"{context} must not end with a trailing backslash: {raw_path!r}")
+    if "\\\\" in raw_path:
+        fail(f"{context} contains an empty path segment: {raw_path!r}")
+
+    nt_dir, sep, leaf = raw_path.rpartition("\\")
+    if not sep or not leaf:
+        fail(f"{context} is not a valid NT object-manager file path: {raw_path!r}")
+    normalized_dir = validate_nt_device_root(nt_dir, context=context)
+    _validate_nt_segment(leaf, context=f"{context} leaf")
+    return normalized_dir, leaf
+
+
+def _resolve_relative_blob_path(
+    root: pathlib.Path, role: str, raw_path: str
+) -> pathlib.Path:
+    context = f"{role}.path"
+    if _has_control_chars(raw_path):
+        fail(f"{context} contains control characters: {raw_path!r}")
+    if raw_path.startswith("/") or raw_path.startswith("\\"):
+        fail(f"{context} escapes the package directory (must be relative): {raw_path!r}")
+    if "\\" in raw_path:
+        fail(f"{context} contains disallowed backslash in relative path: {raw_path!r}")
+    if raw_path.endswith("/"):
+        fail(f"{context} must not end with a trailing slash: {raw_path!r}")
+
+    cur = root
+    for seg in raw_path.split("/"):
+        _validate_nt_segment(seg, context=context)
+        cur = cur / seg
+        if cur.is_symlink():
+            fail(f"{context} must not traverse or target a symlink: {raw_path!r}")
+
+    candidate = cur.resolve()
     try:
         candidate.relative_to(root)
     except ValueError:
-        fail(f"{role}.path escapes the package directory")
+        fail(f"{context} escapes the package directory")
     return candidate
 
 
-def validate_files(data: dict, root: pathlib.Path) -> list[tuple[str, str, int]]:
+def _resolve_blob_candidate(
+    root: pathlib.Path,
+    role: str,
+    raw_path: str,
+    *,
+    expected_nt_dir: str | None = None,
+) -> tuple[pathlib.Path, str | None]:
+    root = root.resolve()
+    if raw_path.startswith("\\??\\") or raw_path.startswith("\\Device\\"):
+        nt_dir, leaf = _parse_nt_blob_path(role, raw_path)
+        if expected_nt_dir is not None and nt_dir != expected_nt_dir:
+            fail(
+                f"{role}.path NT directory prefix {nt_dir!r} does not match "
+                f"expected --device-root {expected_nt_dir!r}"
+            )
+        local_target = root / leaf
+        if local_target.is_symlink():
+            fail(f"{role}.path must not target a symlink: {local_target}")
+        candidate = local_target.resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            fail(f"{role}.path escapes the package directory")
+        return candidate, nt_dir
+
+    if expected_nt_dir is not None:
+        fail(
+            f"{role}.path {raw_path!r} is not an NT object-manager path "
+            f"matching --device-root {expected_nt_dir!r}"
+        )
+    return _resolve_relative_blob_path(root, role, raw_path), None
+
+
+def validate_files(
+    data: dict,
+    root: pathlib.Path,
+    *,
+    device_root: str | None = None,
+) -> list[tuple[str, str, int]]:
     entries = data.get("files")
     if not isinstance(entries, list):
         fail("files must be an array")
@@ -294,8 +478,16 @@ def validate_files(data: dict, root: pathlib.Path) -> list[tuple[str, str, int]]
     otp, machine_spec = validate_identity(data)
     validate_source_selection(otp, by_role, machine_spec)
 
+    expected_nt_dir = (
+        validate_nt_device_root(device_root, context="--device-root")
+        if device_root is not None
+        else None
+    )
+
     verified = []
     root = root.resolve()
+    seen_path_mode: str | None = None
+    observed_nt_dir: str | None = None
     for role in sorted(by_role):
         entry = by_role[role]
         relative = entry.get("path")
@@ -307,7 +499,25 @@ def validate_files(data: dict, root: pathlib.Path) -> list[tuple[str, str, int]]
             fail(f"{role}.sha256 must be a 64-digit SHA-256 digest")
         if not isinstance(source_name, str) or not source_name or "REPLACE" in source_name:
             fail(f"{role}.source_name is not populated")
-        candidate = _resolve_blob_candidate(root, role, relative)
+        candidate, nt_dir = _resolve_blob_candidate(
+            root, role, relative, expected_nt_dir=expected_nt_dir
+        )
+        mode = "nt" if nt_dir is not None else "relative"
+        if seen_path_mode is None:
+            seen_path_mode = mode
+        elif mode != seen_path_mode:
+            fail(
+                f"{role}.path mixes NT object-manager paths and relative paths "
+                "within the same manifest"
+            )
+        if nt_dir is not None:
+            if observed_nt_dir is None:
+                observed_nt_dir = nt_dir
+            elif nt_dir != observed_nt_dir:
+                fail(
+                    f"{role}.path NT directory prefix {nt_dir!r} does not match "
+                    f"other roles ({observed_nt_dir!r})"
+                )
         if not candidate.is_file():
             fail(f"{role} file does not exist: {candidate}")
         digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
@@ -325,11 +535,19 @@ def main() -> int:
         type=pathlib.Path,
         help="package root; defaults to the manifest directory",
     )
+    parser.add_argument(
+        "--device-root",
+        default=None,
+        help=(
+            "expected Windows NT directory prefix for NT-path manifests "
+            r"(e.g. \??\C:\NTASI\wireless)"
+        ),
+    )
     args = parser.parse_args()
     try:
         data = load_manifest(args.manifest)
         root = args.root if args.root is not None else args.manifest.parent
-        verified = validate_files(data, root)
+        verified = validate_files(data, root, device_root=args.device_root)
     except ValueError as exc:
         print(f"wireless firmware package invalid: {exc}", file=sys.stderr)
         return 2
